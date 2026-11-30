@@ -165,21 +165,53 @@ fn t349_macos_wgpu_options_disable_indirect_call_validation() {
 
 /// Native `wgpu` configuration shared by the editor and standalone UI Studio.
 ///
-/// `egui-wgpu` never issues indirect draws or dispatches, yet `wgpu` enables
-/// [`wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL`] by default even in release builds. On Intel
-/// Macs with Tier-1 Metal Argument Buffers (such as Haswell `Intel Iris Pro` / `Metal GPUFamily
-/// macOS 1` on macOS 12 Monterey), `wgpu_core::indirect_validation`'s internal compute shader
-/// emits bare-array buffer references (`typedef uint type_3[1]`) that abort Apple's
-/// `MTLCompilerService` (`AirEmulateArgumentBuffers.cpp:997`), preventing the window from opening.
+/// 1. `egui-wgpu` never issues indirect draws or dispatches, yet `wgpu` enables
+///    [`wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL`] by default even in release builds. On Intel
+///    Macs with Tier-1 Metal Argument Buffers (such as Haswell `Intel Iris Pro` / `Metal GPUFamily
+///    macOS 1` on macOS 12 Monterey), `wgpu_core::indirect_validation`'s internal compute shader
+///    aborts Apple's `MTLCompilerService` (`AirEmulateArgumentBuffers.cpp:997`), and on Windows /
+///    Linux it adds unnecessary shader-compile and validation overhead (`T-349`, `T-504`).
+/// 2. Unless overridden via `WGPU_BACKEND` or `WGPU_ADAPTER_NAME`, native adapter selection
+///    deterministically prefers hardware GPUs (`DX12` -> `Vulkan` -> `GL` on Windows, `Metal` on
+///    macOS, `Vulkan` -> `GL` on Linux) strictly ahead of CPU software rasterizers such as
+///    Windows `Microsoft Basic Render Driver` (`d3d10warp.dll`) on Direct3D 12 Resource-Binding
+///    Tier-1 GPUs (`T-504`).
 fn native_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut config = eframe::egui_wgpu::WgpuConfiguration::default();
-    if cfg!(target_os = "macos")
-        && let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = config.wgpu_setup
-    {
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = config.wgpu_setup {
         create_new
             .instance_descriptor
             .flags
             .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        if std::env::var_os("WGPU_BACKEND").is_none()
+            && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
+        {
+            let prefer_low_power =
+                matches!(create_new.power_preference, wgpu::PowerPreference::LowPower);
+            create_new.native_adapter_selector = Some(std::sync::Arc::new(
+                move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+                    adapters
+                        .iter()
+                        .filter(|adapter| {
+                            surface.is_none_or(|surf| adapter.is_surface_supported(surf))
+                        })
+                        .min_by_key(|adapter| {
+                            windows_platform::rank_native_wgpu_adapter(
+                                &adapter.get_info(),
+                                prefer_low_power,
+                                std::env::consts::OS,
+                            )
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "No compatible wgpu adapter found among {} enumerated adapter(s)",
+                                adapters.len()
+                            )
+                        })
+                },
+            ));
+        }
     }
     config
 }
@@ -190,6 +222,7 @@ fn t289_native_build_includes_windows_primary_backends() {
     let backends = wgpu::Instance::enabled_backend_features();
     assert!(backends.contains(wgpu::Backends::DX12));
     assert!(backends.contains(wgpu::Backends::VULKAN));
+    assert!(backends.contains(wgpu::Backends::GL));
 }
 
 #[test]

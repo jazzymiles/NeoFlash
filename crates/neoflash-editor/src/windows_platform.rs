@@ -187,9 +187,68 @@ pub fn attach_parent_console_for_cli_if_needed() {
     }
 }
 
-/// Primary wgpu graphics backends for Windows 11 x64 (`DX12` primary, `VULKAN` secondary).
+/// Preferred wgpu graphics backends for Windows x64 (`DX12` primary, `VULKAN` secondary, and
+/// `GL` / WGL hardware OpenGL fallback so Direct3D 12 Resource-Binding Tier-1 GPUs such as Intel
+/// Haswell/Broadwell use hardware OpenGL 3.3+ instead of CPU `Microsoft Basic Render Driver` WARP).
 pub fn preferred_windows_wgpu_backends() -> wgpu::Backends {
-    wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+    wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
+}
+
+/// Returns `true` when `info` identifies a CPU software rasterizer (`Microsoft Basic Render
+/// Driver` / `d3d10warp.dll`, `llvmpipe`, `lavapipe`, `SwiftShader`, `softpipe`, or `mesa offscreen`).
+pub fn is_software_wgpu_adapter(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = info.name.to_ascii_lowercase();
+    lower.contains("microsoft basic render driver")
+        || lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("softpipe")
+        || lower.contains("mesa offscreen")
+}
+
+/// Deterministic sort key `(software_tier, device_type_tier, backend_tier)` for native `wgpu`
+/// adapter selection (`T-504`). Lower tuples are preferred:
+/// 1. Any real hardware GPU (`software_tier = 0`) beats CPU software rasterizers (`1`, e.g. WARP).
+/// 2. Discrete vs integrated GPU honors `prefer_low_power`.
+/// 3. For equal device tiers, native platform-primary APIs win (`DX12` -> `Vulkan` -> `GL` on
+///    Windows, `Metal` on macOS, `Vulkan` -> `GL` on Linux).
+pub fn rank_native_wgpu_adapter(
+    info: &wgpu::AdapterInfo,
+    prefer_low_power: bool,
+    target_os: &str,
+) -> (u8, u8, u8) {
+    let software_tier = u8::from(is_software_wgpu_adapter(info));
+    let device_tier = match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => u8::from(prefer_low_power),
+        wgpu::DeviceType::IntegratedGpu => u8::from(!prefer_low_power),
+        wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::VirtualGpu => 3,
+        wgpu::DeviceType::Cpu => 4,
+    };
+    let backend_tier = match target_os {
+        "windows" => match info.backend {
+            wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Vulkan => 1,
+            wgpu::Backend::Gl => 2,
+            _ => 3,
+        },
+        "macos" => match info.backend {
+            wgpu::Backend::Metal => 0,
+            wgpu::Backend::Vulkan => 1,
+            wgpu::Backend::Gl => 2,
+            _ => 3,
+        },
+        _ => match info.backend {
+            wgpu::Backend::Vulkan => 0,
+            wgpu::Backend::Gl => 1,
+            wgpu::Backend::Dx12 | wgpu::Backend::Metal => 2,
+            _ => 3,
+        },
+    };
+    (software_tier, device_tier, backend_tier)
 }
 
 /// Normalize a Windows or cross-platform path, preserving Unicode segments (Cyrillic, CJK, emoji)
@@ -980,10 +1039,11 @@ mod tests {
     #[test]
     fn t279_t280_t281_t282_windows_portability_atomic_io_unicode_unc_shortcuts_altgr_multimonitor_and_packaging()
      {
-        // 1. T-279: Windows wgpu backend configuration & CI workflow checks.
+        // 1. T-279 / T-504: Windows wgpu backend configuration & CI workflow checks.
         let backends = preferred_windows_wgpu_backends();
         assert!(backends.contains(wgpu::Backends::DX12));
         assert!(backends.contains(wgpu::Backends::VULKAN));
+        assert!(backends.contains(wgpu::Backends::GL));
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1362,5 +1422,85 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn t504_windows_adapter_ranking_prefers_hardware_dx12_then_vulkan_then_gl_before_software_warp()
+    {
+        let mk =
+            |name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backend| wgpu::AdapterInfo {
+                name: name.to_owned(),
+                vendor: 0,
+                device: 0,
+                device_type,
+                driver: String::new(),
+                driver_info: String::new(),
+                backend,
+            };
+
+        let warp_cpu = mk(
+            "Microsoft Basic Render Driver",
+            wgpu::DeviceType::Cpu,
+            wgpu::Backend::Dx12,
+        );
+        let warp_other = mk(
+            "Microsoft Basic Render Driver",
+            wgpu::DeviceType::Other,
+            wgpu::Backend::Dx12,
+        );
+        let haswell_gl = mk(
+            "Intel(R) Iris(TM) Pro Graphics 5200",
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Gl,
+        );
+        let modern_igpu_dx12 = mk(
+            "Intel(R) Iris(R) Xe Graphics",
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Dx12,
+        );
+        let modern_igpu_vk = mk(
+            "Intel(R) Iris(R) Xe Graphics",
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Vulkan,
+        );
+        let modern_igpu_gl = mk(
+            "Intel(R) Iris(R) Xe Graphics",
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Gl,
+        );
+        let discrete_dx12 = mk(
+            "NVIDIA GeForce RTX 4070",
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::Backend::Dx12,
+        );
+
+        // Haswell/Broadwell Tier-1 D3D12 case: hardware OpenGL MUST beat DX12 WARP (`d3d10warp.dll`).
+        assert!(
+            rank_native_wgpu_adapter(&haswell_gl, false, "windows")
+                < rank_native_wgpu_adapter(&warp_cpu, false, "windows")
+        );
+        assert!(
+            rank_native_wgpu_adapter(&haswell_gl, false, "windows")
+                < rank_native_wgpu_adapter(&warp_other, false, "windows")
+        );
+
+        // Modern Windows GPU case: DX12 beats Vulkan, which beats OpenGL; Discrete beats Integrated.
+        assert!(
+            rank_native_wgpu_adapter(&discrete_dx12, false, "windows")
+                < rank_native_wgpu_adapter(&modern_igpu_dx12, false, "windows")
+        );
+        assert!(
+            rank_native_wgpu_adapter(&modern_igpu_dx12, false, "windows")
+                < rank_native_wgpu_adapter(&modern_igpu_vk, false, "windows")
+        );
+        assert!(
+            rank_native_wgpu_adapter(&modern_igpu_vk, false, "windows")
+                < rank_native_wgpu_adapter(&modern_igpu_gl, false, "windows")
+        );
+        // Low-power preference flips Integrated ahead of Discrete while still beating WARP.
+        assert!(
+            rank_native_wgpu_adapter(&modern_igpu_dx12, true, "windows")
+                < rank_native_wgpu_adapter(&discrete_dx12, true, "windows")
+        );
     }
 }
