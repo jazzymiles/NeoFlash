@@ -5,7 +5,7 @@ use crate::{
 use eframe::egui::{self, Event, Key};
 use neoflash_core::{ClipboardPayload, Id, ObjectEvent, evaluate, new_id};
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 #[path = "clipboard_native.rs"]
 mod native;
 
@@ -21,7 +21,7 @@ pub(crate) struct StageClipboardFlavors {
     pub(crate) png: Option<Vec<u8>>,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Debug)]
 pub(crate) struct StageClipboardBundle {
     pub(crate) neoflash_text: String,
@@ -58,7 +58,7 @@ fn read_stage_flavors_for_paste_event(
     }
     #[cfg(not(test))]
     {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_os = "macos")]
         if native_rich_clipboard_enabled(ctx) {
             return native::read_stage_flavors(generation);
         }
@@ -97,7 +97,7 @@ fn encode_arboard_image_png(cb: &mut arboard::Clipboard) -> Option<Vec<u8>> {
 
 #[cfg(not(test))]
 fn read_os_stage_clipboard_flavors(ctx: &egui::Context) -> Result<StageClipboardFlavors, String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     if native_rich_clipboard_enabled(ctx)
         && let Some(mut flavors) = native::read_stage_flavors(None)
     {
@@ -145,12 +145,12 @@ fn read_os_stage_clipboard_flavors(ctx: &egui::Context) -> Result<StageClipboard
 
 // This belongs to the GUI context, not a document tab. Headless editors retain
 // their injected clipboard path and never access the user's native clipboard.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn enable_native_rich_clipboard(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("native-rich-clipboard"), true));
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 fn native_rich_clipboard_enabled(ctx: &egui::Context) -> bool {
     ctx.data(|data| {
         data.get_temp::<bool>(egui::Id::new("native-rich-clipboard"))
@@ -159,7 +159,7 @@ fn native_rich_clipboard_enabled(ctx: &egui::Context) -> bool {
 }
 
 fn clipboard_generation(_ctx: &egui::Context) -> Option<u64> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     if native_rich_clipboard_enabled(_ctx) {
         return native::generation();
     }
@@ -178,7 +178,7 @@ pub(crate) fn paste_generation(ctx: &egui::Context) -> Option<u64> {
 }
 
 fn copy_rich_text(ctx: &egui::Context, text: &str) -> Option<u64> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     if native_rich_clipboard_enabled(ctx) {
         return copy_native_rich_text(ctx, text, || native::write_text(text));
     }
@@ -186,7 +186,7 @@ fn copy_rich_text(ctx: &egui::Context, text: &str) -> Option<u64> {
     Some(0)
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 fn copy_native_rich_text(
     ctx: &egui::Context,
     text: &str,
@@ -214,7 +214,7 @@ fn copy_native_rich_text(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn copy_native_stage_clipboard(
     ctx: &egui::Context,
     fallback_text: &str,
@@ -588,7 +588,7 @@ impl Editor {
         true
     }
 
-    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn capture_stage_clipboard_bundle(
         &mut self,
         ctx: &egui::Context,
@@ -720,7 +720,7 @@ impl Editor {
         self.stage_text_edit.copied_rich_text = None;
         store_process_rich_clipboard(None);
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_os = "macos")]
         if native_rich_clipboard_enabled(ctx) {
             match self.capture_stage_clipboard_bundle(ctx) {
                 Ok((bundle, count)) => {
@@ -3223,7 +3223,7 @@ fn vector_styles_equal_modulo_id_and_name(
 /// Build a vector-export `Project` from `capture_project`, attaching any active Stage `LayerRole::Mask`
 /// layers that mask selected elements so `export_clipboard_pdf`, `export_clipboard_eps`, and
 /// `export_clipboard_svg` preserve `W`/`W*` clipping masks alongside unmasked selection items.
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(test, target_os = "macos"))]
 fn build_vector_export_project(
     source_project: &neoflash_core::Project,
     symbol_id: &str,

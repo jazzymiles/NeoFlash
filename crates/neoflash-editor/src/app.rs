@@ -303,7 +303,7 @@ pub enum Pending {
 
 impl Editor {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_os = "macos")]
         crate::clipboard::enable_native_rich_clipboard(&cc.egui_ctx);
         let mut s = Self::from_project(&cc.egui_ctx, Project::demo());
         let is_screenshot = std::env::vars_os().any(|(k, _)| {

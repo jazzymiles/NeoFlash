@@ -222,6 +222,27 @@ if [ "${NEOFLASH_INTEL_SKIP_RUST_LICENSES:-0}" != "1" ]; then
     --replace
 fi
 
+bundled_media_src="${NEOFLASH_INTEL_BUNDLED_MEDIA_DIR:-}"
+if [ -z "$bundled_media_src" ] && [ -d "$project_root/target/bundled-media-macos-x86_64/bin" ]; then
+  bundled_media_src="$project_root/target/bundled-media-macos-x86_64"
+fi
+if [ -n "$bundled_media_src" ]; then
+  if [ ! -x "$bundled_media_src/bin/ffmpeg" ] || [ ! -x "$bundled_media_src/bin/ffprobe" ]; then
+    printf 'Error: NEOFLASH_INTEL_BUNDLED_MEDIA_DIR is missing executable bin/{ffmpeg,ffprobe}: %s\n' "$bundled_media_src" >&2
+    exit 1
+  fi
+  for media_helper in ffmpeg ffprobe; do
+    helper_arch="$("$lipo_bin" -archs "$bundled_media_src/bin/$media_helper" | tr -d '\r')"
+    if [ "$helper_arch" != "x86_64" ]; then
+      printf 'Error: bundled Intel media helper %s must be x86_64, got: %s\n' "$media_helper" "$helper_arch" >&2
+      exit 1
+    fi
+  done
+  mkdir -p "$app_dir/Contents/Resources/media"
+  cp -Rp "$bundled_media_src/." "$app_dir/Contents/Resources/media/"
+  chmod 0755 "$app_dir/Contents/Resources/media/bin/ffmpeg" "$app_dir/Contents/Resources/media/bin/ffprobe"
+fi
+
 cat > "$app_dir/Contents/Resources/LICENSES-AND-SOURCE.txt" <<NOTICE
 NeoFlash ${version} — Local macOS Intel (x86_64) verification build
 ===================================================================
@@ -388,6 +409,13 @@ find "$app_dir" -name '.DS_Store' -delete
 "$xattr_bin" -cr "$app_dir"
 chmod -R u+rwX,go+rX "$app_dir"
 
+if [ -d "$app_dir/Contents/Resources/media/bin" ]; then
+  for media_helper in ffmpeg ffprobe; do
+    if [ -f "$app_dir/Contents/Resources/media/bin/$media_helper" ]; then
+      "$codesign_bin" --force --sign - "$app_dir/Contents/Resources/media/bin/$media_helper"
+    fi
+  done
+fi
 "$codesign_bin" --force --sign - "$bundle_bin"
 "$codesign_bin" --force --sign - "$app_dir"
 

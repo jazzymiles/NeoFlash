@@ -1,6 +1,6 @@
-//! Native clipboard ownership metadata for the macOS arm64 rich-text cache.
+//! Native clipboard ownership metadata and multi-flavor `NSPasteboard` bridge for macOS (`aarch64` & `x86_64`).
 
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(target_os = "macos")]
 
 use objc2::{
     ClassType, msg_send,

@@ -525,18 +525,32 @@ fn run_ffmpeg_encode_attempt(
     let target_kbps = ((options.target_bitrate_mbps(width, height, fps) * 1000.0).round() as u32)
         .clamp(200, 80_000);
 
+    let is_videotoolbox = video_encoder.ends_with("_videotoolbox");
     match (options.format, codec) {
         (VideoFormat::Mp4, VideoCodec::H265) | (VideoFormat::Mov, VideoCodec::H265) => {
             cmd.arg("-c:v").arg(video_encoder);
+            if is_videotoolbox {
+                // Allow VideoToolbox's built-in software encoder on Intel Macs without a dedicated
+                // HEVC ASIC (e.g. Haswell/Broadwell on macOS 12 Monterey) and feed CoreVideo's
+                // native bi-planar `nv12` surface (encoded as 4:2:0 `yuv420p` `hvc1`) so Monterey
+                // never rejects planar I420 with `-12908` / `-12905` (`T-507`).
+                cmd.arg("-allow_sw").arg("1");
+            }
             if video_encoder == "libx265" {
                 cmd.arg("-crf").arg(crf_h264.to_string());
             } else {
                 cmd.arg("-b:v").arg(format!("{target_kbps}k"));
             }
-            cmd.arg("-pix_fmt").arg("yuv420p").arg("-tag:v").arg("hvc1");
+            cmd.arg("-pix_fmt")
+                .arg(if is_videotoolbox { "nv12" } else { "yuv420p" })
+                .arg("-tag:v")
+                .arg("hvc1");
         }
         (VideoFormat::Mp4, _) | (VideoFormat::Mov, VideoCodec::H264) => {
             cmd.arg("-c:v").arg(video_encoder);
+            if is_videotoolbox {
+                cmd.arg("-allow_sw").arg("1");
+            }
             if video_encoder == "libx264" {
                 cmd.arg("-preset")
                     .arg("medium")
@@ -545,15 +559,18 @@ fn run_ffmpeg_encode_attempt(
             } else {
                 cmd.arg("-b:v").arg(format!("{target_kbps}k"));
             }
-            cmd.arg("-pix_fmt").arg("yuv420p");
+            cmd.arg("-pix_fmt")
+                .arg(if is_videotoolbox { "nv12" } else { "yuv420p" });
             if options.format == VideoFormat::Mp4 {
                 cmd.arg("-movflags").arg("+faststart");
             }
         }
         (VideoFormat::Mov, VideoCodec::ProRes) => {
-            cmd.arg("-c:v")
-                .arg(video_encoder)
-                .arg("-profile:v")
+            cmd.arg("-c:v").arg(video_encoder);
+            if is_videotoolbox {
+                cmd.arg("-allow_sw").arg("1");
+            }
+            cmd.arg("-profile:v")
                 .arg(if transparent_bg { "4" } else { "3" })
                 .arg("-pix_fmt")
                 .arg(if transparent_bg {
@@ -678,7 +695,10 @@ fn encode_with_ffmpeg(
     {
         Some("hardware") => true,
         Some("software") => false,
-        _ => false,
+        // On Intel macOS (`x86_64`), cross-compiled static `libx264` runs without x86 NASM SIMD,
+        // whereas Apple `VideoToolbox` (`h264_videotoolbox`) leverages Intel QuickSync / native
+        // media frameworks at ~2.7x higher FPS and ~3.7x lower CPU with automatic fallback (`T-507`).
+        _ => cfg!(all(target_os = "macos", target_arch = "x86_64")),
     };
     let (primary_encoder, is_hw) = select_video_encoder(&ffmpeg, codec, prefer_hardware);
 

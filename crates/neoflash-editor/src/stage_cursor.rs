@@ -97,12 +97,16 @@ impl Editor {
             return false;
         }
         let zoom = ctx.zoom_factor().max(0.1);
-        let root_origin = self
+        // `self.detached.root_inner` is already stored in OS logical points (`inner_rect * zoom`),
+        // whereas `viewport().inner_rect` and `pos` are in egui zoomed points (`os_pt / zoom`).
+        let root_origin_os = self
             .detached
             .root_inner
-            .or_else(|| ctx.input(|i| i.viewport().inner_rect))
-            .map_or(egui::Pos2::ZERO, |r| r.min);
-        let global_px = (root_origin + pos.to_vec2()) * zoom;
+            .map(|r| r.min)
+            .or_else(|| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min * zoom)))
+            .unwrap_or(egui::Pos2::ZERO);
+        let global_os_pt = root_origin_os + pos.to_vec2() * zoom;
+        let collapsed_h_os = neoflash_ui::metrics::panel_tab() * zoom;
         for window in &self.workspace.floating {
             if !window
                 .panels()
@@ -112,19 +116,23 @@ impl Editor {
                 continue;
             }
             if let Some(geom) = window.geometry {
+                let height_os = if self.workspace.collapsed_floating.contains(&window.id) {
+                    collapsed_h_os
+                } else {
+                    geom.inner_size[1]
+                };
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(geom.outer_position[0], geom.outer_position[1]),
-                    egui::vec2(geom.inner_size[0], geom.inner_size[1]),
-                )
-                .expand(6.0 * zoom);
-                if rect.contains(global_px) {
+                    egui::vec2(geom.inner_size[0], height_os),
+                );
+                if rect.contains(global_os_pt) {
                     return true;
                 }
             }
             let embedded_id = egui::Id::new(("floating-dock", window.id));
             if ctx
                 .memory(|m| m.area_rect(embedded_id))
-                .is_some_and(|r| r.expand(4.0).contains(pos))
+                .is_some_and(|r| r.contains(pos))
             {
                 return true;
             }
@@ -327,5 +335,45 @@ mod tests {
             },
         );
         assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Default);
+    }
+
+    #[test]
+    fn t507_pointer_over_floating_panel_respects_zoom_collapsed_height_and_exact_edges() {
+        use crate::workspace::{PanelId, WindowGeometry};
+
+        let ctx = egui::Context::default();
+        let mut editor = Editor::from_project(&ctx, neoflash_core::Project::blank());
+        ctx.set_zoom_factor(1.5);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert!((ctx.zoom_factor() - 1.5).abs() < 1e-4);
+        // `root_inner` is stored in OS logical points (`inner_rect * zoom`): root at `(150, 90)` OS pt.
+        editor.detached.root_inner = Some(egui::Rect::from_min_size(
+            egui::pos2(150.0, 90.0),
+            egui::vec2(1440.0, 900.0),
+        ));
+        editor.workspace.float_panel(
+            PanelId::Tools,
+            Some(WindowGeometry {
+                outer_position: [180.0, 120.0],
+                inner_size: [64.0, 420.0],
+            }),
+        );
+        editor.workspace.panels.tools = true;
+        let geom = editor.workspace.floating[0]
+            .geometry
+            .expect("sanitized geometry");
+        let right_edge_os = geom.outer_position[0] + geom.inner_size[0];
+        let just_outside_egui_x = (right_edge_os + 1.5 - 150.0) / 1.5;
+
+        // Inside floating Tools at OS `(195, 135)` -> egui zoomed `((195-150)/1.5, (135-90)/1.5) = (30, 30)`:
+        assert!(editor.pointer_over_floating_panel(&ctx, egui::pos2(30.0, 30.0)));
+        // 1.5 OS pt outside floating Tools right edge: Stage canvas right next to floating Tools
+        // must keep its NF2 tool cursor (`false`).
+        assert!(!editor.pointer_over_floating_panel(&ctx, egui::pos2(just_outside_egui_x, 30.0)));
+
+        // Collapse floating Tools: area below header (`OS y = 240` -> egui `y = 100`) must NOT block Stage cursor!
+        editor.workspace.collapsed_floating.insert(PanelId::Tools);
+        assert!(editor.pointer_over_floating_panel(&ctx, egui::pos2(30.0, 25.0)));
+        assert!(!editor.pointer_over_floating_panel(&ctx, egui::pos2(30.0, 100.0)));
     }
 }
