@@ -9,14 +9,20 @@ The source files, README and normalized published Cargo.toml come from that arch
 LICENSE-MIT and LICENSE-APACHE are retained from the same upstream commit; upstream
 offers the crate under either license. NeoFlash modifications are dated 2026-10-27.
 
-The patch is deliberately local to `src/lib.rs`: immediately before the existing
-successful, nonempty `Event::Paste`, append its initiating `Event::Key` with the
-same logical key, physical key and modifiers observed by `on_keyboard_input`.
-Previously the paste branch returned without preserving that key. A later release
-or the frame's final modifiers cannot distinguish Cmd+Shift+V from Cmd+V reliably.
+The patch is deliberately local to `src/lib.rs`:
+1. Immediately before the existing successful, nonempty `Event::Paste`, append its initiating
+   `Event::Key` with the same logical key, physical key and modifiers observed by
+   `on_keyboard_input`. Previously the paste branch returned without preserving that key. A later
+   release or the frame's final modifiers cannot distinguish Cmd+Shift+V from Cmd+V reliably.
+2. Retain `last_pointer_pos_in_points` across `WindowEvent::CursorLeft` so a captured mouse button
+   release (`ElementState::Released`) outside the window still emits `Event::PointerButton { pressed: false }`
+   instead of leaving `egui::PointerState` stuck down (`T-505`), and synchronize `egui_input.focused`
+   from `window.has_focus()` in `take_egui_input` so hidden-at-creation windows and multi-viewport
+   focus transitions never leave an active window marked unfocused (`T-505`).
+
 The existing clipboard read, CRLF normalization, empty/error behavior, shortcut
 recognition, key-repeat policy and all other event translation remain unchanged.
-Four focused unit tests exercise this helper without accessing the OS clipboard.
+Focused unit tests exercise these helpers without accessing the OS clipboard.
 
 NeoFlash's editor consumes the adjacent key as transport metadata before its
 normal shortcut/TextEdit routing. Every payload is delivered once. A payload with

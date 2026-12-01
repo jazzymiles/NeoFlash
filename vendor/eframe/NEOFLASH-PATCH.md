@@ -10,20 +10,27 @@ archive. LICENSE-MIT and LICENSE-APACHE are retained from the same upstream comm
 upstream offers the crate under either license. NeoFlash modifications are dated
 2026-10-27.
 
-The source patch is limited to `src/native/wgpu_integration.rs`. The root wgpu
-window already initializes its egui-winit AccessKit adapter, but dynamically
-created child windows do not. Their widgets render and handle ordinary input,
-yet native accessibility sees only the OS window controls. Carry a clone of the
-existing event-loop proxy in `SharedState`, behind the `accesskit` feature, and
-initialize the adapter immediately after creating each child window's
-`egui_winit::State`. AccessKit requires initialization before the first show:
-create the window from a temporary builder with `visible(false)`, install the
-adapter, store the State/window, then restore the requested visibility (default
-visible). The persistent builder keeps its original visibility, including an
-explicit `false`, so later viewport patches retain their normal semantics.
-This covers immediate and deferred viewports, and the same
-window recreation path. An existing window returns before initialization, so
-repainting it does not recreate its adapter.
+The source patch is limited to `src/native/wgpu_integration.rs`:
+1. The root wgpu window already initializes its egui-winit AccessKit adapter, but dynamically
+   created child windows do not. Their widgets render and handle ordinary input,
+   yet native accessibility sees only the OS window controls. Carry a clone of the
+   existing event-loop proxy in `SharedState`, behind the `accesskit` feature, and
+   initialize the adapter immediately after creating each child window's
+   `egui_winit::State`. AccessKit requires initialization before the first show:
+   create the window from a temporary builder with `visible(false)`, install the
+   adapter, store the State/window, then restore the requested visibility (default
+   visible). The persistent builder keeps its original visibility, including an
+   explicit `false`, so later viewport patches retain their normal semantics.
+   This covers immediate and deferred viewports, and the same
+   window recreation path. An existing window returns before initialization, so
+   repainting it does not recreate its adapter.
+2. Track `configured_surface_size` per `Viewport` and synchronize `painter.on_window_resized`
+   whenever `window.inner_size()` differs from the configured surface dimensions before painting
+   (`run_ui_and_paint`, `render_immediate_viewport`, `initialize_window`, and
+   `handle_viewport_output`). On Windows WGL (`glBlitFramebuffer` anchored at bottom-left `(0, 0)`),
+   creating a maximized window with `.with_visible(false)` and showing it after frame 1 or resizing
+   without an intermediate `WindowEvent::Resized` could otherwise leave the OpenGL swapchain extent
+   out of sync with Win32 `GetClientRect` top-left mouse coordinates (`T-505`).
 
 The existing upstream event routing already selects the target viewport using
 the AccessKit event's window ID. The existing per-window input processing and

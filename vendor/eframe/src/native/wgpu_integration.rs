@@ -95,6 +95,28 @@ pub struct Viewport {
 
     /// `window` and `egui_winit` are initialized together.
     egui_winit: Option<egui_winit::State>,
+
+    /// Last physical `(width, height)` configured on the `wgpu` surface (`T-505`).
+    configured_surface_size: Option<(u32, u32)>,
+}
+
+fn sync_viewport_surface_size(
+    viewport_id: ViewportId,
+    window: &Window,
+    configured_surface_size: &mut Option<(u32, u32)>,
+    painter: &mut egui_wgpu::winit::Painter,
+) {
+    let size = window.inner_size();
+    if let (Some(width), Some(height)) = (
+        NonZeroU32::new(size.width),
+        NonZeroU32::new(size.height),
+    ) {
+        let dims = (width.get(), height.get());
+        if *configured_surface_size != Some(dims) {
+            painter.on_window_resized(viewport_id, width, height);
+            *configured_surface_size = Some(dims);
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -309,6 +331,9 @@ impl<'app> WgpuWinitApp<'app> {
         let mut viewport_from_window = HashMap::default();
         viewport_from_window.insert(window.id(), ViewportId::ROOT);
 
+        let init_size = window.inner_size();
+        let configured_surface_size = (init_size.width > 0 && init_size.height > 0)
+            .then_some((init_size.width, init_size.height));
         let mut viewports = Viewports::default();
         viewports.insert(
             ViewportId::ROOT,
@@ -322,6 +347,7 @@ impl<'app> WgpuWinitApp<'app> {
                 viewport_ui_cb: None,
                 window: Some(window),
                 egui_winit: Some(egui_winit),
+                configured_surface_size,
             },
         );
 
@@ -685,6 +711,7 @@ impl WgpuWinitRunning<'_> {
         let Viewport {
             window: Some(window),
             egui_winit: Some(egui_winit),
+            configured_surface_size,
             ..
         } = viewport
         else {
@@ -692,6 +719,7 @@ impl WgpuWinitRunning<'_> {
         };
 
         egui_winit.handle_platform_output(window, platform_output);
+        sync_viewport_surface_size(viewport_id, window, configured_surface_size, painter);
 
         let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
@@ -856,6 +884,9 @@ impl WgpuWinitRunning<'_> {
                         shared.painter.on_window_resize_state_change(id, true);
                     }
                     shared.painter.on_window_resized(id, width, height);
+                    if let Some(vp) = shared.viewports.get_mut(&id) {
+                        vp.configured_surface_size = Some((width.get(), height.get()));
+                    }
                     repaint_asap = true;
                 }
             }
@@ -965,11 +996,20 @@ impl Viewport {
 
                 self.egui_winit = Some(egui_winit);
 
+                let init_size = window.inner_size();
+                self.configured_surface_size = (init_size.width > 0 && init_size.height > 0)
+                    .then_some((init_size.width, init_size.height));
                 egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
                 self.window = Some(window.clone());
 
                 #[cfg(feature = "accesskit")]
                 window.set_visible(self.builder.visible.unwrap_or(true));
+                sync_viewport_surface_size(
+                    viewport_id,
+                    &window,
+                    &mut self.configured_surface_size,
+                    painter,
+                );
             }
             Err(err) => {
                 log::error!("Failed to create window: {err}");
@@ -1089,7 +1129,11 @@ fn render_immediate_viewport(
         return;
     };
     viewport.info.events.clear(); // they should have been processed
-    let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) else {
+    let (Some(egui_winit), Some(window), configured_surface_size) = (
+        &mut viewport.egui_winit,
+        &viewport.window,
+        &mut viewport.configured_surface_size,
+    ) else {
         return;
     };
 
@@ -1102,6 +1146,7 @@ fn render_immediate_viewport(
             );
         }
     }
+    sync_viewport_surface_size(ids.this, window, configured_surface_size, painter);
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
     painter.paint_and_update_textures(
@@ -1164,8 +1209,6 @@ fn handle_viewport_output(
             initialize_or_update_viewport(viewports, ids, class, builder, viewport_ui_cb, painter);
 
         if let Some(window) = viewport.window.as_ref() {
-            let old_inner_size = window.inner_size();
-
             viewport.deferred_commands.append(&mut commands);
 
             egui_winit::process_viewport_commands(
@@ -1176,18 +1219,12 @@ fn handle_viewport_output(
                 &mut viewport.actions_requested,
             );
 
-            // For Wayland : https://github.com/emilk/egui/issues/4196
-            if cfg!(target_os = "linux") {
-                let new_inner_size = window.inner_size();
-                if new_inner_size != old_inner_size
-                    && let (Some(width), Some(height)) = (
-                        NonZeroU32::new(new_inner_size.width),
-                        NonZeroU32::new(new_inner_size.height),
-                    )
-                {
-                    painter.on_window_resized(viewport_id, width, height);
-                }
-            }
+            sync_viewport_surface_size(
+                viewport_id,
+                window,
+                &mut viewport.configured_surface_size,
+                painter,
+            );
         }
     }
 
@@ -1227,6 +1264,7 @@ fn initialize_or_update_viewport<'a>(
                 viewport_ui_cb,
                 window: None,
                 egui_winit: None,
+                configured_surface_size: None,
             })
         }
 
@@ -1248,6 +1286,7 @@ fn initialize_or_update_viewport<'a>(
                 );
                 viewport.window = None;
                 viewport.egui_winit = None;
+                viewport.configured_surface_size = None;
                 if let Err(err) = pollster::block_on(painter.set_window(viewport.ids.this, None)) {
                     log::error!(
                         "when rendering viewport_id={:?}, set_window Error {err}",

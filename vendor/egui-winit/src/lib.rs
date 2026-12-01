@@ -84,6 +84,7 @@ pub struct State {
     start_time: web_time::Instant,
     egui_input: egui::RawInput,
     pointer_pos_in_points: Option<egui::Pos2>,
+    last_pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
     current_cursor_icon: Option<egui::CursorIcon>,
 
@@ -133,6 +134,7 @@ impl State {
             start_time: web_time::Instant::now(),
             egui_input,
             pointer_pos_in_points: None,
+            last_pointer_pos_in_points: None,
             any_pointer_button_down: false,
             current_cursor_icon: None,
 
@@ -251,6 +253,7 @@ impl State {
 
         // Tell egui which viewport is now active:
         self.egui_input.viewport_id = self.viewport_id;
+        self.egui_input.focused = window.has_focus();
 
         self.egui_input
             .viewports
@@ -601,11 +604,13 @@ impl State {
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
-        if let Some(pos) = self.pointer_pos_in_points
-            && let Some(button) = translate_mouse_button(button)
+        let pressed = state == winit::event::ElementState::Pressed;
+        if let Some(pos) = resolve_mouse_button_event_pos(
+            pressed,
+            self.pointer_pos_in_points,
+            self.last_pointer_pos_in_points,
+        ) && let Some(button) = translate_mouse_button(button)
         {
-            let pressed = state == winit::event::ElementState::Pressed;
-
             self.egui_input.events.push(egui::Event::PointerButton {
                 pos,
                 button,
@@ -653,6 +658,7 @@ impl State {
             pos_in_pixels.y as f32 / pixels_per_point,
         );
         self.pointer_pos_in_points = Some(pos_in_points);
+        self.last_pointer_pos_in_points = Some(pos_in_points);
 
         if self.simulate_touch_screen {
             if self.any_pointer_button_down {
@@ -1106,6 +1112,24 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
 }
 
+/// Resolve the pointer position for a mouse button press/release event (`T-505`).
+///
+/// When a drag crosses the native window border (`WindowEvent::CursorLeft`), `pointer_pos_in_points`
+/// becomes `None` while `egui::PointerState` intentionally keeps the button marked down until
+/// `Event::PointerButton { pressed: false }` arrives. Falling back to `last_pos` on button release
+/// ensures `WM_LBUTTONUP` / `MouseInput { Released }` is never dropped after `CursorLeft`.
+fn resolve_mouse_button_event_pos(
+    pressed: bool,
+    current_pos: Option<egui::Pos2>,
+    last_pos: Option<egui::Pos2>,
+) -> Option<egui::Pos2> {
+    if pressed {
+        current_pos
+    } else {
+        current_pos.or(last_pos)
+    }
+}
+
 /// Preserve the initiating key next to its successful paste. The frame's final
 /// modifiers or a later key release can differ. Failed/empty reads emit neither.
 fn append_paste_events(
@@ -1136,8 +1160,27 @@ fn append_paste_events(
 
 #[cfg(test)]
 mod neoflash_paste_tests {
-    use super::append_paste_events;
-    use egui::{Event, Key, Modifiers};
+    use super::{append_paste_events, resolve_mouse_button_event_pos};
+    use egui::{Event, Key, Modifiers, pos2};
+
+    #[test]
+    fn t505_mouse_release_after_cursor_left_uses_last_known_pos_instead_of_sticking_down() {
+        let last = pos2(180.0, 420.0);
+        assert_eq!(resolve_mouse_button_event_pos(true, None, None), None);
+        assert_eq!(resolve_mouse_button_event_pos(false, None, None), None);
+        // New presses outside the window (`current_pos == None`) stay ignored.
+        assert_eq!(resolve_mouse_button_event_pos(true, None, Some(last)), None);
+        // Releases after `CursorLeft` (`current_pos == None`) still emit `PointerButton { pressed: false }`.
+        assert_eq!(
+            resolve_mouse_button_event_pos(false, None, Some(last)),
+            Some(last)
+        );
+        let live = pos2(210.0, 435.0);
+        assert_eq!(
+            resolve_mouse_button_event_pos(false, Some(live), Some(last)),
+            Some(live)
+        );
+    }
 
     #[test]
     fn initiating_modifiers_survive_opposite_release_order() {

@@ -416,12 +416,17 @@ impl Editor {
                     }
                 }
             }
+            let lost_focus = !input.pointer.primary_down()
+                && input
+                    .events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::WindowFocused(false)));
             (
                 pressed,
                 released,
                 input.pointer.latest_pos().or(released),
                 input.pointer.primary_down(),
-                input.key_pressed(egui::Key::Escape) || !input.focused,
+                input.key_pressed(egui::Key::Escape) || lost_focus,
             )
         });
         if cancelled {
@@ -1011,7 +1016,8 @@ impl Editor {
                                         }
                                         continue;
                                     }
-                                    // Name area (left of the column toggles) starts a reorder drag.
+                                    // Name/row area (left of the column toggles, excluding folder
+                                    // disclosure and Mode popup clicks) starts a reorder drag (`T-505`).
                                     let grab = Rect::from_min_max(
                                         row_rect.min,
                                         Pos2::new(
@@ -1022,6 +1028,8 @@ impl Editor {
                                         ),
                                     );
                                     if !cancelled
+                                        && !row.disclosure
+                                        && !row.mode
                                         && resize.is_none()
                                         && let Some(start) = pressed.filter(|point| {
                                             grab.contains(*point)
@@ -1581,7 +1589,9 @@ impl Editor {
                         );
                         let x_tolerance = space::s5();
                         let within = position.x >= names_view.left() - x_tolerance
-                            && position.x <= names_view.right() + x_tolerance;
+                            && position.x <= rows.inner_rect.right() + x_tolerance
+                            && position.y >= timeline_panel_rect.top() - x_tolerance
+                            && position.y <= timeline_panel_rect.bottom() + x_tolerance;
                         ctx.set_cursor_icon(if within {
                             egui::CursorIcon::Grabbing
                         } else {
@@ -3275,6 +3285,110 @@ mod tests {
                 "layer {lid} must receive keyframe at frame 4"
             );
         }
+        editor.project.validate().unwrap();
+    }
+
+    #[test]
+    fn t505_layer_drag_works_from_unfocused_input_avoids_mode_popup_and_tolerates_horizontal_drift()
+    {
+        let ctx = egui::Context::default();
+        let mut project = Project::blank();
+        project.symbols[0].timeline.layers = (0..3)
+            .map(|i| Layer {
+                id: format!("t505_layer_{i}"),
+                name: format!("Layer {}", i + 1),
+                visible: true,
+                locked: false,
+                keyframes: vec![Keyframe {
+                    frame: 0,
+                    elements: Vec::new(),
+                    tween: None,
+                    label: String::new(),
+                    ..Default::default()
+                }],
+                properties: LayerProperties::default(),
+            })
+            .collect();
+        let mut editor = Editor::from_project(&ctx, project);
+        editor.workspace.sizes.layer_column_width = 324.0;
+        let top_id = editor.symbol().timeline.layers[2].id.clone();
+        let top_name = editor.symbol().timeline.layers[2].name.clone();
+        let run_frame =
+            |editor: &mut Editor, events: Vec<egui::Event>, down: bool, focused: bool| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 420.0))),
+                    focused,
+                    events,
+                    ..Default::default()
+                };
+                if !down {
+                    raw.events
+                        .retain(|e| !matches!(e, egui::Event::PointerGone));
+                }
+                ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        editor.timeline_contents(ui);
+                    });
+                })
+            };
+
+        // Initial layout pass with `focused: false` (simulating clicking directly into Timeline
+        // while a floating panel like `Output` held OS focus).
+        let out0 = run_frame(&mut editor, vec![], false, false);
+        let top_label_pos = out0
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == top_name => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("top layer label rendered");
+
+        // Press on top layer while `focused == false`, drag diagonally into the frames area
+        // (`x + 260.0`, well past `layer_column_width`), and release near the bottom row.
+        let _ = run_frame(
+            &mut editor,
+            vec![
+                egui::Event::PointerMoved(top_label_pos),
+                egui::Event::PointerButton {
+                    pos: top_label_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+            false,
+        );
+        let drifted_pos = Pos2::new(top_label_pos.x + 260.0, top_label_pos.y + 72.0);
+        let _ = run_frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(drifted_pos)],
+            true,
+            false,
+        );
+        let _ = run_frame(
+            &mut editor,
+            vec![
+                egui::Event::PointerMoved(drifted_pos),
+                egui::Event::PointerButton {
+                    pos: drifted_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+            true,
+        );
+
+        assert_eq!(
+            editor.symbol().timeline.layers[0].id,
+            top_id,
+            "layer drag started from unfocused window and drifted over frame cells must reorder to bottom"
+        );
         editor.project.validate().unwrap();
     }
 }

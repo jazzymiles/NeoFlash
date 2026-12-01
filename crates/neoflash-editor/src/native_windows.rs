@@ -1202,19 +1202,319 @@ mod imp {
 #[cfg(all(target_os = "macos", not(test)))]
 pub use imp::{configure_panels, floating_window_title_for_number, install, root_window_number};
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(all(target_os = "windows", not(test)))]
+mod win_imp {
+    use super::panel_window_levels;
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{
+            Mutex, OnceLock,
+            atomic::{AtomicIsize, Ordering},
+        },
+    };
+
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const GWLP_HWNDPARENT: i32 = -8;
+    const WS_CHILD: i32 = 0x4000_0000;
+    const WS_MAXIMIZEBOX: i32 = 0x0001_0000;
+    const WS_EX_TOPMOST: i32 = 0x0000_0008;
+    const HWND_TOP: isize = 0;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn EnumWindows(
+            lpEnumFunc: unsafe extern "system" fn(isize, isize) -> i32,
+            lParam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
+        fn IsWindowVisible(hWnd: isize) -> i32;
+        fn GetClientRect(hWnd: isize, lpRect: *mut WinRect) -> i32;
+        fn GetWindowLongW(hWnd: isize, nIndex: i32) -> i32;
+        fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
+        fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+        fn SetWindowPos(
+            hWnd: isize,
+            hWndInsertAfter: isize,
+            X: i32,
+            Y: i32,
+            cx: i32,
+            cy: i32,
+            uFlags: u32,
+        ) -> i32;
+        fn GetWindowTextLengthW(hWnd: isize) -> i32;
+        fn GetWindowTextW(hWnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;
+    }
+
+    struct ConfiguredPanelWindow {
+        title: String,
+        applied_floating: bool,
+        ordered_below_root: bool,
+    }
+
+    static ROOT: AtomicIsize = AtomicIsize::new(0);
+    static CONFIGURED_WINDOWS: OnceLock<Mutex<HashMap<isize, ConfiguredPanelWindow>>> =
+        OnceLock::new();
+
+    fn configured_windows() -> &'static Mutex<HashMap<isize, ConfiguredPanelWindow>> {
+        CONFIGURED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn read_window_title(hwnd: isize) -> String {
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return String::new();
+        }
+        let cap = (len as usize).min(512) + 1;
+        let mut buf = vec![0u16; cap];
+        let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), cap as i32) };
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+
+    struct EnumMainThreadCtx {
+        pid: u32,
+        tid: u32,
+        windows: Vec<(isize, i32)>,
+    }
+
+    unsafe extern "system" fn enum_main_thread_windows(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut EnumMainThreadCtx) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut win_pid = 0u32;
+        let win_tid = unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid != ctx.pid || win_tid != ctx.tid {
+            return 1;
+        }
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+        if (style & WS_CHILD) != 0 {
+            return 1;
+        }
+        let mut cr = WinRect::default();
+        if unsafe { GetClientRect(hwnd, &mut cr) } == 0
+            || (cr.right - cr.left) < 32
+            || (cr.bottom - cr.top) < 32
+        {
+            return 1;
+        }
+        if ctx.windows.len() < 64 {
+            ctx.windows.push((hwnd, style));
+        }
+        1
+    }
+
+    pub fn install() {}
+
+    pub fn root_window_number() -> isize {
+        ROOT.load(Ordering::Acquire)
+    }
+
+    pub fn floating_window_title_for_number(number: isize) -> Option<String> {
+        configured_windows()
+            .lock()
+            .ok()?
+            .get(&number)
+            .map(|entry| entry.title.clone())
+            .filter(|title| !title.is_empty())
+    }
+
+    pub fn configure_panels() {
+        let mut enum_ctx = EnumMainThreadCtx {
+            pid: unsafe { GetCurrentProcessId() },
+            tid: unsafe { GetCurrentThreadId() },
+            windows: Vec::with_capacity(8),
+        };
+        unsafe {
+            EnumWindows(enum_main_thread_windows, (&raw mut enum_ctx) as isize);
+        }
+        if enum_ctx.windows.is_empty() {
+            return;
+        }
+
+        let (lower_all, order_below_root, floating_titles_set, lowered_below_root_titles) =
+            if let Ok(state) = panel_window_levels().lock() {
+                (
+                    state.lower_all,
+                    state.lower_below_root,
+                    state.floating_panel_titles.clone(),
+                    state.lowered_below_root_titles.clone(),
+                )
+            } else {
+                (false, false, HashSet::new(), HashSet::new())
+            };
+
+        let is_known_panel_title = |title: &str| {
+            !title.is_empty()
+                && (floating_titles_set.contains(title)
+                    || lowered_below_root_titles.contains(title))
+        };
+
+        let has_maximizable_candidate = enum_ctx.windows.iter().any(|&(h, style)| {
+            (style & WS_MAXIMIZEBOX) != 0 && !is_known_panel_title(&read_window_title(h))
+        });
+        let mut root = ROOT.load(Ordering::Acquire);
+        let root_still_valid = root != 0
+            && enum_ctx.windows.iter().any(|&(h, style)| {
+                h == root && (!has_maximizable_candidate || (style & WS_MAXIMIZEBOX) != 0)
+            })
+            && !is_known_panel_title(&read_window_title(root));
+        if !root_still_valid
+            && let Some(&(candidate, _)) = enum_ctx
+                .windows
+                .iter()
+                .find(|&&(h, style)| {
+                    (style & WS_MAXIMIZEBOX) != 0 && !is_known_panel_title(&read_window_title(h))
+                })
+                .or_else(|| {
+                    enum_ctx
+                        .windows
+                        .iter()
+                        .find(|&&(h, _)| !is_known_panel_title(&read_window_title(h)))
+                })
+                .or_else(|| enum_ctx.windows.first())
+        {
+            root = candidate;
+            ROOT.store(root, Ordering::Release);
+        }
+
+        if enum_ctx.windows.len() <= 1 {
+            if let Ok(mut cached) = configured_windows().lock() {
+                cached.clear();
+            }
+            return;
+        }
+
+        let Ok(mut cached_map) = configured_windows().lock() else {
+            return;
+        };
+        let mut live_floating = HashSet::new();
+        for &(hwnd, _) in &enum_ctx.windows {
+            if hwnd == root {
+                continue;
+            }
+            live_floating.insert(hwnd);
+            let was_seen = cached_map.contains_key(&hwnd);
+            let entry = cached_map
+                .entry(hwnd)
+                .or_insert_with(|| ConfiguredPanelWindow {
+                    title: String::new(),
+                    applied_floating: false,
+                    ordered_below_root: false,
+                });
+            if entry.title.is_empty() || !is_known_panel_title(&entry.title) {
+                let raw_title = read_window_title(hwnd);
+                if !raw_title.is_empty() {
+                    entry.title = raw_title;
+                }
+            }
+
+            let order_this_below_root = order_below_root
+                || (!entry.title.is_empty() && lowered_below_root_titles.contains(&entry.title));
+            let should_float = !lower_all
+                && !order_this_below_root
+                && !entry.title.is_empty()
+                && floating_titles_set.contains(&entry.title);
+
+            // Strip winit's global `WS_EX_TOPMOST` (`WindowLevel::AlwaysOnTop`) and rely on
+            // `GWLP_HWNDPARENT = root` (Win32 owned window) so detached studio panels stay above
+            // NeoFlash's main window while authoring, never float over other Windows apps on
+            // Alt+Tab, and lower cleanly below `root` when a modal dialog opens (`T-505`).
+            if (unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST) != 0 {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            let desired_owner = if should_float { root } else { 0 };
+            let current_owner = unsafe { GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) };
+            let owner_changed = current_owner != desired_owner;
+            if owner_changed {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desired_owner);
+                }
+            }
+            if order_this_below_root && !entry.ordered_below_root && root != 0 {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        root,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            } else if should_float
+                && (owner_changed
+                    || !was_seen
+                    || !entry.applied_floating
+                    || entry.ordered_below_root)
+                && root != 0
+            {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            entry.applied_floating = should_float;
+            entry.ordered_below_root = order_this_below_root;
+        }
+        cached_map.retain(|hwnd, _| live_floating.contains(hwnd));
+    }
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+pub use win_imp::{
+    configure_panels, floating_window_title_for_number, install, root_window_number,
+};
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub fn install() {}
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub fn configure_panels() {}
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 #[allow(dead_code)]
 pub fn root_window_number() -> isize {
     0
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 #[allow(dead_code)]
 pub fn floating_window_title_for_number(_number: isize) -> Option<String> {
     None
