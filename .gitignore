@@ -40,3 +40,11 @@ __pycache__/
 
 # Build product of the v3 Figma builder (interface/figma-plugin/v3/build.sh).
 /interface/figma-plugin/v3/code.js
+
+# Local environment files, signing certificates, and private keys.
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key

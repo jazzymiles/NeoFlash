@@ -4,15 +4,25 @@ Open-source vector animation, interactive media, and application authoring studi
 
 **Beta 1 (`0.1.0-beta.1`) supports macOS 15+ on Apple Silicon and macOS 12+ on Intel, with Windows x64 and Ubuntu 24.04 x64 Technical Previews.** Open items and format boundaries are tracked in the [compatibility matrix](docs/COMPATIBILITY.md) and [roadmap](docs/ROADMAP.md).
 
+## Screenshots
+
+![NeoFlash Authoring Studio — Dark Theme](docs/screenshots/workspace-dark.png)
+
+| Authoring Studio (Light Theme · Tweens) | Standalone ActionScript / TypeScript Editor |
+| :---: | :---: |
+| ![Light Theme & Timeline Tweens](docs/screenshots/workspace-light.png) | ![ActionScript Script Editor & API Toolbox](docs/screenshots/script-editor.png) |
+| **Published HTML5 + WASM ([X-COM: Sector 7](examples/games/xcom-as3.nflash) · AS3)** | **Published HTML5 Web App · DOM ([Micropolis 2000](examples/games/simcity-ts.nflash) · TS)** |
+| ![X-COM: Sector 7 HTML5 AS3](docs/screenshots/html5-xcom-as3.png) | ![Micropolis 2000 HTML5 TypeScript DOM](docs/screenshots/html5-micropolis-ts.png) |
+
 ## Capabilities
 
-| Area | Supported in `0.1.0-beta.1` |
+| Area | Supported in `0.1.0-beta.1` & `main` |
 | --- | --- |
-| **Drawing & illustration** | Merge & Object Drawing (`J`), Pen (`P`), Subselection (`A`), Pencil (`Y`), calligraphic Brush (`B`) with custom presets & tablet pressure/tilt, Free Transform (`Q`), Gradient Transform (`F`), Paint Bucket gap closing, Eraser stroke/fill modes, boolean Combine Objects, **Trace Bitmap**, 7 live filter families & 14 blend modes |
+| **Drawing & illustration** | Merge & Object Drawing (`J`), Pen (`P`), Subselection (`A`), Pencil (`Y`), calligraphic & artistic Brush (`B`) presets + `Ragged`/`Stipple`/`Hatched` strokes & tablet pressure/tilt, Free Transform (`Q`), Gradient Transform (`F`), true-vector mesh gradients, persisted IK `Bind` multi-bone rigging, Paint Bucket gap closing, partial stroke/fill Eraser modes, boolean Combine Objects, **Trace Bitmap**, 7 live filter families & 14 blend modes |
 | **Timelines, symbols & media** | Nested `MovieClip`, `Button` (`Up`/`Over`/`Down`/`Hit`) & `Graphic` symbols (`F8`), in-place affine editing with dimmed parent context, Classic, Motion (editable Bézier paths + `◆` property keys) & Shape tweens (with `a–z` shape hints), motion guides, multiple scenes, geometry/alpha/luminance masks, stereo sound waveforms/envelopes, linked video/audio Razor (`C`) trims |
 | **Scripting & debugging** | Frame scripts, placed instance handlers, standalone `.as` Script Editor tabs & project modules in **ActionScript 1/2**, **ActionScript 3**, **JavaScript (ES2023+)** & **TypeScript** (built-in type checker, Source Map v3, connected Chromium breakpoint/Watch debugger, deterministic `Save As` `AS2 ↔ AS3` & `AS2/AS3 → JS` conversion) |
 | **Publishing & export** | HTML5 + WASM (`Full`, `Balanced`, `Compact`, `Shared`; `Canvas` or `Web App · DOM`), zero-WASM single-file HTML5 ad banners (`Web Banner · Native`, `Criteo · HTML5 ZIP`), Flash Player 8/9/10 `.swf`, versioned `.fla` / XFL (Flash 8–Animate), Lottie / `.lottie`, 5-format Texture Atlases, After Effects `.aep`/`.jsx`, PNG/JPEG/WebP/GIF/SVG/AI/PDF/PSD, MP4/WebM/WAV/MP3, plus experimental Xcode/Swift 6 |
-| **Import & clipboard** | Legacy binary `.fla` (Flash 3–CS4), XFL/CS5+ `.fla`, `.swf` (source reconstruction + bounded AVM1/AVM2 preview), `.swc`, Figma `.fig`/`.figma` + native `⌘C → ⌘V` Figma & bidirectional Illustrator PDF/AICB/SVG clipboard, layered `.psd`/`.psb`, `.ai`/`.pdf`/`.eps`/`.svg`/`.fxg`, palettes, fonts, audio & video |
+| **Import & clipboard** | Legacy binary `.fla` (Flash 3–CS4), XFL/CS5+ `.fla`, `.swf` (source reconstruction + bounded AVM1/AVM2 preview), `.swc`, Figma `.fig`/`.figma` (incl. nested Auto Layout) + native `⌘C → ⌘V` Figma & bidirectional Illustrator PDF/AICB/SVG clipboard, layered `.psd`/`.psb` (incl. vector fill & adjustment layers), `.ai`/`.pdf`/`.eps`/`.svg` (incl. `ShadingType 4–7` & `<meshgradient>` vector meshes), `.fxg`, OpenType `GSUB`/`GPOS` + Bidi fonts, palettes, audio & video |
 
 <!-- progress:start -->
 ## Current coverage
@@ -52,11 +62,11 @@ Download **[NeoFlash Beta 1 (build 605)](https://github.com/jazzymiles/NeoFlash/
 | --- | --- | --- |
 | **macOS 15+ · Apple Silicon** (`arm64`) | `macos-arm64.dmg` / `.zip` (Developer ID signed & Apple notarized) | Drag `NeoFlash.app` to `/Applications`. Replacing `NeoFlash.app` preserves `~/Library/Application Support/NeoFlash`. |
 | **macOS 12+ · Intel** (`x86_64`) | `macos-x86_64.dmg` / `.zip` (Developer ID signed & Apple notarized) | Drag the Intel `NeoFlash.app` to `/Applications`. Preserves `~/Library/Application Support/NeoFlash`. |
-| **Windows 10/11 · x64** (Technical Preview) | `windows-x64-preview.zip` (unsigned portable) | Extract the folder and launch `neoflash-editor.exe` (SmartScreen may prompt on first run). User data stays in `%APPDATA%\NeoFlash`. |
+| **Windows 10/11 · x64** (Technical Preview) | `windows-x64-preview.zip` (unsigned portable) | Extract the folder and launch `neoflash-editor.exe` (or run bundled `Install-NeoFlash.ps1` on `main` for per-user Start Menu & `.nflash` setup; SmartScreen may prompt on first run). User data stays in `%APPDATA%\NeoFlash`. |
 | **Ubuntu 24.04 · x64** (Technical Preview) | `neoflash_*_amd64.deb` / `linux-x64-preview.tar.gz` | `sudo apt install ./neoflash_*.deb` (remove with `sudo apt remove neoflash`), or extract `.tar.gz` and run `neoflash-editor`. User data stays in `~/.local/share/NeoFlash`. |
 
 - **Bundled media & licences:** Every package includes self-contained `ffmpeg` and `ffprobe` helpers (`Contents/Resources/media/bin/` on macOS, `media/bin/` in portable archives, `/usr/lib/neoflash/media/bin/` in `.deb` installs; override via `NEOFLASH_FFMPEG` / `NEOFLASH_FFPROBE`) plus exact Rust and media licence notices. Checksummed corresponding-source archives are published alongside the binaries on the release page.
-- **Updates & bug reports:** `Preferences ▸ Updates` checks GitHub Releases and downloads SHA-256-verified archives for manual replacement (no silent self-update). Keep `.nflash` projects in Git or regular backups, and include a minimal reproduction, `Output` (`F2`) diagnostics, and the **About NeoFlash** build/commit when reporting bugs.
+- **Updates & bug reports:** `Preferences ▸ Updates` checks GitHub Releases, downloads SHA-256-verified packages, and (on `main` builds after `0.1.0-beta.1` build 605) supports user-confirmed **Install and Relaunch** with signature/binary verification and `.rollback` recovery (never silent background self-updating). Keep `.nflash` projects in Git or regular backups, and include a minimal reproduction, `Output` (`F2`) diagnostics, and the **About NeoFlash** build/commit when reporting bugs.
 
 ### Tested hardware & environments
 
@@ -65,9 +75,9 @@ Download **[NeoFlash Beta 1 (build 605)](https://github.com/jazzymiles/NeoFlash/
 | **macOS · Apple Silicon** | Apple Silicon Mac (macOS 15 Sequoia, Metal) · GitHub Actions `macos-15` | Native GUI authoring, full Rust/WASM/browser check suite, Chrome/Firefox/Safari 27.2 HTML5 matrix, notarized DMG/ZIP Gatekeeper launch |
 | **macOS · Intel** | **MacBook Pro 15" Retina Mid 2015** (`MacBookPro11,4`, Core i7-4770HQ, Intel Iris Pro `Metal GPUFamily macOS 1`, macOS 12.7.6 Monterey) · Rosetta 2 on macOS 15 | Native `x86_64` desktop GUI, Stage rendering, authoring, bundled `x86_64` `ffmpeg`/`ffprobe`, HTML5/SWF/MP4 export, notarized DMG/ZIP |
 | **Linux · x64** | **Bare-metal Intel Retina laptop** (`MacBookPro11,4` `2880×1800` HiDPI, Ubuntu 24.04.5 LTS `amd64`, X11/Wayland, Vulkan/GLES) · Ubuntu 24.04 ARM64 + Rosetta VM · GitHub Actions `ubuntu-24.04` | `.deb` desktop install & portable `.tar.gz`, GUI authoring, HiDPI Chrome `Test Movie`, bundled static-codec `ffmpeg`/`ffprobe`, headless CLI |
-| **Windows · x64 / ARM64** | **Bare-metal Windows 10 Pro x64** (`Miles-WIN-Test`, `2880×1800` Retina HiDPI) · **Windows 11 24H2 ARM64 VM** (UTM, DX12 native `arm64` & `x86_64` emulation) · GitHub Actions `windows-2022` (MSVC + DX12 WARP) | Portable & per-user `Install-NeoFlash.ps1` launch, DX12 / OpenGL WGL hardware GUI rendering, headless CLI/JSFL authoring, bundled `ffmpeg`/`ffprobe` H.264 MP4, HTML5 & SWF export |
+| **Windows · x64 / ARM64** | **Bare-metal Windows 10 Pro x64** (`MacBookPro11,4`, Core i7-4770HQ, Intel Iris Pro 5200, `2880×1800` Retina HiDPI) · **Windows 11 24H2 ARM64 VM** (UTM, DX12 native `arm64` & `x86_64` emulation) · GitHub Actions `windows-2022` (MSVC + DX12 WARP) | Portable & per-user `Install-NeoFlash.ps1` launch, DX12 / OpenGL 3.3+ (`WGL`) hardware GUI rendering & 150%/200% HiDPI multi-window hit-testing, headless CLI/JSFL authoring, bundled `ffmpeg`/`ffprobe` H.264 MP4, HTML5 & SWF export |
 
-- **Known Beta 1 limits:** Spoken macOS VoiceOver output is unverified; graphics-tablet pressure, tilt, and eraser switching are experimental; Windows builds are unsigned and await interactive physical Windows 11 desktop sign-off (subsequent `main` builds link static MSVC CRT, suppress background GUI consoles, and connect the private Win32 pipe Chromium `Test Movie` debugger); Linux packages target Ubuntu 24.04 x64 (`glibc 2.39+`, with self-contained AppImage staging on `main`); legacy FLA, SWF, and ActionScript remain bounded by [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and [docs/IMPORTS.md](docs/IMPORTS.md).
+- **Known Beta 1 limits:** Spoken macOS VoiceOver output is unverified; graphics-tablet pressure, tilt, and eraser switching are experimental; Windows `0.1.0-beta.1` builds are unsigned and await interactive physical Windows 11 desktop sign-off (subsequent `main` builds link static MSVC CRT, embed PE `.res` icon/version/PerMonitorV2 manifests, add hardware OpenGL 3.3+ `WGL` fallback before CPU WARP, suppress background GUI consoles, connect the private Win32 pipe Chromium `Test Movie` debugger, and ship `-Sign` Authenticode + `Install-NeoFlash.ps1` tooling); Linux packages target Ubuntu 24.04 x64 (`glibc 2.39+`, with self-contained AppImage staging on `main`); legacy FLA, SWF, and ActionScript remain bounded by [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and [docs/IMPORTS.md](docs/IMPORTS.md).
 
 ### Build from source
 
