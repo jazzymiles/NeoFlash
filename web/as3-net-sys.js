@@ -1232,8 +1232,51 @@
       rec.creationDate = new Date(now.getTime());
       rec.modificationDate = new Date(now.getTime());
       rec.rawBytes = rawBytes;
+      rec.rawFile = null;
       rec.data = null;
       return fr;
+    }
+
+    function populateFromBrowserFile(rec, file) {
+      const name = String(file?.name || 'file.dat');
+      const dot = name.lastIndexOf('.');
+      const modTime = Number.isFinite(file?.lastModified) ? new Date(file.lastModified) : new Date();
+      const inlineBytes = file?._bytes instanceof Uint8Array ? file._bytes : null;
+      rec.selected = true;
+      rec.name = name;
+      rec.size = inlineBytes ? inlineBytes.byteLength : Math.max(0, Number(file?.size) || 0);
+      rec.type = dot >= 0 ? name.slice(dot) : '';
+      rec.creator = '';
+      rec.creationDate = new Date(modTime.getTime());
+      rec.modificationDate = modTime;
+      rec.rawFile = file || null;
+      rec.rawBytes = inlineBytes;
+      rec.data = null;
+    }
+
+    function cancelActiveFileOp(rec) {
+      rec.activeOp++;
+      if (rec.activeLoader) {
+        const loader = rec.activeLoader;
+        rec.activeLoader = null;
+        try { loader.close?.(); } catch (_) {}
+      }
+      if (rec.cleanupPicker) {
+        const cleanup = rec.cleanupPicker;
+        rec.cleanupPicker = null;
+        try { cleanup(); } catch (_) {}
+      }
+    }
+
+    function toNetUrlRequest(request) {
+      if (!netHost?.URLRequest) return null;
+      if (netHost.URLRequest.__nfIs?.(request)) return request;
+      const req = new netHost.URLRequest(String(request.url));
+      if (request.method) req.method = request.method;
+      if (request.data !== undefined && request.data !== null) req.data = request.data;
+      if (request.contentType) req.contentType = request.contentType;
+      if (Array.isArray(request.requestHeaders)) req.requestHeaders = request.requestHeaders;
+      return req;
     }
 
     class FileReference extends events.EventDispatcher {
@@ -1251,8 +1294,11 @@
           creationDate: null,
           modificationDate: null,
           rawBytes: null,
+          rawFile: null,
           data: null,
           activeOp: 0,
+          activeLoader: null,
+          cleanupPicker: null,
         });
       }
       get name() {
@@ -1292,34 +1338,80 @@
         const r = frState(this);
         validateTypeFilterList(typeFilter);
         r.lastAcceptFilter = buildAcceptFilter(typeFilter);
-        if (typeof global.document?.createElement === 'function' && !mockBrowseSelection) {
-          try {
-            const input = global.document.createElement('input');
-            input.type = 'file';
-            if (r.lastAcceptFilter) input.accept = r.lastAcceptFilter;
-            r.lastFileInput = input;
-          } catch (_) {}
-        }
-        const opId = ++r.activeOp;
-        const spec = Array.isArray(mockBrowseSelection) ? mockBrowseSelection[0] : mockBrowseSelection;
-        if (spec && spec.cancel) {
-          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+        cancelActiveFileOp(r);
+        const opId = r.activeOp;
+        if (mockBrowseSelection !== null) {
+          const spec = Array.isArray(mockBrowseSelection) ? mockBrowseSelection[0] : mockBrowseSelection;
+          if (!spec || spec.cancel) {
+            dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+            return true;
+          }
+          const populated = createSelectedFileRef(spec);
+          const popRec = fileRefMap.get(populated);
+          Object.assign(r, {
+            selected: true,
+            name: popRec.name,
+            size: popRec.size,
+            type: popRec.type,
+            creator: popRec.creator,
+            creationDate: popRec.creationDate,
+            modificationDate: popRec.modificationDate,
+            rawBytes: popRec.rawBytes,
+            rawFile: null,
+          });
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('select') : null));
           return true;
         }
-        const chosen = spec || { name: 'document.txt', content: 'NeoFlash FileReference payload' };
-        const populated = createSelectedFileRef(chosen);
-        const popRec = fileRefMap.get(populated);
-        Object.assign(r, {
-          selected: true,
-          name: popRec.name,
-          size: popRec.size,
-          type: popRec.type,
-          creator: popRec.creator,
-          creationDate: popRec.creationDate,
-          modificationDate: popRec.modificationDate,
-          rawBytes: popRec.rawBytes,
-        });
-        dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('select') : null));
+        if (typeof global.document?.createElement !== 'function') {
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+          return false;
+        }
+        let input;
+        try {
+          input = global.document.createElement('input');
+          input.type = 'file';
+          if (r.lastAcceptFilter) input.accept = r.lastAcceptFilter;
+          r.lastFileInput = input;
+        } catch (_) {
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+          return false;
+        }
+        let settled = false;
+        const cleanup = () => {
+          input.removeEventListener?.('change', onChange);
+          input.removeEventListener?.('cancel', onCancel);
+          if (r.cleanupPicker === cleanup) r.cleanupPicker = null;
+        };
+        const onChange = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (disposed || r.generation !== generation || r.activeOp !== opId) return;
+          const files = Array.from(input.files || []);
+          if (!files.length) {
+            dispatchNow(this, makeBasicEvent('cancel'));
+            return;
+          }
+          populateFromBrowserFile(r, files[0]);
+          dispatchNow(this, makeBasicEvent('select'));
+        };
+        const onCancel = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (disposed || r.generation !== generation || r.activeOp !== opId) return;
+          dispatchNow(this, makeBasicEvent('cancel'));
+        };
+        r.cleanupPicker = cleanup;
+        input.addEventListener?.('change', onChange);
+        input.addEventListener?.('cancel', onCancel);
+        try {
+          input.click?.();
+        } catch (_) {
+          cleanup();
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+          return false;
+        }
         return true;
       }
       load() {
@@ -1327,13 +1419,45 @@
         if (!r.selected) {
           throw new Error('IllegalOperationError: Error #2037: Functions called in incorrect sequence; call browse() before load().');
         }
-        const opId = ++r.activeOp;
-        const bytes = r.rawBytes || new Uint8Array(0);
-        r.data = binary?.fromBytes ? binary.fromBytes(bytes) : bytes;
+        cancelActiveFileOp(r);
+        const opId = r.activeOp;
+        const born = generation;
+        if (r.rawBytes instanceof Uint8Array) {
+          const bytes = r.rawBytes;
+          r.data = binary?.fromBytes ? binary.fromBytes(bytes) : bytes;
+          dispatchLater(this, () => {
+            if (r.activeOp !== opId) return null;
+            dispatchNow(this, makeBasicEvent('open'));
+            dispatchNow(this, makeProgressEvent('progress', bytes.byteLength, bytes.byteLength));
+            return makeBasicEvent('complete');
+          });
+          return;
+        }
+        if (r.rawFile && typeof r.rawFile.arrayBuffer === 'function') {
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('open') : null));
+          Promise.resolve(r.rawFile.arrayBuffer()).then(
+            ab => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              const bytes = new Uint8Array(ab);
+              r.rawBytes = bytes;
+              r.size = bytes.byteLength;
+              r.data = binary?.fromBytes ? binary.fromBytes(bytes) : bytes;
+              dispatchNow(this, makeProgressEvent('progress', bytes.byteLength, bytes.byteLength));
+              dispatchNow(this, makeBasicEvent('complete'));
+            },
+            err => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              dispatchNow(this, makeIOErrorEvent('ioError', String(err?.message || err || 'File read failed.')));
+            }
+          );
+          return;
+        }
+        const empty = new Uint8Array(0);
+        r.data = binary?.fromBytes ? binary.fromBytes(empty) : empty;
         dispatchLater(this, () => {
           if (r.activeOp !== opId) return null;
           dispatchNow(this, makeBasicEvent('open'));
-          dispatchNow(this, makeProgressEvent('progress', bytes.byteLength, bytes.byteLength));
+          dispatchNow(this, makeProgressEvent('progress', 0, 0));
           return makeBasicEvent('complete');
         });
       }
@@ -1364,6 +1488,8 @@
           err.errorID = 2004;
           throw err;
         }
+        cancelActiveFileOp(r);
+        const opId = r.activeOp;
         const dot = name.lastIndexOf('.');
         const now = new Date();
         r.selected = true;
@@ -1374,6 +1500,7 @@
         r.creationDate = now;
         r.modificationDate = now;
         r.rawBytes = bytes;
+        r.rawFile = null;
         r.lastSavedBytes = bytes;
         r.data = binary?.fromBytes ? binary.fromBytes(bytes) : bytes;
         if (typeof global.Blob === 'function' && typeof global.URL?.createObjectURL === 'function' && typeof global.document?.createElement === 'function') {
@@ -1387,7 +1514,6 @@
             global.URL.revokeObjectURL?.(blobUrl);
           } catch (_) {}
         }
-        const opId = ++r.activeOp;
         dispatchLater(this, () => {
           if (r.activeOp !== opId) return null;
           dispatchNow(this, makeBasicEvent('select'));
@@ -1405,34 +1531,102 @@
           defaultFileName != null
             ? String(defaultFileName)
             : request.url.split(/[?#]/)[0].split('/').filter(Boolean).pop() || 'downloaded.dat';
-        const opId = ++r.activeOp;
-        let payload = new TextEncoder().encode(`downloaded:${request.url}`);
-        if (netHost?.mediaSource) {
-          try {
-            const src = netHost.mediaSource(request.url);
-            if (src?.kind === 'resource' && src.bytes) payload = new Uint8Array(src.bytes);
-          } catch (_) {}
+        if (/[\\/:*?"<>|]/.test(name)) {
+          const err = new Error('ArgumentError: Error #2004: Invalid defaultFileName.');
+          err.name = 'ArgumentError';
+          err.errorID = 2004;
+          throw err;
+        }
+        cancelActiveFileOp(r);
+        const opId = r.activeOp;
+        const born = generation;
+        if (/^invalid:|^disallowed:/i.test(request.url)) {
+          dispatchLater(this, () => (r.activeOp === opId ? makeSecurityErrorEvent('securityError', 'Download blocked by security policy.') : null));
+          return;
+        }
+        if (/^error:/i.test(request.url)) {
+          dispatchLater(this, () => (r.activeOp === opId ? makeIOErrorEvent('ioError', 'Download I/O failed.') : null));
+          return;
+        }
+        if (!netHost?.URLLoader) {
+          dispatchLater(this, () => (r.activeOp === opId ? makeIOErrorEvent('ioError', 'Network transport is unavailable for FileReference.download.') : null));
+          return;
         }
         const dot = name.lastIndexOf('.');
         const now = new Date();
         r.selected = true;
         r.name = name;
-        r.size = payload.byteLength;
         r.type = dot >= 0 ? name.slice(dot) : '';
         r.creator = '';
         r.creationDate = now;
         r.modificationDate = now;
-        r.rawBytes = payload;
-        r.data = binary?.fromBytes ? binary.fromBytes(payload) : payload;
-        dispatchLater(this, () => {
-          if (r.activeOp !== opId) return null;
-          dispatchNow(this, makeBasicEvent('select'));
-          dispatchNow(this, makeBasicEvent('open'));
-          dispatchNow(this, makeProgressEvent('progress', payload.byteLength, payload.byteLength));
-          return makeBasicEvent('complete');
-        });
+        let selectEmitted = false;
+        const ensureSelect = () => {
+          if (!selectEmitted) {
+            selectEmitted = true;
+            dispatchNow(this, makeBasicEvent('select'));
+          }
+        };
+        try {
+          const netReq = toNetUrlRequest(request);
+          const loader = new netHost.URLLoader();
+          loader.dataFormat = 'binary';
+          r.activeLoader = loader;
+          loader.addEventListener('open', () => {
+            if (disposed || generation !== born || r.activeOp !== opId) return;
+            ensureSelect();
+            dispatchNow(this, makeBasicEvent('open'));
+          });
+          loader.addEventListener('httpStatus', ev => {
+            if (disposed || generation !== born || r.activeOp !== opId) return;
+            dispatchNow(this, makeHTTPStatusEvent(Number(ev?.status) || 0));
+          });
+          loader.addEventListener('progress', ev => {
+            if (disposed || generation !== born || r.activeOp !== opId) return;
+            ensureSelect();
+            dispatchNow(this, makeProgressEvent('progress', Number(ev?.bytesLoaded) || 0, Number(ev?.bytesTotal) || 0));
+          });
+          loader.addEventListener('complete', () => {
+            if (disposed || generation !== born || r.activeOp !== opId) return;
+            r.activeLoader = null;
+            ensureSelect();
+            const payload = binary?.ByteArray?.__nfIs?.(loader.data)
+              ? binary.toBytes(loader.data)
+              : (loader.data instanceof Uint8Array ? loader.data : new Uint8Array(0));
+            r.size = payload.byteLength;
+            r.rawBytes = payload;
+            r.rawFile = null;
+            r.lastSavedBytes = payload;
+            r.data = binary?.fromBytes ? binary.fromBytes(payload) : payload;
+            if (typeof global.Blob === 'function' && typeof global.URL?.createObjectURL === 'function' && typeof global.document?.createElement === 'function') {
+              try {
+                const blob = new global.Blob([payload], { type: 'application/octet-stream' });
+                const blobUrl = global.URL.createObjectURL(blob);
+                const anchor = global.document.createElement('a');
+                anchor.href = blobUrl;
+                anchor.download = name;
+                anchor.click?.();
+                global.URL.revokeObjectURL?.(blobUrl);
+              } catch (_) {}
+            }
+            dispatchNow(this, makeBasicEvent('complete'));
+          });
+          for (const errType of ['ioError', 'securityError']) {
+            loader.addEventListener(errType, ev => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              r.activeLoader = null;
+              ensureSelect();
+              const msg = String(ev?.text || ev?.message || 'File download failed.');
+              dispatchNow(this, errType === 'securityError' ? makeSecurityErrorEvent('securityError', msg) : makeIOErrorEvent('ioError', msg));
+            });
+          }
+          loader.load(netReq);
+        } catch (err) {
+          r.activeLoader = null;
+          dispatchLater(this, () => (r.activeOp === opId ? makeIOErrorEvent('ioError', String(err?.message || err)) : null));
+        }
       }
-      upload(request, uploadDataFieldName = 'Filedata', testUpload = false) {
+      upload(request, uploadDataFieldName = 'Filedata', _testUpload = false) {
         const r = frState(this);
         if (!r.selected) {
           throw new Error('IllegalOperationError: Error #2037: Call browse() before upload().');
@@ -1447,29 +1641,9 @@
           err.errorID = 2004;
           throw err;
         }
-        const _test = Boolean(testUpload);
-        const opId = ++r.activeOp;
-        const rawBytes = r.rawBytes || new Uint8Array(0);
-        const size = r.size || rawBytes.byteLength || 0;
-        const boundary = '----NeoFlashFormBoundary7MA4YWxkTrZu0gW';
-        const enc = new TextEncoder();
-        const headerPart = enc.encode(
-          `--${boundary}\r\n` +
-            `Content-Disposition: form-data; name="Filename"\r\n\r\n${r.name || 'file.dat'}\r\n` +
-            `--${boundary}\r\n` +
-            `Content-Disposition: form-data; name="${field}"; filename="${r.name || 'file.dat'}"\r\n` +
-            `Content-Type: application/octet-stream\r\n\r\n`
-        );
-        const footerPart = enc.encode(
-          `\r\n--${boundary}\r\n` +
-            `Content-Disposition: form-data; name="Upload"\r\n\r\nSubmit Query\r\n` +
-            `--${boundary}--\r\n`
-        );
-        const multipartBody = new Uint8Array(headerPart.byteLength + rawBytes.byteLength + footerPart.byteLength);
-        multipartBody.set(headerPart, 0);
-        multipartBody.set(rawBytes, headerPart.byteLength);
-        multipartBody.set(footerPart, headerPart.byteLength + rawBytes.byteLength);
-        r.lastMultipartBody = multipartBody;
+        cancelActiveFileOp(r);
+        const opId = r.activeOp;
+        const born = generation;
         if (/^invalid:|^disallowed:/i.test(request.url)) {
           dispatchLater(this, () => (r.activeOp === opId ? makeSecurityErrorEvent('securityError', 'Upload blocked by security policy.') : null));
           return;
@@ -1478,21 +1652,101 @@
           dispatchLater(this, () => (r.activeOp === opId ? makeIOErrorEvent('ioError', 'Upload I/O failed.') : null));
           return;
         }
-        dispatchLater(this, () => {
-          if (r.activeOp !== opId) return null;
-          dispatchNow(this, makeBasicEvent('open'));
-          dispatchNow(this, makeProgressEvent('progress', size, size));
-          dispatchNow(this, makeHTTPStatusEvent(200));
-          dispatchNow(this, makeBasicEvent('complete'));
-          return makeDataEvent(
-            'uploadCompleteData',
-            JSON.stringify({ field, file: r.name, size, multipartBytes: multipartBody.byteLength, testUpload: _test })
+        const sendMultipart = rawBytes => {
+          if (disposed || generation !== born || r.activeOp !== opId) return;
+          const boundary = '----NeoFlashFormBoundary7MA4YWxkTrZu0gW';
+          const enc = new TextEncoder();
+          const headerPart = enc.encode(
+            `--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="Filename"\r\n\r\n${r.name || 'file.dat'}\r\n` +
+              `--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="${field}"; filename="${r.name || 'file.dat'}"\r\n` +
+              `Content-Type: application/octet-stream\r\n\r\n`
           );
-        });
+          const footerPart = enc.encode(
+            `\r\n--${boundary}\r\n` +
+              `Content-Disposition: form-data; name="Upload"\r\n\r\nSubmit Query\r\n` +
+              `--${boundary}--\r\n`
+          );
+          const multipartBody = new Uint8Array(headerPart.byteLength + rawBytes.byteLength + footerPart.byteLength);
+          multipartBody.set(headerPart, 0);
+          multipartBody.set(rawBytes, headerPart.byteLength);
+          multipartBody.set(footerPart, headerPart.byteLength + rawBytes.byteLength);
+          r.lastMultipartBody = multipartBody;
+          if (!netHost?.URLLoader || !netHost?.URLRequest || !binary?.fromBytes) {
+            dispatchLater(this, () => (r.activeOp === opId ? makeIOErrorEvent('ioError', 'Network transport is unavailable for FileReference.upload.') : null));
+            return;
+          }
+          try {
+            const uploadReq = new netHost.URLRequest(String(request.url));
+            uploadReq.method = 'POST';
+            uploadReq.contentType = `multipart/form-data; boundary=${boundary}`;
+            if (Array.isArray(request.requestHeaders)) {
+              uploadReq.requestHeaders = request.requestHeaders.filter(
+                h => String(h?.name || '').toLowerCase() !== 'content-type'
+              );
+            }
+            uploadReq.data = binary.fromBytes(multipartBody);
+            const loader = new netHost.URLLoader();
+            loader.dataFormat = 'text';
+            r.activeLoader = loader;
+            loader.addEventListener('open', () => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              dispatchNow(this, makeBasicEvent('open'));
+            });
+            loader.addEventListener('httpStatus', ev => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              dispatchNow(this, makeHTTPStatusEvent(Number(ev?.status) || 0));
+            });
+            loader.addEventListener('progress', ev => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              const total = rawBytes.byteLength;
+              dispatchNow(this, makeProgressEvent('progress', total, total));
+            });
+            loader.addEventListener('complete', () => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              r.activeLoader = null;
+              const respText = String(loader.data ?? '');
+              dispatchNow(this, makeBasicEvent('complete'));
+              dispatchNow(this, makeDataEvent('uploadCompleteData', respText));
+            });
+            for (const errType of ['ioError', 'securityError']) {
+              loader.addEventListener(errType, ev => {
+                if (disposed || generation !== born || r.activeOp !== opId) return;
+                r.activeLoader = null;
+                const msg = String(ev?.text || ev?.message || 'Upload failed.');
+                dispatchNow(this, errType === 'securityError' ? makeSecurityErrorEvent('securityError', msg) : makeIOErrorEvent('ioError', msg));
+              });
+            }
+            loader.load(uploadReq);
+          } catch (err) {
+            r.activeLoader = null;
+            dispatchLater(this, () => (r.activeOp === opId ? makeIOErrorEvent('ioError', String(err?.message || err)) : null));
+          }
+        };
+        if (r.rawBytes instanceof Uint8Array) {
+          sendMultipart(r.rawBytes);
+        } else if (r.rawFile && typeof r.rawFile.arrayBuffer === 'function') {
+          Promise.resolve(r.rawFile.arrayBuffer()).then(
+            ab => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              const bytes = new Uint8Array(ab);
+              r.rawBytes = bytes;
+              r.size = bytes.byteLength;
+              sendMultipart(bytes);
+            },
+            err => {
+              if (disposed || generation !== born || r.activeOp !== opId) return;
+              dispatchNow(this, makeIOErrorEvent('ioError', String(err?.message || err || 'Upload file read failed.')));
+            }
+          );
+        } else {
+          sendMultipart(new Uint8Array(0));
+        }
       }
       cancel() {
         const r = frState(this);
-        r.activeOp++;
+        cancelActiveFileOp(r);
       }
     }
     function frState(instance) {
@@ -1513,6 +1767,7 @@
           generation,
           fileList: [],
           activeOp: 0,
+          cleanupPicker: null,
         });
       }
       get fileList() {
@@ -1522,30 +1777,81 @@
         const r = frlState(this);
         validateTypeFilterList(typeFilter);
         r.lastAcceptFilter = buildAcceptFilter(typeFilter);
-        if (typeof global.document?.createElement === 'function' && !mockBrowseSelection) {
-          try {
-            const input = global.document.createElement('input');
-            input.type = 'file';
-            input.multiple = true;
-            if (r.lastAcceptFilter) input.accept = r.lastAcceptFilter;
-            r.lastFileInput = input;
-          } catch (_) {}
+        if (r.cleanupPicker) {
+          const prev = r.cleanupPicker;
+          r.cleanupPicker = null;
+          try { prev(); } catch (_) {}
         }
         const opId = ++r.activeOp;
-        if (mockBrowseSelection && mockBrowseSelection.cancel) {
-          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+        if (mockBrowseSelection !== null) {
+          if (mockBrowseSelection.cancel) {
+            dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+            return true;
+          }
+          const specs = Array.isArray(mockBrowseSelection) ? mockBrowseSelection : [mockBrowseSelection];
+          if (!specs.length) {
+            dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+            return true;
+          }
+          r.fileList = specs.map(s => createSelectedFileRef(s));
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('select') : null));
           return true;
         }
-        const specs = Array.isArray(mockBrowseSelection)
-          ? mockBrowseSelection
-          : mockBrowseSelection
-          ? [mockBrowseSelection]
-          : [
-              { name: 'alpha.txt', content: 'Alpha file' },
-              { name: 'beta.bin', content: 'Beta file' },
-            ];
-        r.fileList = specs.map(s => createSelectedFileRef(s));
-        dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('select') : null));
+        if (typeof global.document?.createElement !== 'function') {
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+          return false;
+        }
+        let input;
+        try {
+          input = global.document.createElement('input');
+          input.type = 'file';
+          input.multiple = true;
+          if (r.lastAcceptFilter) input.accept = r.lastAcceptFilter;
+          r.lastFileInput = input;
+        } catch (_) {
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+          return false;
+        }
+        let settled = false;
+        const cleanup = () => {
+          input.removeEventListener?.('change', onChange);
+          input.removeEventListener?.('cancel', onCancel);
+          if (r.cleanupPicker === cleanup) r.cleanupPicker = null;
+        };
+        const onChange = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (disposed || r.generation !== generation || r.activeOp !== opId) return;
+          const files = Array.from(input.files || []);
+          if (!files.length) {
+            dispatchNow(this, makeBasicEvent('cancel'));
+            return;
+          }
+          r.fileList = files.map(file => {
+            const item = new FileReference();
+            populateFromBrowserFile(fileRefMap.get(item), file);
+            return item;
+          });
+          dispatchNow(this, makeBasicEvent('select'));
+        };
+        const onCancel = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (disposed || r.generation !== generation || r.activeOp !== opId) return;
+          dispatchNow(this, makeBasicEvent('cancel'));
+        };
+        r.cleanupPicker = cleanup;
+        input.addEventListener?.('change', onChange);
+        input.addEventListener?.('cancel', onCancel);
+        try {
+          input.click?.();
+        } catch (_) {
+          cleanup();
+          dispatchLater(this, () => (r.activeOp === opId ? makeBasicEvent('cancel') : null));
+          return false;
+        }
         return true;
       }
     }

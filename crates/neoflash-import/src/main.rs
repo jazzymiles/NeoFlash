@@ -1,16 +1,21 @@
-use neoflash_core::{GlobalSwatch, Project};
+use neoflash_core::{
+    GlobalSwatch, MAX_NFLASH_BUNDLE_BYTES, MAX_PROJECT_JSON_BYTES, NFLASH_BUNDLE_MAGIC, Project,
+    ProjectError, has_nflash_bundle_prefix,
+};
 use neoflash_import::{
     Diagnostic, FigmaImportOptions, ImportError, ImportFormat, ImportReport, PsdImportOptions,
     Severity, Statistics, VectorImportOptions, import_act_palette, import_ase_palette,
     import_clr_palette, import_figma_path, import_fxg_str, import_numbered_image_sequence_paths,
     import_pdf_ai_with_options, import_psd_path, import_svg_with_options,
+    is_supported_sequence_image_ext,
 };
 use std::{
     env,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 fn main() -> ExitCode {
@@ -38,7 +43,7 @@ fn stem_string(path: &Path) -> String {
 }
 
 fn is_sequence_image_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+    is_supported_sequence_image_ext(ext)
 }
 
 fn import_sequence_paths(inputs: &[PathBuf]) -> Result<(Project, ImportReport), ImportError> {
@@ -228,13 +233,68 @@ fn import_or_inspect_paths(
     }
 
     if require_importable {
-        let project = neoflash_import::import_project(path)?;
-        let report = neoflash_import::inspect(path)?;
+        let (project, report) = neoflash_import::import_project_with_report(path)?;
         Ok((Some(project), report))
     } else {
         let report = neoflash_import::inspect(path)?;
         Ok((None, report))
     }
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, io::Error> {
+    let file = File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes as u64
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: {label} exceeds the {} MiB size limit",
+                path.display(),
+                max_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: {label} exceeds the {} MiB size limit",
+                path.display(),
+                max_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_nflash_project_file(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
+    let mut file = File::open(path)?;
+    let mut prefix = [0u8; 8];
+    let mut prefix_len = 0usize;
+    while prefix_len < prefix.len() {
+        let n = file.read(&mut prefix[prefix_len..])?;
+        if n == 0 {
+            break;
+        }
+        prefix_len += n;
+    }
+    drop(file);
+    let head = &prefix[..prefix_len];
+    if head == NFLASH_BUNDLE_MAGIC {
+        let bytes = read_bounded_file(path, MAX_NFLASH_BUNDLE_BYTES, "project bundle")?;
+        return Ok(Project::from_nflash_bytes(&bytes)?);
+    }
+    if has_nflash_bundle_prefix(head) {
+        return Err(ProjectError::Invalid(
+            "truncated or unsupported NFLASHB1 bundle header".into(),
+        )
+        .into());
+    }
+    let bytes = read_bounded_file(path, MAX_PROJECT_JSON_BYTES, "project JSON")?;
+    Ok(Project::from_nflash_bytes(&bytes)?)
 }
 
 fn load_or_import_project(inputs: &[PathBuf]) -> Result<Project, Box<dyn std::error::Error>> {
@@ -246,8 +306,7 @@ fn load_or_import_project(inputs: &[PathBuf]) -> Result<Project, Box<dyn std::er
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("nflash") || e.eq_ignore_ascii_case("json"))
         {
-            let json = fs::read_to_string(path)?;
-            return Ok(Project::from_json(&json)?);
+            return read_nflash_project_file(path);
         }
     }
     let (project, _) = import_or_inspect_paths(inputs, true)?;
@@ -259,6 +318,129 @@ fn is_fla_destination(dest: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("fla"))
+}
+
+fn is_json_destination(dest: &str) -> bool {
+    Path::new(dest)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+struct RemoveOnDrop {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn is_hard_link_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    match err.raw_os_error() {
+        #[cfg(target_os = "macos")]
+        Some(45 | 102 | 1 | 31) => true, // ENOTSUP, EOPNOTSUPP, EPERM (FAT/exFAT), EMLINK
+        #[cfg(target_os = "linux")]
+        Some(95 | 1 | 31 | 38) => true, // EOPNOTSUPP/ENOTSUP, EPERM (vfat), EMLINK, ENOSYS
+        #[cfg(windows)]
+        Some(1 | 50 | 87 | 1142) => true, // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_TOO_MANY_LINKS
+        _ => false,
+    }
+}
+
+fn stage_and_publish_new_file<F>(destination: &Path, write_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Destination already exists: {}", destination.display()),
+        ));
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = destination.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid output path: {}", destination.display()),
+        )
+    })?;
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let (mut temp_file, temp_path) = loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.neoflash-tmp-{pid}-{seq}",
+            file_name.to_string_lossy()
+        ));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut temp_guard = RemoveOnDrop::new(temp_path.clone());
+    write_fn(&mut temp_file)?;
+    drop(temp_file);
+
+    match fs::hard_link(&temp_path, destination) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temp_path);
+            temp_guard.disarm();
+            #[cfg(unix)]
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+        Err(err) if is_hard_link_unsupported(&err) => {
+            let staged_bytes = fs::read(&temp_path)?;
+            let mut dest_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(destination)?;
+            let mut dest_guard = RemoveOnDrop::new(destination.to_path_buf());
+            dest_file.write_all(&staged_bytes)?;
+            dest_file.sync_all()?;
+            drop(dest_file);
+            dest_guard.disarm();
+            let _ = fs::remove_file(&temp_path);
+            temp_guard.disarm();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_new_file_staged(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage_and_publish_new_file(destination, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -277,16 +459,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let project = project_opt.ok_or("Import did not produce a project")?;
             let bytes = if is_fla_destination(destination) {
                 neoflash_import::export_fla_bytes(&project)?
-            } else {
+            } else if is_json_destination(destination) {
                 project.to_json()?.into_bytes()
+            } else {
+                project.to_nflash_bytes()?
             };
             // Creating a new output never overwrites a source or an existing project.
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(destination)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+            write_new_file_staged(Path::new(destination), &bytes)?;
             println!(
                 "Imported {} symbols into {destination}",
                 project.symbols.len()
@@ -298,12 +477,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let input_paths: Vec<PathBuf> = inputs.iter().map(PathBuf::from).collect();
             let project = load_or_import_project(&input_paths)?;
             let bytes = neoflash_import::export_fla_bytes(&project)?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(destination)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+            write_new_file_staged(Path::new(destination), &bytes)?;
             println!(
                 "Exported {} symbols into {destination}",
                 project.symbols.len()
@@ -747,6 +921,244 @@ mod tests {
         let bad_act = temp.join("short.act");
         fs::write(&bad_act, [1u8, 2, 3]).unwrap();
         assert!(import_or_inspect_paths(&[bad_act], true).is_err());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    fn make_tiff_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = Vec::new();
+        img.write_to(&mut io::Cursor::new(&mut out), image::ImageFormat::Tiff)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn binary_nflash_bundle_loads_in_export_fla_and_staged_writes_never_clobber_or_leave_partials()
+    {
+        let temp = std::env::temp_dir().join(format!(
+            "neoflash-cli-io02-io12-{}-{}",
+            std::process::id(),
+            neoflash_core::new_id("t")
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        // IO-02: binary NFLASHB1 project loads cleanly via load_or_import_project / export-fla
+        let mut proj = Project::demo();
+        proj.set_large_bundle(true);
+        let bundle_bytes = proj.to_nflash_bytes().expect("encode NFLASHB1");
+        assert!(bundle_bytes.starts_with(NFLASH_BUNDLE_MAGIC));
+        let bundle_path = temp.join("demo_binary.nflash");
+        fs::write(&bundle_path, &bundle_bytes).unwrap();
+
+        let loaded = load_or_import_project(std::slice::from_ref(&bundle_path))
+            .expect("load NFLASHB1 project for export-fla");
+        assert_eq!(loaded.name, proj.name);
+        let fla_bytes = neoflash_import::export_fla_bytes(&loaded).expect("export FLA from bundle");
+        assert!(fla_bytes.starts_with(b"PK\x03\x04"));
+
+        let truncated_bundle = temp.join("truncated.nflash");
+        fs::write(&truncated_bundle, b"NFLASHB").unwrap();
+        assert!(load_or_import_project(&[truncated_bundle]).is_err());
+
+        // IO-12: interrupted/failing staged write leaves no destination file and unblocks retry
+        let dest = temp.join("output.nflash");
+        let sim_err = stage_and_publish_new_file(&dest, |f| {
+            f.write_all(b"partial-corrupt-header")?;
+            Err(io::Error::other("simulated disk full during sync"))
+        })
+        .expect_err("simulated write failure must error");
+        assert!(sim_err.to_string().contains("simulated disk full"));
+        assert!(
+            !dest.exists(),
+            "partial destination must never remain on disk"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&temp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".neoflash-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp staging files must be cleaned up"
+        );
+
+        // Retry immediately succeeds
+        write_new_file_staged(&dest, &bundle_bytes).expect("retry after failed stage must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), bundle_bytes);
+
+        // Existing destination is never overwritten
+        let overwrite_err = write_new_file_staged(&dest, b"replacement")
+            .expect_err("existing destination must be protected");
+        assert_eq!(overwrite_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), bundle_bytes);
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn tiff_single_seed_routes_to_sequence_and_unnumbered_tiff_falls_back() {
+        let temp = std::env::temp_dir().join(format!(
+            "neoflash-cli-io14-{}-{}",
+            std::process::id(),
+            neoflash_core::new_id("t")
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let t1 = temp.join("shot_0001.tif");
+        let t2 = temp.join("shot_0002.tif");
+        fs::write(&t1, make_tiff_bytes(24, 18, [200, 40, 40, 255])).unwrap();
+        fs::write(&t2, make_tiff_bytes(24, 18, [40, 200, 40, 255])).unwrap();
+
+        let (proj_opt, report) =
+            import_or_inspect_paths(std::slice::from_ref(&t1), true).expect("import TIFF seed");
+        assert!(report.can_import);
+        let proj = proj_opt.expect("TIFF sequence project");
+        proj.validate().unwrap();
+        let root = proj.symbol(&proj.root).unwrap();
+        assert_eq!(root.timeline.frame_count, 2);
+        assert_eq!(root.timeline.layers[0].keyframes.len(), 2);
+
+        let poster = temp.join("poster.tiff");
+        fs::write(&poster, make_tiff_bytes(12, 12, [10, 20, 30, 255])).unwrap();
+        let (ord_proj, ord_rep) =
+            import_or_inspect_paths(std::slice::from_ref(&poster), false).unwrap();
+        assert!(ord_proj.is_none());
+        assert_eq!(ord_rep.format, ImportFormat::Unknown);
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn bare_xfl_filenames_load_from_current_dir_and_single_pass_api_matches() {
+        let minimal_dom = r#"<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" xflVersion="2.2" width="320" height="240" frameRate="24" creatorInfo="NeoFlash">
+  <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="Layer 1"><frames>
+    <DOMFrame index="0"><elements><DOMRectangleObject objectWidth="50" objectHeight="40"/></elements></DOMFrame>
+  </frames></DOMLayer></layers></DOMTimeline></timelines>
+</DOMDocument>"#;
+
+        if env::var_os("NEOFLASH_IO03_SUBPROCESS_CHECK").is_some() {
+            let (dom_proj, dom_rep) =
+                neoflash_import::import_project_with_report(Path::new("DOMDocument.xml"))
+                    .expect("bare DOMDocument.xml must load from current_dir");
+            assert!(dom_rep.can_import);
+            assert_eq!(dom_proj.width, 320);
+
+            let (proxy_proj, proxy_rep) =
+                neoflash_import::import_project_with_report(Path::new("movie.xfl"))
+                    .expect("bare movie.xfl proxy must load from current_dir");
+            assert!(proxy_rep.can_import);
+            assert_eq!(proxy_proj.height, 240);
+            return;
+        }
+
+        let temp = std::env::temp_dir().join(format!(
+            "neoflash-cli-io03-io04-io11-{}-{}",
+            std::process::id(),
+            neoflash_core::new_id("t")
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        fs::write(temp.join("DOMDocument.xml"), minimal_dom).unwrap();
+        fs::write(temp.join("movie.xfl"), b"PROXY-CS5").unwrap();
+
+        // IO-11: directory + archive bundled scripts with Windows-1252, Windows-1251, UTF-8 BOM, UTF-16LE BOM
+        fs::create_dir_all(temp.join("scripts")).unwrap();
+        // "var label = \"café\";" in Windows-1252 (0xE9 = 'é')
+        let mut cp1252_as = b"var label = \"caf".to_vec();
+        cp1252_as.push(0xE9);
+        cp1252_as.extend_from_slice(b"\";\n");
+        fs::write(temp.join("scripts/Cafe.as"), &cp1252_as).unwrap();
+        // UTF-8 BOM valid script
+        let mut utf8_bom_as = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom_as.extend_from_slice("var ok = \"clean\";\n".as_bytes());
+        fs::write(temp.join("scripts/CleanBom.as"), &utf8_bom_as).unwrap();
+        // UTF-16LE BOM valid script
+        let mut utf16le_as = vec![0xFF, 0xFE];
+        for unit in "var wide = \"Привет\";\n".encode_utf16() {
+            utf16le_as.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(temp.join("scripts/Wide.as"), &utf16le_as).unwrap();
+
+        let (dir_proj, dir_rep) = neoflash_import::import_project_with_report(&temp)
+            .expect("single-pass directory import");
+        let cafe_unit = dir_proj
+            .sources
+            .iter()
+            .find(|s| s.path == "scripts/Cafe.as")
+            .expect("Cafe.as imported");
+        assert!(
+            cafe_unit.source.contains("café"),
+            "got {:?}",
+            cafe_unit.source
+        );
+        assert!(!cafe_unit.source.contains('\u{FFFD}'));
+        let clean_unit = dir_proj
+            .sources
+            .iter()
+            .find(|s| s.path == "scripts/CleanBom.as")
+            .expect("CleanBom.as imported");
+        assert_eq!(clean_unit.source, "var ok = \"clean\";\n");
+        let wide_unit = dir_proj
+            .sources
+            .iter()
+            .find(|s| s.path == "scripts/Wide.as")
+            .expect("Wide.as imported");
+        assert_eq!(wide_unit.source, "var wide = \"Привет\";\n");
+
+        let enc_warnings: Vec<_> = dir_rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "xfl_script_encoding_fallback")
+            .collect();
+        assert_eq!(enc_warnings.len(), 1, "warnings: {enc_warnings:?}");
+        assert_eq!(enc_warnings[0].location, "scripts/Cafe.as");
+
+        // Verify identical behavior on ZIP XFL archive
+        let zip_path = temp.join("archived.fla");
+        {
+            let zf = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(zf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("DOMDocument.xml", opts).unwrap();
+            zw.write_all(minimal_dom.as_bytes()).unwrap();
+            zw.start_file("scripts/Cafe.as", opts).unwrap();
+            zw.write_all(&cp1252_as).unwrap();
+            zw.start_file("scripts/CleanBom.as", opts).unwrap();
+            zw.write_all(&utf8_bom_as).unwrap();
+            zw.finish().unwrap();
+        }
+        let (zip_proj, zip_rep) = neoflash_import::import_project_with_report(&zip_path)
+            .expect("single-pass ZIP XFL import");
+        assert!(
+            zip_proj
+                .sources
+                .iter()
+                .any(|s| s.path == "scripts/Cafe.as" && s.source.contains("café"))
+        );
+        assert!(
+            zip_rep.diagnostics.iter().any(
+                |d| d.code == "xfl_script_encoding_fallback" && d.location == "scripts/Cafe.as"
+            )
+        );
+
+        // IO-03 subprocess working-directory check
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&temp)
+            .env("NEOFLASH_IO03_SUBPROCESS_CHECK", "1")
+            .args([
+                "--exact",
+                "tests::bare_xfl_filenames_load_from_current_dir_and_single_pass_api_matches",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn subprocess check");
+        assert!(
+            status.success(),
+            "bare XFL subprocess check failed: {status}"
+        );
 
         let _ = fs::remove_dir_all(&temp);
     }

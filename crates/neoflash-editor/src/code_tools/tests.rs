@@ -769,3 +769,68 @@ class Store {
         "auto_format must remain strictly idempotent on nested cases, :* blocks, member calls, and 2D generics"
     );
 }
+
+#[test]
+fn ed99_ed100_auto_format_preserves_js_integer_dot_control_header_regex_nested_templates_and_unicode_package_scan()
+ {
+    let js_src = "\
+function check(ok, s, a, b) {
+    const s1 = 1 .toString();
+    const s2 = 1.0.toString();
+    const s3 = 0xff.toString();
+    const s4 = (1).toString();
+    if(ok)/a+b/.test(s);
+    while(false)/c+d/.exec(s);
+    const half = (a+b)/2;
+    const tpl = `x=${a ? `1+2` : `3+4`}`;
+    return [s1, s2, s3, s4, half, tpl];
+}";
+    let expected = "\
+function check(ok, s, a, b) {
+    const s1 = 1 .toString();
+    const s2 = 1.0.toString();
+    const s3 = 0xff.toString();
+    const s4 = (1).toString();
+    if (ok) /a+b/.test(s);
+    while (false) /c+d/.exec(s);
+    const half = (a + b) / 2;
+    const tpl = `x=${a ? `1+2` : `3+4`}`;
+    return [s1, s2, s3, s4, half, tpl];
+}";
+    let formatted = auto_format(js_src).expect("should format JS edge-case snippet");
+    assert_eq!(formatted, expected);
+    assert_eq!(auto_format(&formatted), None);
+
+    // ED-100: Unicode top-level identifiers and Unicode package names must never panic or misfire.
+    let mut top_level_unicode = "var 日本語 = 1;\nvar счёт = 2;\n".to_owned();
+    insert_as3_import_line(&mut top_level_unicode, "import flash.display.Sprite;");
+    assert!(top_level_unicode.starts_with("import flash.display.Sprite;\nvar 日本語 = 1;\n"));
+
+    let mut prefixed_unicode_pkg =
+        "var мойpackage = 1;\npackage foo {\n    public class C {}\n}\n".to_owned();
+    insert_as3_import_line(&mut prefixed_unicode_pkg, "import flash.events.Event;");
+    assert_eq!(
+        prefixed_unicode_pkg,
+        "var мойpackage = 1;\npackage foo {\n    import flash.events.Event;\n    public class C {}\n}\n"
+    );
+
+    let mut non_kw_unicode_pkg = "packageИмя {\n    trace(1);\n}\n".to_owned();
+    insert_as3_import_line(&mut non_kw_unicode_pkg, "import flash.geom.Point;");
+    // `packageИмя` is NOT keyword `package`, so it inserts at top-level without panicking:
+    assert!(non_kw_unicode_pkg.starts_with("import flash.geom.Point;\npackageИмя {\n"));
+
+    let mut single_line_unicode_pkg = "package packageИмя {}".to_owned();
+    insert_as3_import_line(&mut single_line_unicode_pkg, "import flash.geom.Point;");
+    assert_eq!(
+        single_line_unicode_pkg,
+        "package packageИмя { import flash.geom.Point; }"
+    );
+
+    let mut valid_unicode_pkg_path =
+        "package пакет.модуль {\n    public class D {}\n}\n".to_owned();
+    insert_as3_import_line(&mut valid_unicode_pkg_path, "import flash.geom.Point;");
+    assert_eq!(
+        valid_unicode_pkg_path,
+        "package пакет.модуль {\n    import flash.geom.Point;\n    public class D {}\n}\n"
+    );
+}

@@ -49,6 +49,13 @@ pub struct MaskCoverage {
 }
 impl MaskCoverage {
     pub fn new(project: &Project, clips: &[RuntimeClip]) -> Result<Self, String> {
+        Self::from_resources(&project.resources, clips)
+    }
+
+    pub(crate) fn from_resources(
+        resources: &[crate::ResourceUnit],
+        clips: &[RuntimeClip],
+    ) -> Result<Self, String> {
         let indices: HashMap<_, _> = clips
             .iter()
             .enumerate()
@@ -125,8 +132,7 @@ impl MaskCoverage {
                 }
                 let bitmap = bitmap
                     .map(|paint| {
-                        let resource = project
-                            .resources
+                        let resource = resources
                             .iter()
                             .find(|r| r.id == paint.resource_id)
                             .ok_or_else(|| {

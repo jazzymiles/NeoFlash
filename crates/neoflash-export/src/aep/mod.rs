@@ -516,13 +516,15 @@ pub fn export_project_aep(
     }
 
     // 1. Extract used Footage resources (`image/*`, `audio/*`, `video/*`, plus external video spans)
-    let (footage_items, footage_files, resource_to_footage) = extract_aep_footage(
+    // in memory first so a later failure cannot overwrite an earlier export's `<stem>_Footage/` (`IO-79`).
+    let (footage_items, staged_footage, resource_to_footage) = extract_aep_footage(
         &working,
         &footage_dir,
         &footage_dir_name,
         options.base_dir.as_deref(),
         &mut diagnostics,
     )?;
+    let footage_files: Vec<PathBuf> = staged_footage.iter().map(|(p, _)| p.clone()).collect();
 
     // 2. Build compositions (symbols + scenes + optional multi-scene master composition)
     let raw_fps = f64::from(working.fps.max(1));
@@ -763,36 +765,121 @@ pub fn export_project_aep(
     // Adobe owns the native project format. The portable builder uses its supported scripting API.
     let jsx_source = render_extendscript_jsx(&model, &aep_path, &mut diagnostics);
     let xml_path = (options.include_aepx || xml_requested).then(|| aep_path.with_extension("aepx"));
-    let native = if options.use_native_writer && !builder_requested {
-        adobe::save(&jsx_source, &aep_path, xml_path.as_deref())
-    } else {
-        Err("Native project creation was disabled.".to_owned())
-    };
-    let fallback = native.is_err();
-    if let Err(reason) = native
-        && !builder_requested
-    {
-        if !options.include_extendscript {
-            return Err(ExportError::Options(format!(
-                "{reason} Export a .jsx builder to create the editable project in After Effects."
-            )));
-        }
-        let message = format!(
-            "{reason} Open File > Scripts > Run Script File in Adobe After Effects and select the exported JSX to create the editable .aep."
-        );
-        diagnostics.push(AepDiagnostic {
-            code: "AE_NATIVE_WRITER_UNAVAILABLE",
-            kind: AepDiagnosticKind::Approximated,
-            location: aep_path.display().to_string(),
-            message,
-        });
+    if !options.use_native_writer && !builder_requested && !options.include_extendscript {
+        return Err(ExportError::Options(
+            "Native project creation was disabled. Export a .jsx builder to create the editable project in After Effects."
+                .into(),
+        ));
     }
-    let jsx_path = if options.include_extendscript || builder_requested {
-        let path = aep_path.with_extension("jsx");
-        atomic_write(&path, jsx_source.as_bytes())?;
-        Some(path)
+
+    struct FootageRollbackGuard {
+        backups: Vec<(PathBuf, Option<Vec<u8>>)>,
+        created_dirs: Vec<PathBuf>,
+        disarmed: bool,
+    }
+    impl Drop for FootageRollbackGuard {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            for (dest, prior) in self.backups.drain(..).rev() {
+                match prior {
+                    Some(bytes) => {
+                        let _ = atomic_write(&dest, &bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&dest);
+                    }
+                }
+            }
+            crate::cleanup_created_export_dirs(&mut self.created_dirs);
+        }
+    }
+
+    let (fallback, jsx_path) = if options.use_native_writer && !builder_requested {
+        let mut guard = FootageRollbackGuard {
+            backups: Vec::with_capacity(staged_footage.len()),
+            created_dirs: Vec::new(),
+            disarmed: false,
+        };
+        if !staged_footage.is_empty() {
+            crate::ensure_export_dir_tracked(&footage_dir, &mut guard.created_dirs)?;
+            for (dest, bytes) in &staged_footage {
+                let prior = fs::read(dest).ok();
+                guard.backups.push((dest.clone(), prior));
+                atomic_write(dest, bytes)?;
+            }
+        }
+        let native = adobe::save(&jsx_source, &aep_path, xml_path.as_deref());
+        let is_fallback = native.is_err();
+        if let Err(reason) = native {
+            if !options.include_extendscript {
+                return Err(ExportError::Options(format!(
+                    "{reason} Export a .jsx builder to create the editable project in After Effects."
+                )));
+            }
+            let message = format!(
+                "{reason} Open File > Scripts > Run Script File in Adobe After Effects and select the exported JSX to create the editable .aep."
+            );
+            diagnostics.push(AepDiagnostic {
+                code: "AE_NATIVE_WRITER_UNAVAILABLE",
+                kind: AepDiagnosticKind::Approximated,
+                location: aep_path.display().to_string(),
+                message,
+            });
+        }
+        let jsx_out = if options.include_extendscript {
+            let path = aep_path.with_extension("jsx");
+            atomic_write(&path, jsx_source.as_bytes())?;
+            Some(path)
+        } else {
+            None
+        };
+        guard.disarmed = true;
+        (is_fallback, jsx_out)
     } else {
-        None
+        if !builder_requested {
+            diagnostics.push(AepDiagnostic {
+                code: "AE_NATIVE_WRITER_UNAVAILABLE",
+                kind: AepDiagnosticKind::Approximated,
+                location: aep_path.display().to_string(),
+                message: "Native project creation was disabled. Open File > Scripts > Run Script File in Adobe After Effects and select the exported JSX to create the editable .aep.".into(),
+            });
+        }
+        let jsx_target = aep_path.with_extension("jsx");
+        let mut staged_pairs: Vec<(PathBuf, PathBuf)> =
+            Vec::with_capacity(staged_footage.len() + 1);
+        let mut created_dirs = Vec::new();
+        let stage_res = (|| -> std::io::Result<()> {
+            if !staged_footage.is_empty() {
+                crate::ensure_export_dir_tracked(&footage_dir, &mut created_dirs)?;
+                for (dest, bytes) in &staged_footage {
+                    let tmp = crate::reserve_temp_file(dest, bytes)?;
+                    staged_pairs.push((tmp, dest.clone()));
+                }
+            }
+            if let Some(parent) = jsx_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::ensure_export_dir_tracked(parent, &mut created_dirs)?;
+            }
+            let jsx_tmp = crate::reserve_temp_file(&jsx_target, jsx_source.as_bytes())?;
+            staged_pairs.push((jsx_tmp, jsx_target.clone()));
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            for (tmp, _) in staged_pairs {
+                let _ = fs::remove_file(tmp);
+            }
+            crate::cleanup_created_export_dirs(&mut created_dirs);
+            return Err(ExportError::Io(err));
+        }
+        if let Err(err) = crate::commit_staged_files_atomically(&staged_pairs) {
+            for (tmp, _) in &staged_pairs {
+                let _ = fs::remove_file(tmp);
+            }
+            crate::cleanup_created_export_dirs(&mut created_dirs);
+            return Err(ExportError::Io(err));
+        }
+        (true, Some(jsx_target))
     };
     let output_path = if fallback {
         aep_path.with_extension("jsx")

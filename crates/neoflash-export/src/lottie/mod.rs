@@ -324,6 +324,8 @@ struct LottieBuilder<'a> {
     comp_w: u32,
     comp_h: u32,
     package_external_images: bool,
+    external_images_dir: Option<&'a Path>,
+    output_stem_slug: Option<String>,
     assets: Vec<Value>,
     external_images: Vec<ExternalImageFile>,
     precomp_id_by_symbol: BTreeMap<String, Option<String>>,
@@ -533,7 +535,7 @@ where
     F: FnMut(&LottieProgress) -> bool,
 {
     let (value, report, _) =
-        export_lottie_internal(project, options, Some(cancel), &mut on_progress)?;
+        export_lottie_internal(project, options, None, Some(cancel), &mut on_progress)?;
     if cancel.load(Ordering::Relaxed)
         || !on_progress(&LottieProgress {
             completed_steps: 4,
@@ -556,6 +558,7 @@ fn check_cancel_flag(cancel: Option<&AtomicBool>) -> Result<(), ExportError> {
 fn export_lottie_internal<F>(
     project: &Project,
     options: &LottieOptions,
+    output_file_hint: Option<&Path>,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<(Value, LottieExportReport, Vec<ExternalImageFile>), ExportError>
@@ -662,6 +665,28 @@ where
         let height = (size[1] + (origin[1] - min_origin[1]) as u32).max(working_project.height * 2);
         precomp_bounds.insert(symbol.id.clone(), (origin, [width, height]));
     }
+    let external_images_dir_buf = output_file_hint.and_then(|out_path| {
+        let is_dot = options.format == LottieFormat::DotLottie
+            || out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lottie"));
+        let writes_folder =
+            !is_dot || options.image_mode == LottieImageMode::Folder || options.html_preview;
+        writes_folder.then(|| {
+            out_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("images")
+        })
+    });
+    let output_stem_slug = output_file_hint
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(sanitize_id)
+        .filter(|s| !s.is_empty());
+
     let mut builder = LottieBuilder {
         project: &working_project,
         options,
@@ -671,6 +696,8 @@ where
         comp_w: working_project.width.max(1),
         comp_h: working_project.height.max(1),
         package_external_images,
+        external_images_dir: external_images_dir_buf.as_deref(),
+        output_stem_slug,
         assets: Vec::new(),
         external_images: Vec::new(),
         precomp_id_by_symbol: BTreeMap::new(),
@@ -986,7 +1013,7 @@ where
     F: FnMut(&LottieProgress) -> bool,
 {
     let (value, mut report, external_images) =
-        export_lottie_internal(project, options, Some(cancel), &mut on_progress)?;
+        export_lottie_internal(project, options, None, Some(cancel), &mut on_progress)?;
     check_cancel_flag(Some(cancel))?;
     let json = if options.pretty {
         serde_json::to_string_pretty(&value)?
@@ -1067,8 +1094,13 @@ where
         options.clone()
     };
 
-    let (value, mut report, external_images) =
-        export_lottie_internal(project, &effective_options, Some(cancel), &mut on_progress)?;
+    let (value, mut report, external_images) = export_lottie_internal(
+        project,
+        &effective_options,
+        Some(output_file),
+        Some(cancel),
+        &mut on_progress,
+    )?;
     check_cancel_flag(Some(cancel))?;
 
     if !on_progress(&LottieProgress {

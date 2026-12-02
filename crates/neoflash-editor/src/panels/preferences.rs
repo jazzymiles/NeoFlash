@@ -92,13 +92,108 @@ pub(crate) struct PreferencesDraft {
     pub(crate) ai: crate::ai_connections::AiPrefs,
     pub(crate) selected_ai_profile: Option<String>,
     pub(crate) removed_ai_secrets: Vec<String>,
+    pub(crate) staged_ai_secrets: std::collections::BTreeMap<String, StagedAiSecret>,
+    pub(crate) staged_ai_test_states: std::collections::BTreeMap<
+        String,
+        Option<(String, crate::ai_connections::AiProfileTestState)>,
+    >,
     pub(crate) has_ready_ai: bool,
     pub(crate) updates: UpdatePrefs,
     /// Stage view settings edited by Drawing ▸ Snap to pixels (`StageView::prefs`, one state).
     pub(crate) pixels_snap: bool,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) enum StagedAiSecret {
+    Set {
+        destination_key: String,
+        secret: String,
+    },
+    InvalidateDestination {
+        previous_destination_key: String,
+    },
+}
+
+impl std::fmt::Debug for StagedAiSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StagedAiSecret([REDACTED])")
+    }
+}
+
 impl PreferencesDraft {
+    pub(crate) fn staged_secret_for_profile(
+        &self,
+        profile: &crate::ai_connections::AiProviderProfile,
+    ) -> Option<&str> {
+        match self.staged_ai_secrets.get(&profile.id) {
+            Some(StagedAiSecret::Set {
+                destination_key,
+                secret,
+            }) if destination_key == &profile.destination_key() => Some(secret.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_secret_for_profile(
+        &self,
+        ai_manager: &crate::ai_connections::AiConnectionManager,
+        profile: &crate::ai_connections::AiProviderProfile,
+    ) -> bool {
+        if self.removed_ai_secrets.contains(&profile.id)
+            && !self.staged_ai_secrets.contains_key(&profile.id)
+        {
+            return false;
+        }
+        match self.staged_ai_secrets.get(&profile.id) {
+            Some(StagedAiSecret::Set {
+                destination_key,
+                secret,
+            }) => destination_key == &profile.destination_key() && !secret.trim().is_empty(),
+            Some(StagedAiSecret::InvalidateDestination {
+                previous_destination_key,
+            }) => {
+                previous_destination_key == &profile.destination_key()
+                    && ai_manager.has_secret_for_profile(profile)
+            }
+            None => ai_manager.has_secret_for_profile(profile),
+        }
+    }
+
+    pub(crate) fn profile_status(
+        &self,
+        ai_manager: &crate::ai_connections::AiConnectionManager,
+        profile: &crate::ai_connections::AiProviderProfile,
+    ) -> crate::ai_connections::AiConnectionStatus {
+        use crate::ai_connections::{AiConnectionStatus, AiProfileTestState};
+        if profile.kind.requires_secret() && !self.has_secret_for_profile(ai_manager, profile) {
+            return AiConnectionStatus::NoKey;
+        }
+        if let Some(staged) = self.staged_ai_test_states.get(&profile.id) {
+            return match staged {
+                Some((dest, AiProfileTestState::Connected { .. }))
+                    if dest == &profile.destination_key() =>
+                {
+                    AiConnectionStatus::Ready
+                }
+                Some((dest, AiProfileTestState::Failed { .. }))
+                    if dest == &profile.destination_key() =>
+                {
+                    AiConnectionStatus::Failed
+                }
+                _ => AiConnectionStatus::NotTested,
+            };
+        }
+        ai_manager.profile_status(profile)
+    }
+
+    pub(crate) fn compute_has_ready_ai(
+        &self,
+        ai_manager: &crate::ai_connections::AiConnectionManager,
+    ) -> bool {
+        self.ai.profiles.iter().any(|p| {
+            self.profile_status(ai_manager, p) == crate::ai_connections::AiConnectionStatus::Ready
+        })
+    }
     fn from_prefs(
         prefs: &WorkspacePrefs,
         page: usize,
@@ -139,6 +234,8 @@ impl PreferencesDraft {
             ai: prefs.ai.clone(),
             selected_ai_profile,
             removed_ai_secrets: Vec::new(),
+            staged_ai_secrets: std::collections::BTreeMap::new(),
+            staged_ai_test_states: std::collections::BTreeMap::new(),
             has_ready_ai,
             updates: prefs.updates.clone(),
             pixels_snap,
@@ -269,6 +366,7 @@ fn bound_stepper(
 impl Editor {
     /// Open Preferences on `page` (a new draft from the saved preferences).
     pub(crate) fn open_preferences(&mut self, page: usize) {
+        self.ai_manager.clear_secret_presence_cache();
         let has_ready_ai = self.has_ready_ai_connection();
         self.preferences = Some(PreferencesDraft::from_prefs(
             &self.workspace,
@@ -284,6 +382,48 @@ impl Editor {
         for removed_id in &draft.removed_ai_secrets {
             if draft.ai.profile(removed_id).is_none() {
                 let _ = self.ai_manager.delete_secret(removed_id);
+            }
+        }
+        for (profile_id, staged_secret) in &draft.staged_ai_secrets {
+            if let Some(profile) = draft.ai.profile(profile_id) {
+                match staged_secret {
+                    StagedAiSecret::Set { secret, .. } => {
+                        if let Err(err) = self.ai_manager.set_secret_for_profile(profile, secret) {
+                            let redacted =
+                                crate::ai_connections::redact_sensitive_tokens(&err.to_string());
+                            self.notify(c::ToastType::Error, &redacted);
+                            self.message(redacted);
+                        }
+                    }
+                    StagedAiSecret::InvalidateDestination { .. } => {
+                        if let Some(prev) = self.workspace.ai.profile(profile_id) {
+                            self.ai_manager
+                                .note_profile_destination_change(prev, profile);
+                        }
+                    }
+                }
+            }
+        }
+        for profile in &draft.ai.profiles {
+            if let Some(prev) = self.workspace.ai.profile(&profile.id)
+                && !matches!(
+                    draft.staged_ai_secrets.get(&profile.id),
+                    Some(StagedAiSecret::Set { .. })
+                )
+            {
+                self.ai_manager
+                    .note_profile_destination_change(prev, profile);
+            }
+        }
+        for (profile_id, staged_state) in &draft.staged_ai_test_states {
+            match (draft.ai.profile(profile_id), staged_state) {
+                (Some(profile), Some((dest, state))) if dest == &profile.destination_key() => {
+                    self.ai_manager
+                        .set_test_state_for_profile(profile, state.clone());
+                }
+                _ => {
+                    self.ai_manager.clear_test_state(profile_id);
+                }
             }
         }
         self.set_theme(ctx, draft.theme);
@@ -343,6 +483,19 @@ impl Editor {
         self.apply_editor_preferences(ctx);
         self.sync_session_tabs_to_prefs();
         self.request_workspace_persist();
+    }
+
+    pub(crate) fn close_preferences_without_saving(&mut self, ctx: &egui::Context) {
+        clear_shortcuts_ui_state(ctx);
+        if let Some(draft) = self.preferences.take() {
+            let shown = ThemeMode::current(ctx);
+            if draft.original_theme != shown {
+                draft.original_theme.apply(ctx);
+                ctx.request_discard("theme changed");
+            }
+            self.apply_density(ctx);
+            self.apply_tooltip_shortcuts(ctx);
+        }
     }
 
     pub(crate) fn preferences_dialog(&mut self, ctx: &egui::Context) {
@@ -446,25 +599,19 @@ impl Editor {
         // Live theme & density preview: the stage and panels behind the dialog follow the draft.
         let shown = ThemeMode::current(ctx);
         if trigger_self_update_quit {
-            clear_shortcuts_ui_state(ctx);
-            self.preferences = None;
-            if draft.original_theme != shown {
-                draft.original_theme.apply(ctx);
-                ctx.request_discard("theme changed");
-            }
-            self.apply_density(ctx);
-            self.apply_tooltip_shortcuts(ctx);
+            self.preferences = Some(draft);
+            self.close_preferences_without_saving(ctx);
             self.begin_staged_self_update_quit(ctx);
         } else if close_cancel {
-            clear_shortcuts_ui_state(ctx);
-            self.preferences = None;
-            if draft.original_theme != shown {
-                draft.original_theme.apply(ctx);
-                ctx.request_discard("theme changed");
+            if self.updater.is_staging() {
+                self.updater.cancel_staging();
             }
-            self.apply_density(ctx);
-            self.apply_tooltip_shortcuts(ctx);
+            self.preferences = Some(draft);
+            self.close_preferences_without_saving(ctx);
         } else if close_save {
+            if self.updater.is_staging() {
+                self.updater.cancel_staging();
+            }
             clear_shortcuts_ui_state(ctx);
             self.preferences = None;
             self.save_preferences(ctx, &draft);
@@ -1086,9 +1233,12 @@ fn show_syntax_color_popup(
                     });
                 });
 
-                let cf = c::ColorField::new(&mut current, slot.label())
-                    .width(width)
-                    .show(ui);
+                let cf = crate::paint_controls::show_safe_color_field(
+                    ui,
+                    &mut current,
+                    slot.label(),
+                    Some(width),
+                );
                 if cf.response.changed() {
                     overrides.set(slot, Some(current.to_srgba_unmultiplied()));
                     ui.data_mut(|d| d.insert_temp(hsb_id, color32_to_hsb(current)));
@@ -1721,8 +1871,12 @@ fn prefs_shortcuts(ui: &mut Ui, area: PageArea, draft: &mut PreferencesDraft) {
                 let search_was_focused = ui
                     .data(|d| d.get_temp::<bool>(egui::Id::new("prefs-shortcuts-search-focused")))
                     .unwrap_or(false);
-                let search_resp =
-                    ui.add(c::Search::new(&mut state.search, "Search commands").width(search_w));
+                let search_resp = super::dialog_helpers::show_search_field(
+                    ui,
+                    &mut state.search,
+                    "Search commands",
+                    Some(search_w),
+                );
                 if ui.ctx().data_mut(|data| {
                     data.remove_temp::<bool>(shortcuts_search_focus_request_id())
                         .unwrap_or(false)
@@ -2335,8 +2489,9 @@ fn prefs_updates(
     let now_unix = crate::recovery::unix_now_secs();
     let checking = updater.is_checking();
     let downloading = updater.is_downloading();
+    let staging = updater.is_staging();
     let mut action: Option<UpdateUiAction> = None;
-    let mut install_staged = false;
+    let install_staged = false;
 
     section(ui, "Version");
     row(ui, "Version", |ui| {
@@ -2344,7 +2499,10 @@ fn prefs_updates(
     });
     row(ui, "Updates", |ui| {
         if ui
-            .add_enabled(!checking && !downloading, c::Button::new("Check now"))
+            .add_enabled(
+                !checking && !downloading && !staging,
+                c::Button::new("Check now"),
+            )
             .clicked()
         {
             action = Some(UpdateUiAction::CheckNow);
@@ -2383,6 +2541,13 @@ fn prefs_updates(
                         format_last_checked(draft.updates.last_check_unix, now_unix)
                     ),
                 };
+                caption(ui, &status);
+            }
+            UpdateState::NoReleasesFound { message, .. } => {
+                let status = format!(
+                    "{message} · {}",
+                    format_last_checked(draft.updates.last_check_unix, now_unix)
+                );
                 caption(ui, &status);
             }
             UpdateState::UpdateAvailable { update, .. } => {
@@ -2469,6 +2634,15 @@ fn prefs_updates(
                     }
                 });
             }
+            UpdateState::Staging { version, .. } => {
+                ui.horizontal(|ui| {
+                    c::spinner(ui);
+                    caption(
+                        ui,
+                        &format!("Preparing NeoFlash {version} for installation…"),
+                    );
+                });
+            }
             UpdateState::RateLimited { message, .. } => {
                 ui.add(c::InlineMessage::warning(message));
             }
@@ -2492,7 +2666,7 @@ fn prefs_updates(
     });
 
     row(ui, "Channel", |ui| {
-        ui.add_enabled_ui(!checking && !downloading, |ui| {
+        ui.add_enabled_ui(!checking && !downloading && !staging, |ui| {
             c::Segmented::show(
                 ui,
                 &mut draft.updates.channel,
@@ -2578,7 +2752,7 @@ fn prefs_updates(
             let _ = updater.reveal_downloaded_file(&path);
         }
         Some(UpdateUiAction::InstallAndRelaunch(path)) => {
-            install_staged = updater.stage_self_update(&path).is_ok();
+            updater.start_stage_self_update(path, ui.ctx());
         }
         None => {}
     }
@@ -2596,7 +2770,7 @@ fn prefs_ai(
     use crate::ai_connections::AiConnectionStatus;
 
     let nf = neoflash_ui::palette(ui.ctx());
-    draft.has_ready_ai = ai_manager.has_ready_connection(&draft.ai);
+    draft.has_ready_ai = draft.compute_has_ready_ai(ai_manager);
 
     section(ui, "Connections");
     let valid_selected = draft
@@ -2646,7 +2820,7 @@ fn prefs_ai(
                     for (row_idx, profile) in draft.ai.profiles.iter().enumerate() {
                         let is_selected =
                             draft.selected_ai_profile.as_deref() == Some(profile.id.as_str());
-                        let status = ai_manager.profile_status(profile);
+                        let status = draft.profile_status(ai_manager, profile);
                         let badge_type = match status {
                             AiConnectionStatus::Ready => c::BadgeType::Accent,
                             AiConnectionStatus::NotTested => c::BadgeType::Neutral,
@@ -2712,7 +2886,7 @@ fn prefs_ai(
     if let Some(id) = double_clicked_id
         && let Some(prof) = draft.ai.profile(&id)
     {
-        let has_key = ai_manager.has_secret(&prof.id);
+        let has_key = draft.has_secret_for_profile(ai_manager, prof);
         *ai_connection_modal = Some(AiConnectionModal::new_edit(
             prof,
             has_key,
@@ -2738,7 +2912,7 @@ fn prefs_ai(
         if ui.add_enabled(has_sel, c::Button::ghost("Edit…")).clicked()
             && let Some(prof) = &selected_profile
         {
-            let has_key = ai_manager.has_secret(&prof.id);
+            let has_key = draft.has_secret_for_profile(ai_manager, prof);
             *ai_connection_modal = Some(AiConnectionModal::new_edit(
                 prof,
                 has_key,
@@ -2748,8 +2922,30 @@ fn prefs_ai(
         if ui.add_enabled(has_sel, c::Button::ghost("Test")).clicked()
             && let Some(prof) = &selected_profile
         {
-            let _ = ai_manager.test_profile(prof);
-            draft.has_ready_ai = ai_manager.has_ready_connection(&draft.ai);
+            let mut probe = AiConnectionModal::new_edit(
+                prof,
+                draft.has_secret_for_profile(ai_manager, prof),
+                AiConnectionModalTarget::Preferences,
+            );
+            let staged_secret = draft.staged_secret_for_profile(prof).map(str::to_owned);
+            probe.run_test_with_staged_secret(ai_manager, staged_secret.as_deref());
+            let next_state = match probe.test_outcome {
+                Some(Ok(_)) => Some((
+                    prof.destination_key(),
+                    crate::ai_connections::AiProfileTestState::Connected {
+                        model: prof.default_model.clone(),
+                    },
+                )),
+                Some(Err(message)) => Some((
+                    prof.destination_key(),
+                    crate::ai_connections::AiProfileTestState::Failed { message },
+                )),
+                None => None,
+            };
+            draft
+                .staged_ai_test_states
+                .insert(prof.id.clone(), next_state);
+            draft.has_ready_ai = draft.compute_has_ready_ai(ai_manager);
         }
         if ui
             .add_enabled(has_sel, c::Button::ghost("Remove"))
@@ -2757,12 +2953,13 @@ fn prefs_ai(
             && let Some(prof) = &selected_profile
         {
             draft.ai.remove_profile(&prof.id);
-            ai_manager.clear_test_state(&prof.id);
+            draft.staged_ai_secrets.remove(&prof.id);
+            draft.staged_ai_test_states.insert(prof.id.clone(), None);
             if !draft.removed_ai_secrets.contains(&prof.id) {
                 draft.removed_ai_secrets.push(prof.id.clone());
             }
             draft.selected_ai_profile = draft.ai.profiles.first().map(|p| p.id.clone());
-            draft.has_ready_ai = ai_manager.has_ready_connection(&draft.ai);
+            draft.has_ready_ai = draft.compute_has_ready_ai(ai_manager);
         }
     });
 

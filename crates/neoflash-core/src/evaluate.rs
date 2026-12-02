@@ -1231,13 +1231,18 @@ fn sample_layer_at_fps_inner(
             evaluate_derived,
         );
     }
+    let mut next_by_id: std::collections::HashMap<&str, &Element> =
+        std::collections::HashMap::with_capacity(next.elements.len());
+    for n in &next.elements {
+        next_by_id.entry(n.id.as_str()).or_insert(n);
+    }
     let elements: Vec<Element> = key
         .elements
         .iter()
         .map(|e| {
-            next.elements
-                .iter()
-                .find(|n| n.id == e.id)
+            next_by_id
+                .get(e.id.as_str())
+                .copied()
                 .map_or_else(|| e.clone(), |n| interpolate_classic(e, n, t, key))
         })
         .collect();
@@ -2338,13 +2343,150 @@ pub fn sample_layer_in_at_fps(
     fps: f64,
 ) -> Vec<Element> {
     let mut elements = sample_layer_at_fps(layer, frame, fps);
+    apply_motion_guide_in_timeline(timeline, layer, frame, &mut elements);
+    elements
+}
+
+/// Sample element poses for keyframe conversion (`ED-35`), baking tween interpolation, motion
+/// guides (`orient_to_path`), property expressions, and IK armatures while keeping live
+/// `element_parents`, `asset_warps`, `vector_effects`, `appearances`, and frame/layer `filters`
+/// unbaked so converting to keyframes never double-applies live metadata.
+pub fn sample_layer_for_keyframe_conversion_in_at_fps(
+    timeline: &Timeline,
+    layer: &Layer,
+    frame: u32,
+    fps: f64,
+) -> Vec<Element> {
+    sample_layer_for_conversion_parts_in_at_fps(timeline, layer, frame, fps).0
+}
+
+pub(crate) fn sample_layer_for_conversion_parts_in_at_fps(
+    timeline: &Timeline,
+    layer: &Layer,
+    frame: u32,
+    fps: f64,
+) -> (Vec<Element>, Vec<FilterSpec>, Vec<AssetWarpRig>) {
+    let Some(key) = layer.key_at(frame) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let (mut elements, source_key, next_key_opt, t, key_filters) = if key.keyed_properties.is_some()
+        || (key.tween.is_some() && key.tween_kind == TweenKind::Motion)
+    {
+        let elements = sample_motion(layer, frame);
+        let start_key = motion_span(layer, frame).map(|(s, _, _)| s).unwrap_or(key);
+        let key_filters = sample_motion_key_filters(layer, frame, start_key);
+        (elements, start_key, None, 0.0, key_filters)
+    } else if let Some(ease) = key.tween
+        && let Some(next) = next_key(layer, key.frame)
+    {
+        let t = easing(
+            (frame - key.frame) as f64 / (next.frame - key.frame) as f64,
+            ease,
+        );
+        let key_filters = if !key.filters.is_empty() || !next.filters.is_empty() {
+            interpolate_filter_list(&key.filters, &next.filters, t)
+        } else {
+            Vec::new()
+        };
+        let elements = if key.tween_kind == TweenKind::Shape {
+            crate::shape_tween::shape_tween_elements_with_hints(
+                &key.elements,
+                &next.elements,
+                &key.shape_hints,
+                t,
+            )
+        } else {
+            let mut next_by_id: std::collections::HashMap<&str, &Element> =
+                std::collections::HashMap::with_capacity(next.elements.len());
+            for n in &next.elements {
+                next_by_id.entry(n.id.as_str()).or_insert(n);
+            }
+            key.elements
+                .iter()
+                .map(|e| {
+                    next_by_id
+                        .get(e.id.as_str())
+                        .copied()
+                        .map_or_else(|| e.clone(), |n| interpolate_classic(e, n, t, key))
+                })
+                .collect()
+        };
+        (elements, key, Some(next), t, key_filters)
+    } else {
+        (key.elements.clone(), key, None, 0.0, key.filters.clone())
+    };
+
+    if !source_key.property_expressions.is_empty() {
+        for (idx, el) in elements.iter_mut().enumerate() {
+            crate::motion_tools::apply_keyframe_property_expressions(
+                &mut el.transform,
+                &source_key.property_expressions,
+                frame,
+                fps,
+                idx as u32,
+            );
+        }
+    }
+    for armature in &source_key.ik_armatures {
+        let mut arm = armature.clone();
+        if let Some(next_key) = next_key_opt
+            && let Some(next_arm) = next_key.ik_armatures.iter().find(|a| a.id == armature.id)
+        {
+            arm.target_pos = [
+                lerp(armature.target_pos[0], next_arm.target_pos[0], t),
+                lerp(armature.target_pos[1], next_arm.target_pos[1], t),
+            ];
+        }
+        if !source_key.ik_joint_specs.is_empty() || !source_key.ik_skins.is_empty() {
+            crate::ik_puppet_3d::solve_ik_armature_fabrik_ccd(
+                &mut elements,
+                &arm,
+                &source_key.ik_joint_specs,
+            );
+            for skin in &source_key.ik_skins {
+                if skin.armature_id == arm.id
+                    && let Some(pos) = elements.iter().position(|e| e.id == skin.shape_element_id)
+                {
+                    let deformed = crate::ik_puppet_3d::deform_shape_with_ik_skin(
+                        &elements[pos],
+                        skin,
+                        &arm,
+                        &elements,
+                    );
+                    elements[pos] = deformed;
+                }
+            }
+        } else {
+            crate::geometry::solve_ik_armature(&mut elements, &arm);
+        }
+    }
+
+    let asset_warps: Vec<AssetWarpRig> = source_key
+        .asset_warps
+        .iter()
+        .map(|rig_a| {
+            let rig_b = next_key_opt.and_then(|nk| nk.asset_warp(&rig_a.element_id));
+            interpolate_asset_warp_rig(rig_a, rig_b, t)
+        })
+        .collect();
+
+    apply_motion_guide_in_timeline(timeline, layer, frame, &mut elements);
+    (elements, key_filters, asset_warps)
+}
+
+fn apply_motion_guide_in_timeline(
+    timeline: &Timeline,
+    layer: &Layer,
+    frame: u32,
+    elements: &mut [Element],
+) {
     let Some(guide) = layer
         .properties
         .motion_guide
         .as_ref()
         .and_then(|id| timeline.layers.iter().find(|l| &l.id == id))
     else {
-        return elements;
+        return;
     };
     if let Some((start, properties, end)) = motion_span(layer, frame)
         && let Some(path) = guide_polyline(guide, start.frame)
@@ -2353,8 +2495,13 @@ pub fn sample_layer_in_at_fps(
         let span_end = end.unwrap_or(last).max(last).max(start.frame + 1);
         let length = (span_end - start.frame) as f64;
         let progress = ((frame - start.frame) as f64 / length).min(1.);
-        for element in &mut elements {
-            let Some(a) = start.elements.iter().find(|e| e.id == element.id) else {
+        let mut start_by_id: std::collections::HashMap<&str, &Element> =
+            std::collections::HashMap::with_capacity(start.elements.len());
+        for a in &start.elements {
+            start_by_id.entry(a.id.as_str()).or_insert(a);
+        }
+        for element in elements {
+            let Some(&a) = start_by_id.get(element.id.as_str()) else {
                 continue;
             };
             if !start.motion_snap_to_guide_for(&element.id) {
@@ -2396,29 +2543,39 @@ pub fn sample_layer_in_at_fps(
                 element.transform.rotation = base + path.tangent_at(s) - path.tangent_at(s0);
             }
         }
-        return elements;
+        return;
     }
     let Some(key) = layer.key_at(frame) else {
-        return elements;
+        return;
     };
     let (Some(ease), TweenKind::Classic, None) = (key.tween, key.tween_kind, &key.keyed_properties)
     else {
-        return elements;
+        return;
     };
     let Some(next) = next_key(layer, key.frame) else {
-        return elements;
+        return;
     };
     let Some(path) = guide_polyline(guide, key.frame) else {
-        return elements;
+        return;
     };
     let t = easing(
         (frame - key.frame) as f64 / (next.frame - key.frame) as f64,
         ease,
     );
-    for element in &mut elements {
-        let (Some(a), Some(b)) = (
-            key.elements.iter().find(|e| e.id == element.id),
-            next.elements.iter().find(|e| e.id == element.id),
+    let mut key_by_id: std::collections::HashMap<&str, &Element> =
+        std::collections::HashMap::with_capacity(key.elements.len());
+    for a in &key.elements {
+        key_by_id.entry(a.id.as_str()).or_insert(a);
+    }
+    let mut next_by_id: std::collections::HashMap<&str, &Element> =
+        std::collections::HashMap::with_capacity(next.elements.len());
+    for b in &next.elements {
+        next_by_id.entry(b.id.as_str()).or_insert(b);
+    }
+    for element in elements {
+        let (Some(&a), Some(&b)) = (
+            key_by_id.get(element.id.as_str()),
+            next_by_id.get(element.id.as_str()),
         ) else {
             continue;
         };
@@ -2443,7 +2600,6 @@ pub fn sample_layer_in_at_fps(
                 a.transform.rotation + path.tangent_at(s) - path.tangent_at(s0);
         }
     }
-    elements
 }
 
 /// A guide stroke flattened in timeline coordinates with cumulative lengths.

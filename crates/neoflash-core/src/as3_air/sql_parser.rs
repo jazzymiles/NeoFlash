@@ -189,10 +189,18 @@ pub(super) struct SqlDatabase {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct SharedSqlFileState {
+    pub(super) generation: u64,
+    pub(super) writer_conn: Option<u32>,
+    pub(super) db: SqlDatabase,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct AttachedDb {
     pub(super) vfs_path: Option<String>,
     pub(super) read_only: bool,
     pub(super) encryption_key: Option<[u8; 16]>,
+    pub(super) loaded_generation: u64,
     pub(super) db: SqlDatabase,
 }
 

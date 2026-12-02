@@ -223,10 +223,69 @@ impl Diagnostic {
 }
 
 #[derive(Clone, Copy)]
-struct LogicalLineBounds {
-    start: usize,
-    end: usize,
-    next_start: usize,
+pub(crate) struct LogicalLineBounds {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) next_start: usize,
+}
+
+/// Pre-indexed logical line table recognizing `\n`, `\r\n`, `\r`, `\u{2028}`, and `\u{2029}`
+/// with `O(1)` line-slice lookup and `O(log L)` byte-offset to line/column lookup.
+pub(crate) struct LogicalLineIndex {
+    bounds: Vec<LogicalLineBounds>,
+}
+
+impl LogicalLineIndex {
+    pub(crate) fn new(source: &str) -> Self {
+        Self {
+            bounds: logical_lines(source).collect(),
+        }
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.bounds.len()
+    }
+
+    pub(crate) fn bounds(&self) -> &[LogicalLineBounds] {
+        &self.bounds
+    }
+
+    pub(crate) fn line_slice<'a>(
+        &self,
+        source: &'a str,
+        zero_based_line: usize,
+    ) -> Option<&'a str> {
+        self.bounds
+            .get(zero_based_line)
+            .map(|b| &source[b.start..b.end])
+    }
+
+    fn resolve_line(&self, source: &str, mut offset: usize) -> (usize, LogicalLineBounds, usize) {
+        offset = offset.min(source.len());
+        while !source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let line = self
+            .bounds
+            .partition_point(|b| offset > b.end && offset >= b.next_start);
+        let clamped_line = line.min(self.bounds.len().saturating_sub(1));
+        let b = self
+            .bounds
+            .get(clamped_line)
+            .copied()
+            .unwrap_or(LogicalLineBounds {
+                start: source.len(),
+                end: source.len(),
+                next_start: source.len(),
+            });
+        let logical_offset = offset.min(b.end).max(b.start);
+        (clamped_line, b, logical_offset)
+    }
+
+    pub(crate) fn offset_to_line_utf16_col(&self, source: &str, offset: usize) -> (usize, usize) {
+        let (line, b, logical_offset) = self.resolve_line(source, offset);
+        (line, source[b.start..logical_offset].encode_utf16().count())
+    }
 }
 
 /// Scan logical lines, excluding their line endings from each returned range.
@@ -372,7 +431,7 @@ fn skipped_as_source_defines_class(skipped_as_units: &[&SourceUnit], qname: &str
 /// Compile all project source units (AS2/AS3 classes and JS/TS/JSX/TSX modules) into a `ProjectProgram`.
 pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnostic>> {
     let mut web_units: Vec<&SourceUnit> = Vec::new();
-    let mut as_units: Vec<SourceUnit> = Vec::new();
+    let mut as_units: Vec<&SourceUnit> = Vec::new();
     let mut skipped_as_units: Vec<&SourceUnit> = Vec::new();
 
     for unit in &project.sources {
@@ -384,7 +443,7 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
         }
         match unit.language {
             ScriptLanguage::JavaScript | ScriptLanguage::TypeScript => web_units.push(unit),
-            _ => as_units.push(unit.clone()),
+            _ => as_units.push(unit),
         }
     }
 
@@ -397,48 +456,49 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
         }
     };
 
-    let mut as_project = project.clone();
-    as_project.sources = as_units;
-    if project.script_language.is_some() {
-        for sym in &mut as_project.symbols {
-            sym.timeline
+    let class_is_suppressed = |cls: &str| -> bool {
+        (project.script_language.is_some()
+            && !skipped_as_units.is_empty()
+            && skipped_as_source_defines_class(&skipped_as_units, cls))
+            || web_graph.exported_classes.iter().any(|c| c == cls)
+    };
+
+    let doc_class = project
+        .document_class
+        .as_deref()
+        .filter(|cls| !class_is_suppressed(cls));
+
+    let as_symbols: Vec<actionscript::project::AsSymbolInput<'_>> = project
+        .symbols
+        .iter()
+        .map(|sym| actionscript::project::AsSymbolInput {
+            name: &sym.name,
+            kind: sym.kind,
+            linkage_id: sym.linkage_id.as_deref(),
+            class_name: sym
+                .class_name
+                .as_deref()
+                .filter(|cls| !class_is_suppressed(cls)),
+            scripts: sym
+                .timeline
                 .scripts
-                .retain(|fs| script_is_compiled_in_project(project, fs.script.language));
-        }
-        if !skipped_as_units.is_empty() {
-            if let Some(doc_cls) = &as_project.document_class
-                && skipped_as_source_defines_class(&skipped_as_units, doc_cls)
-            {
-                as_project.document_class = None;
-            }
-            for sym in &mut as_project.symbols {
-                if let Some(cls) = &sym.class_name
-                    && skipped_as_source_defines_class(&skipped_as_units, cls)
-                {
-                    sym.class_name = None;
-                }
-            }
-        }
-    }
+                .iter()
+                .filter(|fs| {
+                    project.script_language.is_none()
+                        || script_is_compiled_in_project(project, fs.script.language)
+                })
+                .collect(),
+        })
+        .collect();
 
-    // If document_class or a symbol's class_name is satisfied by an exported JS/TS class,
-    // don't let the ActionScript linker reject it as an unknown AS class.
-    if !web_graph.exported_classes.is_empty() {
-        if let Some(doc_cls) = &as_project.document_class
-            && web_graph.exported_classes.iter().any(|c| c == doc_cls)
-        {
-            as_project.document_class = None;
-        }
-        for sym in &mut as_project.symbols {
-            if let Some(cls) = &sym.class_name
-                && web_graph.exported_classes.iter().any(|c| c == cls)
-            {
-                sym.class_name = None;
-            }
-        }
-    }
+    let as_input = actionscript::project::AsProjectInput {
+        sources: &as_units,
+        resources: &project.resources,
+        document_class: doc_class,
+        symbols: as_symbols,
+    };
 
-    let as_program = match actionscript::project::compile_project(&as_project) {
+    let as_program = match actionscript::project::compile_project(&as_input) {
         Ok(prog) => prog,
         Err(errs) => {
             all_errors.extend(errs);
@@ -547,30 +607,54 @@ pub fn check_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnostic
         }
     }
 
-    let warning_target = if project.script_language.is_some() {
-        let mut filtered = project.clone();
-        filtered
-            .sources
-            .retain(|u| script_is_compiled_in_project(project, u.language));
-        for sym in &mut filtered.symbols {
-            sym.timeline
-                .scripts
-                .retain(|fs| script_is_compiled_in_project(project, fs.script.language));
-            for layer in &mut sym.timeline.layers {
-                for key in &mut layer.keyframes {
-                    for el in &mut key.elements {
-                        el.scripts.retain(|os| {
-                            script_is_compiled_in_project(project, os.script.language)
-                        });
+    let collected_warnings = if project.script_language.is_none() {
+        warnings::check_project_warnings(project)
+    } else {
+        let mut list = Vec::new();
+        for unit in &project.sources {
+            if !script_is_compiled_in_project(project, unit.language) {
+                continue;
+            }
+            let script = Script {
+                language: unit.language,
+                source: unit.source.clone(),
+            };
+            list.extend(warnings::check_warnings_with_path(
+                &script,
+                Some(&unit.path),
+            ));
+        }
+        for symbol in &project.symbols {
+            for entry in &symbol.timeline.scripts {
+                if !script_is_compiled_in_project(project, entry.script.language) {
+                    continue;
+                }
+                let loc = format!("{}[frame {}]", symbol.name, entry.frame + 1);
+                list.extend(warnings::check_warnings_with_path(
+                    &entry.script,
+                    Some(&loc),
+                ));
+            }
+            for layer in &symbol.timeline.layers {
+                for kf in &layer.keyframes {
+                    for el in &kf.elements {
+                        for handler in &el.scripts {
+                            if !script_is_compiled_in_project(project, handler.script.language) {
+                                continue;
+                            }
+                            let loc = format!("{}::{}", symbol.name, el.name);
+                            list.extend(warnings::check_warnings_with_path(
+                                &handler.script,
+                                Some(&loc),
+                            ));
+                        }
                     }
                 }
             }
         }
-        std::borrow::Cow::Owned(filtered)
-    } else {
-        std::borrow::Cow::Borrowed(project)
+        list
     };
-    for warning in warnings::check_project_warnings(&warning_target) {
+    for warning in collected_warnings {
         if warning.code == "unsupported-feature" || warning.severity == DiagnosticSeverity::Error {
             let mut diag = Diagnostic::new(
                 warning.language,
@@ -644,6 +728,9 @@ pub fn minify_function_body_js(code: &str, prelude_marker: &str) -> String {
         if chunk.trim().is_empty() {
             return Some(String::new());
         }
+        if check_web_nesting_bounds(chunk).is_err() {
+            return None;
+        }
         let mut working = chunk.to_owned();
         let mut alias_decls = Vec::new();
         if alias_helpers {
@@ -651,7 +738,10 @@ pub fn minify_function_body_js(code: &str, prelude_marker: &str) -> String {
             let prefix_len = "function __nfMinWrap__(){\n".len();
             let scan_alloc = Allocator::default();
             let scan_parsed = Parser::new(&scan_alloc, &wrapped_scan, SourceType::cjs()).parse();
-            if scan_parsed.errors.is_empty() && scan_parsed.program.body.len() == 1 {
+            if scan_parsed.errors.is_empty()
+                && scan_parsed.program.body.len() == 1
+                && oxc_program_exceeds_depth(&scan_parsed.program, MAX_WEB_AST_DEPTH).is_none()
+            {
                 let sem = SemanticBuilder::new().build(&scan_parsed.program);
                 if sem.errors.is_empty() {
                     let scoping = sem.semantic.scoping();
@@ -690,7 +780,10 @@ pub fn minify_function_body_js(code: &str, prelude_marker: &str) -> String {
         let wrapped = format!("function __nfMinWrap__(){{\n{working}\n}}");
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &wrapped, SourceType::cjs()).parse();
-        if !parsed.errors.is_empty() || parsed.program.body.len() != 1 {
+        if !parsed.errors.is_empty()
+            || parsed.program.body.len() != 1
+            || oxc_program_exceeds_depth(&parsed.program, MAX_WEB_AST_DEPTH).is_some()
+        {
             return None;
         }
         let printed = Codegen::new()
@@ -835,16 +928,15 @@ pub fn compile_debug(
         .rsplit_once("\n//# sourceMappingURL=")
         .map_or(compiled.code.as_str(), |(body, _)| body);
     let mut source_map = compiled.source_map;
+    let orig_lines = LogicalLineIndex::new(&script.source);
     let segments = source_map
         .decode_segments()
         .into_iter()
         .map(|mut segment| {
             // Debug hooks add text on an authored line. Report the original statement start,
             // never a column in the inserted instrumentation.
-            segment.original_column = script
-                .source
-                .lines()
-                .nth(segment.original_line)
+            segment.original_column = orig_lines
+                .line_slice(&script.source, segment.original_line)
                 .map(|line| {
                     line.chars()
                         .take_while(|c| c.is_whitespace())
@@ -967,7 +1059,12 @@ fn compile_web_output(
         return Err(web_errors(script, PREFIX.len(), semantic.errors));
     }
 
-    let has_jsx = program_contains_jsx(&program);
+    let has_jsx = semantic.semantic.nodes().iter().any(|node| {
+        matches!(
+            node.kind(),
+            oxc_ast::AstKind::JSXElement(_) | oxc_ast::AstKind::JSXFragment(_)
+        )
+    });
     if !typescript && !has_jsx {
         if web_code_uses_flash_globals(&script.source) {
             let mut preamble = String::new();
@@ -1061,7 +1158,7 @@ fn compile_web_output(
     let map = generated.map.map(|map| {
         let map: SourceMap =
             serde_json::from_str(&map.to_json_string()).expect("Oxc source map v3");
-        let line_count = script.source.lines().count();
+        let line_count = LogicalLineIndex::new(&script.source).line_count();
         let segments = map
             .decode_segments()
             .into_iter()
@@ -1121,67 +1218,6 @@ pub(crate) fn web_code_uses_flash_globals(code: &str) -> bool {
         "Loader",
     ];
     FLASH_WEB_GLOBALS.iter().any(|ident| code.contains(ident))
-}
-
-fn program_contains_jsx(program: &oxc_ast::ast::Program<'_>) -> bool {
-    program.body.iter().any(stmt_contains_jsx)
-}
-
-fn stmt_contains_jsx(stmt: &Statement<'_>) -> bool {
-    match stmt {
-        Statement::FunctionDeclaration(f) => f
-            .body
-            .as_ref()
-            .is_some_and(|b| b.statements.iter().any(stmt_contains_jsx)),
-        Statement::BlockStatement(b) => b.body.iter().any(stmt_contains_jsx),
-        Statement::VariableDeclaration(v) => v
-            .declarations
-            .iter()
-            .any(|d| d.init.as_ref().is_some_and(expr_contains_jsx)),
-        Statement::ExpressionStatement(e) => expr_contains_jsx(&e.expression),
-        Statement::ReturnStatement(r) => r.argument.as_ref().is_some_and(expr_contains_jsx),
-        Statement::IfStatement(i) => {
-            expr_contains_jsx(&i.test)
-                || stmt_contains_jsx(&i.consequent)
-                || i.alternate.as_ref().is_some_and(|a| stmt_contains_jsx(a))
-        }
-        _ => false,
-    }
-}
-
-fn expr_contains_jsx(expr: &Expression<'_>) -> bool {
-    match expr {
-        Expression::JSXElement(_) | Expression::JSXFragment(_) => true,
-        Expression::ParenthesizedExpression(p) => expr_contains_jsx(&p.expression),
-        Expression::AssignmentExpression(a) => expr_contains_jsx(&a.right),
-        Expression::CallExpression(c) => {
-            expr_contains_jsx(&c.callee)
-                || c.arguments
-                    .iter()
-                    .any(|arg| arg.as_expression().is_some_and(expr_contains_jsx))
-        }
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .any(|el| el.as_expression().is_some_and(expr_contains_jsx)),
-        Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
-            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) => {
-                expr_contains_jsx(&prop.value)
-            }
-            _ => false,
-        }),
-        Expression::ConditionalExpression(c) => {
-            expr_contains_jsx(&c.test)
-                || expr_contains_jsx(&c.consequent)
-                || expr_contains_jsx(&c.alternate)
-        }
-        Expression::ArrowFunctionExpression(a) => a.body.statements.iter().any(stmt_contains_jsx),
-        Expression::FunctionExpression(f) => f
-            .body
-            .as_ref()
-            .is_some_and(|b| b.statements.iter().any(stmt_contains_jsx)),
-        _ => false,
-    }
 }
 
 /// Fast single-pass lexical pre-check before `oxc_parser::Parser` runs so deeply nested
@@ -2438,5 +2474,254 @@ mod tests {
                 "quick fix on line after {ending:?}"
             );
         }
+    }
+
+    #[test]
+    fn web_as_intrinsics_stays_in_sync_with_as_runtime_prelude() {
+        let intrinsics = include_str!("../../../web/as-intrinsics.js");
+        let expected_json =
+            serde_json::to_string(&as_runtime_prelude_js()).expect("serialize AS prelude");
+        assert!(
+            intrinsics.contains(&expected_json),
+            "web/as-intrinsics.js is out of sync with neoflash_script::as_runtime_prelude_js()"
+        );
+    }
+
+    #[test]
+    fn jsx_in_all_control_flow_and_expression_branches_transforms_cleanly_rt33() {
+        let cases = [
+            "const out = []; for (let i = 0; i < 2; i++) { out.push(<div id=\"item\">{i}</div>); } this.n = out.length;",
+            "let i = 0; while (i < 1) { this.el = <><span>ok</span></>; i++; }",
+            "try { throw 1; } catch (_) { this.el = <Sprite x={4} />; }",
+            "switch (1) { case 1: this.el = (true && <MovieClip name=\"m\" />); break; }",
+            "class View { render() { return `wrap:${(<TextField text=\"hi\" />).type}`; } } this.v = new View().render();",
+        ];
+        let empty_proj = Project::blank();
+        let prog = compile_project(&empty_proj).expect("blank project compiles");
+        for src in cases {
+            let s = Script {
+                language: ScriptLanguage::JavaScript,
+                source: src.to_owned(),
+            };
+            let direct = compile(&s).expect(src);
+            assert!(
+                direct.contains("__nfJsx"),
+                "expected JSX transform for {src}: {direct}"
+            );
+            assert!(
+                !direct.contains("<div")
+                    && !direct.contains("<>")
+                    && !direct.contains("<Sprite")
+                    && !direct.contains("<MovieClip")
+                    && !direct.contains("<TextField"),
+                "untransformed JSX leaked for {src}: {direct}"
+            );
+            let mapped = compile_with_program_source_map(&s, &prog, "frame1.js").expect(src);
+            assert!(mapped.code.contains("__nfJsx"));
+            assert!(!mapped.source_map.decode_segments().is_empty());
+        }
+
+        // Plain non-JSX JavaScript preserves direct fast-path output.
+        let plain = Script {
+            language: ScriptLanguage::JavaScript,
+            source: "const total = 2 + 3;\nthis.total = total;".to_owned(),
+        };
+        let plain_out = compile(&plain).expect("plain JS compiles");
+        assert_eq!(plain_out, plain.source);
+    }
+
+    #[test]
+    fn project_compile_and_check_work_with_filtered_languages_and_binary_resources_rt34() {
+        let mut proj = Project::demo();
+        proj.script_language = Some(ScriptLanguage::TypeScript);
+        proj.also_compile_compatible_scripts = false;
+        proj.document_class = Some("AppController".to_owned());
+        proj.resources.push(
+            neoflash_core::ResourceUnit::from_bytes(
+                "res-png",
+                "assets/heavy.png",
+                "image/png",
+                &vec![0x89; 4096],
+            )
+            .unwrap(),
+        );
+        proj.sources = vec![
+            SourceUnit {
+                id: "ts-app".into(),
+                path: "AppController.ts".into(),
+                language: ScriptLanguage::TypeScript,
+                source: "export class AppController { ready(): boolean { return true; } }\n".into(),
+            },
+            SourceUnit {
+                id: "skipped-as".into(),
+                path: "LegacyOnly.as".into(),
+                language: ScriptLanguage::ActionScript3,
+                source: "package { public class LegacyOnly { broken syntax here } }\n".into(),
+            },
+        ];
+        proj.symbols[0].class_name = Some("LegacyOnly".to_owned());
+        proj.symbols[0]
+            .timeline
+            .scripts
+            .push(neoflash_core::FrameScript {
+                layer: None,
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::ActionScript2,
+                    source: "tellTarget('bad') { ??? }".into(),
+                },
+            });
+        proj.symbols[0]
+            .timeline
+            .scripts
+            .push(neoflash_core::FrameScript {
+                layer: None,
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::TypeScript,
+                    source: "import { AppController } from './AppController';\nconst c = new AppController();\nthis.ok = c.ready();\n".into(),
+                },
+            });
+
+        let checked = check_project(&proj).expect("filtered TS project should compile and check");
+        assert!(checked.class_names.contains(&"AppController".to_owned()));
+        assert!(!checked.class_names.contains(&"LegacyOnly".to_owned()));
+    }
+
+    #[test]
+    fn debug_instrumentation_handles_multiline_literals_braceless_branches_and_tdz_rt37() {
+        let src = r#"const items: number[] = [
+    10,
+    20,
+    30
+];
+const banner: string = `line1
+const notAVar = 999;
+return fake;`;
+let result: number = 0;
+if (items.length === 3)
+    result = items[0] + items[1];
+else if (items.length > 0)
+    result = items[0];
+{
+    result += 5;
+    const innerShadow: number = 7;
+    result += innerShadow;
+}
+outer: for (let i: number = 0; i < 2; i++) {
+    if (i === 0) continue outer;
+    result += i;
+}
+this.finalResult = `${result}:${banner.split("\n").length}`;
+"#;
+        let dbg = compile_debug(
+            &Script {
+                language: ScriptLanguage::TypeScript,
+                source: src.to_owned(),
+            },
+            "multiline.ts",
+        )
+        .expect("multiline TS should compile with debug hooks");
+
+        // Lines inside the array literal (2..=4) and template string (7..=8) must NEVER be breakable!
+        for non_stmt_line in [2usize, 3, 4, 7, 8] {
+            assert!(
+                !dbg.breakable_lines.contains(&non_stmt_line),
+                "line {non_stmt_line} inside literal must not be instrumented: {:?}",
+                dbg.breakable_lines
+            );
+        }
+        // Line 15 (`result += 5;`) precedes `const innerShadow = 7;` (line 16) in the same block:
+        // `innerShadow` is still in TDZ at line 15, then becomes visible at line 17!
+        assert!(
+            !dbg.locals_by_line[&15].contains(&"innerShadow".to_owned()),
+            "TDZ binding must not be read before initialization: {:?}",
+            dbg.locals_by_line[&15]
+        );
+        assert!(
+            dbg.locals_by_line[&17].contains(&"innerShadow".to_owned()),
+            "initialized block binding must be visible after declaration: {:?}",
+            dbg.locals_by_line[&17]
+        );
+        assert!(
+            !dbg.locals_by_line
+                .values()
+                .any(|v| v.contains(&"notAVar".to_owned())),
+            "string contents must never be scraped as locals"
+        );
+    }
+
+    #[test]
+    fn sourcemaps_support_legacy_cr_unicode_separators_and_sublinear_runtime_locations_rt38() {
+        for sep in ["\r", "\r\n", "\n", "\u{2028}", "\u{2029}"] {
+            let as_src = format!("var a:int = 1;{sep}var b:int = a + 2;{sep}trace(b);");
+            let compiled = compile_with_source_map(
+                &Script {
+                    language: ScriptLanguage::ActionScript3,
+                    source: as_src,
+                },
+                "legacy.as",
+            )
+            .expect("AS3 with custom line separator compiles");
+            let locs = compiled.source_map.runtime_locations();
+            let lines: std::collections::BTreeSet<usize> = locs.iter().map(|l| l.line).collect();
+            assert!(
+                lines.contains(&1) && lines.contains(&2) && lines.contains(&3),
+                "expected lines 1, 2, 3 for separator {sep:?}, got {lines:?}"
+            );
+
+            let ts_src = format!("const emoji = '🚀';{sep}const after: number = emoji.length;");
+            let ts_compiled = compile_with_source_map(
+                &Script {
+                    language: ScriptLanguage::TypeScript,
+                    source: ts_src,
+                },
+                "sep.ts",
+            )
+            .expect("TS with custom line separator compiles");
+            let ts_lines: std::collections::BTreeSet<usize> = ts_compiled
+                .source_map
+                .runtime_locations()
+                .into_iter()
+                .map(|l| l.line)
+                .collect();
+            assert!(
+                ts_lines.contains(&1) && ts_lines.contains(&2),
+                "expected TS lines 1 and 2 for separator {sep:?}, got {ts_lines:?}"
+            );
+        }
+
+        // 8,000-line runtime_locations() scaling check (`O(L)` pre-indexed instead of `O(L^2)`).
+        let line_count = 8_000usize;
+        let big_source: String = (0..line_count)
+            .map(|i| format!("  var v{i}:int = {i};\r"))
+            .collect();
+        let segments: Vec<SourceMappingSegment> = (0..line_count)
+            .map(|i| SourceMappingSegment {
+                generated_line: i,
+                generated_column: 2,
+                source_index: 0,
+                original_line: i,
+                original_column: 2,
+                name_index: None,
+            })
+            .collect();
+        let big_map = SourceMap::from_segments(
+            None,
+            vec!["big.as".into()],
+            vec![big_source],
+            vec![],
+            segments,
+        );
+        let start = std::time::Instant::now();
+        let locs = big_map.runtime_locations();
+        let elapsed = start.elapsed();
+        assert_eq!(locs.len(), line_count);
+        assert_eq!(locs.last().unwrap().line, line_count);
+        assert_eq!(locs.last().unwrap().column, 3);
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "runtime_locations on 8,000 lines took {elapsed:?}"
+        );
     }
 }

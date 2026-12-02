@@ -3,12 +3,18 @@ use neoflash_export::{
     AepOptions, AtlasFormat, AtlasOptions, AudioExportOptions, AudioExportPolicy, AudioFormat,
     BannerOptions, FontExportPolicy, HtmlPublishConfig, HtmlRenderMode, HtmlScaleMode,
     HtmlStageAlign, ImageExportFormat, ImageExportOptions, ImageExportRange, LottieOptions,
-    NetworkPreset, NetworkStartupEstimate, PublishOptions, PublishProfile, SizeLevel, SvgOptions,
-    VideoFormat, VideoOptions, XcodeExportOptions, XcodeScriptBundle, export_profile_json,
+    NetworkPreset, NetworkStartupEstimate, PlannedExportOutputs, PublishDeliveryRoute,
+    PublishOptions, PublishProfile, SizeLevel, SvgOptions, VideoFormat, VideoOptions,
+    XcodeExportOptions, XcodeScriptBundle, commit_staged_files_atomically, export_profile_json,
     export_project_with_profile, export_xcode_project, import_profile_json,
-    load_profiles_from_project, simulate_network_startup,
+    load_cli_project_source, load_profiles_from_project, path_is_inside_dir,
+    paths_refer_to_same_file, reserve_temp_file, resolve_atlas_output_paths,
+    resolve_builtin_publish_profile, resolve_criteo_output_path, simulate_network_startup,
 };
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 /// Structured output returned by [`run_with_args`] for CLI execution and integration tests.
 #[derive(Clone, Debug, Default)]
@@ -87,54 +93,17 @@ where
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf);
     }
+    let mut planned = PlannedExportOutputs::default();
+    planned.add_owned_dir(&output);
+    enforce_cli_output_preflight(source.as_deref(), None, &planned)?;
+
     let project = if demo {
         Project::demo()
     } else {
         let path = source.ok_or("Supply a project or --demo")?;
-        let is_interchange = path.is_dir()
-            || path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("DOMDocument.xml"))
-            || path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("fla")
-                        || ext.eq_ignore_ascii_case("xfl")
-                        || ext.eq_ignore_ascii_case("swf")
-                });
-        if is_interchange {
-            neoflash_import::import_project(&path)?
-                .with_resolved_script_language()
-                .into_owned()
-        } else {
-            use std::io::Read as _;
-            const MAX_NFLASH_CLI_BYTES: u64 = 512 * 1024 * 1024;
-            let meta = fs::metadata(&path)?;
-            if meta.len() > MAX_NFLASH_CLI_BYTES {
-                return Err(format!(
-                    "Project '{}' ({} bytes) exceeds 512 MiB limit",
-                    path.display(),
-                    meta.len()
-                )
-                .into());
-            }
-            let mut raw = Vec::with_capacity(meta.len() as usize);
-            fs::File::open(&path)?
-                .take(MAX_NFLASH_CLI_BYTES + 1)
-                .read_to_end(&mut raw)?;
-            if raw.len() as u64 > MAX_NFLASH_CLI_BYTES {
-                return Err(format!(
-                    "Project '{}' exceeded 512 MiB limit while reading",
-                    path.display()
-                )
-                .into());
-            }
-            Project::from_nflash_bytes(&raw)?
-                .with_resolved_script_language()
-                .into_owned()
-        }
+        load_cli_project_source(&path)?
+            .with_resolved_script_language()
+            .into_owned()
     };
     let scripts: Option<XcodeScriptBundle> = match scripts_json_path {
         Some(path) => Some(serde_json::from_str(&fs::read_to_string(path)?)?),
@@ -408,45 +377,86 @@ where
         .and_then(|p| p.parent())
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf);
-    let mut project = if demo {
+    let project = if demo {
         Project::demo()
     } else {
         let path = source.ok_or("Supply a project or --demo")?;
-        if path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("fla"))
+        if let Some(ref prof_out) = export_profile_path
+            && (paths_refer_to_same_file(&path, prof_out)
+                || (path.is_dir() && path_is_inside_dir(prof_out, &path)))
         {
-            neoflash_import::import_project(&path)?
-        } else {
-            serde_json::from_str(&fs::read_to_string(&path)?)?
+            return Err(format!(
+                "Refusing to overwrite source project '{}' with --export-profile '{}'",
+                path.display(),
+                prof_out.display()
+            )
+            .into());
         }
+        load_cli_project_source(&path)?
     };
     if let Some(desktop_dir) = desktop_output {
+        let mut planned = PlannedExportOutputs::default();
+        planned.add_owned_dir(&desktop_dir);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
         let options = PublishOptions {
             fonts: FontExportPolicy::Embed,
             size: SizeLevel::Full,
             audio: AudioExportPolicy::Original,
         };
-        let app_dir = neoflash_export::export_desktop_app(
+        let export_res = neoflash_export::export_desktop_app(
             &project,
             &desktop_dir,
             &runtime,
             &options,
             &HtmlPublishConfig::clean_publish_default(),
-        )?;
+        );
+        let app_dir = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!("Desktop app export: {}", app_dir.display());
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(svg_path) = svg_output {
-        let report = neoflash_export::export_project_svg(
+        let mut planned = PlannedExportOutputs::default();
+        planned.add_file(&svg_path);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
+        let export_res = neoflash_export::export_project_svg(
             &project,
             &svg_path,
             &SvgOptions {
                 symbol_id: lottie_symbol.clone(),
                 ..SvgOptions::default()
             },
-        )?;
+        );
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "SVG export: {} ({} elements, {} defs, {}x{})",
             svg_path.display(),
@@ -455,14 +465,33 @@ where
             report.width,
             report.height
         );
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(banner_path) = banner_output {
+        let mut planned = PlannedExportOutputs::default();
+        plan_cli_banner_outputs(&banner_path, &mut planned);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
         let mut opts = BannerOptions::default();
         if let Some(max_gz) = banner_max_gzip {
             opts.max_gzip_bytes = Some(max_gz);
         }
-        let report = neoflash_export::export_native_banner_html(&project, &banner_path, &opts)?;
+        let export_res = neoflash_export::export_native_banner_html(&project, &banner_path, &opts);
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "Native HTML5 banner: {} ({} bytes raw, {} bytes gzip, {} frames)",
             report.html_path.display(),
@@ -470,10 +499,28 @@ where
             report.gzip_bytes,
             report.frame_count
         );
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(aep_path) = aep_output {
-        let report = neoflash_export::export_project_aep(
+        let mut planned = PlannedExportOutputs::default();
+        plan_cli_aep_outputs(&aep_path, &mut planned);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
+        let export_res = neoflash_export::export_project_aep(
             &project,
             &aep_path,
             &AepOptions {
@@ -481,7 +528,8 @@ where
                 base_dir: source_base_dir.clone(),
                 ..AepOptions::default()
             },
-        )?;
+        );
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         let total_layers = report.vector_shape_layer_count
             + report.text_layer_count
             + report.precomp_layer_count
@@ -498,7 +546,7 @@ where
         for diag in &report.diagnostics {
             eprintln!("Note [{} @ {}]: {}", diag.code, diag.location, diag.message);
         }
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(seq_path) = sequence_output {
         let ext = seq_path
@@ -517,6 +565,24 @@ where
             "psd" => ImageExportFormat::Psd,
             _ => ImageExportFormat::Png,
         };
+        let mut planned = PlannedExportOutputs::default();
+        plan_cli_sequence_outputs(&seq_path, format.extension(), &mut planned);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
         let mut opts = ImageExportOptions::for_project(&project, 0);
         opts.format = format;
         opts.range = if let Some(sym) = lottie_symbol.clone() {
@@ -532,7 +598,8 @@ where
             opts.symbol_id = None;
             ImageExportRange::WholeMovie
         };
-        let report = neoflash_export::export_project_image(&project, &seq_path, &opts)?;
+        let export_res = neoflash_export::export_project_image(&project, &seq_path, &opts);
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "Sequence export: {} file(s) ({} bytes, {}x{}, {})",
             report.files.len(),
@@ -541,7 +608,7 @@ where
             report.height,
             report.format.label()
         );
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(atlas_path) = atlas_output {
         let ext = atlas_path
@@ -554,16 +621,40 @@ where
             "css" => AtlasFormat::Css,
             _ => AtlasFormat::JsonHash,
         });
-        let report = neoflash_export::export_project_atlas(
-            &project,
-            &atlas_path,
-            &AtlasOptions {
-                symbol_id: lottie_symbol.clone(),
-                format,
-                extrude: atlas_extrude,
-                ..AtlasOptions::default()
-            },
+        let atlas_opts = AtlasOptions {
+            symbol_id: lottie_symbol.clone(),
+            format,
+            extrude: atlas_extrude,
+            ..AtlasOptions::default()
+        };
+        let (img_path, meta_path, stem, img_ext) =
+            resolve_atlas_output_paths(&atlas_path, &atlas_opts);
+        let parent = atlas_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut planned = PlannedExportOutputs::default();
+        planned.add_file(&meta_path);
+        planned.add_file(&img_path);
+        planned.add_numbered_family(parent, stem, [img_ext], true);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
         )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
+        let export_res = neoflash_export::export_project_atlas(&project, &atlas_path, &atlas_opts);
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "Atlas export: {} + {} ({}x{}, {} frames, {} unique)",
             report.image_path.display(),
@@ -573,10 +664,28 @@ where
             report.frame_count,
             report.unique_sprites
         );
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(lottie_path) = lottie_output {
-        let report = neoflash_export::export_project_lottie(
+        let mut planned = PlannedExportOutputs::default();
+        planned.add_file(&lottie_path);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
+        let export_res = neoflash_export::export_project_lottie(
             &project,
             &lottie_path,
             &LottieOptions {
@@ -584,7 +693,8 @@ where
                 pretty: lottie_pretty,
                 ..LottieOptions::default()
             },
-        )?;
+        );
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "Lottie export: {} ({} bytes, {} layers, {} frames)",
             lottie_path.display(),
@@ -595,11 +705,40 @@ where
         for warning in &report.warnings {
             eprintln!("Note: {warning}");
         }
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(video_path) = video_output {
         let format = VideoFormat::from_path(&video_path).unwrap_or(VideoFormat::Mp4);
-        let report = neoflash_export::export_project_video(
+        let mut planned = PlannedExportOutputs::default();
+        if format == VideoFormat::PngSequence {
+            let parent = video_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stem = cli_sequence_stem(&video_path);
+            planned.add_file(&video_path);
+            planned.add_file(parent.join(".neoflash-sequences.json"));
+            planned.add_numbered_family(parent, stem, ["png", "wav"], true);
+        } else {
+            planned.add_file(&video_path);
+        }
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
+        let export_res = neoflash_export::export_project_video(
             &project,
             &video_path,
             &VideoOptions {
@@ -608,7 +747,8 @@ where
                 symbol: lottie_symbol,
                 ..VideoOptions::default()
             },
-        )?;
+        );
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "Video export: {} ({} bytes, {} frames, {}x{})",
             report.output_path.display(),
@@ -620,9 +760,27 @@ where
         for warning in &report.warnings {
             eprintln!("Note: {warning}");
         }
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if let Some(audio_path) = audio_output {
+        let mut planned = PlannedExportOutputs::default();
+        planned.add_file(&audio_path);
+        enforce_cli_output_preflight(
+            source_path_for_guards.as_deref(),
+            export_profile_path.as_deref(),
+            &planned,
+        )?;
+        let staged_prof = stage_cli_profile_if_requested(
+            &project,
+            export_profile_path.as_deref(),
+            import_profile_path.as_deref(),
+            profile_selector.as_deref(),
+            runtime_url.as_deref(),
+            has_size_level,
+            &level,
+            simulate_network_preset,
+            render_mode,
+        )?;
         let inferred_format = audio_format.unwrap_or_else(|| {
             audio_path
                 .extension()
@@ -630,14 +788,15 @@ where
                 .and_then(|e| AudioFormat::parse(e).ok())
                 .unwrap_or(AudioFormat::Mp3)
         });
-        let report = neoflash_export::export_project_audio(
+        let export_res = neoflash_export::export_project_audio(
             &project,
             &audio_path,
             &AudioExportOptions {
                 format: inferred_format,
                 ..AudioExportOptions::default()
             },
-        )?;
+        );
+        let report = finalize_with_staged_profile(export_res, staged_prof.as_ref())?;
         println!(
             "Audio export: {} ({} bytes, {:.1} s, {} Hz, {} ch, {})",
             audio_path.display(),
@@ -647,7 +806,7 @@ where
             report.channels,
             report.format.label()
         );
-        return Ok(CliRunOutput::default());
+        return Ok(cli_output_with_profile(staged_prof));
     }
     if size_estimate {
         let url = runtime_url
@@ -667,20 +826,265 @@ where
         return Ok(CliRunOutput::default());
     }
 
-    // Resolve active PublishProfile from --import-profile, stored project profiles, or CLI flags.
-    let mut loaded_stored_profile = false;
-    let mut active_profile = if let Some(ref import_path) = import_profile_path {
+    // Resolve active PublishProfile from --import-profile, stored project profiles, built-in presets, or CLI flags.
+    let mut active_profile = resolve_cli_active_profile(
+        &project,
+        import_profile_path.as_deref(),
+        profile_selector.as_deref(),
+        runtime_url.as_deref(),
+        has_size_level,
+        &level,
+        simulate_network_preset,
+        render_mode,
+    )?;
+
+    let mut cli_out = CliRunOutput {
+        active_profile: Some(active_profile.clone()),
+        ..CliRunOutput::default()
+    };
+
+    let effective_route = active_profile.effective_delivery_route();
+    let profile_only =
+        export_profile_path.is_some() && !has_output && simulate_network_preset.is_none();
+    let simulate_only_without_runtime = simulate_network_preset.is_some()
+        && !has_output
+        && !runtime.join("neoflash_web.js").is_file()
+        && matches!(
+            effective_route,
+            PublishDeliveryRoute::Html5 | PublishDeliveryRoute::DesktopApp
+        );
+    let runs_primary_export = !profile_only && !simulate_only_without_runtime;
+
+    let mut planned = PlannedExportOutputs::default();
+    if runs_primary_export {
+        match effective_route {
+            PublishDeliveryRoute::CriteoZip => {
+                let archive = resolve_criteo_output_path(&project, &output)?;
+                planned.add_file(archive);
+            }
+            PublishDeliveryRoute::NativeBanner => {
+                plan_cli_banner_outputs(&output, &mut planned);
+            }
+            PublishDeliveryRoute::DesktopApp => {
+                planned.add_owned_dir(&output);
+            }
+            PublishDeliveryRoute::Html5 => {
+                planned.add_owned_dir(&output);
+                if simulate_network_preset.is_some() {
+                    planned.add_file(output.join("network-simulation.json"));
+                }
+            }
+        }
+    }
+    enforce_cli_output_preflight(
+        source_path_for_guards.as_deref(),
+        export_profile_path.as_deref(),
+        &planned,
+    )?;
+
+    let staged_prof = if let Some(ref prof_out) = export_profile_path {
+        Some(stage_profile_json(prof_out, &active_profile)?)
+    } else {
+        None
+    };
+
+    let run_res = (|| -> Result<CliRunOutput, Box<dyn std::error::Error>> {
+        if profile_only {
+            commit_staged_profile(staged_prof.as_ref())?;
+            if let Some(ref prof_out) = export_profile_path {
+                println!("Publish profile JSON: {}", prof_out.display());
+                cli_out.exported_profile_path = Some(prof_out.clone());
+            }
+            return Ok(cli_out);
+        }
+
+        if let Some(preset) = simulate_network_preset {
+            active_profile.network_profile.preset = preset;
+            let sim_report = simulate_network_startup(&project, &active_profile)?;
+            println!("Network startup simulation: {}", sim_report.summary_line());
+            cli_out.network_estimate = Some(sim_report);
+            if simulate_only_without_runtime {
+                commit_staged_profile(staged_prof.as_ref())?;
+                if let Some(ref prof_out) = export_profile_path {
+                    println!("Publish profile JSON: {}", prof_out.display());
+                    cli_out.exported_profile_path = Some(prof_out.clone());
+                }
+                return Ok(cli_out);
+            }
+        }
+
+        let options = active_profile.options.clone();
+        let host_override = clean
+            || preview
+            || scale_mode.is_some()
+            || stage_align.is_some()
+            || allow_fullscreen.is_some()
+            || render_mode.is_some();
+        let index = match effective_route {
+            PublishDeliveryRoute::CriteoZip => {
+                let archive = resolve_criteo_output_path(&project, &output)?;
+                let budget = active_profile
+                    .criteo_max_zip_kib
+                    .map(|kib| kib as usize * 1024)
+                    .unwrap_or(neoflash_export::DEFAULT_CRITEO_MAX_ZIP_BYTES);
+                neoflash_export::export_criteo_banner_zip(&project, &archive, budget)?;
+                archive
+            }
+            PublishDeliveryRoute::NativeBanner => {
+                let mut opts = BannerOptions::default();
+                if let Some(max_gz) = banner_max_gzip {
+                    opts.max_gzip_bytes = Some(max_gz);
+                }
+                neoflash_export::export_native_banner_html(&project, &output, &opts)?.html_path
+            }
+            PublishDeliveryRoute::DesktopApp => {
+                let mut cfg = HtmlPublishConfig::clean_publish_default();
+                if let Some(rm) = render_mode {
+                    cfg.render_mode = rm;
+                } else if active_profile.render_mode != HtmlRenderMode::Canvas {
+                    cfg.render_mode = active_profile.render_mode;
+                } else {
+                    cfg.render_mode = project.html_render_mode();
+                }
+                neoflash_export::export_desktop_app(&project, &output, &runtime, &options, &cfg)?
+            }
+            PublishDeliveryRoute::Html5 => {
+                if host_override || pack_sprite_sheets || assets_folder {
+                    let mut cfg = if clean {
+                        HtmlPublishConfig::clean_publish_default()
+                    } else if preview {
+                        HtmlPublishConfig::preview_host_default()
+                    } else {
+                        HtmlPublishConfig::default()
+                    };
+                    if let Some(sm) = scale_mode {
+                        cfg.scale_mode = sm;
+                    }
+                    if let Some(sa) = stage_align {
+                        cfg.stage_align = sa;
+                    }
+                    if let Some(fs_ok) = allow_fullscreen {
+                        cfg.allow_fullscreen = fs_ok;
+                    }
+                    if let Some(rm) = render_mode {
+                        cfg.render_mode = rm;
+                    } else if active_profile.render_mode != HtmlRenderMode::Canvas {
+                        cfg.render_mode = active_profile.render_mode;
+                    } else {
+                        cfg.render_mode = project.html_render_mode();
+                    }
+                    if pack_sprite_sheets {
+                        cfg.sprite_sheets = true;
+                    }
+                    if assets_folder {
+                        cfg.assets_folder = true;
+                    }
+                    let wrapper = active_profile
+                        .html_template
+                        .as_deref()
+                        .filter(|_| !host_override);
+                    neoflash_export::export_project_with_config_and_wrapper(
+                        &project, &output, &runtime, &options, &cfg, wrapper,
+                    )?
+                } else if import_profile_path.is_some()
+                    || profile_selector.is_some()
+                    || active_profile.html_template.is_some()
+                    || active_profile.render_mode != HtmlRenderMode::Canvas
+                {
+                    export_project_with_profile(&project, &output, &runtime, &active_profile)?
+                } else {
+                    neoflash_export::export_project_with_options(
+                        &project, &output, &runtime, &options,
+                    )?
+                }
+            }
+        };
+
+        if effective_route == PublishDeliveryRoute::Html5
+            && let Some(ref estimate) = cli_out.network_estimate
+        {
+            let sim_path = output.join("network-simulation.json");
+            neoflash_export::atomic_write(
+                &sim_path,
+                serde_json::to_string_pretty(estimate)?.as_bytes(),
+            )?;
+        }
+
+        commit_staged_profile(staged_prof.as_ref())?;
+        if let Some(ref prof_out) = export_profile_path {
+            println!("Publish profile JSON: {}", prof_out.display());
+            cli_out.exported_profile_path = Some(prof_out.clone());
+        }
+
+        println!("HTML5 export: {}", index.display());
+        cli_out.exported_index = Some(index);
+        if size_report {
+            let report = neoflash_export::format_size_report(&project)?;
+            print!("{report}");
+        }
+        for warning in neoflash_export::export_warnings(&project) {
+            eprintln!("Note: {warning}");
+        }
+        Ok(cli_out)
+    })();
+
+    if let Err(err) = run_res {
+        cleanup_staged_profile(staged_prof.as_ref());
+        return Err(err);
+    }
+    run_res
+}
+
+struct StagedProfileWrite {
+    temp_path: PathBuf,
+    target_path: PathBuf,
+    profile: PublishProfile,
+}
+
+fn cli_output_with_profile(staged: Option<StagedProfileWrite>) -> CliRunOutput {
+    match staged {
+        Some(sp) => CliRunOutput {
+            exported_profile_path: Some(sp.target_path),
+            active_profile: Some(sp.profile),
+            ..CliRunOutput::default()
+        },
+        None => CliRunOutput::default(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_cli_active_profile(
+    project: &Project,
+    import_profile_path: Option<&Path>,
+    profile_selector: Option<&str>,
+    runtime_url: Option<&str>,
+    has_size_level: bool,
+    level: &str,
+    simulate_network_preset: Option<NetworkPreset>,
+    render_mode: Option<HtmlRenderMode>,
+) -> Result<PublishProfile, Box<dyn std::error::Error>> {
+    let mut loaded_stored_or_preset = false;
+    let mut active_profile = if let Some(import_path) = import_profile_path {
         let raw_json = fs::read_to_string(import_path)?;
-        loaded_stored_profile = true;
+        loaded_stored_or_preset = true;
         import_profile_json(&raw_json)?
     } else {
-        let (stored_profiles, active_id) = load_profiles_from_project(&project)?;
-        if let Some(ref selector) = profile_selector {
-            loaded_stored_profile = true;
-            stored_profiles
+        let (stored_profiles, active_id) = load_profiles_from_project(project)?;
+        if let Some(selector) = profile_selector {
+            loaded_stored_or_preset = true;
+            if let Some(found) = stored_profiles
                 .into_iter()
-                .find(|p| p.id == *selector || p.name.eq_ignore_ascii_case(selector))
-                .ok_or_else(|| format!("Publish profile '{selector}' not found in project"))?
+                .find(|p| p.id == selector || p.name.eq_ignore_ascii_case(selector))
+            {
+                found
+            } else if let Some(builtin) = resolve_builtin_publish_profile(selector, runtime_url)? {
+                builtin
+            } else {
+                return Err(format!(
+                    "Publish profile '{selector}' not found in project or built-in presets"
+                )
+                .into());
+            }
         } else if let Some(ref act_id) = active_id {
             if let Some(found) = stored_profiles
                 .iter()
@@ -688,267 +1092,231 @@ where
                 .cloned()
                 .or_else(|| stored_profiles.into_iter().next())
             {
-                loaded_stored_profile = true;
+                loaded_stored_or_preset = true;
                 found
             } else {
                 PublishProfile::default()
             }
         } else if let Some(first) = stored_profiles.into_iter().next() {
-            loaded_stored_profile = true;
+            loaded_stored_or_preset = true;
             first
         } else {
             PublishProfile::default()
         }
     };
 
-    if has_size_level || !loaded_stored_profile {
-        active_profile.options.size = SizeLevel::parse(&level, runtime_url.as_deref())?;
+    if has_size_level || !loaded_stored_or_preset {
+        active_profile.options.size = SizeLevel::parse(level, runtime_url)?;
     }
     if let Some(preset) = simulate_network_preset {
         active_profile.network_profile.preset = preset;
     }
     if let Some(rm) = render_mode {
         active_profile.render_mode = rm;
-        // Canvas is also the config default, which otherwise inherits a saved DOM mode.
-        if rm == HtmlRenderMode::Canvas && project.html_render_mode() != rm {
-            project.set_html_render_mode(rm);
+    }
+    Ok(active_profile)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_cli_profile_if_requested(
+    project: &Project,
+    export_profile_path: Option<&Path>,
+    import_profile_path: Option<&Path>,
+    profile_selector: Option<&str>,
+    runtime_url: Option<&str>,
+    has_size_level: bool,
+    level: &str,
+    simulate_network_preset: Option<NetworkPreset>,
+    render_mode: Option<HtmlRenderMode>,
+) -> Result<Option<StagedProfileWrite>, Box<dyn std::error::Error>> {
+    let Some(prof_out) = export_profile_path else {
+        return Ok(None);
+    };
+    let profile = resolve_cli_active_profile(
+        project,
+        import_profile_path,
+        profile_selector,
+        runtime_url,
+        has_size_level,
+        level,
+        simulate_network_preset,
+        render_mode,
+    )?;
+    Ok(Some(stage_profile_json(prof_out, &profile)?))
+}
+
+fn stage_profile_json(
+    dst: &Path,
+    profile: &PublishProfile,
+) -> Result<StagedProfileWrite, Box<dyn std::error::Error>> {
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!(
+                "cannot replace export profile '{}' because it is a directory",
+                dst.display()
+            ),
+        )
+        .into());
+    }
+    let json = export_profile_json(profile)?;
+    let temp_path = reserve_temp_file(dst, json.as_bytes())?;
+    Ok(StagedProfileWrite {
+        temp_path,
+        target_path: dst.to_path_buf(),
+        profile: profile.clone(),
+    })
+}
+
+fn commit_staged_profile(
+    staged: Option<&StagedProfileWrite>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(sp) = staged {
+        commit_staged_files_atomically(&[(sp.temp_path.clone(), sp.target_path.clone())])?;
+    }
+    Ok(())
+}
+
+fn cleanup_staged_profile(staged: Option<&StagedProfileWrite>) {
+    if let Some(sp) = staged {
+        let _ = fs::remove_file(&sp.temp_path);
+    }
+}
+
+fn finalize_with_staged_profile<T, E>(
+    export_res: Result<T, E>,
+    staged: Option<&StagedProfileWrite>,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    E: Into<Box<dyn std::error::Error>>,
+{
+    match export_res {
+        Ok(val) => {
+            if let Err(commit_err) = commit_staged_profile(staged) {
+                cleanup_staged_profile(staged);
+                return Err(commit_err);
+            }
+            if let Some(sp) = staged {
+                println!("Publish profile JSON: {}", sp.target_path.display());
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            cleanup_staged_profile(staged);
+            Err(err.into())
         }
     }
+}
 
-    let mut cli_out = CliRunOutput {
-        active_profile: Some(active_profile.clone()),
-        ..CliRunOutput::default()
-    };
-
-    if let Some(ref profile_out_path) = export_profile_path {
-        if let Some(ref src_path) = source_path_for_guards
-            && cli_paths_refer_to_same_file(src_path, profile_out_path)
-        {
+fn enforce_cli_output_preflight(
+    source_path: Option<&Path>,
+    export_profile_path: Option<&Path>,
+    planned: &PlannedExportOutputs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(src) = source_path {
+        if let Some(colliding) = planned.find_collision(src) {
             return Err(format!(
-                "Refusing to overwrite source project '{}' with --export-profile '{}'",
-                src_path.display(),
-                profile_out_path.display()
+                "Refusing to overwrite source project '{}' with export output '{}'",
+                src.display(),
+                colliding.display()
             )
             .into());
         }
-        let json = export_profile_json(&active_profile)?;
-        write_profile_json_atomically(profile_out_path, json.as_bytes())?;
-        println!("Publish profile JSON: {}", profile_out_path.display());
-        cli_out.exported_profile_path = Some(profile_out_path.clone());
-        if !has_output && simulate_network_preset.is_none() {
-            return Ok(cli_out);
-        }
-    }
-
-    if let Some(preset) = simulate_network_preset {
-        active_profile.network_profile.preset = preset;
-        let sim_report = simulate_network_startup(&project, &active_profile)?;
-        println!("Network startup simulation: {}", sim_report.summary_line());
-        cli_out.network_estimate = Some(sim_report);
-        if !has_output && !runtime.join("neoflash_web.js").is_file() {
-            return Ok(cli_out);
-        }
-    }
-
-    let options = active_profile.options.clone();
-    let host_override = clean
-        || preview
-        || scale_mode.is_some()
-        || stage_align.is_some()
-        || allow_fullscreen.is_some()
-        || render_mode.is_some();
-    let index = if host_override || pack_sprite_sheets || assets_folder {
-        let mut cfg = if clean {
-            HtmlPublishConfig::clean_publish_default()
-        } else if preview {
-            HtmlPublishConfig::preview_host_default()
-        } else {
-            HtmlPublishConfig::default()
-        };
-        if let Some(sm) = scale_mode {
-            cfg.scale_mode = sm;
-        }
-        if let Some(sa) = stage_align {
-            cfg.stage_align = sa;
-        }
-        if let Some(fs_ok) = allow_fullscreen {
-            cfg.allow_fullscreen = fs_ok;
-        }
-        if let Some(rm) = render_mode {
-            cfg.render_mode = rm;
-        } else if active_profile.render_mode != HtmlRenderMode::Canvas {
-            cfg.render_mode = active_profile.render_mode;
-        }
-        if pack_sprite_sheets {
-            cfg.sprite_sheets = true;
-        }
-        if assets_folder {
-            cfg.assets_folder = true;
-        }
-        let wrapper = active_profile
-            .html_template
-            .as_deref()
-            .filter(|_| !host_override);
-        neoflash_export::export_project_with_config_and_wrapper(
-            &project, &output, &runtime, &options, &cfg, wrapper,
-        )?
-    } else if import_profile_path.is_some()
-        || profile_selector.is_some()
-        || active_profile.html_template.is_some()
-        || active_profile.render_mode != HtmlRenderMode::Canvas
-    {
-        export_project_with_profile(&project, &output, &runtime, &active_profile)?
-    } else {
-        neoflash_export::export_project_with_options(&project, &output, &runtime, &options)?
-    };
-    if let Some(ref estimate) = cli_out.network_estimate {
-        let sim_path = output.join("network-simulation.json");
-        fs::write(&sim_path, serde_json::to_string_pretty(estimate)?)?;
-    }
-    println!("HTML5 export: {}", index.display());
-    cli_out.exported_index = Some(index);
-    if size_report {
-        let report = neoflash_export::format_size_report(&project)?;
-        print!("{report}");
-    }
-    for warning in neoflash_export::export_warnings(&project) {
-        eprintln!("Note: {warning}");
-    }
-    Ok(cli_out)
-}
-
-fn cli_paths_refer_to_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
-            && ma.dev() == mb.dev()
-            && ma.ino() == mb.ino()
+        if let Some(prof) = export_profile_path
+            && (paths_refer_to_same_file(src, prof)
+                || (src.is_dir() && path_is_inside_dir(prof, src)))
         {
-            return true;
+            return Err(format!(
+                "Refusing to overwrite source project '{}' with --export-profile '{}'",
+                src.display(),
+                prof.display()
+            )
+            .into());
         }
     }
-    #[cfg(windows)]
+    if let Some(prof) = export_profile_path
+        && let Some(colliding) = planned.find_collision(prof)
     {
-        if let (Some(ia), Some(ib)) = (windows_file_identity(a), windows_file_identity(b))
-            && ia == ib
-        {
-            return true;
-        }
-    }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
-        && ca == cb
-    {
-        return true;
-    }
-    let resolve_parent_and_name = |p: &std::path::Path| -> Option<PathBuf> {
-        let name = p.file_name()?;
-        let parent = p.parent().filter(|par| !par.as_os_str().is_empty());
-        let canon_parent = match parent {
-            Some(par) => fs::canonicalize(par).ok()?,
-            None => env::current_dir().ok()?.canonicalize().ok()?,
-        };
-        Some(canon_parent.join(name))
-    };
-    if let (Some(ra), Some(rb)) = (resolve_parent_and_name(a), resolve_parent_and_name(b)) {
-        #[cfg(windows)]
-        {
-            return ra
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&rb.to_string_lossy());
-        }
-        #[cfg(not(windows))]
-        {
-            return ra == rb;
-        }
-    }
-    false
-}
-
-#[cfg(windows)]
-fn windows_file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::ffi::c_void;
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::AsRawHandle as _;
-
-    #[repr(C)]
-    struct FileTime {
-        low_date_time: u32,
-        high_date_time: u32,
-    }
-
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
-
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(
-            file: *mut c_void,
-            information: *mut ByHandleFileInformation,
-        ) -> i32;
-    }
-
-    let file = fs::File::open(path).ok()?;
-    let mut info = MaybeUninit::<ByHandleFileInformation>::uninit();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return None;
-    }
-    let info = unsafe { info.assume_init() };
-    let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
-    (idx != 0).then_some((u64::from(info.volume_serial_number), idx))
-}
-
-fn write_profile_json_atomically(
-    dst: &std::path::Path,
-    bytes: &[u8],
-) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Write as _;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    fs::create_dir_all(parent)?;
-    let name = dst
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("profile.json");
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staging = parent.join(format!(
-        ".{name}.neoflash-profile-tmp-{}-{seq}",
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staging)?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&staging);
-        return Err(err.into());
-    }
-    if let Err(err) = fs::rename(&staging, dst) {
-        let _ = fs::remove_file(&staging);
-        return Err(err.into());
+        return Err(format!(
+            "Refusing colliding --export-profile '{}' with export output '{}'",
+            prof.display(),
+            colliding.display()
+        )
+        .into());
     }
     Ok(())
+}
+
+fn plan_cli_banner_outputs(banner_path: &Path, planned: &mut PlannedExportOutputs) {
+    let is_dir_target = banner_path.is_dir() || banner_path.extension().is_none();
+    let final_path = if is_dir_target {
+        planned.add_owned_dir(banner_path);
+        banner_path.join("index.html")
+    } else {
+        banner_path.to_path_buf()
+    };
+    planned.add_file(&final_path);
+    if final_path
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("index.html"))
+    {
+        let dir = final_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        planned.add_file(dir.join("neoflash-export.json"));
+        planned.add_owned_dir(dir.join("assets"));
+    }
+}
+
+fn plan_cli_aep_outputs(aep_path: &Path, planned: &mut PlannedExportOutputs) {
+    let aep = aep_path.with_extension("aep");
+    let builder_only = aep_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsx"));
+    if !builder_only {
+        planned.add_file(&aep);
+        planned.add_file(aep.with_extension("aepx"));
+    }
+    planned.add_file(aep.with_extension("jsx"));
+    let stem = aep
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project");
+    let parent = aep_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    planned.add_owned_dir(parent.join(format!("{stem}_Footage")));
+}
+
+fn cli_sequence_stem(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("frame");
+    raw.strip_suffix("_0001")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(raw)
+        .to_owned()
+}
+
+fn plan_cli_sequence_outputs(seq_path: &Path, ext: &str, planned: &mut PlannedExportOutputs) {
+    let base = if !seq_path.is_file() && (seq_path.is_dir() || seq_path.extension().is_none()) {
+        seq_path.join(format!("frame.{ext}"))
+    } else {
+        seq_path.to_path_buf()
+    };
+    let dir = base
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = cli_sequence_stem(&base);
+    planned.add_file(base.with_extension(ext));
+    planned.add_file(dir.join(".neoflash-sequences.json"));
+    planned.add_numbered_family(dir, stem, [ext], true);
 }
 
 fn main() {

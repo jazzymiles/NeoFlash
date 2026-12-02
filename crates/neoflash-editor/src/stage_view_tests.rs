@@ -1119,3 +1119,43 @@ fn t295_stage_auto_fit_tracks_resize_stops_on_manual_zoom_pan_and_resumes_on_fit
     editor.zoom_out();
     assert!(editor.zoom < overview_zoom);
 }
+
+#[test]
+fn manual_ruler_interval_bounds_paint_shapes_at_low_zoom_without_mutating_prefs() {
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    editor.stage_view.prefs.rulers = true;
+    editor.stage_view.prefs.labels_auto = false;
+    editor.stage_view.prefs.label_every = 1.0;
+    editor.stage_view.prefs.grid_show = false;
+    editor.stage_view.auto_fit = false;
+    editor.zoom = 0.05;
+    editor.stage_view.zero = [12.0, -8.0];
+    editor.symbol_mut().timeline.guides.push(Guide {
+        axis: GuideAxis::Vertical,
+        position: 200.0,
+    });
+
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            time: Some(0.1),
+            ..Default::default()
+        },
+        |ctx| editor.stage(ctx),
+    );
+
+    assert!(
+        out.shapes.len() < 4_500,
+        "ruler paint work must stay bounded by display resolution, got {} shapes",
+        out.shapes.len()
+    );
+    assert_eq!(editor.stage_view.prefs.label_every, 1.0);
+    assert!(!editor.stage_view.prefs.labels_auto);
+    assert_eq!(editor.stage_view.zero, [12.0, -8.0]);
+    assert_eq!(
+        editor.snapper().unwrap().point([204.0, 10.0]).point[0],
+        200.0,
+        "guide snapping must remain unaffected by display-bounded ruler ticks"
+    );
+}

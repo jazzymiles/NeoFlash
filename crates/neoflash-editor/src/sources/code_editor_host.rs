@@ -5,7 +5,8 @@ pub(super) const CODE_MIN_HEIGHT: f32 = 60.;
 
 /// Gutter without line numbers: a 16 px marker with a tiny gap on both sides.
 fn marker_gutter() -> f32 {
-    space::s1() + 16.0 + space::s1()
+    let icon_side = f32::from(neoflash_ui::icons::i16::BREAKPOINT.size);
+    space::s1() + icon_side + space::s1()
 }
 
 /// Resolved `egui::FontId` for `CodeEditorPrefs`: empty or `"Roboto Mono"` uses the bundled NF2
@@ -82,9 +83,10 @@ fn paint_marker_gutter(
                 .map(|(_, s)| *s)
                 .max_by_key(|s| *s as u8);
             let has_bp = breakpoints.contains(&line);
+            let icon_side = f32::from(neoflash_ui::icons::i16::BREAKPOINT.size);
             let icon = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + space::s1() + 8.0, r.center().y),
-                egui::vec2(16.0, 16.0),
+                egui::pos2(rect.left() + space::s1() + icon_side * 0.5, r.center().y),
+                egui::vec2(icon_side, icon_side),
             );
             match (marker, has_bp) {
                 (Some(sev @ (Severity::Error | Severity::Warning)), _) => {
@@ -108,6 +110,90 @@ fn paint_marker_gutter(
         first_row = row.ends_with_newline;
         if row.ends_with_newline {
             line += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_folded_gutter(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    show_line_numbers: bool,
+    markers: &[(usize, Severity)],
+    breakpoints: &[usize],
+    current_line: Option<usize>,
+    code: &egui::Galley,
+    galley_pos: egui::Pos2,
+    projection: &FoldProjection,
+    p: &neoflash_ui::Palette,
+) {
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 0.0, p.bg_panel);
+    painter.vline(
+        rect.right() - 0.5,
+        rect.y_range(),
+        egui::Stroke::new(1.0_f32, p.border_subtle),
+    );
+    let icon_side = f32::from(neoflash_ui::icons::i16::BREAKPOINT.size);
+    let mut disp_line_idx = 0usize;
+    let mut first_row = true;
+    for row in &code.rows {
+        let r = row.rect().translate(galley_pos.to_vec2());
+        if first_row && r.bottom() >= rect.top() && r.top() <= rect.bottom() {
+            let src_line = projection.source_line_for_display_line(disp_line_idx);
+            let span_end = projection
+                .fold_at_start_line(src_line)
+                .map_or(src_line, |f| f.end_line);
+            if show_line_numbers {
+                let is_current = current_line.is_some_and(|cl| cl >= src_line && cl <= span_end);
+                let color = if is_current {
+                    p.text_primary
+                } else {
+                    p.text_tertiary
+                };
+                let job = egui::text::LayoutJob::single_section(
+                    src_line.to_string(),
+                    neoflash_ui::typography::format_line(neoflash_ui::TextStyle::Mono, color),
+                );
+                let g = ui.fonts_mut(|f| f.layout_job(job));
+                let pos = egui::pos2(
+                    rect.right() - space::s3() - g.size().x,
+                    r.center().y - g.size().y * 0.5,
+                );
+                painter.galley(pos, g, color);
+            }
+            let marker = markers
+                .iter()
+                .filter(|(l, _)| *l >= src_line && *l <= span_end)
+                .map(|(_, s)| *s)
+                .max_by_key(|s| *s as u8);
+            let has_bp = breakpoints.iter().any(|&b| b >= src_line && b <= span_end);
+            let icon = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + space::s1() + icon_side * 0.5, r.center().y),
+                egui::vec2(icon_side, icon_side),
+            );
+            match (marker, has_bp) {
+                (Some(sev @ (Severity::Error | Severity::Warning)), _) => {
+                    neoflash_ui::icons::paint(&painter, ui.ctx(), icon, sev.icon(), sev.color(p));
+                }
+                (_, true) => {
+                    neoflash_ui::icons::paint(
+                        &painter,
+                        ui.ctx(),
+                        icon,
+                        neoflash_ui::icons::i16::BREAKPOINT,
+                        p.syntax_breakpoint,
+                    );
+                }
+                (Some(sev), false) => {
+                    neoflash_ui::icons::paint(&painter, ui.ctx(), icon, sev.icon(), sev.color(p));
+                }
+                (None, false) => {}
+            }
+        }
+        first_row = row.ends_with_newline;
+        if row.ends_with_newline {
+            disp_line_idx += 1;
         }
     }
 }
@@ -239,6 +325,7 @@ pub(super) fn code_editor(
     hint: &str,
     markers: &[(usize, Severity)],
     breakpoints: &[usize],
+    active_folds: &mut std::collections::BTreeSet<usize>,
     hints: &dyn Fn() -> Option<HintContext<'static>>,
     show_hints: bool,
     prefs: &CodeEditorPrefs,
@@ -563,6 +650,17 @@ pub(super) fn code_editor(
             let pending_scroll = ctx
                 .data_mut(|d| d.remove_temp::<bool>(id.with("pending-scroll-to-caret")))
                 .unwrap_or(false);
+            let pending_unfold = ctx
+                .data_mut(|d| d.remove_temp::<bool>(id.with("pending-unfold-to-caret")))
+                .unwrap_or(false);
+            if (pending_scroll || pending_unfold)
+                && !active_folds.is_empty()
+                && let Some(state) = egui::text_edit::TextEditState::load(&ctx, id)
+                && let Some(range) = state.cursor.char_range()
+            {
+                unfold_regions_containing_source_char(source, range.primary.index, active_folds);
+            }
+            let initial_projection = FoldProjection::new(source, active_folds);
             let scroll_output = scroll
                 .id_salt(("actions_source_scroll", id))
                 .auto_shrink([false, false])
@@ -571,8 +669,80 @@ pub(super) fn code_editor(
                 .show(ui, |ui| {
                     let syn_p = prefs.syntax_colors.resolve_palette(p);
                     let band = ui.painter().add(egui::Shape::Noop);
-                    let mut output = ui
-                        .scope(|ui| {
+                    let mut active_projection = initial_projection;
+                    let mut output = if let Some(proj) = active_projection.take() {
+                        let mut display_buf = proj.display_text.clone();
+                        if let Some(mut state) = egui::text_edit::TextEditState::load(&ctx, id)
+                            && let Some(range) = state.cursor.char_range()
+                        {
+                            let p_idx = proj.source_char_to_display_char(range.primary.index);
+                            let s_idx = proj.source_char_to_display_char(range.secondary.index);
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(s_idx),
+                                    egui::text::CCursor::new(p_idx),
+                                )));
+                            state.store(&ctx, id);
+                        }
+                        let mut out = ui
+                            .scope(|ui| {
+                                ui.visuals_mut().selection.bg_fill = syn_p.syntax_selection;
+                                egui::TextEdit::multiline(&mut display_buf)
+                                    .id(id)
+                                    .code_editor()
+                                    .lock_focus(focused)
+                                    .font(font_id.clone())
+                                    .layouter(&mut layouter)
+                                    .frame(false)
+                                    .margin(egui::Margin {
+                                        left: (gutter + space::s3()).min(120.0) as i8,
+                                        right: space::s2() as i8,
+                                        top: space::s1() as i8,
+                                        bottom: space::s1() as i8,
+                                    })
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(egui::vec2(viewport_w, viewport_h))
+                                    .hint_text(
+                                        egui::RichText::new(hint)
+                                            .font(font_id.clone())
+                                            .color(p.text_tertiary),
+                                    )
+                                    .show(ui)
+                            })
+                            .inner;
+                        let mut next_proj = None;
+                        let mut rebuilt = false;
+                        if display_buf != proj.display_text {
+                            let folds_before = active_folds.clone();
+                            if proj.apply_display_edit(source, &display_buf, active_folds) {
+                                out.response.mark_changed();
+                            }
+                            if out.response.changed() || *active_folds != folds_before {
+                                next_proj = FoldProjection::new(source, active_folds);
+                                rebuilt = true;
+                            }
+                        }
+                        if let Some(disp_range) = out.state.cursor.char_range() {
+                            let map_proj = next_proj.as_ref().unwrap_or(&proj);
+                            let src_p =
+                                map_proj.display_char_to_source_char(disp_range.primary.index);
+                            let src_s =
+                                map_proj.display_char_to_source_char(disp_range.secondary.index);
+                            let mut src_state = out.state.clone();
+                            src_state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(src_s),
+                                    egui::text::CCursor::new(src_p),
+                                )));
+                            src_state.store(&ctx, id);
+                            caret = nf::code::line_col(source, src_p);
+                        }
+                        active_projection = if rebuilt { next_proj } else { Some(proj) };
+                        out
+                    } else {
+                        ui.scope(|ui| {
                             ui.visuals_mut().selection.bg_fill = syn_p.syntax_selection;
                             egui::TextEdit::multiline(source)
                                 .id(id)
@@ -596,7 +766,8 @@ pub(super) fn code_editor(
                                 )
                                 .show(ui)
                         })
-                        .inner;
+                        .inner
+                    };
                     if pre_edited {
                         output.response.mark_changed();
                     }
@@ -606,9 +777,18 @@ pub(super) fn code_editor(
                         egui::pos2(gutter_left, rect.top()),
                         egui::pos2(gutter_left + gutter, rect.bottom()),
                     );
-                    let cursor = output.state.cursor.char_range().map(|range| range.primary);
-                    if let Some(cursor) = cursor {
-                        caret = nf::code::line_col(source, cursor.index);
+                    let display_cursor =
+                        output.state.cursor.char_range().map(|range| range.primary);
+                    let source_cursor = if active_projection.is_some() {
+                        egui::text_edit::TextEditState::load(&ctx, id)
+                            .and_then(|s| s.cursor.char_range().map(|r| r.primary))
+                    } else {
+                        display_cursor
+                    };
+                    if let Some(cursor) = display_cursor {
+                        if active_projection.is_none() {
+                            caret = nf::code::line_col(source, cursor.index);
+                        }
                         if pending_scroll {
                             let caret_rect = output
                                 .galley
@@ -634,11 +814,28 @@ pub(super) fn code_editor(
                             );
                         }
                     }
-                    if prefs.line_numbers {
+                    if let Some(ref proj) = active_projection {
+                        paint_folded_gutter(
+                            ui,
+                            gutter_rect,
+                            prefs.line_numbers,
+                            markers,
+                            breakpoints,
+                            if prefs.highlight_current_line {
+                                display_cursor.map(|_| caret.0)
+                            } else {
+                                None
+                            },
+                            &output.galley,
+                            output.galley_pos,
+                            proj,
+                            &syn_p,
+                        );
+                    } else if prefs.line_numbers {
                         nf::Gutter {
                             markers,
                             current_line: if prefs.highlight_current_line {
-                                cursor.map(|_| caret.0)
+                                display_cursor.map(|_| caret.0)
                             } else {
                                 None
                             },
@@ -682,17 +879,21 @@ pub(super) fn code_editor(
                         })
                     {
                         let shift = ctx.input(|i| i.modifiers.shift);
-                        let mut line = 1usize;
+                        let mut disp_line_idx = 0usize;
                         let mut first_row = true;
                         for row in &output.galley.rows {
                             let r = row.rect().translate(output.galley_pos.to_vec2());
                             if first_row && pos.y >= r.top() && pos.y <= r.bottom() {
+                                let line =
+                                    active_projection.as_ref().map_or(disp_line_idx + 1, |p| {
+                                        p.source_line_for_display_line(disp_line_idx)
+                                    });
                                 gutter_click = Some((line, shift));
                                 break;
                             }
                             first_row = row.ends_with_newline;
                             if row.ends_with_newline {
-                                line += 1;
+                                disp_line_idx += 1;
                             }
                         }
                     }
@@ -712,7 +913,7 @@ pub(super) fn code_editor(
                     }
                     if let Some(at) = hint_state.pending_at {
                         let valid_pending = output.response.has_focus()
-                            && cursor
+                            && source_cursor
                                 .and_then(|c| hints().and_then(|h| h.hints(source, c.index, false)))
                                 .is_some();
                         if !valid_pending {
@@ -734,25 +935,31 @@ pub(super) fn code_editor(
                         hint_state = HintState::default();
                     }
                     if hint_state.open {
-                        let found = cursor.and_then(|cursor| {
-                            hints().and_then(|context| {
-                                let found =
-                                    context.hints(source, cursor.index, hint_state.explicit)?;
-                                Some((context, found, cursor))
-                            })
-                        });
+                        let found =
+                            source_cursor
+                                .zip(display_cursor)
+                                .and_then(|(src_cur, disp_cur)| {
+                                    hints().and_then(|context| {
+                                        let found = context.hints(
+                                            source,
+                                            src_cur.index,
+                                            hint_state.explicit,
+                                        )?;
+                                        Some((context, found, disp_cur))
+                                    })
+                                });
                         match found {
                             Some((_, found, _))
                                 if hint_state.anchor.is_some_and(|a| a != found.start) =>
                             {
                                 hint_state = HintState::default();
                             }
-                            Some((context, found, cursor)) => {
+                            Some((context, found, disp_cur)) => {
                                 hint_state.anchor = Some(found.start);
                                 hint_state.count = found.items.len();
                                 hint_state.selected =
                                     hint_state.selected.min(found.items.len() - 1);
-                                let at = output.galley.pos_from_cursor(cursor);
+                                let at = output.galley.pos_from_cursor(disp_cur);
                                 let anchor = output.galley_pos
                                     + at.left_bottom().to_vec2()
                                     + egui::vec2(0., 2.);
@@ -767,6 +974,7 @@ pub(super) fn code_editor(
                                         hint_state.explicit,
                                         index,
                                     );
+                                    output.response.mark_changed();
                                     hint_state = HintState::default();
                                 }
                             }
@@ -778,8 +986,26 @@ pub(super) fn code_editor(
                             egui::pos2(gutter_rect.right(), rect.top()),
                             rect.max,
                         ));
-                        diagnostic_action =
-                            diagnostic_ui.paint(ui, id, source, diagnostics, &output, text_clip);
+                        if let Some(ref proj) = active_projection {
+                            let projected_diags = proj.project_diagnostics(diagnostics);
+                            diagnostic_action = diagnostic_ui.paint(
+                                ui,
+                                id,
+                                &proj.display_text,
+                                &projected_diags,
+                                &output,
+                                text_clip,
+                            );
+                        } else {
+                            diagnostic_action = diagnostic_ui.paint(
+                                ui,
+                                id,
+                                source,
+                                diagnostics,
+                                &output,
+                                text_clip,
+                            );
+                        }
                     } else {
                         diagnostic_ui.close();
                     }
@@ -917,5 +1143,6 @@ pub(crate) fn jump_to(ctx: &egui::Context, id: egui::Id, source: &str, line: usi
             egui::text::CCursor::new(index),
         )));
     state.store(ctx, id);
+    ctx.data_mut(|d| d.insert_temp(id.with("pending-unfold-to-caret"), true));
     ctx.memory_mut(|memory| memory.request_focus(id));
 }

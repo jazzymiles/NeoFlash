@@ -389,7 +389,12 @@ impl Editor {
                 }
             });
 
-        ui.add(c::Search::new(&mut self.project_panel.filter, "Find file").width(w));
+        super::dialog_helpers::show_search_field(
+            ui,
+            &mut self.project_panel.filter,
+            "Find file",
+            Some(w),
+        );
 
         let query = self.project_panel.filter.trim().to_lowercase();
         let footer_reserve = crate::theme::control_h() + 20.0 + space::s1() * 3.0;

@@ -968,7 +968,47 @@ fn deform_element_commands(
         let warped_ctx = map_context_point(ctx_pt);
         apply_affine(context_to_element, warped_ctx)
     };
-    let mut commands = Vec::with_capacity(source_commands.len() * subdivide_lines.max(1));
+    let projected_command_len = |sub: usize| -> usize {
+        let mut cur = [0.0, 0.0];
+        let mut sub_start = [0.0, 0.0];
+        let mut total = 0usize;
+        for cmd in &source_commands {
+            match *cmd {
+                PathCommand::MoveTo { x, y } => {
+                    cur = [x, y];
+                    sub_start = cur;
+                    total = total.saturating_add(1);
+                }
+                PathCommand::LineTo { x, y } => {
+                    cur = [x, y];
+                    total = total.saturating_add(sub.max(1));
+                }
+                PathCommand::QuadraticTo { x, y, .. } | PathCommand::CubicTo { x, y, .. } => {
+                    cur = [x, y];
+                    total = total.saturating_add(sub.clamp(1, 2));
+                }
+                PathCommand::Close => {
+                    if (cur[0] - sub_start[0]).hypot(cur[1] - sub_start[1]) > 1e-6 && sub > 1 {
+                        total = total.saturating_add(sub);
+                    }
+                    cur = sub_start;
+                    total = total.saturating_add(1);
+                }
+            }
+        }
+        total
+    };
+    let mut effective_sub = subdivide_lines.max(1);
+    while effective_sub > 1
+        && projected_command_len(effective_sub) > neoflash_core::MAX_PATH_COMMANDS
+    {
+        effective_sub -= 1;
+    }
+    if projected_command_len(effective_sub) > neoflash_core::MAX_PATH_COMMANDS {
+        return None;
+    }
+    let subdivide_lines = effective_sub;
+    let mut commands = Vec::with_capacity(projected_command_len(subdivide_lines));
     let mut current = [0.0, 0.0];
     let mut subpath_start = [0.0, 0.0];
 
@@ -1090,6 +1130,9 @@ fn deform_element_commands(
             }
             PathCommand::Close => {}
         }
+    }
+    if neoflash_core::validate_path_commands(&commands).is_err() {
+        return None;
     }
 
     let mut updated = element.clone();

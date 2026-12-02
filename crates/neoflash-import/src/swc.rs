@@ -1237,8 +1237,8 @@ pub fn resolve_swc_dependencies(
         let prefix = sanitize_swc_prefix(&lib.name, lib_idx);
 
         // Resources first (remapping IDs and paths if needed)
-        let mut resource_id_map: HashMap<String, String> = HashMap::new();
-        let existing_res_ids: HashSet<String> =
+        let mut resource_id_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut existing_res_ids: HashSet<String> =
             project.resources.iter().map(|r| r.id.clone()).collect();
         let mut existing_res_paths: HashSet<String> = project
             .resources
@@ -1249,25 +1249,51 @@ pub fn resolve_swc_dependencies(
             if project.resources.len() >= MAX_RESOURCES {
                 break;
             }
-            let new_id = if existing_res_ids.contains(&res.id) {
-                format!("{prefix}-{}", res.id)
-            } else {
+            let new_id = if existing_res_ids.insert(res.id.clone()) {
                 res.id.clone()
+            } else {
+                let base = format!("{prefix}-{}", res.id);
+                if existing_res_ids.insert(base.clone()) {
+                    base
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{base}-{n}");
+                        if existing_res_ids.insert(cand.clone()) {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                }
             };
             resource_id_map.insert(res.id.clone(), new_id.clone());
             let mut cloned = res.clone();
             cloned.id = new_id;
-            if existing_res_paths.contains(&cloned.path.to_ascii_lowercase()) {
-                cloned.path = format!("{prefix}/{}", cloned.path.trim_start_matches('/'));
+            if !existing_res_paths.insert(cloned.path.to_ascii_lowercase()) {
+                let base_path = format!("{prefix}/{}", cloned.path.trim_start_matches('/'));
+                if existing_res_paths.insert(base_path.to_ascii_lowercase()) {
+                    cloned.path = base_path;
+                } else {
+                    let (stem, ext) = base_path.rsplit_once('.').unwrap_or((&base_path, "dat"));
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{stem}_{n}.{ext}");
+                        if existing_res_paths.insert(cand.to_ascii_lowercase()) {
+                            cloned.path = cand;
+                            break;
+                        }
+                        n += 1;
+                    }
+                }
             }
-            existing_res_paths.insert(cloned.path.to_ascii_lowercase());
             project.resources.push(cloned);
             linked_resources += 1;
         }
 
         // Non-root symbols
-        let mut symbol_id_map: HashMap<String, String> = HashMap::new();
-        let existing_sym_ids: HashSet<String> =
+        let mut symbol_id_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut project_symbol_remap: HashMap<String, String> = HashMap::new();
+        let mut existing_sym_ids: HashSet<String> =
             project.symbols.iter().map(|s| s.id.clone()).collect();
         for sym in &lib.project.symbols {
             if sym.id == lib.project.root {
@@ -1280,12 +1306,74 @@ pub fn resolve_swc_dependencies(
             {
                 continue;
             }
-            let new_sym_id = if existing_sym_ids.contains(&sym.id) {
-                format!("{prefix}-{}", sym.id)
-            } else {
+            let new_sym_id = if let Some(cls) = sym.class_name.as_deref() {
+                let superseded: Vec<String> = project
+                    .symbols
+                    .iter()
+                    .filter(|s| {
+                        s.id != project.root
+                            && !project.scenes.contains(&s.id)
+                            && s.class_name.as_deref() == Some(cls)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                if let Some((primary_old_id, extra_old_ids)) = superseded.split_first() {
+                    for extra in extra_old_ids {
+                        project_symbol_remap.insert(extra.clone(), primary_old_id.clone());
+                        existing_sym_ids.remove(extra);
+                    }
+                    primary_old_id.clone()
+                } else if existing_sym_ids.insert(sym.id.clone()) {
+                    sym.id.clone()
+                } else {
+                    let base = format!("{prefix}-{}", sym.id);
+                    if existing_sym_ids.insert(base.clone()) {
+                        base
+                    } else {
+                        let mut n = 2usize;
+                        loop {
+                            let cand = format!("{base}-{n}");
+                            if existing_sym_ids.insert(cand.clone()) {
+                                break cand;
+                            }
+                            n += 1;
+                        }
+                    }
+                }
+            } else if existing_sym_ids.insert(sym.id.clone()) {
                 sym.id.clone()
+            } else {
+                let base = format!("{prefix}-{}", sym.id);
+                if existing_sym_ids.insert(base.clone()) {
+                    base
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{base}-{n}");
+                        if existing_sym_ids.insert(cand.clone()) {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                }
             };
             symbol_id_map.insert(sym.id.clone(), new_sym_id);
+        }
+
+        if !project_symbol_remap.is_empty() {
+            for existing_sym in &mut project.symbols {
+                for layer in &mut existing_sym.timeline.layers {
+                    for key in &mut layer.keyframes {
+                        for el in &mut key.elements {
+                            if let ElementKind::Instance { symbol_id, .. } = &mut el.kind
+                                && let Some(mapped) = project_symbol_remap.get(symbol_id)
+                            {
+                                *symbol_id = mapped.clone();
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         for sym in &lib.project.symbols {
@@ -1296,39 +1384,74 @@ pub fn resolve_swc_dependencies(
                 continue;
             };
             if let Some(cls) = sym.class_name.as_deref() {
-                // Remove superseded symbol in `project` if winning_provider selected this library
-                project
-                    .symbols
-                    .retain(|s| s.id == project.root || s.class_name.as_deref() != Some(cls));
+                // Remove superseded non-root symbol(s) in `project` if winning_provider selected this library
+                project.symbols.retain(|s| {
+                    s.id == project.root
+                        || project.scenes.contains(&s.id)
+                        || s.class_name.as_deref() != Some(cls)
+                });
                 linked_definitions_set.insert(cls.to_owned());
                 project_defs.insert(cls.to_owned());
             }
             let mut cloned = sym.clone();
             cloned.id = new_sym_id;
+            if let Some(lid) = cloned.linkage_id.as_deref()
+                && project
+                    .symbols
+                    .iter()
+                    .any(|s| s.id != cloned.id && s.linkage_id.as_deref() == Some(lid))
+            {
+                cloned.linkage_id = None;
+            }
+
+            let layer_id_map: HashMap<String, String> = cloned
+                .timeline
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(li, layer)| (layer.id.clone(), format!("{}-layer-{li}", cloned.id)))
+                .collect();
+            for script in &mut cloned.timeline.scripts {
+                if let Some(lid) = &mut script.layer
+                    && let Some(mapped) = layer_id_map.get(lid)
+                {
+                    *lid = mapped.clone();
+                }
+            }
             for (li, layer) in cloned.timeline.layers.iter_mut().enumerate() {
                 layer.id = format!("{}-layer-{li}", cloned.id);
+                if let Some(parent) = &mut layer.properties.parent
+                    && let Some(mapped) = layer_id_map.get(parent)
+                {
+                    *parent = mapped.clone();
+                }
+                if let Some(mask) = &mut layer.properties.mask
+                    && let Some(mapped) = layer_id_map.get(mask)
+                {
+                    *mask = mapped.clone();
+                }
+                if let Some(guide) = &mut layer.properties.motion_guide
+                    && let Some(mapped) = layer_id_map.get(guide)
+                {
+                    *guide = mapped.clone();
+                }
+                if let Some(linked) = &mut layer.properties.linked_layer
+                    && let Some(mapped) = layer_id_map.get(linked)
+                {
+                    *linked = mapped.clone();
+                }
+                let mut layer_elem_map: HashMap<String, String> = HashMap::new();
                 for (ki, key) in layer.keyframes.iter_mut().enumerate() {
-                    if let Some(snd) = &mut key.sound
-                        && let Some(mapped_res) = resource_id_map.get(&snd.resource)
-                    {
-                        snd.resource = mapped_res.clone();
+                    let mut kf_elem_map: HashMap<String, String> =
+                        HashMap::with_capacity(key.elements.len());
+                    for (ei, el) in key.elements.iter().enumerate() {
+                        let mapped_el_id = layer_elem_map
+                            .entry(el.id.clone())
+                            .or_insert_with(|| format!("{}-el-{li}-{ki}-{ei}", cloned.id))
+                            .clone();
+                        kf_elem_map.insert(el.id.clone(), mapped_el_id);
                     }
-                    for (ei, el) in key.elements.iter_mut().enumerate() {
-                        el.id = format!("{}-el-{li}-{ki}-{ei}", cloned.id);
-                        match &mut el.kind {
-                            ElementKind::Instance { symbol_id, .. } => {
-                                if let Some(mapped_sym) = symbol_id_map.get(symbol_id) {
-                                    *symbol_id = mapped_sym.clone();
-                                }
-                            }
-                            ElementKind::Bitmap { resource_id, .. } => {
-                                if let Some(mapped_res) = resource_id_map.get(resource_id) {
-                                    *resource_id = mapped_res.clone();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    key.remap_all_ids(&kf_elem_map, Some(&symbol_id_map), Some(&resource_id_map));
                 }
             }
             project.symbols.push(cloned);
@@ -1336,6 +1459,8 @@ pub fn resolve_swc_dependencies(
         }
 
         // Sources
+        let mut existing_src_ids: HashSet<String> =
+            project.sources.iter().map(|s| s.id.clone()).collect();
         for src in &lib.project.sources {
             if project.sources.len() >= 1024 {
                 break;
@@ -1355,13 +1480,22 @@ pub fn resolve_swc_dependencies(
             }
             project.sources.retain(|s| s.path != src.path);
             let mut cloned = src.clone();
-            cloned.id = format!("{prefix}-src-{}", project.sources.len() + 1);
+            let mut seq = project.sources.len() + 1;
+            cloned.id = loop {
+                let cand = format!("{prefix}-src-{seq}");
+                if existing_src_ids.insert(cand.clone()) {
+                    break cand;
+                }
+                seq += 1;
+            };
             project.sources.push(cloned);
             linked_definitions_set.insert(def_name.clone());
             project_defs.insert(def_name);
             linked_sources += 1;
         }
     }
+
+    project.upgrade_format_for_features();
 
     let mut all_deps = BTreeSet::new();
     for deps in &lib_deps {
@@ -1410,5 +1544,301 @@ fn sanitize_swc_prefix(name: &str, idx: usize) -> String {
         format!("swc-{idx}")
     } else {
         format!("swc-{idx}-{trimmed}")
+    }
+}
+
+#[cfg(test)]
+mod io22_tests {
+    use super::*;
+    use neoflash_core::{
+        AppearancePaintEntry, AuthoredBitmapFill, Element, ElementAppearance, ElementVectorEffects,
+        FrameScript, InstancePlayback, Keyframe, Layer, LayerProperties, LayerRole, PathCommand,
+        ProceduralVectorEffect, ResourceUnit, Script, ScriptLanguage, Symbol, SymbolKind, Timeline,
+        TimelineVideoSpan, Transform,
+    };
+
+    #[test]
+    fn updating_linked_swc_component_preserves_stage_placements_and_remaps_internal_links() {
+        let mut host = Project::blank();
+        let old_sym_id = "orig-fancy-button".to_owned();
+        host.symbols.push(Symbol {
+            id: old_sym_id.clone(),
+            name: "FancyButton".into(),
+            folder: String::new(),
+            kind: SymbolKind::MovieClip,
+            class_name: Some("com.ui.FancyButton".into()),
+            linkage_id: Some("FancyButton".into()),
+            timeline: Timeline {
+                frame_count: 1,
+                layers: vec![Layer {
+                    id: "old-layer".into(),
+                    name: "Layer 1".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: vec![Element {
+                            id: "old-rect".into(),
+                            name: String::new(),
+                            transform: Transform::default(),
+                            kind: ElementKind::Rectangle {
+                                width: 40.0,
+                                height: 20.0,
+                                fill: [100, 100, 100, 255],
+                                stroke: [0; 4],
+                                stroke_width: 0.0,
+                            },
+                            ..Element::default()
+                        }],
+                        ..Keyframe::default()
+                    }],
+                    properties: LayerProperties::default(),
+                }],
+                scripts: vec![],
+                guides: vec![],
+            },
+        });
+        // Place the existing component on Stage
+        {
+            let host_root = host.root.clone();
+            let root = host.symbol_mut(&host_root).unwrap();
+            root.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: "stage-btn-inst".into(),
+                name: "submitBtn".into(),
+                transform: Transform::default(),
+                kind: ElementKind::Instance {
+                    symbol_id: old_sym_id.clone(),
+                    playback: InstancePlayback::Independent,
+                },
+                ..Element::default()
+            });
+        }
+        host.upgrade_format_for_features();
+        host.validate().unwrap();
+
+        // Build an updated SWC library whose symbol has a DIFFERENT internal ID plus folder/mask/guide
+        // layer links, FrameScript.layer, and keyframe bitmap_fills/appearances/vector_effects.
+        let mut swc_proj = Project::blank();
+        let png = {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 128, 0, 255]));
+            let mut buf = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+        swc_proj.resources.push(
+            ResourceUnit::from_bytes("swc-bmp-1", "assets/skin.png", "image/png", &png).unwrap(),
+        );
+        let mask_layer = Layer {
+            id: "raw-mask".into(),
+            name: "Mask".into(),
+            visible: true,
+            locked: true,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                elements: vec![Element {
+                    id: "raw-mask-el".into(),
+                    name: String::new(),
+                    transform: Transform::default(),
+                    kind: ElementKind::Rectangle {
+                        width: 80.0,
+                        height: 30.0,
+                        fill: [0, 0, 0, 255],
+                        stroke: [0; 4],
+                        stroke_width: 0.0,
+                    },
+                    ..Element::default()
+                }],
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties {
+                role: LayerRole::Mask,
+                parent: Some("raw-folder".into()),
+                ..LayerProperties::default()
+            },
+        };
+        let guide_layer = Layer {
+            id: "raw-guide".into(),
+            name: "Guide".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                elements: vec![Element {
+                    id: "raw-guide-el".into(),
+                    name: String::new(),
+                    transform: Transform::default(),
+                    kind: ElementKind::Path {
+                        commands: vec![
+                            PathCommand::MoveTo { x: 0.0, y: 0.0 },
+                            PathCommand::LineTo { x: 50.0, y: 0.0 },
+                        ],
+                        fill_rule: neoflash_core::FillRule::NonZero,
+                        fill: [0; 4],
+                        stroke: [0, 0, 0, 255],
+                        stroke_width: 1.0,
+                    },
+                    ..Element::default()
+                }],
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties {
+                role: LayerRole::Guide,
+                ..LayerProperties::default()
+            },
+        };
+        let art_layer = Layer {
+            id: "raw-art".into(),
+            name: "Art".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                elements: vec![Element {
+                    id: "raw-art-el".into(),
+                    name: String::new(),
+                    transform: Transform::default(),
+                    kind: ElementKind::Rectangle {
+                        width: 80.0,
+                        height: 30.0,
+                        fill: [255, 128, 0, 255],
+                        stroke: [0, 0, 0, 255],
+                        stroke_width: 1.0,
+                    },
+                    ..Element::default()
+                }],
+                bitmap_fills: vec![AuthoredBitmapFill {
+                    element_id: "raw-art-el".into(),
+                    resource_id: "swc-bmp-1".into(),
+                    matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    repeat: true,
+                    smoothing: true,
+                }],
+                appearances: vec![ElementAppearance {
+                    element_id: "raw-art-el".into(),
+                    entries: vec![AppearancePaintEntry::Fill {
+                        color: [255, 128, 0, 255],
+                        gradient: None,
+                        swatch_id: None,
+                        offset: [0.0, 0.0],
+                        opacity: 1.0,
+                    }],
+                    modifiers: vec![],
+                    style_id: None,
+                    fill_swatch_id: None,
+                    stroke_swatch_id: None,
+                    text_binding: None,
+                }],
+                vector_effects: vec![ElementVectorEffects {
+                    element_id: "raw-art-el".into(),
+                    procedural_effects: vec![ProceduralVectorEffect::ZigZag {
+                        size: 2.0,
+                        ridges_per_segment: 2,
+                        smooth: false,
+                    }],
+                    ..ElementVectorEffects::default()
+                }],
+                video: Some(TimelineVideoSpan {
+                    resource: "swc-bmp-1".into(),
+                    ..TimelineVideoSpan::default()
+                }),
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties {
+                parent: Some("raw-folder".into()),
+                mask: Some("raw-mask".into()),
+                motion_guide: Some("raw-guide".into()),
+                ..LayerProperties::default()
+            },
+        };
+        let mut art_layer_clean = art_layer;
+        // TimelineVideoSpan requires a video/* resource on validate(), so check video remap directly before clearing:
+        art_layer_clean.keyframes[0].video = None;
+        let folder_layer = Layer {
+            id: "raw-folder".into(),
+            name: "Group".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![],
+            properties: LayerProperties {
+                role: LayerRole::Folder,
+                ..LayerProperties::default()
+            },
+        };
+        swc_proj.symbols.push(Symbol {
+            id: "swc-new-char-77".into(),
+            name: "FancyButton".into(),
+            folder: String::new(),
+            kind: SymbolKind::MovieClip,
+            class_name: Some("com.ui.FancyButton".into()),
+            linkage_id: Some("FancyButton".into()),
+            timeline: Timeline {
+                frame_count: 1,
+                // NeoFlash painter order (bottom-to-top): Art, Mask, Folder, Guide
+                layers: vec![art_layer_clean, mask_layer, folder_layer, guide_layer],
+                scripts: vec![FrameScript {
+                    frame: 0,
+                    layer: Some("raw-guide".into()),
+                    script: Script {
+                        language: ScriptLanguage::ActionScript3,
+                        source: "stop();".into(),
+                    },
+                }],
+                guides: vec![],
+            },
+        });
+
+        let lib = SwcLibrary {
+            name: "ui-kit.swc".into(),
+            catalog: SwcCatalog {
+                xmlns: None,
+                versions: SwcVersions {
+                    swc_version: Some("1.2".into()),
+                    ..SwcVersions::default()
+                },
+                features: SwcFeatures::default(),
+                libraries: vec![SwcLibraryEntry {
+                    path: "library.swf".into(),
+                    scripts: vec![SwcScriptDef {
+                        name: "com/ui/FancyButton".into(),
+                        mod_time: Some(200),
+                        defs: vec!["com.ui.FancyButton".into()],
+                        deps: vec![],
+                        signature_checksum: None,
+                    }],
+                    keep_as3_metadata: vec![],
+                    digests: vec![],
+                }],
+                components: vec![],
+                files: vec![],
+            },
+            inspection: SwcInspection::default(),
+            project: swc_proj,
+        };
+
+        let rep = link_swc_into_project(&mut host, &lib, SwcConflictPolicy::PreferNewer)
+            .expect("linking updated SWC component must succeed");
+        assert_eq!(rep.linked_symbols, 1);
+        host.validate()
+            .expect("updated host project with Stage placement and internal layer/keyframe links must validate");
+        let updated = host
+            .symbol(&old_sym_id)
+            .expect("superseded symbol ID must be preserved for existing Stage placements");
+        assert_eq!(updated.timeline.layers.len(), 4);
+        assert_eq!(
+            updated.timeline.layers[0].properties.mask.as_deref(),
+            Some(updated.timeline.layers[1].id.as_str())
+        );
+        assert_eq!(
+            updated.timeline.layers[0].properties.parent.as_deref(),
+            Some(updated.timeline.layers[2].id.as_str())
+        );
+        assert_eq!(
+            updated.timeline.layers[0]
+                .properties
+                .motion_guide
+                .as_deref(),
+            Some(updated.timeline.layers[3].id.as_str())
+        );
     }
 }

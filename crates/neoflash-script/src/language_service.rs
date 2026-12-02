@@ -587,12 +587,13 @@ impl<'a> HintContext<'a> {
         self.lineage(class)
     }
 
-    fn value_type(&self, ty: &str, indexed: bool) -> Option<String> {
-        let ty = if indexed {
-            ty.strip_prefix("Vector.<")?.strip_suffix('>')?
-        } else {
-            ty
-        };
+    fn value_type(&self, mut ty: &str, index_depth: usize) -> Option<String> {
+        for _ in 0..index_depth {
+            ty = ty.strip_prefix("Vector.<")?.strip_suffix('>')?.trim();
+        }
+        if ty.starts_with("Vector.<") && ty.ends_with('>') {
+            return self.resolve_class("Vector");
+        }
         self.resolve_class(ty)
     }
 
@@ -616,25 +617,81 @@ impl<'a> HintContext<'a> {
     ) -> Option<String> {
         let source = analysis.source();
         let (first, rest) = chain.split_first()?;
-        if chain.len() > 1
-            && let Some(class) = self.resolve_class(&chain.join("."))
-        {
-            return Some(format!("static:{class}"));
-        }
         let segment = |part: &str| {
             let end = part.find(['(', '[']).unwrap_or(part.len());
-            (
-                part[..end].to_owned(),
-                part[end..].starts_with('('),
-                part.ends_with(']'),
-            )
+            let tail = &part[end..];
+            let call = tail.starts_with('(');
+            let mut bracket_depth = 0usize;
+            let mut paren_depth = 0usize;
+            let mut index_depth = 0usize;
+            for ch in tail.chars() {
+                match ch {
+                    '(' if bracket_depth == 0 => paren_depth += 1,
+                    ')' if bracket_depth == 0 => paren_depth = paren_depth.saturating_sub(1),
+                    '[' if paren_depth == 0 => {
+                        bracket_depth += 1;
+                    }
+                    ']' if paren_depth == 0 && bracket_depth > 0 => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            index_depth += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (part[..end].to_owned(), call, index_depth)
         };
-        let (name, call, indexed) = segment(first);
+        let step_member = |current: &str, part: &str| -> Option<String> {
+            let (name, call, index_depth) = segment(part);
+            let (class, statics) = current
+                .strip_prefix("static:")
+                .map_or((current, false), |class| (class, true));
+            let member = self
+                .members(class, statics)
+                .into_iter()
+                .find(|m| m.name == name && (!call || m.callable()));
+            if let Some(member) = member {
+                crate::actionscript::semantic::member_type(self, &member, &member.ty)
+                    .and_then(|ty| self.value_type(&ty, index_depth))
+            } else {
+                if call || class != self.this_class {
+                    return None;
+                }
+                Some(self.instances.iter().find(|(n, _)| n == &name)?.1.clone())
+            }
+        };
+        let (name, call, index_depth) = segment(first);
+        let indexed = index_depth > 0;
         // The receiver/callee is evaluated before its arguments and any callback effects.
         // Query its entry state; the state after create(args) may correctly invalidate create.
         let receiver_start = caret.saturating_sub(
             chain.iter().map(|part| part.chars().count()).sum::<usize>() + chain.len(),
         );
+        let root_is_bound = !call
+            && !indexed
+            && (matches!(name.as_str(), "this" | "super")
+                || semantic.has_binding(&name, receiver_start)
+                || analysis.resolve(&name, caret).is_some()
+                || self.comment_hint_type(source, &name, caret).is_some()
+                || self.instances.iter().any(|(n, _)| n == &name)
+                || self
+                    .members(&self.this_class, false)
+                    .iter()
+                    .any(|m| m.name == name));
+        if chain.len() > 1 && !call && !indexed && !root_is_bound {
+            for split in (2..=chain.len()).rev() {
+                if chain[..split].iter().all(|part| !part.contains(['(', '[']))
+                    && let Some(class) = self.resolve_class(&chain[..split].join("."))
+                {
+                    let mut current = format!("static:{class}");
+                    for part in &chain[split..] {
+                        current = step_member(&current, part)?;
+                    }
+                    return Some(current);
+                }
+            }
+        }
         let mut current = match name.as_str() {
             "this" => self.this_class.clone(),
             "super" => self.lineage(&self.this_class).get(1)?.clone(),
@@ -645,7 +702,7 @@ impl<'a> HintContext<'a> {
                     } else {
                         semantic.type_at(name, receiver_start)
                     }?;
-                    self.value_type(&ty, indexed)?
+                    self.value_type(&ty, index_depth)?
                 } else if let Some(local) = analysis.resolve(name, caret) {
                     if semantic.is_analyzed(caret) {
                         return None;
@@ -655,7 +712,7 @@ impl<'a> HintContext<'a> {
                     if call && local.kind != SymbolKind::Function {
                         return None;
                     }
-                    self.value_type(&local.ty, indexed)?
+                    self.value_type(&local.ty, index_depth)?
                 } else if call {
                     self.resolve_class(name).or_else(|| {
                         let member = self
@@ -663,7 +720,7 @@ impl<'a> HintContext<'a> {
                             .into_iter()
                             .find(|m| m.name == name && m.callable())?;
                         crate::actionscript::semantic::member_type(self, &member, &member.ty)
-                            .and_then(|ty| self.value_type(&ty, indexed))
+                            .and_then(|ty| self.value_type(&ty, index_depth))
                     })?
                 } else {
                     self.comment_hint_type(source, name, caret)
@@ -687,29 +744,13 @@ impl<'a> HintContext<'a> {
                                 .into_iter()
                                 .find(|m| m.name == name)?;
                             crate::actionscript::semantic::member_type(self, &member, &member.ty)
-                                .and_then(|ty| self.value_type(&ty, indexed))
+                                .and_then(|ty| self.value_type(&ty, index_depth))
                         })?
                 }
             }
         };
         for part in rest {
-            let (name, call, indexed) = segment(part);
-            let (class, statics) = current
-                .strip_prefix("static:")
-                .map_or((current.as_str(), false), |class| (class, true));
-            let member = self
-                .members(class, statics)
-                .into_iter()
-                .find(|m| m.name == name && (!call || m.callable()));
-            current = if let Some(member) = member {
-                crate::actionscript::semantic::member_type(self, &member, &member.ty)
-                    .and_then(|ty| self.value_type(&ty, indexed))?
-            } else {
-                if call || class != self.this_class {
-                    return None;
-                }
-                self.instances.iter().find(|(n, _)| n == &name)?.1.clone()
-            };
+            current = step_member(&current, part)?;
         }
         Some(current)
     }
@@ -1115,10 +1156,12 @@ pub fn missing_import(source: &str, qualified: &str) -> Option<String> {
     if package.is_empty() {
         return None;
     }
-    let exact = format!("import {qualified};");
-    let wildcard = format!("import {package}.*;");
-    let compact: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!compact.contains(&exact) && !compact.contains(&wildcard)).then_some(exact)
+    let wildcard = format!("{package}.*");
+    let imports = cached_analysis(ScriptLanguage::ActionScript3, source).imports();
+    (!imports
+        .iter()
+        .any(|imp| imp == qualified || imp == &wildcard))
+    .then(|| format!("import {qualified};"))
 }
 
 #[cfg(test)]
@@ -1424,5 +1467,115 @@ mod tests {
             .find(|m| m.name == "!" && m.kind == "operator")
             .unwrap();
         assert_eq!(bang.operator.as_deref(), Some("logical NOT"));
+    }
+
+    #[test]
+    fn nested_vector_generics_hoisted_vars_large_semantic_and_import_shadowing_rt24_rt49_rt50() {
+        let ctx = context(ScriptLanguage::ActionScript3);
+
+        // RT-24: Nested generic closers (`>>`, `>>>`, `>=`) and hoisted `var` declarations.
+        let vec_src = "import flash.geom.Point;\nvar grid:Vector.<Vector.<Point>> = new Vector.<Vector.<Point>>();\nvar deep:Vector.<Vector.<Vector.<int>>>;\ngrid[0][0].";
+        let vec_hints = ctx
+            .hints(vec_src, vec_src.chars().count(), false)
+            .expect("hints for grid[0][0].");
+        assert!(
+            vec_hints
+                .items
+                .iter()
+                .any(|i| i.label == "length" || i.label == "offset()"),
+            "Vector.<Vector.<Point>> element should resolve to Point: {:?}",
+            vec_hints.items
+        );
+        let analyzed = ctx.analyze(vec_src);
+        let grid_sym = analyzed
+            .symbols()
+            .iter()
+            .find(|s| s.name == "grid")
+            .expect("grid symbol");
+        assert_eq!(grid_sym.ty, "Vector.<Vector.<Point>>");
+        let deep_sym = analyzed
+            .symbols()
+            .iter()
+            .find(|s| s.name == "deep")
+            .expect("deep symbol");
+        assert_eq!(deep_sym.ty, "Vector.<Vector.<Vector.<int>>>");
+
+        let hoisted_src = "import flash.geom.Point;\nfunction run():void {\n    earlyRef;\n    var earlyRef:Point = new Point();\n}\n";
+        let hoisted_analysis = ctx.analyze(hoisted_src);
+        let early_byte = hoisted_src.find("earlyRef;").unwrap();
+        let early_char = hoisted_src[..early_byte].chars().count();
+        let def_range = hoisted_analysis
+            .definition(early_char)
+            .expect("hoisted var should resolve before its textual declaration");
+        let decl_byte = hoisted_src.rfind("earlyRef").unwrap();
+        assert_eq!(def_range.start, decl_byte);
+        assert_eq!(
+            hoisted_analysis.hover(early_char).as_deref(),
+            Some("earlyRef: Point")
+        );
+
+        // Inner-scope shadowing still resolves to the inner declaration.
+        let shadow_src =
+            "var x:int = 1;\nfunction f():void {\n    var x:String = 's';\n    x;\n}\n";
+        let shadow_analysis = ctx.analyze(shadow_src);
+        let use_byte = shadow_src.rfind("x;").unwrap();
+        let use_char = shadow_src[..use_byte].chars().count();
+        let inner_decl_byte = shadow_src.find("x:String").unwrap();
+        assert_eq!(
+            shadow_analysis.definition(use_char).unwrap().start,
+            inner_decl_byte
+        );
+
+        // RT-49: 16,000-statement function analyzes quickly without exhausting budget on unchanged state.
+        let mut big = String::from(
+            "import flash.geom.Point;\nfunction many():void {\nvar p:Point = new Point();\n",
+        );
+        for _ in 0..16_000 {
+            big.push_str("trace(1);\n");
+        }
+        big.push_str("p.");
+        let cursor_chars = big.chars().count();
+        big.push_str("\n}\n");
+        let start = std::time::Instant::now();
+        let many_hints = ctx
+            .hints(&big, cursor_chars, false)
+            .expect("hints on Point after 16,000 statements");
+        let elapsed = start.elapsed();
+        assert!(
+            many_hints
+                .items
+                .iter()
+                .any(|i| i.label == "length" || i.label == "offset()"),
+            "Point type should survive 16,000 non-mutating statements"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "16,000-statement completion took {elapsed:?}"
+        );
+
+        // RT-50: Local/parameter binding named `flash` must shadow static qualified class lookup.
+        let shadowed_pkg = "function test(flash:Object):void {\n    flash.events.MouseEvent.";
+        assert!(
+            ctx.hints(shadowed_pkg, shadowed_pkg.chars().count(), false)
+                .is_none(),
+            "bound parameter `flash` must shadow static `flash.events.MouseEvent` lookup"
+        );
+        let unshadowed_pkg = "flash.events.MouseEvent.";
+        let pkg_hints = ctx
+            .hints(unshadowed_pkg, unshadowed_pkg.chars().count(), false)
+            .expect("hints on flash.events.MouseEvent.");
+        assert!(pkg_hints.items.iter().any(|i| i.label == "CLICK"));
+
+        // RT-50: Strings and comments do not suppress `missing_import`; comments before `;` are recognized.
+        let in_comment = "// import flash.geom.Point;\nvar s:String = \"import flash.geom.Point;\";\nvar p:Point;\n";
+        assert!(
+            missing_import(in_comment, "flash.geom.Point").is_some(),
+            "comment/string should not count as real import"
+        );
+        let real_with_comment = "import flash.geom.Point /* keep */;\nvar p:Point;\n";
+        assert!(
+            missing_import(real_with_comment, "flash.geom.Point").is_none(),
+            "parsed import with trailing comment before `;` should be recognized"
+        );
     }
 }

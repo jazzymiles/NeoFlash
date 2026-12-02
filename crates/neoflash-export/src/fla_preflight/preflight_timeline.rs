@@ -227,6 +227,13 @@ pub(super) fn preflight_layer(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn classic_easing_needs_bake(easing: &Easing, profile: FlaTargetProfile) -> bool {
+    matches!(easing, Easing::Bounce | Easing::Elastic)
+        || (profile.is_legacy_binary()
+            && matches!(easing, Easing::EaseInOut | Easing::CubicBezier { .. }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preflight_keyframe(
     bake_video: bool,
     project: &Project,
@@ -242,35 +249,19 @@ pub(super) fn preflight_keyframe(
     report: &mut FlaCompatibilityReport,
 ) {
     // Tween & easing inspection
-    if let Some(easing) = kf.tween {
+    if let Some(ref easing) = kf.tween {
         match kf.tween_kind {
             TweenKind::Classic => {
-                let ease_disp = match easing {
-                    Easing::Linear | Easing::EaseIn | Easing::EaseOut | Easing::Flash { .. } => {
-                        FlaFeatureDisposition::Exact
+                let ease_disp = if classic_easing_needs_bake(easing, profile) {
+                    if options.bake_unsupported_tweens {
+                        FlaFeatureDisposition::Baked
+                    } else if options.allow_approximations {
+                        FlaFeatureDisposition::Approximated
+                    } else {
+                        FlaFeatureDisposition::Blocking
                     }
-                    Easing::EaseInOut | Easing::CubicBezier { .. } => {
-                        if profile.is_legacy_binary() {
-                            if options.bake_unsupported_tweens {
-                                FlaFeatureDisposition::Baked
-                            } else if options.allow_approximations {
-                                FlaFeatureDisposition::Approximated
-                            } else {
-                                FlaFeatureDisposition::Blocking
-                            }
-                        } else {
-                            FlaFeatureDisposition::Exact
-                        }
-                    }
-                    Easing::Bounce | Easing::Elastic => {
-                        if options.bake_unsupported_tweens {
-                            FlaFeatureDisposition::Baked
-                        } else if options.allow_approximations {
-                            FlaFeatureDisposition::Approximated
-                        } else {
-                            FlaFeatureDisposition::Blocking
-                        }
-                    }
+                } else {
+                    FlaFeatureDisposition::Exact
                 };
                 report.push(
                     "classic_tween",

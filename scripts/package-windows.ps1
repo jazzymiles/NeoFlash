@@ -1,5 +1,5 @@
 #!/usr/bin/env pwsh
-# Fail-closed Windows x64 Technical Preview packaging (T-289 / T-501).
+# Fail-closed Windows x64 Technical Preview packaging (T-289 / T-501 / T-511).
 # Produces the Windows ZIP (including per-user Install-NeoFlash.ps1 / Uninstall-NeoFlash.ps1 and
 # BUNDLE-PROVENANCE.json), with optional fail-closed Authenticode signing (-Sign,
 # NEOFLASH_WINDOWS_CERT_SHA1 / NEOFLASH_WINDOWS_CERT_THUMBPRINT, or NEOFLASH_WINDOWS_PFX_PATH).
@@ -119,20 +119,24 @@ function Invoke-SignAndVerifyBinary {
     }
 }
 
-$ProjectRoot = Split-Path -Parent $PSScriptRoot
+$DefaultProjectRoot = Split-Path -Parent $PSScriptRoot
+$ProjectRoot = if (-not [string]::IsNullOrWhiteSpace($env:NEOFLASH_PACKAGE_PROJECT_ROOT)) {
+    [System.IO.Path]::GetFullPath($env:NEOFLASH_PACKAGE_PROJECT_ROOT)
+} else {
+    $DefaultProjectRoot
+}
 $Version = "0.1.0-beta.1"
 $PackageName = "NeoFlash-$Version-windows-x64-preview"
-$DistDir = Join-Path $ProjectRoot "dist"
-$WorkDir = Join-Path $ProjectRoot "target/package-windows"
-$StageDir = Join-Path $WorkDir $PackageName
-$RustLicenses = Join-Path $WorkDir "rust-licenses"
-$PreSignHashesFile = Join-Path $WorkDir "pre-sign-hashes.json"
+$DistDir = if (-not [string]::IsNullOrWhiteSpace($env:NEOFLASH_DIST_DIR)) {
+    [System.IO.Path]::GetFullPath($env:NEOFLASH_DIST_DIR)
+} else {
+    Join-Path $ProjectRoot "dist"
+}
 $ArchivePath = Join-Path $DistDir "$PackageName.zip"
-$SourceOutput = Join-Path $DistDir "NeoFlash-$Version-portable-media-corresponding-source.tar.xz"
-$ChecksumFile = Join-Path $DistDir "NeoFlash-$Version-windows-x64-SHA256SUMS.txt"
-$MsixPath = Join-Path $DistDir "$PackageName.msix"
-$PackageComplete = $false
+$ChecksumName = "NeoFlash-$Version-windows-x64-SHA256SUMS.txt"
 
+# Run all Git and Authenticode preflights BEFORE creating staging directories or entering any
+# cleanup scope so a refused build can never touch or delete existing dist/ deliverables.
 Push-Location $ProjectRoot
 try {
     $Dirty = @(git status --porcelain=v1 --untracked-files=all)
@@ -150,12 +154,11 @@ try {
     $Commit = (git rev-parse --verify HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Could not resolve the Git commit." }
     $BuildNumber = [int]((git rev-list --count HEAD).Trim())
-    if ($LASTEXITCODE -ne 0) { throw "Could not resolve the Git build number." }
+    if ($LASTEXITCODE -ne 0 -or $BuildNumber -lt 1) { throw "Could not resolve the Git build number." }
     $Python = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
 
-    # Validate Authenticode configuration fail-closed up front before expensive compilation.
     $SignFlagPy = if ($Sign.IsPresent) { "True" } else { "False" }
-    $AuthJson = & $Python -c "import importlib.util, json, os, sys; spec = importlib.util.spec_from_file_location('pp', 'scripts/package-portable.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); cfg = m.resolve_windows_authenticode_config(os.environ, sign_requested=$SignFlagPy); cfg.pop('pfx_path', None); print(json.dumps(cfg))"
+    $AuthJson = & $Python -c "import importlib.util, json, os; spec = importlib.util.spec_from_file_location('pp', 'scripts/package-portable.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); cfg = m.resolve_windows_authenticode_config(os.environ, sign_requested=$SignFlagPy); cfg.pop('pfx_path', None); print(json.dumps(cfg))"
     if ($LASTEXITCODE -ne 0) {
         throw "Invalid Windows Authenticode signing configuration."
     }
@@ -164,12 +167,38 @@ try {
     if ($AuthConfig.enabled) {
         $SignToolExe = Resolve-SignToolExe
     }
+} catch {
+    Pop-Location
+    throw
+}
 
-    New-Item -ItemType Directory -Force -Path $DistDir, $WorkDir | Out-Null
-    foreach ($OldOutput in @($ArchivePath, $SourceOutput, $ChecksumFile, $MsixPath, $PreSignHashesFile)) {
-        Remove-Item -Force -ErrorAction SilentlyContinue $OldOutput
-    }
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir, $RustLicenses
+$WorkParent = Join-Path $ProjectRoot "target/package-windows"
+New-Item -ItemType Directory -Force -Path $WorkParent | Out-Null
+$RunDir = Join-Path $WorkParent ("run-" + [guid]::NewGuid().ToString("N"))
+$WorkDir = $RunDir
+$StageDir = Join-Path $WorkDir $PackageName
+$RustLicenses = Join-Path $WorkDir "rust-licenses"
+$PreSignHashesFile = Join-Path $WorkDir "pre-sign-hashes.json"
+$OutDir = Join-Path $WorkDir "out"
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$StagedArchive = Join-Path $OutDir "$PackageName.zip"
+$StagedSource = Join-Path $OutDir "NeoFlash-$Version-portable-media-corresponding-source.tar.xz"
+$StagedChecksum = Join-Path $OutDir $ChecksumName
+$StagedMsix = Join-Path $OutDir "$PackageName.msix"
+
+$CargoTargetDir = Join-Path $ProjectRoot "target"
+$HadCargoTargetDir = Test-Path Env:\CARGO_TARGET_DIR
+$SavedCargoTargetDir = $env:CARGO_TARGET_DIR
+$HadGitCommitEnv = Test-Path Env:\NEOFLASH_GIT_COMMIT
+$SavedGitCommitEnv = $env:NEOFLASH_GIT_COMMIT
+$HadBuildNumberEnv = Test-Path Env:\NEOFLASH_BUILD_NUMBER
+$SavedBuildNumberEnv = $env:NEOFLASH_BUILD_NUMBER
+
+try {
+    $env:CARGO_TARGET_DIR = $CargoTargetDir
+    $env:NEOFLASH_GIT_COMMIT = $Commit
+    $env:NEOFLASH_BUILD_NUMBER = "$BuildNumber"
 
     rustup target add wasm32-unknown-unknown
     if ($LASTEXITCODE -ne 0) { throw "Could not install the wasm32 Rust target." }
@@ -177,11 +206,11 @@ try {
         cargo install wasm-bindgen-cli --version 0.2.129 --locked
         if ($LASTEXITCODE -ne 0) { throw "Could not install pinned wasm-bindgen-cli." }
     }
-    cargo build --locked --release -p neoflash-web --target wasm32-unknown-unknown
+    cargo build --locked --release -p neoflash-web --target wasm32-unknown-unknown --target-dir $CargoTargetDir
     if ($LASTEXITCODE -ne 0) { throw "Web runtime build failed." }
-    wasm-bindgen --target no-modules --no-modules-global NeoFlashWasm --out-name neoflash_web --out-dir target/web-runtime target/wasm32-unknown-unknown/release/neoflash_web.wasm
+    wasm-bindgen --target no-modules --no-modules-global NeoFlashWasm --out-name neoflash_web --out-dir (Join-Path $CargoTargetDir "web-runtime") (Join-Path $CargoTargetDir "wasm32-unknown-unknown/release/neoflash_web.wasm")
     if ($LASTEXITCODE -ne 0) { throw "wasm-bindgen generation failed." }
-    Copy-Item -Force (Join-Path $ProjectRoot "web/as-intrinsics.js") (Join-Path $ProjectRoot "target/web-runtime/as-intrinsics.js")
+    Copy-Item -Force (Join-Path $ProjectRoot "web/as-intrinsics.js") (Join-Path $CargoTargetDir "web-runtime/as-intrinsics.js")
 
     $SavedRustFlags = $env:RUSTFLAGS
     $HadRustFlags = Test-Path Env:\RUSTFLAGS
@@ -204,10 +233,10 @@ try {
             }
         }
         if ($Profile -eq "release") {
-            cargo build --locked --release -p neoflash-editor
+            cargo build --locked --release -p neoflash-editor --target-dir $CargoTargetDir
             if ($LASTEXITCODE -ne 0) { throw "Release editor build failed." }
         } else {
-            cargo build --locked -p neoflash-editor
+            cargo build --locked -p neoflash-editor --target-dir $CargoTargetDir
             if ($LASTEXITCODE -ne 0) { throw "Debug editor build failed." }
         }
     } finally {
@@ -222,7 +251,7 @@ try {
             Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
         }
     }
-    $ExeSource = Join-Path $ProjectRoot "target/$Profile/neoflash-editor.exe"
+    $ExeSource = Join-Path $CargoTargetDir "$Profile/neoflash-editor.exe"
     if (-not (Test-Path -PathType Leaf $ExeSource)) {
         throw "Expected Windows executable not found at $ExeSource"
     }
@@ -231,19 +260,19 @@ try {
         --project-root $ProjectRoot `
         --package neoflash-editor `
         --dest $RustLicenses `
-        --license-cache (Join-Path $ProjectRoot "target/rust-license-text-cache") `
+        --license-cache (Join-Path $CargoTargetDir "rust-license-text-cache") `
         --download-license-texts
     if ($LASTEXITCODE -ne 0) { throw "Rust dependency license staging failed." }
 
     $MediaRoot = if ($env:NEOFLASH_WINDOWS_MEDIA_ROOT) {
         $env:NEOFLASH_WINDOWS_MEDIA_ROOT
     } else {
-        Join-Path $ProjectRoot "target/bundled-media/windows-x64"
+        Join-Path $CargoTargetDir "bundled-media/windows-x64"
     }
     $MediaSourceArchive = if ($env:NEOFLASH_WINDOWS_MEDIA_SOURCE_ARCHIVE) {
         $env:NEOFLASH_WINDOWS_MEDIA_SOURCE_ARCHIVE
     } else {
-        Join-Path $ProjectRoot "target/bundled-media/NeoFlash-$Version-portable-media-corresponding-source.tar.xz"
+        Join-Path $CargoTargetDir "bundled-media/NeoFlash-$Version-portable-media-corresponding-source.tar.xz"
     }
 
     $PortableArgs = @(
@@ -254,17 +283,18 @@ try {
         "--commit", $Commit,
         "--build-number", $BuildNumber,
         "--executable", $ExeSource,
-        "--runtime-dir", (Join-Path $ProjectRoot "target/web-runtime"),
+        "--verify-executable-cli",
+        "--runtime-dir", (Join-Path $CargoTargetDir "web-runtime"),
         "--media-root", $MediaRoot,
         "--media-source-archive", $MediaSourceArchive,
         "--rust-licenses", $RustLicenses,
         "--stage-dir", $StageDir,
         "--package-name", $PackageName,
-        "--archive", $ArchivePath,
-        "--source-output", $SourceOutput,
-        "--checksum-file", $ChecksumFile
+        "--archive", $StagedArchive,
+        "--source-output", $StagedSource,
+        "--checksum-file", $StagedChecksum
     )
-    & $Python scripts/package-portable.py stage @PortableArgs
+    & $Python scripts/package-portable.py stage @PortableArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Portable Windows staging failed." }
 
     $IconSourceDir = Join-Path $ProjectRoot "crates/neoflash-editor/assets/app-icon/windows"
@@ -320,46 +350,69 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($CertSha1)) {
             $RecordArgs += @("--signing-cert-sha1", $CertSha1)
         }
-        & $Python scripts/package-portable.py @RecordArgs @PortableArgs
+        & $Python scripts/package-portable.py @RecordArgs @PortableArgs | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Recording Windows Authenticode provenance failed."
         }
         Remove-Item -LiteralPath $PreSignHashesFile -Force -ErrorAction SilentlyContinue
     }
 
-    & $Python scripts/package-portable.py finalize @PortableArgs
+    & $Python scripts/package-portable.py finalize @PortableArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Portable Windows finalization failed." }
 
     if ($AuthConfig.enabled -and $AuthConfig.mode -eq "cert_store_sha1" -and (Get-Command makeappx.exe -ErrorAction SilentlyContinue)) {
         $CertThumbprint = [string]$AuthConfig.cert_sha1
         $TimestampUrl = [string]$AuthConfig.timestamp_url
         $MsixStage = Join-Path $WorkDir "msix"
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $MsixStage
         New-Item -ItemType Directory -Force -Path $MsixStage | Out-Null
         Copy-Item -Recurse -Force (Join-Path $StageDir "*") $MsixStage
-        Copy-Item -Force (Join-Path $ProjectRoot "scripts/windows-appxmanifest.xml") (Join-Path $MsixStage "AppxManifest.xml")
+        $StagedManifest = Join-Path $MsixStage "AppxManifest.xml"
+        Copy-Item -Force (Join-Path $ProjectRoot "scripts/windows-appxmanifest.xml") $StagedManifest
         $Certificate = Get-Item "Cert:\CurrentUser\My\$CertThumbprint" -ErrorAction Stop
-        [xml]$ManifestXml = Get-Content -Raw (Join-Path $MsixStage "AppxManifest.xml")
-        $ManifestXml.Package.Identity.Publisher = $Certificate.Subject
-        $ManifestXml.Save((Join-Path $MsixStage "AppxManifest.xml"))
-        makeappx.exe pack /o /d $MsixStage /p $MsixPath
+        & $Python scripts/package-portable.py apply-msix-version `
+            --project-root $ProjectRoot `
+            --msix-manifest $StagedManifest `
+            --version $Version `
+            --build-number $BuildNumber `
+            --msix-publisher $Certificate.Subject | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Applying monotonic MSIX Identity.Version failed." }
+        makeappx.exe pack /o /d $MsixStage /p $StagedMsix
         if ($LASTEXITCODE -ne 0) { throw "MSIX packaging failed." }
         Invoke-SignAndVerifyBinary `
             -SignTool $SignToolExe `
-            -TargetFile $MsixPath `
+            -TargetFile $StagedMsix `
             -TimestampUrl $TimestampUrl `
             -CertSha1 $CertThumbprint
-        $MsixHash = (Get-FileHash -Algorithm SHA256 -Path $MsixPath).Hash.ToLowerInvariant()
-        Add-Content -Encoding UTF8 $ChecksumFile "$MsixHash  $(Split-Path -Leaf $MsixPath)"
+        & $Python -c "import hashlib, sys; from pathlib import Path; msix = Path(sys.argv[1]); sums = Path(sys.argv[2]); h = hashlib.sha256(msix.read_bytes()).hexdigest(); lines = [l for l in sums.read_text(encoding='utf-8').splitlines() if l.strip()]; lines.append(f'{h}  {msix.name}'); sums.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')" $StagedMsix $StagedChecksum
+        if ($LASTEXITCODE -ne 0) { throw "Updating staged MSIX checksum failed." }
     }
 
-    $PackageComplete = $true
+    & $Python scripts/package-portable.py promote-release `
+        --project-root $ProjectRoot `
+        --staged-out-dir $OutDir `
+        --dist-dir $DistDir `
+        --checksum-name $ChecksumName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Promoting Windows release set into dist/ failed." }
+
     Write-Output $ArchivePath
 } finally {
-    if (-not $PackageComplete) {
-        foreach ($Incomplete in @($ArchivePath, $SourceOutput, $ChecksumFile, $MsixPath)) {
-            Remove-Item -Force -ErrorAction SilentlyContinue $Incomplete
-        }
+    if ($HadCargoTargetDir) {
+        $env:CARGO_TARGET_DIR = $SavedCargoTargetDir
+    } else {
+        Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
+    if ($HadGitCommitEnv) {
+        $env:NEOFLASH_GIT_COMMIT = $SavedGitCommitEnv
+    } else {
+        Remove-Item Env:\NEOFLASH_GIT_COMMIT -ErrorAction SilentlyContinue
+    }
+    if ($HadBuildNumberEnv) {
+        $env:NEOFLASH_BUILD_NUMBER = $SavedBuildNumberEnv
+    } else {
+        Remove-Item Env:\NEOFLASH_BUILD_NUMBER -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $RunDir) {
+        Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

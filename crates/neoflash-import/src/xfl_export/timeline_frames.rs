@@ -57,7 +57,7 @@ pub(super) fn render_dom_timeline(
     name: &str,
     timeline: &Timeline,
     ctx: &ExportContext,
-) {
+) -> Result<(), ImportError> {
     writeln!(
         xml,
         "{indent}<DOMTimeline name=\"{}\">",
@@ -92,7 +92,7 @@ pub(super) fn render_dom_timeline(
         });
     } else {
         for layer in &timeline.layers {
-            for sub in prepare_layer(timeline, layer, timeline_frames, ctx) {
+            for sub in prepare_layer(name, timeline, layer, timeline_frames, ctx)? {
                 painter_layers.push(sub);
             }
         }
@@ -210,6 +210,7 @@ pub(super) fn render_dom_timeline(
 
     writeln!(xml, "{indent}  </layers>").unwrap();
     writeln!(xml, "{indent}</DOMTimeline>").unwrap();
+    Ok(())
 }
 
 pub(super) fn build_synthetic_actions_layer(
@@ -278,11 +279,12 @@ pub(super) fn resolve_parent_layer_index(
 }
 
 pub(super) fn prepare_layer(
+    timeline_name: &str,
     timeline: &Timeline,
     layer: &Layer,
     timeline_frames: u32,
     ctx: &ExportContext,
-) -> Vec<PreparedLayer> {
+) -> Result<Vec<PreparedLayer>, ImportError> {
     // XFL can include all hidden layers or exclude all of them. A layer with a
     // per-layer override needs its eye on when the document profile excludes them.
     let visible = if ctx.include_hidden_layers {
@@ -291,7 +293,7 @@ pub(super) fn prepare_layer(
         layer.published_visible()
     };
     if layer.properties.role == LayerRole::Folder {
-        return vec![PreparedLayer {
+        return Ok(vec![PreparedLayer {
             original_id: Some(layer.id.clone()),
             is_primary_for_id: true,
             name: if layer.name.is_empty() {
@@ -303,7 +305,7 @@ pub(super) fn prepare_layer(
             locked: layer.locked,
             properties: layer.properties.clone(),
             frames: Vec::new(),
-        }];
+        }]);
     }
 
     let baked_keys = expand_motion_spans(timeline, layer, timeline_frames, ctx.fps);
@@ -312,7 +314,7 @@ pub(super) fn prepare_layer(
     let mut out = Vec::with_capacity(total_splits);
     for (sub_idx, sub_keys) in split_key_sets.into_iter().enumerate() {
         let is_primary = sub_idx == 0;
-        let frames = build_prepared_frames(layer, &sub_keys, timeline_frames, ctx);
+        let frames = build_prepared_frames(timeline_name, layer, &sub_keys, timeline_frames, ctx)?;
         out.push(PreparedLayer {
             original_id: Some(layer.id.clone()),
             is_primary_for_id: is_primary,
@@ -329,7 +331,7 @@ pub(super) fn prepare_layer(
             frames,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Evaluates `TweenKind::Motion` property-track spans into standard pose keyframes so
@@ -544,11 +546,14 @@ pub(super) fn render_keyframe_elements(
     bitmap_fills: &[AuthoredBitmapFill],
     frame_video_resource: Option<&str>,
     ctx: &ExportContext,
-) -> RenderedKeyElements {
+    frame_location: &str,
+) -> Result<RenderedKeyElements, ImportError> {
     let mut xml_items = Vec::with_capacity(elements.len());
     let mut all_shapes = true;
     for elem in elements {
-        let (rendered, is_shape) = render_element(elem, bitmap_fills, frame_video_resource, ctx);
+        let elem_loc = format!("{frame_location} / element '{}'", elem.id);
+        let (rendered, is_shape) =
+            render_element(elem, bitmap_fills, frame_video_resource, ctx, &elem_loc)?;
         if !rendered.is_empty() {
             if !is_shape {
                 all_shapes = false;
@@ -559,10 +564,10 @@ pub(super) fn render_keyframe_elements(
     if xml_items.is_empty() {
         all_shapes = false;
     }
-    RenderedKeyElements {
+    Ok(RenderedKeyElements {
         xml_items,
         all_shapes,
-    }
+    })
 }
 
 pub(super) fn classic_tween_elements_compatible(
@@ -718,17 +723,18 @@ pub(super) fn shape_splits_on_reimport(elem: &Element, has_bitmap_fill: bool) ->
 }
 
 pub(super) fn build_prepared_frames(
+    timeline_name: &str,
     layer: &Layer,
     keys: &[Keyframe],
     timeline_frames: u32,
     ctx: &ExportContext,
-) -> Vec<PreparedFrame> {
+) -> Result<Vec<PreparedFrame>, ImportError> {
     if layer.properties.end_frame == Some(0) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let layer_end = layer_effective_end(layer, timeline_frames);
     if keys.is_empty() {
-        return vec![PreparedFrame {
+        return Ok(vec![PreparedFrame {
             index: 0,
             duration: layer_end.max(1),
             label: String::new(),
@@ -737,34 +743,42 @@ pub(super) fn build_prepared_frames(
             sound: None,
             script: None,
             elements_xml: Vec::new(),
-        }];
+        }]);
     }
 
     let mut active_video_res: Option<&str> = None;
-    let rendered: Vec<RenderedKeyElements> = keys
-        .iter()
-        .map(|k| {
-            if let Some(span) = &k.video {
-                active_video_res = ctx
-                    .embedded_video_ids
-                    .contains(&span.resource)
-                    .then_some(span.resource.as_str());
-            } else if !k
-                .elements
-                .iter()
-                .any(|e| matches!(e.kind, ElementKind::Video { .. }))
-            {
-                active_video_res = None;
-            }
-            let eff_res = k
-                .video
-                .as_ref()
-                .filter(|v| ctx.embedded_video_ids.contains(&v.resource))
-                .map(|v| v.resource.as_str())
-                .or(active_video_res);
-            render_keyframe_elements(&k.elements, &k.bitmap_fills, eff_res, ctx)
-        })
-        .collect();
+    let mut rendered: Vec<RenderedKeyElements> = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(span) = &k.video {
+            active_video_res = ctx
+                .embedded_video_ids
+                .contains(&span.resource)
+                .then_some(span.resource.as_str());
+        } else if !k
+            .elements
+            .iter()
+            .any(|e| matches!(e.kind, ElementKind::Video { .. }))
+        {
+            active_video_res = None;
+        }
+        let eff_res = k
+            .video
+            .as_ref()
+            .filter(|v| ctx.embedded_video_ids.contains(&v.resource))
+            .map(|v| v.resource.as_str())
+            .or(active_video_res);
+        let frame_loc = format!(
+            "{timeline_name} / layer '{}' / frame {}",
+            layer.name, k.frame
+        );
+        rendered.push(render_keyframe_elements(
+            &k.elements,
+            &k.bitmap_fills,
+            eff_res,
+            ctx,
+            &frame_loc,
+        )?);
+    }
 
     let mut frames = Vec::with_capacity(keys.len() + 2);
     if keys[0].frame > 0 {
@@ -889,7 +903,7 @@ pub(super) fn build_prepared_frames(
         }
     }
 
-    frames
+    Ok(frames)
 }
 
 pub(super) fn render_dom_layer(

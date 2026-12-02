@@ -595,12 +595,58 @@ impl<'a> LottieBuilder<'a> {
             return Ok(outlined);
         }
         self.emitted_text_layer = true;
-        let f_name = self.register_font(font_family, false, false);
-        self.record_glyph_chars_for_text(text, font_family, font_size, false, false);
+        let mut adjusted_samples: Vec<(u32, Element)> = Vec::with_capacity(samples.len());
+        let mut doc_keys: Vec<(u32, Value)> = Vec::new();
+        for (f, sample_el) in samples {
+            let (s_text, s_family, s_size, s_color) = match &sample_el.kind {
+                ElementKind::Text {
+                    text: st,
+                    font_family: sf,
+                    font_size: ss,
+                    color: sc,
+                } => (st.as_str(), sf.as_str(), *ss, *sc),
+                _ => (text, font_family, font_size, color),
+            };
+            let s_f_name = self.register_font(s_family, false, false);
+            self.record_glyph_chars_for_text(s_text, s_family, s_size, false, false);
+            // Fold authored text color alpha (`s_color[3]`) into transform alpha while keeping
+            // color_transform alpha intact (`IO-78`).
+            let mut adj = sample_el.clone();
+            adj.transform.alpha *= f64::from(s_color[3]) / 255.0;
+            adjusted_samples.push((*f, adj));
+
+            let [sr, sg, sb, _] = sample_el.transform.color_transform.apply(s_color);
+            let doc = json!({
+                "s": round4(s_size),
+                "f": s_f_name,
+                "t": s_text.replace('\n', "\r"),
+                "j": 0,
+                "tr": 0,
+                "lh": round4(s_size * 1.2),
+                "ls": 0,
+                "fc": [
+                    round4(f64::from(sr) / 255.0),
+                    round4(f64::from(sg) / 255.0),
+                    round4(f64::from(sb) / 255.0)
+                ]
+            });
+            if doc_keys.last().is_none_or(|(_, prev)| prev != &doc) {
+                doc_keys.push((*f, doc));
+            }
+        }
+        let text_k: Vec<Value> = if doc_keys.len() <= 1 {
+            let single = doc_keys.pop().map(|(_, d)| d).unwrap_or_else(|| json!({}));
+            vec![json!({ "t": 0, "s": single })]
+        } else {
+            doc_keys
+                .into_iter()
+                .map(|(f, d)| json!({ "t": f, "s": d }))
+                .collect()
+        };
         let ks = self.build_animated_ks(
             timeline,
             layer,
-            samples,
+            &adjusted_samples,
             [0.0, 0.0],
             origin_offset,
             force_dense_ks,
@@ -608,7 +654,6 @@ impl<'a> LottieBuilder<'a> {
         )?;
         let ind = *next_ind;
         *next_ind += 1;
-        let [r, g, b, _] = representative.transform.color_transform.apply(color);
         let obj = json!({
             "ddd": 0,
             "ind": ind,
@@ -619,19 +664,7 @@ impl<'a> LottieBuilder<'a> {
             "ao": if orient_auto { 1 } else { 0 },
             "t": {
                 "d": {
-                    "k": [{
-                        "t": 0,
-                        "s": {
-                            "s": round4(font_size),
-                            "f": f_name,
-                            "t": text.replace('\n', "\r"),
-                            "j": 0,
-                            "tr": 0,
-                            "lh": round4(font_size * 1.2),
-                            "ls": 0,
-                            "fc": [round4(f64::from(r) / 255.0), round4(f64::from(g) / 255.0), round4(f64::from(b) / 255.0)]
-                        }
-                    }]
+                    "k": text_k
                 },
                 "p": {},
                 "m": {"g": 1, "a": {"a": 0, "k": [0, 0]}},
@@ -724,16 +757,30 @@ impl<'a> LottieBuilder<'a> {
                 Some(first_frame),
             );
         }
-        let f_name = self.register_font(&format.font, format.bold, format.italic);
-        self.record_glyph_chars_for_text(
-            text,
-            &format.font,
-            format.size,
-            format.bold,
-            format.italic,
-        );
-        for (_, sample_el) in samples {
+        let mut adjusted_samples: Vec<(u32, Element)> = Vec::with_capacity(samples.len());
+        let mut doc_keys: Vec<(u32, Value)> = Vec::new();
+        for (f, sample_el) in samples {
+            let (s_text, s_w, s_h, s_fmt) = match &sample_el.kind {
+                ElementKind::TextBox {
+                    text: st,
+                    width: sw,
+                    height: sh,
+                    format: sf,
+                    ..
+                } => (st.as_str(), *sw, *sh, sf),
+                _ => (text, width, height, format),
+            };
+            let s_f_name = self.register_font(&s_fmt.font, s_fmt.bold, s_fmt.italic);
+            self.record_glyph_chars_for_text(
+                s_text,
+                &s_fmt.font,
+                s_fmt.size,
+                s_fmt.bold,
+                s_fmt.italic,
+            );
+            let mut adj = sample_el.clone();
             if let Some(tf_state) = neoflash_core::TextFieldState::from_kind(&sample_el.kind) {
+                adj.transform.alpha *= f64::from(tf_state.alpha) / 255.0;
                 let total_units = tf_state.text.encode_utf16().count() as u32;
                 let runs = tf_state.materialized_runs(total_units);
                 let mut cursor_u16 = 0u32;
@@ -766,11 +813,63 @@ impl<'a> LottieBuilder<'a> {
                     );
                 }
             }
+            adjusted_samples.push((*f, adj));
+
+            let fmt_rgba = [
+                ((s_fmt.color >> 16) & 0xFF) as u8,
+                ((s_fmt.color >> 8) & 0xFF) as u8,
+                (s_fmt.color & 0xFF) as u8,
+                255,
+            ];
+            let [r, g, b, _] = sample_el.transform.color_transform.apply(fmt_rgba);
+            let justify = match s_fmt.effective_align_mode() {
+                "right" | "end" => 1,
+                "center" => 2,
+                "justify" | "justify_all" => 3,
+                _ => match s_fmt.align {
+                    TextAlign::Left => 0,
+                    TextAlign::Right => 1,
+                    TextAlign::Center => 2,
+                },
+            };
+            let tracking = if s_fmt.size > 1e-3 {
+                round4((s_fmt.letter_spacing / s_fmt.size) * 1000.0)
+            } else {
+                0.0
+            };
+            let doc = json!({
+                "s": round4(s_fmt.size),
+                "f": s_f_name,
+                "t": s_text.replace('\n', "\r"),
+                "j": justify,
+                "tr": tracking,
+                "lh": round4(s_fmt.size * 1.2 + s_fmt.leading),
+                "ls": 0,
+                "fc": [
+                    round4(f64::from(r) / 255.0),
+                    round4(f64::from(g) / 255.0),
+                    round4(f64::from(b) / 255.0)
+                ],
+                "sz": [round4(s_w), round4(s_h)],
+                "ps": [0.0, 0.0]
+            });
+            if doc_keys.last().is_none_or(|(_, prev)| prev != &doc) {
+                doc_keys.push((*f, doc));
+            }
         }
+        let text_k: Vec<Value> = if doc_keys.len() <= 1 {
+            let single = doc_keys.pop().map(|(_, d)| d).unwrap_or_else(|| json!({}));
+            vec![json!({ "t": 0, "s": single })]
+        } else {
+            doc_keys
+                .into_iter()
+                .map(|(f, d)| json!({ "t": f, "s": d }))
+                .collect()
+        };
         let ks = self.build_animated_ks(
             timeline,
             layer,
-            samples,
+            &adjusted_samples,
             [0.0, 0.0],
             origin_offset,
             force_dense_ks,
@@ -778,28 +877,6 @@ impl<'a> LottieBuilder<'a> {
         )?;
         let ind = *next_ind;
         *next_ind += 1;
-        let fmt_rgba = [
-            ((format.color >> 16) & 0xFF) as u8,
-            ((format.color >> 8) & 0xFF) as u8,
-            (format.color & 0xFF) as u8,
-            255,
-        ];
-        let [r, g, b, _] = representative.transform.color_transform.apply(fmt_rgba);
-        let justify = match format.effective_align_mode() {
-            "right" | "end" => 1,
-            "center" => 2,
-            "justify" | "justify_all" => 3,
-            _ => match format.align {
-                TextAlign::Left => 0,
-                TextAlign::Right => 1,
-                TextAlign::Center => 2,
-            },
-        };
-        let tracking = if format.size > 1e-3 {
-            round4((format.letter_spacing / format.size) * 1000.0)
-        } else {
-            0.0
-        };
         let obj = json!({
             "ddd": 0,
             "ind": ind,
@@ -810,21 +887,7 @@ impl<'a> LottieBuilder<'a> {
             "ao": if orient_auto { 1 } else { 0 },
             "t": {
                 "d": {
-                    "k": [{
-                        "t": 0,
-                        "s": {
-                            "s": round4(format.size),
-                            "f": f_name,
-                            "t": text.replace('\n', "\r"),
-                            "j": justify,
-                            "tr": tracking,
-                            "lh": round4(format.size * 1.2 + format.leading),
-                            "ls": 0,
-                            "fc": [round4(f64::from(r) / 255.0), round4(f64::from(g) / 255.0), round4(f64::from(b) / 255.0)],
-                            "sz": [round4(width), round4(height)],
-                            "ps": [0.0, 0.0]
-                        }
-                    }]
+                    "k": text_k
                 },
                 "p": {},
                 "m": {"g": 1, "a": {"a": 0, "k": [0, 0]}},

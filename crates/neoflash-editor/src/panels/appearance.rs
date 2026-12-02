@@ -803,28 +803,57 @@ impl Editor {
     }
 
     /// Expand live `Appearance` entries, path modifiers, and procedural vector effects into baked
-    /// Stage geometry in 1 Undo step (`T-233`).
+    /// Stage geometry in 1 Undo step (`T-233`, `ED-44`, `ED-83`).
     pub fn appearance_expand_selected(&mut self) -> bool {
+        self.finish_edits();
         let Some(element_id) = self.selected_vector_element_id() else {
             return false;
         };
+        if !self.layer_editable() {
+            return false;
+        }
+        let sym_id = self.symbol_id().to_owned();
         let layer_idx = self.layer;
         let frame = self.frame;
-        let mut expanded = false;
-        self.transact_named("Expand appearance", |editor| {
-            let symbol = editor.symbol_mut();
+        let mut candidate = self.project.clone();
+        let mut occupied_ids = candidate.collect_all_ids();
+        let (had_expandable, expanded_fx, expanded_app) = {
+            let Some(symbol) = candidate.symbol_mut(&sym_id) else {
+                return false;
+            };
             let Some(layer) = symbol.timeline.layers.get_mut(layer_idx) else {
-                return;
+                return false;
             };
             let key_frame = layer.key_at(frame).map(|k| k.frame).unwrap_or(frame);
             let Some(key) = layer.keyframes.iter_mut().find(|k| k.frame == key_frame) else {
-                return;
+                return false;
             };
-            let expanded_fx = key.expand_element_vector_effects(&element_id);
-            let expanded_app = !key.expand_element_appearance(&element_id).is_empty();
-            expanded = expanded_fx || expanded_app;
+            let had_fx = key.vector_effects(&element_id).is_some();
+            let had_app = key.appearance(&element_id).is_some();
+            let expanded_fx =
+                key.expand_element_vector_effects_with_occupied(&element_id, &mut occupied_ids);
+            let expanded_app = !key
+                .expand_element_appearance_with_occupied(&element_id, &mut occupied_ids)
+                .is_empty();
+            (had_fx || had_app, expanded_fx, expanded_app)
+        };
+        if !(expanded_fx || expanded_app) {
+            if had_expandable {
+                self.message(
+                    "Expand Appearance skipped: baked geometry would exceed path command limits.",
+                );
+            }
+            return false;
+        }
+        crate::timeline_commands::upgrade_all_format_versions(&mut candidate);
+        if let Err(err) = candidate.validate() {
+            self.message(format!("Cannot expand appearance: {err}"));
+            return false;
+        }
+        self.transact_named("Expand appearance", |editor| {
+            editor.project = candidate;
         });
-        expanded
+        true
     }
 
     /// Save the selected element's appearance as a reusable `VectorStyle` (Graphic Style) and bind
@@ -1186,9 +1215,12 @@ impl Editor {
         let mut edit_c32 =
             egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], display_a);
         let color_resp = ui.add_enabled_ui(visible, |ui| {
-            let cf = nf::ColorField::new(&mut edit_c32, color_label)
-                .width(ui.available_width())
-                .show(ui);
+            let cf = crate::paint_controls::show_safe_color_field(
+                ui,
+                &mut edit_c32,
+                color_label,
+                Some(ui.available_width()),
+            );
             crate::panels::dialog_helpers::track_rgba_popup(ui.ctx(), cf.response.id);
             let popup_changed = show_color32_field_popup(
                 ui,

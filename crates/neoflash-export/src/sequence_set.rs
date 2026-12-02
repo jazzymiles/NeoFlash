@@ -39,7 +39,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, ThreadId},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Hidden manifest filename recording NeoFlash-owned sequence files in an output directory.
@@ -119,7 +119,7 @@ struct DirectoryCommitLock {
 }
 
 impl DirectoryCommitLock {
-    fn acquire(directory: &Path) -> Result<Self, ExportError> {
+    fn open_lock_file(directory: &Path) -> Result<(PathBuf, fs::File), ExportError> {
         let path = directory.join(SEQUENCE_COMMIT_LOCK_FILENAME);
         if let Ok(metadata) = fs::symlink_metadata(&path)
             && (metadata.file_type().is_symlink() || !metadata.file_type().is_file())
@@ -135,8 +135,41 @@ impl DirectoryCommitLock {
             .create(true)
             .truncate(false)
             .open(&path)?;
+        Ok((path, file))
+    }
+
+    fn acquire(directory: &Path) -> Result<Self, ExportError> {
+        let (_path, file) = Self::open_lock_file(directory)?;
         file.lock_exclusive()?;
         Ok(Self { file })
+    }
+
+    fn acquire_bounded(directory: &Path, deadline: Instant) -> Result<Self, ExportError> {
+        let (path, file) = Self::open_lock_file(directory)?;
+        let mut sleep_ms = 2_u64;
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(Self { file }),
+                Err(err) => {
+                    let contended = err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+                    if !contended {
+                        return Err(ExportError::Io(err));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ExportError::Destination(format!(
+                            "timed out waiting for sequence output directory lock '{}'",
+                            path.display()
+                        )));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                    sleep_ms = (sleep_ms * 2).min(25);
+                }
+            }
+        }
     }
 }
 
@@ -176,6 +209,15 @@ pub struct SequenceCommitLease {
 impl SequenceCommitLease {
     /// Acquire the persistent sequence commit lock for an existing directory.
     pub fn acquire(directory: &Path) -> Result<Self, ExportError> {
+        Self::acquire_internal(directory, None)
+    }
+
+    /// Acquire the persistent sequence commit lock with an upper bound on lock contention wait.
+    pub fn acquire_bounded(directory: &Path, timeout: Duration) -> Result<Self, ExportError> {
+        Self::acquire_internal(directory, Some(Instant::now() + timeout))
+    }
+
+    fn acquire_internal(directory: &Path, deadline: Option<Instant>) -> Result<Self, ExportError> {
         let key = fs::canonicalize(directory)?;
         let owner = thread::current().id();
         let (lock_map, changed) = &*PROCESS_SEQUENCE_LOCKS;
@@ -193,9 +235,33 @@ impl SequenceCommitLease {
                     return Ok(Self { key, owner });
                 }
                 Some(_) => {
-                    drop(changed.wait(locks).map_err(|_| {
-                        ExportError::Io(std::io::Error::other("sequence lock state poisoned"))
-                    })?);
+                    if let Some(limit) = deadline {
+                        let now = Instant::now();
+                        if now >= limit {
+                            return Err(ExportError::Destination(format!(
+                                "timed out waiting for sequence output directory lock '{}'",
+                                key.display()
+                            )));
+                        }
+                        let (guard, wait_res) = changed
+                            .wait_timeout(locks, limit.saturating_duration_since(now))
+                            .map_err(|_| {
+                                ExportError::Io(std::io::Error::other(
+                                    "sequence lock state poisoned",
+                                ))
+                            })?;
+                        drop(guard);
+                        if wait_res.timed_out() && Instant::now() >= limit {
+                            return Err(ExportError::Destination(format!(
+                                "timed out waiting for sequence output directory lock '{}'",
+                                key.display()
+                            )));
+                        }
+                    } else {
+                        drop(changed.wait(locks).map_err(|_| {
+                            ExportError::Io(std::io::Error::other("sequence lock state poisoned"))
+                        })?);
+                    }
                 }
                 None => {
                     locks.insert(key.clone(), ProcessSequenceLock::Acquiring);
@@ -204,7 +270,10 @@ impl SequenceCommitLease {
                     // Never hold the process-wide map mutex while a different process may keep
                     // this directory's advisory lock. Otherwise an unrelated lease cannot be
                     // released and two processes can deadlock across different directories.
-                    let acquired = DirectoryCommitLock::acquire(&key);
+                    let acquired = match deadline {
+                        Some(limit) => DirectoryCommitLock::acquire_bounded(&key, limit),
+                        None => DirectoryCommitLock::acquire(&key),
+                    };
                     let mut locks = lock_map.lock().map_err(|_| {
                         ExportError::Io(std::io::Error::other("sequence lock state poisoned"))
                     })?;

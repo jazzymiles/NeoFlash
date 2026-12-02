@@ -1360,7 +1360,12 @@ impl Editor {
         ui.spacing_mut().item_spacing.y = gap;
 
         let w = crate::paint_controls::visible_row_width(ui);
-        ui.add(c::Search::new(&mut self.code_snippets.query, "Search snippets").width(w));
+        super::dialog_helpers::show_search_field(
+            ui,
+            &mut self.code_snippets.query,
+            "Search snippets",
+            Some(w),
+        );
 
         let query = self.code_snippets.query.trim().to_ascii_lowercase();
         let filtering = !query.is_empty();

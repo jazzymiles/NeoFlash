@@ -390,6 +390,7 @@ pub struct AuthoredPlayback {
     diagnostics: Vec<String>,
     reported_diagnostics: HashSet<String>,
     vars: HashMap<(Vec<Id>, String), PreviewValue>,
+    var_lifetimes: HashMap<Vec<Id>, u64>,
     registered_handlers: Vec<RegisteredHandler>,
     initialized_wrapper_placements: HashSet<(Vec<Id>, u64)>,
     executed_load_blocks: HashSet<(Vec<Id>, u64, usize)>,
@@ -454,6 +455,7 @@ impl AuthoredPlayback {
             diagnostics: Vec::new(),
             reported_diagnostics: HashSet::new(),
             vars: HashMap::new(),
+            var_lifetimes: HashMap::new(),
             registered_handlers: Vec::new(),
             initialized_wrapper_placements: HashSet::new(),
             executed_load_blocks: HashSet::new(),
@@ -523,6 +525,52 @@ impl AuthoredPlayback {
         self.looping
     }
 
+    pub(super) fn set_scoped_var(&mut self, path: Vec<Id>, key: String, val: PreviewValue) {
+        if !path.is_empty()
+            && let Some(live_lt) = self.player.lifetime_id(&path)
+            && let Some(prev_lt) = self.var_lifetimes.insert(path.clone(), live_lt)
+            && prev_lt != live_lt
+        {
+            self.vars.retain(|(p, _), _| p != &path);
+        }
+        self.vars.insert((path, key), val);
+    }
+
+    pub(super) fn ensure_scoped_var_default(&mut self, path: &[Id], key: &str) {
+        if !path.is_empty()
+            && let Some(live_lt) = self.player.lifetime_id(path)
+            && let Some(prev_lt) = self.var_lifetimes.insert(path.to_vec(), live_lt)
+            && prev_lt != live_lt
+        {
+            self.vars.retain(|(p, _), _| p.as_slice() != path);
+        }
+        self.vars
+            .entry((path.to_vec(), key.to_owned()))
+            .or_insert(PreviewValue::Undefined);
+    }
+
+    pub(super) fn reconcile_var_lifetimes(&mut self) {
+        let player = &self.player;
+        let var_lifetimes = &self.var_lifetimes;
+        self.vars.retain(|(path, _), _| {
+            if path.is_empty() {
+                return true;
+            }
+            let Some(live_lt) = player.lifetime_id(path) else {
+                return false;
+            };
+            var_lifetimes
+                .get(path)
+                .is_none_or(|&recorded| recorded == live_lt)
+        });
+        self.var_lifetimes
+            .retain(|path, lt| self.player.lifetime_id(path) == Some(*lt));
+        self.initialized_wrapper_placements
+            .retain(|(path, lt)| self.player.lifetime_id(path) == Some(*lt));
+        self.executed_load_blocks
+            .retain(|(path, lt, _)| self.player.lifetime_id(path) == Some(*lt));
+    }
+
     fn switch_root_scene(
         &mut self,
         project: &Project,
@@ -530,15 +578,25 @@ impl AuthoredPlayback {
         target_frame: u32,
         playing: bool,
     ) {
-        let mut player = Player::with_source_root(project, Some(target_symbol.clone()));
+        let had_sounds = self.player.has_started_sounds();
+        let had_videos = self.player.has_started_videos();
+        let initial_playing = if target_frame == 0 { playing } else { true };
+        let mut player =
+            Player::with_source_root_playing(project, Some(target_symbol.clone()), initial_playing);
         if target_frame != 0 {
             player.drain_sound_commands();
             player.drain_video_commands();
             player.drain_scripts();
             player.runtime_scripts.clear();
             player.seek(project, target_frame);
+            player.set_playing(playing);
         }
-        player.set_playing(playing);
+        if had_sounds {
+            player.sound.prepend_stop_all();
+        }
+        if had_videos {
+            player.video.prepend_stop_all();
+        }
         self.symbol = target_symbol.clone();
         self.player = player;
         self.button_root = project
@@ -563,6 +621,7 @@ impl AuthoredPlayback {
             }
         }
         self.vars.retain(|(path, _), _| path.is_empty());
+        self.var_lifetimes.clear();
         self.initialized_wrapper_placements.clear();
         self.executed_load_blocks.clear();
     }
@@ -617,6 +676,7 @@ impl AuthoredPlayback {
                 return;
             }
             self.player.tick(project);
+            self.reconcile_var_lifetimes();
         }
         self.process_scripts(project);
         if self.live_scripts {
@@ -848,6 +908,7 @@ impl AuthoredPlayback {
     }
 
     fn prune_stale_handlers(&mut self) {
+        self.reconcile_var_lifetimes();
         self.registered_handlers
             .retain(|h| self.player.lifetime_id(&h.target_path) == Some(h.target_lifetime));
     }
@@ -924,6 +985,7 @@ impl AuthoredPlayback {
     }
 
     fn process_scripts(&mut self, project: &Project) {
+        self.reconcile_var_lifetimes();
         let dispatches = self.player.drain_scripts();
         self.player.runtime_scripts.clear();
         if !self.live_scripts {
@@ -1133,14 +1195,15 @@ impl AuthoredPlayback {
         else {
             return;
         };
-        let local_fns = collect_local_functions(&expanded_script.source);
+        let stmts = split_script_statements(&expanded_script.source);
+        let local_fns = collect_local_functions_from_statements(&stmts);
         let prev_lang = self.current_language;
         self.current_language = expanded_script.language;
-        self.execute_block(
+        self.execute_block_statements(
             project,
             &dispatch.target_path,
             &dispatch.event,
-            &expanded_script.source,
+            &stmts,
             &origin,
             1,
             &local_fns,

@@ -516,7 +516,42 @@ impl<'a> LottieBuilder<'a> {
 
         let asset_id = self.alloc_unique_asset_id("img_", resource_id);
         if self.package_external_images {
-            let filename = format!("{asset_id}.{ext}");
+            let mut filename = format!("{asset_id}.{ext}");
+            if let Some(images_dir) = self.external_images_dir {
+                let conflicts_with_disk = |cand: &str| -> bool {
+                    let path = images_dir.join(cand);
+                    match std::fs::read(&path) {
+                        Ok(existing) => existing != encoded_bytes,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            path.symlink_metadata().is_ok()
+                        }
+                        Err(_) => true,
+                    }
+                };
+                if conflicts_with_disk(&filename) {
+                    let hash8 = &crate::sha256_hex(&encoded_bytes)[..8];
+                    let stem_candidate = self
+                        .output_stem_slug
+                        .as_deref()
+                        .map(|stem| format!("{stem}_{asset_id}.{ext}"));
+                    if let Some(sc) = stem_candidate.filter(|sc| !conflicts_with_disk(sc)) {
+                        filename = sc;
+                    } else {
+                        let base_hashed = if let Some(stem) = self.output_stem_slug.as_deref() {
+                            format!("{stem}_{asset_id}_{hash8}")
+                        } else {
+                            format!("{asset_id}_{hash8}")
+                        };
+                        let mut cand = format!("{base_hashed}.{ext}");
+                        let mut seq = 2u32;
+                        while conflicts_with_disk(&cand) {
+                            cand = format!("{base_hashed}_{seq}.{ext}");
+                            seq += 1;
+                        }
+                        filename = cand;
+                    }
+                }
+            }
             self.external_images.push(ExternalImageFile {
                 relative_path: format!("images/{filename}"),
                 bytes: encoded_bytes,

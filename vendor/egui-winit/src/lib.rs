@@ -652,7 +652,14 @@ impl State {
         pos_in_pixels: winit::dpi::PhysicalPosition<f64>,
     ) {
         let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
+        self.on_cursor_moved_with_scale(pixels_per_point, pos_in_pixels);
+    }
 
+    fn on_cursor_moved_with_scale(
+        &mut self,
+        pixels_per_point: f32,
+        pos_in_pixels: winit::dpi::PhysicalPosition<f64>,
+    ) {
         let pos_in_points = egui::pos2(
             pos_in_pixels.x as f32 / pixels_per_point,
             pos_in_pixels.y as f32 / pixels_per_point,
@@ -683,7 +690,10 @@ impl State {
 
     fn on_touch(&mut self, window: &Window, touch: &winit::event::Touch) {
         let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
+        self.on_touch_with_scale(pixels_per_point, touch);
+    }
 
+    fn on_touch_with_scale(&mut self, pixels_per_point: f32, touch: &winit::event::Touch) {
         // Emit touch event
         self.egui_input.events.push(egui::Event::Touch {
             device_id: egui::TouchDeviceId(egui::epaint::util::hash(touch.device_id)),
@@ -708,41 +718,53 @@ impl State {
                 None => None,
             },
         });
-        // If we're not yet translating a touch or we're translating this very
-        // touch …
-        if self.pointer_touch_id.is_none() || self.pointer_touch_id.unwrap_or_default() == touch.id
-        {
-            // … emit PointerButton resp. PointerMoved events to emulate mouse
-            match touch.phase {
-                winit::event::TouchPhase::Started => {
-                    self.pointer_touch_id = Some(touch.id);
-                    // First move the pointer to the right location
-                    self.on_cursor_moved(window, touch.location);
-                    self.on_mouse_button_input(
-                        winit::event::ElementState::Pressed,
-                        winit::event::MouseButton::Left,
-                    );
-                }
-                winit::event::TouchPhase::Moved => {
-                    self.on_cursor_moved(window, touch.location);
-                }
-                winit::event::TouchPhase::Ended => {
-                    self.pointer_touch_id = None;
-                    self.on_mouse_button_input(
-                        winit::event::ElementState::Released,
-                        winit::event::MouseButton::Left,
-                    );
-                    // The pointer should vanish completely to not get any
-                    // hover effects
-                    self.pointer_pos_in_points = None;
-                    self.egui_input.events.push(egui::Event::PointerGone);
-                }
-                winit::event::TouchPhase::Cancelled => {
-                    self.pointer_touch_id = None;
-                    self.pointer_pos_in_points = None;
-                    self.egui_input.events.push(egui::Event::PointerGone);
-                }
+        // Translate a single owning touch into pointer events without letting untracked
+        // Ended/Cancelled touches corrupt active mouse state or leave primary_down stuck.
+        match touch.phase {
+            winit::event::TouchPhase::Started
+                if self.pointer_touch_id.is_none() || self.pointer_touch_id == Some(touch.id) =>
+            {
+                self.pointer_touch_id = Some(touch.id);
+                // First move the pointer to the right location
+                self.on_cursor_moved_with_scale(pixels_per_point, touch.location);
+                self.on_mouse_button_input(
+                    winit::event::ElementState::Pressed,
+                    winit::event::MouseButton::Left,
+                );
             }
+            winit::event::TouchPhase::Moved if self.pointer_touch_id == Some(touch.id) => {
+                self.on_cursor_moved_with_scale(pixels_per_point, touch.location);
+            }
+            winit::event::TouchPhase::Ended if self.pointer_touch_id == Some(touch.id) => {
+                self.pointer_touch_id = None;
+                self.on_mouse_button_input(
+                    winit::event::ElementState::Released,
+                    winit::event::MouseButton::Left,
+                );
+                // The pointer should vanish completely to not get any
+                // hover effects
+                self.pointer_pos_in_points = None;
+                self.last_pointer_pos_in_points = None;
+                self.egui_input.events.push(egui::Event::PointerGone);
+            }
+            winit::event::TouchPhase::Cancelled if self.pointer_touch_id == Some(touch.id) => {
+                let cancel_pos = egui::pos2(-1.0e6, -1.0e6);
+                self.pointer_touch_id = None;
+                self.pointer_pos_in_points = None;
+                self.last_pointer_pos_in_points = None;
+                self.any_pointer_button_down = false;
+                self.egui_input
+                    .events
+                    .push(egui::Event::PointerMoved(cancel_pos));
+                self.egui_input.events.push(egui::Event::PointerButton {
+                    pos: cancel_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: self.egui_input.modifiers,
+                });
+                self.egui_input.events.push(egui::Event::PointerGone);
+            }
+            _ => {}
         }
     }
 
@@ -1160,8 +1182,104 @@ fn append_paste_events(
 
 #[cfg(test)]
 mod neoflash_paste_tests {
-    use super::{append_paste_events, resolve_mouse_button_event_pos};
-    use egui::{Event, Key, Modifiers, pos2};
+    use super::{State, append_paste_events, resolve_mouse_button_event_pos};
+    use egui::{Event, Key, Modifiers, Rect, ViewportId, pos2, vec2};
+    use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
+    use winit::{
+        dpi::PhysicalPosition,
+        event::{DeviceId, ElementState, MouseButton, Touch, TouchPhase},
+    };
+
+    struct HeadlessDisplay;
+
+    impl HasDisplayHandle for HeadlessDisplay {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Err(HandleError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn t511_cancelled_touch_releases_primary_without_click_and_ignores_untracked_touches() {
+        let ctx = egui::Context::default();
+        let mut state = State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            &HeadlessDisplay,
+            Some(1.0),
+            None,
+            None,
+        );
+
+        let touch = |id: u64, phase: TouchPhase, x: f64, y: f64| Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: PhysicalPosition::new(x, y),
+            force: None,
+            id,
+        };
+
+        // Frame 1: Start touch on a button at (40, 20).
+        state.on_touch_with_scale(1.0, &touch(7, TouchPhase::Started, 40.0, 20.0));
+        let mut raw = std::mem::take(&mut state.egui_input);
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)));
+        let mut clicked_start = false;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let btn = ui.put(
+                    Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 30.0)),
+                    egui::Button::new("Tap"),
+                );
+                clicked_start = btn.clicked();
+            });
+            assert!(ctx.input(|i| i.pointer.primary_down()));
+        });
+        assert!(!clicked_start);
+
+        // Stray Cancelled/Ended for a non-owning touch ID must be ignored while touch 7 owns pointer.
+        state.on_touch_with_scale(1.0, &touch(99, TouchPhase::Cancelled, 40.0, 20.0));
+        assert_eq!(state.pointer_touch_id, Some(7));
+
+        // Frame 2: Cancel owning touch 7 -> primary_down must clear AND button must NOT fire clicked().
+        state.on_touch_with_scale(1.0, &touch(7, TouchPhase::Cancelled, 40.0, 20.0));
+        assert_eq!(state.pointer_touch_id, None);
+        assert!(!state.any_pointer_button_down);
+        let mut raw_cancel = std::mem::take(&mut state.egui_input);
+        raw_cancel.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)));
+        let mut clicked_cancel = false;
+        let _ = ctx.run(raw_cancel, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let btn = ui.put(
+                    Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 30.0)),
+                    egui::Button::new("Tap"),
+                );
+                clicked_cancel = btn.clicked();
+            });
+            assert!(
+                !ctx.input(|i| i.pointer.primary_down()),
+                "cancelled touch must release emulated primary pointer"
+            );
+        });
+        assert!(
+            !clicked_cancel,
+            "cancelled touch must not synthesize a button click"
+        );
+
+        // Frame 3: Hold a real mouse button (`pointer_touch_id == None`), then send an untracked
+        // TouchPhase::Cancelled / Ended; mouse primary_down and cursor position must remain intact.
+        state.on_cursor_moved_with_scale(1.0, PhysicalPosition::new(50.0, 25.0));
+        state.on_mouse_button_input(ElementState::Pressed, MouseButton::Left);
+        state.on_touch_with_scale(1.0, &touch(42, TouchPhase::Cancelled, 50.0, 25.0));
+        state.on_touch_with_scale(1.0, &touch(42, TouchPhase::Ended, 50.0, 25.0));
+        assert_eq!(state.pointer_pos_in_points, Some(pos2(50.0, 25.0)));
+        let mut raw_mouse = std::mem::take(&mut state.egui_input);
+        raw_mouse.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)));
+        let _ = ctx.run(raw_mouse, |ctx| {
+            assert!(
+                ctx.input(|i| i.pointer.primary_down()),
+                "untracked touch end/cancel must not release real mouse button"
+            );
+        });
+    }
 
     #[test]
     fn t505_mouse_release_after_cursor_left_uses_last_known_pos_instead_of_sticking_down() {

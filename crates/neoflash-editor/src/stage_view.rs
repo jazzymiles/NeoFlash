@@ -75,6 +75,40 @@ pub enum SnapAccuracy {
 const GRID_SNAP_MAX_CELL_FRACTION: f64 = 0.28;
 const SNAP_RING_APPROACH_FACTOR: f64 = 1.6;
 
+/// Scales a manual ruler label step up by `1, 2, 5 × 10^k` when needed so minor subdivisions
+/// (`step / 10`) are never denser than 1 screen point, without mutating [`ViewPrefs::label_every`].
+pub(crate) fn bounded_manual_ruler_step(label_every: f64, unit: f32, axis_zoom: f32) -> f32 {
+    let safe_unit = if unit.is_finite() && unit > 0.0 {
+        unit
+    } else {
+        1.0
+    };
+    let safe_every = if label_every.is_finite() && label_every > 0.0 {
+        label_every as f32
+    } else {
+        100.0
+    };
+    let base_every = (safe_every / safe_unit).max(1.0e-3);
+    let unit_zoom = if axis_zoom.is_finite() {
+        axis_zoom.abs().max(1.0e-3) * safe_unit
+    } else {
+        1.0e-3 * safe_unit
+    };
+    if (base_every / 10.0) * unit_zoom >= 1.0 {
+        return base_every;
+    }
+    for exp in 0..=12 {
+        let decade = 10.0_f32.powi(exp);
+        for mult in [1.0_f32, 2.0, 5.0] {
+            let candidate = base_every * mult * decade;
+            if (candidate / 10.0) * unit_zoom >= 1.0 {
+                return candidate;
+            }
+        }
+    }
+    (10.0 / unit_zoom).max(base_every)
+}
+
 impl SnapAccuracy {
     pub const ALL: [Self; 3] = [Self::MustBeClose, Self::Normal, Self::CanBeDistant];
     /// Tolerance in screen points (zoom-independent).
@@ -271,6 +305,13 @@ pub(crate) struct GuideDrag {
     began: bool,
 }
 
+#[derive(Clone, Debug)]
+struct ObjectSnapCache {
+    stamp: u64,
+    lines_x: Vec<f64>,
+    lines_y: Vec<f64>,
+}
+
 /// Session state of the stage view chrome.
 #[derive(Clone, Debug)]
 pub(crate) struct StageView {
@@ -301,6 +342,8 @@ pub(crate) struct StageView {
     pub fitted_zoom: Option<f32>,
     /// Stage viewport size used for the last automatic fit.
     pub last_stage_size: Option<Vec2>,
+    /// Transient `O(1)` drag cache of unselected object snap lines (`ED-51`).
+    object_snap_cache: std::cell::RefCell<Option<ObjectSnapCache>>,
 }
 
 impl Default for StageView {
@@ -321,6 +364,7 @@ impl Default for StageView {
             auto_fit: true,
             fitted_zoom: None,
             last_stage_size: None,
+            object_snap_cache: std::cell::RefCell::new(None),
         }
     }
 }
@@ -502,24 +546,156 @@ impl Editor {
         (!snapper.is_empty()).then_some(snapper)
     }
 
+    fn compute_object_snap_stamp(&self, eligible: &std::collections::HashSet<&str>) -> u64 {
+        use neoflash_core::ElementKind;
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.edit_session.revision.hash(&mut h);
+        self.symbol_id().hash(&mut h);
+        self.frame.hash(&mut h);
+        self.playing.hash(&mut h);
+        self.project.fps.hash(&mut h);
+        self.project.symbols.len().hash(&mut h);
+        self.history.can_undo().hash(&mut h);
+        self.history.can_redo().hash(&mut h);
+        self.history.retained_delta_elements().hash(&mut h);
+        eligible.len().hash(&mut h);
+        let hash_el = |el: &neoflash_core::Element,
+                       h: &mut std::collections::hash_map::DefaultHasher| {
+            el.id.hash(h);
+            el.visible.hash(h);
+            let t = &el.transform;
+            for v in [t.x, t.y, t.scale_x, t.scale_y, t.rotation, t.skew] {
+                v.to_bits().hash(h);
+            }
+            match &el.kind {
+                ElementKind::Rectangle { width, height, .. }
+                | ElementKind::Ellipse { width, height, .. }
+                | ElementKind::TextBox { width, height, .. }
+                | ElementKind::Video { width, height } => {
+                    1u8.hash(h);
+                    width.to_bits().hash(h);
+                    height.to_bits().hash(h);
+                }
+                ElementKind::Bitmap {
+                    resource_id,
+                    width,
+                    height,
+                    ..
+                } => {
+                    2u8.hash(h);
+                    resource_id.hash(h);
+                    width.hash(h);
+                    height.hash(h);
+                }
+                ElementKind::Text {
+                    text, font_size, ..
+                } => {
+                    3u8.hash(h);
+                    text.len().hash(h);
+                    font_size.to_bits().hash(h);
+                }
+                ElementKind::Path {
+                    commands,
+                    stroke_width,
+                    ..
+                }
+                | ElementKind::PaintedPath {
+                    commands,
+                    stroke_width,
+                    ..
+                } => {
+                    4u8.hash(h);
+                    commands.len().hash(h);
+                    stroke_width.to_bits().hash(h);
+                    if let Some(first) = commands.first() {
+                        std::mem::discriminant(first).hash(h);
+                    }
+                    if let Some(last) = commands.last() {
+                        std::mem::discriminant(last).hash(h);
+                    }
+                }
+                ElementKind::Instance {
+                    symbol_id,
+                    playback,
+                } => {
+                    5u8.hash(h);
+                    symbol_id.hash(h);
+                    std::mem::discriminant(playback).hash(h);
+                    if let neoflash_core::InstancePlayback::SingleFrame(f) = playback {
+                        f.hash(h);
+                    }
+                }
+            }
+        };
+        for layer in &self.symbol().timeline.layers {
+            layer.id.hash(&mut h);
+            layer.visible.hash(&mut h);
+            layer.locked.hash(&mut h);
+            self.is_layer_id_effectively_soloed(&layer.id).hash(&mut h);
+            std::mem::discriminant(&layer.properties.role).hash(&mut h);
+            layer.properties.motion_guide.hash(&mut h);
+            layer.properties.groups.len().hash(&mut h);
+            if let Some(key) = layer.key_at(self.frame) {
+                key.frame.hash(&mut h);
+                key.tween.is_some().hash(&mut h);
+                key.element_parents.len().hash(&mut h);
+                key.asset_warps.len().hash(&mut h);
+                key.vector_effects.len().hash(&mut h);
+                for el in &key.elements {
+                    if eligible.contains(el.id.as_str()) {
+                        hash_el(el, &mut h);
+                    }
+                }
+                if key.tween.is_some()
+                    && let Some(next_key) = layer.keyframes.iter().find(|k| k.frame > key.frame)
+                {
+                    next_key.frame.hash(&mut h);
+                    for el in &next_key.elements {
+                        if eligible.contains(el.id.as_str()) {
+                            hash_el(el, &mut h);
+                        }
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
     fn collect_object_snap_lines(&self, out_x: &mut Vec<f64>, out_y: &mut Vec<f64>) {
         use neoflash_core::ElementKind;
-        let eligible: std::collections::HashSet<Id> = self
-            .editable_targets()
-            .into_iter()
-            .filter(|t| !self.selection.targets.contains(t))
-            .map(|t| t.element)
+        let selected_set: std::collections::HashSet<(&str, &str)> = self
+            .selection
+            .targets
+            .iter()
+            .map(|t| (t.layer.as_str(), t.element.as_str()))
+            .collect();
+        let editable = self.editable_targets();
+        let eligible: std::collections::HashSet<&str> = editable
+            .iter()
+            .filter(|t| !selected_set.contains(&(t.layer.as_str(), t.element.as_str())))
+            .map(|t| t.element.as_str())
             .collect();
         if eligible.is_empty() {
             return;
         }
-        let mut boxes: Vec<(Id, [f64; 4])> = Vec::new();
+        let stamp = self.compute_object_snap_stamp(&eligible);
+        if let Some(cached) = self.stage_view.object_snap_cache.borrow().as_ref()
+            && cached.stamp == stamp
+        {
+            out_x.extend_from_slice(&cached.lines_x);
+            out_y.extend_from_slice(&cached.lines_y);
+            return;
+        }
+        let mut boxes: Vec<[f64; 4]> = Vec::with_capacity(eligible.len());
+        let mut box_index: std::collections::HashMap<Id, usize> =
+            std::collections::HashMap::with_capacity(eligible.len());
         let scene = neoflash_core::evaluate(&self.project, self.symbol_id(), self.frame);
         for item in &scene {
             let Some(top_id) = item.instance_path.first() else {
                 continue;
             };
-            if !eligible.contains(top_id) {
+            if !eligible.contains(top_id.as_str()) {
                 continue;
             }
             let local = match &item.kind {
@@ -577,35 +753,39 @@ impl Editor {
             if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
                 continue;
             }
-            if let Some((_, b)) = boxes.iter_mut().find(|(id, _)| id == top_id) {
+            if let Some(&idx) = box_index.get(top_id) {
+                let b = &mut boxes[idx];
                 b[0] = b[0].min(min_x);
                 b[1] = b[1].min(min_y);
                 b[2] = b[2].max(max_x);
                 b[3] = b[3].max(max_y);
             } else {
-                boxes.push((top_id.clone(), [min_x, min_y, max_x, max_y]));
+                let idx = boxes.len();
+                boxes.push([min_x, min_y, max_x, max_y]);
+                box_index.insert(top_id.clone(), idx);
             }
         }
         if !self.playing {
             for (target, empty_el) in self.empty_editable_instances(&scene) {
-                if eligible.contains(&target.element)
+                if eligible.contains(target.element.as_str())
                     && empty_el.transform.x.is_finite()
                     && empty_el.transform.y.is_finite()
-                    && !boxes.iter().any(|(id, _)| *id == target.element)
+                    && !box_index.contains_key(&target.element)
                 {
-                    boxes.push((
-                        target.element,
-                        [
-                            empty_el.transform.x,
-                            empty_el.transform.y,
-                            empty_el.transform.x,
-                            empty_el.transform.y,
-                        ],
-                    ));
+                    let idx = boxes.len();
+                    boxes.push([
+                        empty_el.transform.x,
+                        empty_el.transform.y,
+                        empty_el.transform.x,
+                        empty_el.transform.y,
+                    ]);
+                    box_index.insert(target.element, idx);
                 }
             }
         }
-        for (_, [min_x, min_y, max_x, max_y]) in boxes {
+        let start_x = out_x.len();
+        let start_y = out_y.len();
+        for [min_x, min_y, max_x, max_y] in boxes {
             if (max_x - min_x).abs() <= 1e-9 {
                 out_x.push(min_x);
             } else {
@@ -617,6 +797,11 @@ impl Editor {
                 out_y.extend([min_y, (min_y + max_y) * 0.5, max_y]);
             }
         }
+        *self.stage_view.object_snap_cache.borrow_mut() = Some(ObjectSnapCache {
+            stamp,
+            lines_x: out_x[start_x..].to_vec(),
+            lines_y: out_y[start_y..].to_vec(),
+        });
     }
 
     /// Snap a point dragged from `press` to `pos` (screen) whose stage position at the press was
@@ -1162,7 +1347,10 @@ impl Editor {
         };
         let v = self.stage_view.prefs.clone();
         let unit = v.units.pixels();
-        let every = (!v.labels_auto).then_some(v.label_every as f32 / unit);
+        let every_h = (!v.labels_auto)
+            .then(|| bounded_manual_ruler_step(v.label_every, unit, horizontal_zoom));
+        let every_v =
+            (!v.labels_auto).then(|| bounded_manual_ruler_step(v.label_every, unit, vertical_zoom));
         let strip = |id: &str, rect: Rect, paint: &dyn Fn(&egui::Painter, Rect)| {
             egui::Area::new(egui::Id::new(id))
                 .order(egui::Order::Middle)
@@ -1185,7 +1373,7 @@ impl Editor {
                 zero.x,
                 horizontal_zoom,
                 unit,
-                every,
+                every_h,
             )
         });
         let vertical = strip("stage-ruler-vertical", layout.vertical, &|p, r| {
@@ -1197,7 +1385,7 @@ impl Editor {
                 zero.y,
                 vertical_zoom,
                 unit,
-                every,
+                every_v,
             )
         });
         let corner = strip("stage-ruler-corner", layout.corner, &|p, r| {

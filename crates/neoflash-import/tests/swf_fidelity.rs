@@ -2827,3 +2827,221 @@ fn swf_player_backward_seek_step_and_restart_reset_dynamic_clips_tombstones_and_
     assert_eq!(player.step_frame(), s1);
     assert_eq!(player.step_frame(), s2);
 }
+
+#[test]
+fn avm1_action_add_numeric_vs_action_add2_string_concatenation() {
+    let temp = TempDir::new("neoflash-avm1-action-add");
+    let mut act = Vec::new();
+    avm1_push_str(&mut act, "2");
+    avm1_push_str(&mut act, "3");
+    act.extend_from_slice(&[0x0A, 0x26]); // ActionAdd -> 5, Trace
+    avm1_push_str(&mut act, "2");
+    avm1_push_str(&mut act, "3");
+    act.extend_from_slice(&[0x47, 0x26, 0x07, 0x00]); // ActionAdd2 -> "23", Trace, Stop
+
+    let mut tags = Vec::new();
+    swf_tag(&mut tags, 12, &act);
+    swf_tag(&mut tags, 1, &[]);
+    let swf_bytes = wrap_swf(SwfCompression::Uncompressed, 8, 1, &tags);
+    let path = temp.0.join("action-add.swf");
+    fs::write(&path, &swf_bytes).unwrap();
+
+    let mut player = SwfBytecodePlayer::from_bytes(&swf_bytes).unwrap();
+    let s0 = player.step_frame();
+    assert_eq!(s0.traces, vec!["5", "23"]);
+
+    let project = import_project(&path).unwrap();
+    let root = project.symbol(&project.root).unwrap();
+    let src = &root.timeline.scripts[0].script.source;
+    assert!(
+        src.contains("trace((Number(\"2\") + Number(\"3\")));"),
+        "SWF4 ActionAdd (0x0A) must emit numeric coercion: {src}"
+    );
+    assert!(
+        src.contains("trace((\"2\" + \"3\"));"),
+        "SWF5+ ActionAdd2 (0x47) must keep dynamic +: {src}"
+    );
+}
+
+#[test]
+fn avm2_detached_subtree_materializes_on_stage_attach_and_reattach() {
+    for detach_and_mutate in [false, true] {
+        let mut pool = MiniAbcBuilder::default();
+        let mn_main = pool.qname("", "MainTimeline");
+        let mn_mc = pool.qname("flash.display", "MovieClip");
+        let mn_sprite = pool.qname("flash.display", "Sprite");
+        let mn_shape = pool.qname("flash.display", "Shape");
+        let mn_name = pool.qname("", "name");
+        let mn_x = pool.qname("", "x");
+        let mn_y = pool.qname("", "y");
+        let mn_graphics = pool.qname("", "graphics");
+        let mn_begin_fill = pool.qname("", "beginFill");
+        let mn_draw_rect = pool.qname("", "drawRect");
+        let mn_end_fill = pool.qname("", "endFill");
+        let mn_add_child = pool.qname("", "addChild");
+        let mn_remove_child = pool.qname("", "removeChild");
+        let s_root_box = pool.str_idx("rootBox");
+        let s_mid = pool.str_idx("mid");
+        let s_leaf = pool.str_idx("leaf");
+        let s_leaf2 = pool.str_idx("leaf2");
+
+        let mut iinit = vec![0xD0, 0x30];
+        // local 1 = new Sprite() ("rootBox")
+        iinit.push(0x5D);
+        write_u30(&mut iinit, mn_sprite);
+        iinit.push(0x4A);
+        write_u30(&mut iinit, mn_sprite);
+        write_u30(&mut iinit, 0);
+        iinit.push(0xD5);
+        iinit.extend_from_slice(&[0xD1, 0x2C]);
+        write_u30(&mut iinit, s_root_box);
+        iinit.push(0x61);
+        write_u30(&mut iinit, mn_name);
+
+        // local 2 = new Sprite() ("mid", x = 12)
+        iinit.push(0x5D);
+        write_u30(&mut iinit, mn_sprite);
+        iinit.push(0x4A);
+        write_u30(&mut iinit, mn_sprite);
+        write_u30(&mut iinit, 0);
+        iinit.push(0xD6);
+        iinit.extend_from_slice(&[0xD2, 0x2C]);
+        write_u30(&mut iinit, s_mid);
+        iinit.push(0x61);
+        write_u30(&mut iinit, mn_name);
+        iinit.extend_from_slice(&[0xD2, 0x24, 12, 0x61]);
+        write_u30(&mut iinit, mn_x);
+
+        // local 3 = new Shape() ("leaf", y = 8) with 20x20 fill
+        iinit.push(0x5D);
+        write_u30(&mut iinit, mn_shape);
+        iinit.push(0x4A);
+        write_u30(&mut iinit, mn_shape);
+        write_u30(&mut iinit, 0);
+        iinit.push(0xD7);
+        iinit.extend_from_slice(&[0xD3, 0x2C]);
+        write_u30(&mut iinit, s_leaf);
+        iinit.push(0x61);
+        write_u30(&mut iinit, mn_name);
+        iinit.extend_from_slice(&[0xD3, 0x24, 8, 0x61]);
+        write_u30(&mut iinit, mn_y);
+        iinit.extend_from_slice(&[0xD3, 0x66]);
+        write_u30(&mut iinit, mn_graphics);
+        iinit.push(0x25);
+        write_u30(&mut iinit, 255);
+        iinit.push(0x4F);
+        write_u30(&mut iinit, mn_begin_fill);
+        write_u30(&mut iinit, 1);
+        iinit.extend_from_slice(&[0xD3, 0x66]);
+        write_u30(&mut iinit, mn_graphics);
+        iinit.extend_from_slice(&[0x24, 0, 0x24, 0, 0x24, 20, 0x24, 20, 0x4F]);
+        write_u30(&mut iinit, mn_draw_rect);
+        write_u30(&mut iinit, 4);
+        iinit.extend_from_slice(&[0xD3, 0x66]);
+        write_u30(&mut iinit, mn_graphics);
+        iinit.push(0x4F);
+        write_u30(&mut iinit, mn_end_fill);
+        write_u30(&mut iinit, 0);
+
+        // Detached hierarchy: mid.addChild(leaf); rootBox.addChild(mid); this.addChild(rootBox);
+        iinit.extend_from_slice(&[0xD2, 0xD3, 0x4F]);
+        write_u30(&mut iinit, mn_add_child);
+        write_u30(&mut iinit, 1);
+        iinit.extend_from_slice(&[0xD1, 0xD2, 0x4F]);
+        write_u30(&mut iinit, mn_add_child);
+        write_u30(&mut iinit, 1);
+        iinit.extend_from_slice(&[0xD0, 0xD1, 0x4F]);
+        write_u30(&mut iinit, mn_add_child);
+        write_u30(&mut iinit, 1);
+
+        if detach_and_mutate {
+            // Remove rootBox from Stage, add leaf2 to mid while detached, then re-add rootBox!
+            iinit.extend_from_slice(&[0xD0, 0xD1, 0x4F]);
+            write_u30(&mut iinit, mn_remove_child);
+            write_u30(&mut iinit, 1);
+
+            // local 4 = new Shape() ("leaf2", x = 30)
+            iinit.push(0x5D);
+            write_u30(&mut iinit, mn_shape);
+            iinit.push(0x4A);
+            write_u30(&mut iinit, mn_shape);
+            write_u30(&mut iinit, 0);
+            iinit.extend_from_slice(&[0x63, 4]);
+            iinit.extend_from_slice(&[0x62, 4, 0x2C]);
+            write_u30(&mut iinit, s_leaf2);
+            iinit.push(0x61);
+            write_u30(&mut iinit, mn_name);
+            iinit.extend_from_slice(&[0x62, 4, 0x24, 30, 0x61]);
+            write_u30(&mut iinit, mn_x);
+
+            // mid.addChild(leaf2) while mid's ancestor rootBox is detached!
+            iinit.extend_from_slice(&[0xD2, 0x62, 4, 0x4F]);
+            write_u30(&mut iinit, mn_add_child);
+            write_u30(&mut iinit, 1);
+
+            // Re-attach rootBox to Stage
+            iinit.extend_from_slice(&[0xD0, 0xD1, 0x4F]);
+            write_u30(&mut iinit, mn_add_child);
+            write_u30(&mut iinit, 1);
+        }
+        iinit.push(0x47); // returnvoid
+
+        let mut abc = Vec::new();
+        pool.write_constant_pool(&mut abc);
+        write_u30(&mut abc, 3);
+        for _ in 0..3 {
+            abc.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        write_u30(&mut abc, 0);
+        write_u30(&mut abc, 1);
+        write_u30(&mut abc, mn_main);
+        write_u30(&mut abc, mn_mc);
+        abc.extend_from_slice(&[0x01, 0, 0, 0]);
+        abc.extend_from_slice(&[1, 0]);
+        abc.extend_from_slice(&[1, 2, 1]);
+        write_u30(&mut abc, mn_main);
+        abc.extend_from_slice(&[0x04, 1, 0]);
+        write_u30(&mut abc, 3);
+        abc.extend_from_slice(&[0, 8, 6, 1, 3]);
+        write_u30(&mut abc, iinit.len() as u32);
+        abc.extend_from_slice(&iinit);
+        abc.extend_from_slice(&[0, 0]);
+        abc.extend_from_slice(&[1, 1, 1, 1, 2, 1, 0x47, 0, 0]);
+        abc.extend_from_slice(&[2, 1, 1, 1, 2, 1, 0x47, 0, 0]);
+
+        let mut do_abc = vec![1, 0, 0, 0];
+        do_abc.extend_from_slice(b"frame\0");
+        do_abc.extend_from_slice(&abc);
+        let mut tags = Vec::new();
+        swf_tag(&mut tags, 69, &[0x08, 0x00, 0x00, 0x00]);
+        swf_tag(&mut tags, 82, &do_abc);
+        let mut sym_cls = vec![1, 0, 0, 0];
+        sym_cls.extend_from_slice(b"MainTimeline\0");
+        swf_tag(&mut tags, 76, &sym_cls);
+        swf_tag(&mut tags, 1, &[]);
+
+        let swf_bytes = wrap_swf(SwfCompression::Uncompressed, 10, 1, &tags);
+        let mut player = SwfBytecodePlayer::from_bytes(&swf_bytes).unwrap();
+        let s0 = player.step_frame();
+        assert_eq!(s0.display_list.len(), 1);
+        let root_box = &s0.display_list[0];
+        assert_eq!(root_box.name, "rootBox");
+        assert_eq!(root_box.children.len(), 1, "rootBox must materialize mid");
+        let mid = &root_box.children[0];
+        assert_eq!(mid.name, "mid");
+        assert_eq!(mid.x, 12.0);
+        if detach_and_mutate {
+            assert_eq!(
+                mid.children
+                    .iter()
+                    .map(|c| (c.name.as_str(), c.x, c.y))
+                    .collect::<Vec<_>>(),
+                vec![("leaf", 0.0, 8.0), ("leaf2", 30.0, 0.0)]
+            );
+        } else {
+            assert_eq!(mid.children.len(), 1, "mid must materialize leaf");
+            assert_eq!(mid.children[0].name, "leaf");
+            assert_eq!(mid.children[0].y, 8.0);
+        }
+    }
+}

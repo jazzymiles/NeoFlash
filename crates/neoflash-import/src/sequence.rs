@@ -95,11 +95,17 @@ pub struct NumberedSequenceDetection {
     pub unmatched_files: Vec<String>,
 }
 
-fn is_supported_image_ext(ext: &str) -> bool {
+/// True when `ext` (without a leading dot, ASCII case-insensitive) is a raster extension
+/// supported by numbered image-sequence detection and import.
+pub fn is_supported_sequence_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
     )
+}
+
+fn is_supported_image_ext(ext: &str) -> bool {
+    is_supported_sequence_image_ext(ext)
 }
 
 /// Parse a filename into `(prefix, number, digit_padding, extension)` if it ends with a numeric
@@ -734,7 +740,7 @@ fn import_image_sequence_bytes_inner(
 
     for (seq_idx, item) in detection.items.iter().enumerate() {
         let (_, bytes) = &entries[item.input_index];
-        let frame_number = if options.detect_gaps && options.fill_gaps_with_holds {
+        let frame_number = if options.fill_gaps_with_holds {
             (item.number - detection.start_number).saturating_mul(step)
         } else {
             (seq_idx as u32).saturating_mul(step)
@@ -892,12 +898,7 @@ fn import_image_sequence_bytes_inner(
             report.statistics.layers += 1;
             if let Some(root) = project.symbol_mut(&root_id) {
                 root.timeline.frame_count = root.timeline.frame_count.max(max_frame_end);
-                if root.timeline.layers.len() == 1
-                    && root.timeline.layers[0]
-                        .keyframes
-                        .iter()
-                        .all(|k| k.elements.is_empty())
-                {
+                if crate::timeline_has_single_pristine_blank_layer(&root.timeline) {
                     root.timeline.layers[0] = layer;
                 } else {
                     root.timeline.layers.insert(0, layer);
@@ -906,12 +907,7 @@ fn import_image_sequence_bytes_inner(
         }
         ImageSequencePlacement::SeparateLayers => {
             if let Some(root) = project.symbol_mut(&root_id) {
-                if root.timeline.layers.len() == 1
-                    && root.timeline.layers[0]
-                        .keyframes
-                        .iter()
-                        .all(|k| k.elements.is_empty())
-                {
+                if crate::timeline_has_single_pristine_blank_layer(&root.timeline) {
                     root.timeline.layers = separate_layers;
                 } else {
                     for (idx, layer) in separate_layers.into_iter().enumerate() {
@@ -985,12 +981,7 @@ fn import_image_sequence_bytes_inner(
             };
             if let Some(root) = project.symbol_mut(&root_id) {
                 root.timeline.frame_count = root.timeline.frame_count.max(max_frame_end);
-                if root.timeline.layers.len() == 1
-                    && root.timeline.layers[0]
-                        .keyframes
-                        .iter()
-                        .all(|k| k.elements.is_empty())
-                {
+                if crate::timeline_has_single_pristine_blank_layer(&root.timeline) {
                     root.timeline.layers[0] = inst_layer;
                 } else {
                     root.timeline.layers.insert(0, inst_layer);
@@ -1215,5 +1206,135 @@ mod path_import_tests {
         assert!(msg.contains("frame number 1"), "{msg}");
         assert!(msg.contains("walk_1.png"), "{msg}");
         assert!(msg.contains("walk_01.png"), "{msg}");
+    }
+
+    fn tiny_png(rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn gap_hold_timing_is_independent_of_missing_frame_warnings() {
+        let entries = vec![
+            ("anim_0001.png".to_owned(), tiny_png([255, 0, 0, 255])),
+            ("anim_0003.png".to_owned(), tiny_png([0, 255, 0, 255])),
+        ];
+        let (proj_silent_hold, rep_silent_hold) = import_image_sequence_bytes_as_project(
+            "SilentHold",
+            &entries,
+            &ImageSequenceImportOptions {
+                placement: ImageSequencePlacement::ConvertToGraphicSymbol,
+                detect_gaps: false,
+                fill_gaps_with_holds: true,
+                ..ImageSequenceImportOptions::default()
+            },
+        )
+        .expect("import with detect_gaps=false, fill_gaps_with_holds=true");
+        assert!(
+            !rep_silent_hold
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "sequence-missing-frame")
+        );
+        let sym_hold = proj_silent_hold
+            .symbols
+            .iter()
+            .find(|s| s.id != proj_silent_hold.root)
+            .unwrap();
+        assert_eq!(sym_hold.timeline.frame_count, 3);
+        assert_eq!(sym_hold.timeline.layers[0].keyframes[0].frame, 0);
+        assert_eq!(sym_hold.timeline.layers[0].keyframes[1].frame, 2);
+
+        let (proj_warn_pack, rep_warn_pack) = import_image_sequence_bytes_as_project(
+            "WarnPack",
+            &entries,
+            &ImageSequenceImportOptions {
+                placement: ImageSequencePlacement::ConvertToGraphicSymbol,
+                detect_gaps: true,
+                fill_gaps_with_holds: false,
+                ..ImageSequenceImportOptions::default()
+            },
+        )
+        .expect("import with detect_gaps=true, fill_gaps_with_holds=false");
+        assert!(
+            rep_warn_pack
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "sequence-missing-frame")
+        );
+        let sym_pack = proj_warn_pack
+            .symbols
+            .iter()
+            .find(|s| s.id != proj_warn_pack.root)
+            .unwrap();
+        assert_eq!(sym_pack.timeline.frame_count, 2);
+        assert_eq!(sym_pack.timeline.layers[0].keyframes[0].frame, 0);
+        assert_eq!(sym_pack.timeline.layers[0].keyframes[1].frame, 1);
+    }
+
+    #[test]
+    fn in_place_sequence_import_preserves_non_pristine_authored_layer_across_all_modes() {
+        let entries = vec![
+            ("step_0001.png".to_owned(), tiny_png([10, 20, 30, 255])),
+            ("step_0002.png".to_owned(), tiny_png([40, 50, 60, 255])),
+        ];
+        for placement in [
+            ImageSequencePlacement::KeyframesOnSingleLayer,
+            ImageSequencePlacement::SeparateLayers,
+            ImageSequencePlacement::ConvertToGraphicSymbol,
+            ImageSequencePlacement::ConvertToMovieClip,
+        ] {
+            // 1. Pristine Project::blank() still replaces Layer 1 cleanly
+            let mut blank = Project::blank();
+            import_image_sequence_bytes(
+                &mut blank,
+                &entries,
+                &ImageSequenceImportOptions {
+                    placement,
+                    ..ImageSequenceImportOptions::default()
+                },
+            )
+            .unwrap();
+            blank.validate().unwrap();
+            let expected_blank_layers = if placement == ImageSequencePlacement::SeparateLayers {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                blank.symbol(&blank.root).unwrap().timeline.layers.len(),
+                expected_blank_layers
+            );
+
+            // 2. Authored label on an otherwise empty single layer is preserved
+            let mut labeled = Project::blank();
+            {
+                let root_id = labeled.root.clone();
+                let root = labeled.symbol_mut(&root_id).unwrap();
+                root.timeline.layers[0].keyframes[0].label = "intro_marker".into();
+            }
+            import_image_sequence_bytes(
+                &mut labeled,
+                &entries,
+                &ImageSequenceImportOptions {
+                    placement,
+                    ..ImageSequenceImportOptions::default()
+                },
+            )
+            .unwrap();
+            labeled.validate().unwrap();
+            let root = labeled.symbol(&labeled.root).unwrap();
+            assert_eq!(root.timeline.layers.len(), expected_blank_layers + 1);
+            assert!(
+                root.timeline
+                    .layers
+                    .iter()
+                    .any(|l| l.keyframes.iter().any(|k| k.label == "intro_marker")),
+                "authored frame label must survive sequence import in {placement:?}"
+            );
+        }
     }
 }

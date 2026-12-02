@@ -496,19 +496,13 @@ pub fn render_scene_svg(
         let _ = writeln!(defs, "    </clipPath>");
     }
 
-    // Collect element filters by element ID for optional `<filter>` emission.
-    let mut element_filters: BTreeMap<String, Vec<FilterSpec>> = BTreeMap::new();
-    for sym in &eval_project.symbols {
-        for layer in &sym.timeline.layers {
-            for key in &layer.keyframes {
-                for el in &key.elements {
-                    if !el.filters.is_empty() {
-                        element_filters.insert(el.id.clone(), el.filters.clone());
-                    }
-                }
-            }
-        }
-    }
+    // Resolve effective per-frame node filters along each draw's `instance_path` (`IO-72`).
+    let target_symbol = options
+        .symbol_id
+        .as_deref()
+        .unwrap_or(eval_project.root.as_str());
+    let filter_nodes =
+        scene.resolve_node_filters_for_scene(eval_project, target_symbol, Some(options.frame));
 
     let mut body = String::new();
     if !options.transparent_background && eval_project.background[3] > 0 {
@@ -561,7 +555,7 @@ pub fn render_scene_svg(
             options,
             prec,
             &clip_id_map,
-            &element_filters,
+            &filter_nodes,
             &mut grad_counter,
             &mut filter_counter,
             &mut defs_count,
@@ -585,14 +579,19 @@ pub fn render_scene_svg(
     Ok((svg, element_count, defs_count + bitmap_paints.definitions()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn render_draw_svg(
     project: &Project,
     draw: &AuthoredDraw,
     options: &SvgOptions,
     prec: usize,
     clip_id_map: &BTreeMap<String, String>,
-    element_filters: &BTreeMap<String, Vec<FilterSpec>>,
+    filter_nodes: &[(
+        Vec<neoflash_core::Id>,
+        Vec<FilterSpec>,
+        Vec<String>,
+        neoflash_core::BlendMode,
+    )],
     grad_counter: &mut usize,
     filter_counter: &mut usize,
     defs_count: &mut usize,
@@ -615,13 +614,24 @@ fn render_draw_svg(
             draw.blend_mode.as_str()
         ));
     }
-    if let Some(filters) = element_filters.get(&item.element_id)
-        && !filters.is_empty()
-    {
+    let mut effective_filters: Vec<FilterSpec> = Vec::new();
+    for (node_path, fs, _, _) in filter_nodes {
+        if !node_path.is_empty() && item.instance_path.starts_with(node_path) {
+            effective_filters.extend(fs.iter().cloned());
+        }
+    }
+    if effective_filters.is_empty() {
+        for (node_path, fs, _, _) in filter_nodes {
+            if node_path.as_slice() == std::slice::from_ref(&item.element_id) {
+                effective_filters.extend(fs.iter().cloned());
+            }
+        }
+    }
+    if !effective_filters.is_empty() {
         let fid = format!("nf-filter-{}", *filter_counter);
         *filter_counter += 1;
         *defs_count += 1;
-        emit_filter_def(defs, &fid, filters, prec);
+        emit_filter_def(defs, &fid, &effective_filters, prec);
         wrapper_opens.push(format!("filter=\"url(#{fid})\""));
     }
 
@@ -1125,8 +1135,16 @@ pub fn export_project_svg(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("frame");
-        let dir = output_path.parent().unwrap_or_else(|| Path::new("."));
-        for f in options.frame..=end_frame {
+        let dir = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let planned_names: Vec<String> = (options.frame..=end_frame)
+            .map(|f| format!("{stem}_{:04}.svg", f + 1))
+            .collect();
+        let mut tx = crate::SequenceSetTransaction::begin_for_family(dir, stem, "svg")?;
+        tx.preflight(&planned_names)?;
+        for (idx, f) in (options.frame..=end_frame).enumerate() {
             if f > options.frame {
                 playback.tick(&eval_project);
             }
@@ -1135,12 +1153,11 @@ pub fn export_project_svg(
             frame_opts.frame = f;
             frame_opts.end_frame = None;
             let (svg, elems, defs) = render_scene_svg(&eval_project, &scene, &frame_opts)?;
-            let file_path = dir.join(format!("{stem}_{:04}.svg", f + 1));
-            atomic_write(&file_path, svg.as_bytes())?;
-            files.push(file_path);
+            tx.stage_file(&planned_names[idx], svg.as_bytes())?;
             total_elements += elems;
             total_defs += defs;
         }
+        files = tx.commit()?;
     }
 
     Ok(SvgExportReport {

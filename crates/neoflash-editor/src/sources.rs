@@ -40,6 +40,7 @@ use debugger_eval::{
 };
 #[allow(unused_imports)]
 pub(crate) use script_assist_folding::append_script_assist_to_source;
+use script_assist_folding::{FoldProjection, unfold_regions_containing_source_char};
 #[allow(unused_imports)]
 pub use script_assist_folding::{
     FoldRegion, ScriptAssistTemplate, compute_fold_regions, format_script_assist_snippet,

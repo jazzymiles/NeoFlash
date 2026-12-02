@@ -3,7 +3,11 @@ use crate::panels::dialog_helpers::{
     FormDialog, fixed_dialog_size, form_hint, form_row, group_caption,
 };
 use crate::theme::DesignUi as _;
-use crate::{app::Editor, selection::Selection, stage};
+use crate::{
+    app::Editor,
+    selection::{Selection, SelectionTarget},
+    stage,
+};
 use eframe::egui::{self, Pos2, Rect};
 use neoflash_core::*;
 use neoflash_ui::{
@@ -132,23 +136,91 @@ impl Editor {
         });
     }
 
+    fn current_frame_convertible_targets(&self) -> Vec<(SelectionTarget, Element)> {
+        if self.selection.symbol != self.symbol_id() || self.selection.is_empty() {
+            return Vec::new();
+        }
+        let selected: std::collections::HashSet<&SelectionTarget> = self
+            .selection
+            .targets
+            .iter()
+            .filter(|target| self.target_editable(target))
+            .collect();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let selected_layers: std::collections::HashSet<&str> =
+            selected.iter().map(|t| t.layer.as_str()).collect();
+        let sym = self.symbol();
+        let count = sym.timeline.frame_count.max(1);
+        let fps = f64::from(self.project.fps);
+        let mut sampled = Vec::new();
+        for layer in &sym.timeline.layers {
+            if !selected_layers.contains(layer.id.as_str()) || !self.layer_is_selectable(layer) {
+                continue;
+            }
+            let layer_end = layer.properties.end_frame.unwrap_or(count).min(count);
+            if self.frame >= layer_end {
+                continue;
+            }
+            for element in sample_layer_at_fps(layer, self.frame, fps) {
+                let probe = SelectionTarget {
+                    layer: layer.id.clone(),
+                    element: element.id.clone(),
+                };
+                if selected.contains(&probe) {
+                    sampled.push((probe, element));
+                }
+            }
+        }
+        sampled
+    }
+
     pub(crate) fn can_convert_selection(&self) -> bool {
-        self.selection.symbol == self.symbol_id()
-            && !self.selection.is_empty()
-            && self
-                .selection
-                .targets
+        if self.selection.symbol != self.symbol_id() || self.selection.is_empty() {
+            return false;
+        }
+        if !self
+            .selection
+            .targets
+            .iter()
+            .all(|target| self.target_editable(target))
+        {
+            return false;
+        }
+        let sym = self.symbol();
+        let count = sym.timeline.frame_count.max(1);
+        self.selection.targets.iter().any(|target| {
+            sym.timeline
+                .layers
                 .iter()
-                .all(|target| self.target_editable(target))
+                .find(|l| l.id == target.layer)
+                .is_some_and(|layer| {
+                    let layer_end = layer.properties.end_frame.unwrap_or(count).min(count);
+                    self.frame < layer_end
+                        && layer
+                            .key_at(self.frame)
+                            .is_some_and(|k| k.elements.iter().any(|e| e.id == target.element))
+                })
+        })
     }
 
     pub(crate) fn begin_symbol_conversion(&mut self) {
         self.finish_edits();
-        if !self.can_convert_selection() {
+        if self.selection.symbol != self.symbol_id() || self.selection.is_empty() {
             return;
         }
-        let sampled = self.sampled_targets();
+        if !self
+            .selection
+            .targets
+            .iter()
+            .all(|target| self.target_editable(target))
+        {
+            return;
+        }
+        let sampled = self.current_frame_convertible_targets();
         if sampled.is_empty() {
+            self.message("Select artwork on the current frame before converting to a symbol.");
             return;
         }
         if sampled
@@ -158,13 +230,16 @@ impl Editor {
             self.message("Convert to Symbol currently requires artwork from one layer. Select objects on the same layer to preserve their stacking order.");
             return;
         }
-        let layer = self
+        let Some(layer) = self
             .symbol()
             .timeline
             .layers
             .iter()
             .find(|layer| layer.id == sampled[0].0.layer)
-            .unwrap();
+        else {
+            self.message("Select artwork on the current frame before converting to a symbol.");
+            return;
+        };
         let elements = sample_layer_at_fps(layer, self.frame, f64::from(self.project.fps));
         let indices: Vec<_> = elements
             .iter()
@@ -176,7 +251,11 @@ impl Editor {
             })
             .map(|(index, _)| index)
             .collect();
-        if indices.last().unwrap() - indices[0] + 1 != indices.len() {
+        let Some(&last_idx) = indices.last() else {
+            self.message("Select artwork on the current frame before converting to a symbol.");
+            return;
+        };
+        if last_idx - indices[0] + 1 != indices.len() {
             self.message("Select a contiguous stack of objects on one layer. Grouping around unselected artwork would change its stacking order.");
             return;
         }
@@ -541,7 +620,8 @@ impl Editor {
         if self.symbol_id() != draft.symbol
             || self.frame != draft.frame
             || self.selection != draft.selection
-            || self.sampled_targets() != draft.sampled
+            || self.current_frame_convertible_targets() != draft.sampled
+            || draft.sampled.is_empty()
         {
             return Err("The selection changed. Cancel and open Convert to Symbol again.".into());
         }
@@ -562,7 +642,16 @@ impl Editor {
             SymbolKind::Graphic => InstancePlayback::Loop,
             SymbolKind::Button => InstancePlayback::SingleFrame(0),
         };
-        let id = new_id("symbol");
+        let mut occupied_ids = self.project.collect_all_ids();
+        let mut alloc_unique_id = |prefix: &str| -> Id {
+            loop {
+                let cand = new_id(prefix);
+                if occupied_ids.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        };
+        let id = alloc_unique_id("symbol");
         let mut elements: Vec<_> = draft
             .sampled
             .iter()
@@ -570,6 +659,7 @@ impl Editor {
             .collect();
         let mut instance = if elements.len() == 1 {
             let mut instance = elements[0].clone();
+            instance.id = alloc_unique_id("object");
             instance.name.clear();
             instance.instance_behavior = None;
             instance.transform = Transform {
@@ -580,7 +670,7 @@ impl Editor {
                 ..Transform::default()
             };
             let content = &mut elements[0];
-            content.id = new_id("object");
+            content.id = alloc_unique_id("object");
             content.transform.x -= anchor.x as f64;
             content.transform.y -= anchor.y as f64;
             content.transform.alpha = 1.0;
@@ -594,12 +684,12 @@ impl Editor {
             instance
         } else {
             for element in &mut elements {
-                element.id = new_id("object");
+                element.id = alloc_unique_id("object");
                 element.transform.x -= anchor.x as f64;
                 element.transform.y -= anchor.y as f64;
             }
             Element {
-                id: new_id("object"),
+                id: alloc_unique_id("object"),
                 name: String::new(),
                 transform: Transform {
                     x: anchor.x as f64,
@@ -615,6 +705,11 @@ impl Editor {
                 ..Element::default()
             }
         };
+        // Keep single-element conversion's original ID on `instance` when unambiguous so existing
+        // scripts/references targeting the placed element remain intact.
+        if draft.sampled.len() == 1 {
+            instance.id = draft.sampled[0].1.id.clone();
+        }
         instance.kind = ElementKind::Instance {
             symbol_id: id.clone(),
             playback,
@@ -635,7 +730,7 @@ impl Editor {
             .flat_map(|layer| &layer.properties.groups)
             .filter(|group| group.members.iter().all(|id| remapped.contains_key(id)))
             .map(|group| AuthoringGroup {
-                id: new_id("group"),
+                id: alloc_unique_id("group"),
                 name: group.name.clone(),
                 members: group
                     .members
@@ -644,40 +739,62 @@ impl Editor {
                     .collect(),
             })
             .collect();
-        let symbol = symbol_from_draft(draft, id.clone(), elements, groups)?;
-        let export = symbol.linkage_id.is_some();
+        let symbol_layer_id = alloc_unique_id("layer");
+
         // Validate the complete proposed document before creating an undo entry.
         let mut project = self.project.clone();
         let fps = f64::from(project.fps);
         let layer = project
             .symbol_mut(&draft.symbol)
-            .unwrap()
+            .ok_or_else(|| "Target symbol is no longer available.".to_owned())?
             .timeline
             .layers
             .iter_mut()
             .find(|layer| layer.id == draft.sampled[0].0.layer)
-            .unwrap();
+            .ok_or_else(|| "Target layer is no longer available.".to_owned())?;
         let need_key = self.workspace.timeline_prefs.auto_keyframe
             || layer.key_at(draft.frame).is_some_and(|k| k.tween.is_some())
             || neoflash_core::motion_span(layer, draft.frame).is_some();
         if need_key && !layer.keyframes.iter().any(|key| key.frame == draft.frame) {
             let sampled = sample_layer_at_fps(layer, draft.frame, fps);
-            let mut key = layer.key_at(draft.frame).cloned().unwrap();
+            let mut key = layer
+                .key_at(draft.frame)
+                .cloned()
+                .ok_or_else(|| "No keyframe exists at the current frame.".to_owned())?;
             key.frame = draft.frame;
             key.label.clear();
+            key.sound = None;
+            key.video = None;
+            key.markers.clear();
             key.elements = sampled;
             layer.keyframes.push(key);
             layer.keyframes.sort_by_key(|key| key.frame);
         }
-        let key = layer.key_at_mut(draft.frame).unwrap();
+        let key = layer
+            .key_at_mut(draft.frame)
+            .ok_or_else(|| "No keyframe exists at the current frame.".to_owned())?;
+        let extracted_side_tables = crate::authoring_modify::extract_keyframe_element_side_tables(
+            key,
+            &remapped,
+            [-anchor.x as f64, -anchor.y as f64],
+            &mut occupied_ids,
+        );
         let selected = |element: &Element| {
             draft
                 .sampled
                 .iter()
                 .any(|(_, source)| source.id == element.id)
         };
-        let insertion = key.elements.iter().rposition(selected).unwrap();
-        let first = key.elements.iter().position(selected).unwrap();
+        let insertion = key
+            .elements
+            .iter()
+            .rposition(selected)
+            .ok_or_else(|| "Selected artwork is no longer on the current frame.".to_owned())?;
+        let first = key
+            .elements
+            .iter()
+            .position(selected)
+            .ok_or_else(|| "Selected artwork is no longer on the current frame.".to_owned())?;
         if insertion - first + 1 != draft.sampled.len() {
             return Err("The selection is no longer a contiguous stack. Cancel and select adjacent objects on one layer.".into());
         }
@@ -686,6 +803,7 @@ impl Editor {
             .filter(|element| !selected(element))
             .count();
         key.elements.retain(|element| !selected(element));
+        crate::timeline_commands::prune_keyframe_orphan_element_refs(key);
         key.elements.insert(insertion, instance.clone());
         // Groups may also cover other keys: retain their old member IDs where
         // artwork still exists, and let the replacement participate here.
@@ -699,12 +817,24 @@ impl Editor {
                 group.members.push(instance.id.clone());
             }
         }
+        let mut symbol = symbol_from_draft(draft, id.clone(), elements, groups)?;
+        if let Some(sym_layer) = symbol.timeline.layers.first_mut() {
+            sym_layer.id = symbol_layer_id;
+            if let Some(sym_kf) = sym_layer.keyframes.first_mut() {
+                crate::authoring_modify::merge_extracted_side_tables_into_keyframe(
+                    sym_kf,
+                    extracted_side_tables,
+                );
+            }
+        }
+        let export = symbol.linkage_id.is_some();
         project.add_library_folder(&draft.folder)?;
         project.symbols.push(symbol);
         if export {
             project.enable_program();
         }
         project.prune_authoring_groups();
+        project.upgrade_format_for_features();
         project.validate().map_err(|error| error.to_string())?;
         self.transact(|editor| {
             editor.project = project;

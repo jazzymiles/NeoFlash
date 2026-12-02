@@ -332,15 +332,10 @@ pub(crate) fn sync_video_output_path_extension(path: &mut PathBuf, format: Video
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("movie.mp4");
-    let mut base = raw_name;
-    for ext in [".mp4", ".m4v", ".webm", ".mov", ".gif", ".png"] {
-        if raw_name.len() > ext.len()
-            && raw_name[raw_name.len() - ext.len()..].eq_ignore_ascii_case(ext)
-        {
-            base = &raw_name[..raw_name.len() - ext.len()];
-            break;
-        }
-    }
+    let base = crate::output_paths::strip_known_ascii_suffix(
+        raw_name,
+        &[".mp4", ".m4v", ".webm", ".mov", ".gif", ".png"],
+    );
     let stem = base.strip_suffix("_0001").unwrap_or(base);
     let stem = if stem.trim().is_empty() {
         "movie".to_owned()

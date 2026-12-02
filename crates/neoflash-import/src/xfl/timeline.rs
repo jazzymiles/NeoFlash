@@ -134,7 +134,7 @@ impl Parser<'_> {
         let mut layer_pending_custom_eases: Vec<
             Vec<(u32, super::custom_ease::PendingXflCustomEase)>,
         > = Vec::with_capacity(layer_nodes.len());
-        let mut instance_starts: BTreeMap<u32, Vec<(Id, String)>> = BTreeMap::new();
+        let mut instance_starts: BTreeMap<u32, Vec<(Id, Node<'_, '_>)>> = BTreeMap::new();
         let mut instance_ends: BTreeMap<u32, BTreeSet<Id>> = BTreeMap::new();
         let mut published_end = 0;
         let mut excluded_end = 0;
@@ -276,8 +276,7 @@ impl Parser<'_> {
             type RawKeyframeEntry<'a, 'input> = (
                 u32,
                 u32,
-                String,
-                Vec<(Id, String)>,
+                Vec<(Id, Node<'a, 'input>)>,
                 Keyframe,
                 Option<Node<'a, 'input>>,
                 Node<'a, 'input>,
@@ -396,7 +395,6 @@ impl Parser<'_> {
                             self.audit_unmodeled_xfl_subtree(sub, file);
                         }
                     }
-                    let frame_loc = self.location(frame_node, file);
                     let (tween, tween_kind, orient_to_path, tween_scale, deferred_custom_ease) =
                         self.frame_tween(frame_node, has_motion_xml, file);
                     let sound = self.frame_sound(frame_node, file);
@@ -408,7 +406,7 @@ impl Parser<'_> {
                         other => {
                             self.report.error(
                                 "frame_label_type",
-                                &frame_loc,
+                                self.location(frame_node, file),
                                 format!("Unsupported frame labelType {other:?}."),
                             );
                             FrameLabelType::Name
@@ -419,7 +417,7 @@ impl Parser<'_> {
                     if duration == 0 {
                         self.report.error(
                             "frame_duration",
-                            &frame_loc,
+                            self.location(frame_node, file),
                             "Frame duration must be positive.",
                         );
                     }
@@ -431,7 +429,7 @@ impl Parser<'_> {
                                 && label_type != FrameLabelType::Comment
                                 && !frame_label.starts_with("//")
                             {
-                                self.report.error("excluded_layer_label", &frame_loc, "A label on an excluded hidden layer cannot be retained with its publication ownership in the current model. Move the label to a published layer before importing.");
+                                self.report.error("excluded_layer_label", self.location(frame_node, file), "A label on an excluded hidden layer cannot be retained with its publication ownership in the current model. Move the label to a published layer before importing.");
                             }
                         } else {
                             published_end = published_end.max(end);
@@ -446,7 +444,7 @@ impl Parser<'_> {
                     {
                         self.report.error(
                             "folder_layer_elements",
-                            &frame_loc,
+                            self.location(frame_node, file),
                             "Folder layers cannot own labels, tweens or sounds.",
                         );
                     }
@@ -519,8 +517,7 @@ impl Parser<'_> {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned);
                             for element in built {
-                                elem_locs
-                                    .push((element.id.clone(), self.location(element_node, file)));
+                                elem_locs.push((element.id.clone(), element_node));
                                 elem_metas.push(super::ik::PlacedElementMeta {
                                     reference_id: ref_id.clone(),
                                     xml_name: xml_name.clone(),
@@ -599,7 +596,6 @@ impl Parser<'_> {
                         raw_keys.push((
                             frame,
                             end,
-                            frame_loc,
                             elem_locs,
                             key,
                             motion_wrapper,
@@ -622,60 +618,60 @@ impl Parser<'_> {
             }
             // Resolve classic and shape tween continuity across consecutive keyframes.
             for idx in 0..raw_keys.len() {
-                let (prev_tween, prev_kind, prev_end, prev_loc) = {
+                let (prev_tween, prev_kind, prev_end, prev_fnode) = {
                     let prev = &raw_keys[idx];
-                    (prev.4.tween, prev.4.tween_kind, prev.1, prev.2.clone())
+                    (prev.3.tween, prev.3.tween_kind, prev.1, prev.5)
                 };
                 if prev_tween.is_none() {
                     continue;
                 }
                 if idx + 1 >= raw_keys.len() || raw_keys[idx + 1].0 != prev_end {
-                    raw_keys[idx].4.tween = None;
-                    raw_keys[idx].4.tween_kind = TweenKind::Classic;
-                    raw_keys[idx].4.orient_to_path = false;
+                    raw_keys[idx].3.tween = None;
+                    raw_keys[idx].3.tween_kind = TweenKind::Classic;
+                    raw_keys[idx].3.orient_to_path = false;
                     self.report.warning(
                         "xfl_tween_dropped",
-                        prev_loc,
+                        self.location(prev_fnode, file),
                         "Unterminated or gap-separated tween has no adjacent end keyframe; its pose is held.",
                     );
                     continue;
                 }
                 match prev_kind {
                     TweenKind::Classic => {
-                        let compatible = raw_keys[idx].4.elements.len() == 1
-                            && raw_keys[idx + 1].4.elements.len() == 1
+                        let compatible = raw_keys[idx].3.elements.len() == 1
+                            && raw_keys[idx + 1].3.elements.len() == 1
                             && classic_tween_matches(
-                                &raw_keys[idx].4.elements[0],
-                                &raw_keys[idx + 1].4.elements[0],
+                                &raw_keys[idx].3.elements[0],
+                                &raw_keys[idx + 1].3.elements[0],
                             );
                         if compatible {
-                            let continued_id = raw_keys[idx].4.elements[0].id.clone();
+                            let continued_id = raw_keys[idx].3.elements[0].id.clone();
                             let prev_elem_id = std::mem::replace(
-                                &mut raw_keys[idx + 1].4.elements[0].id,
+                                &mut raw_keys[idx + 1].3.elements[0].id,
                                 continued_id.clone(),
                             );
-                            for bf in &mut raw_keys[idx + 1].4.bitmap_fills {
+                            for bf in &mut raw_keys[idx + 1].3.bitmap_fills {
                                 if bf.element_id == prev_elem_id {
                                     bf.element_id = continued_id.clone();
                                 }
                             }
-                            if let Some(slot) = raw_keys[idx + 1].3.first_mut() {
+                            if let Some(slot) = raw_keys[idx + 1].2.first_mut() {
                                 slot.0 = continued_id;
                             }
-                        } else if raw_keys[idx + 1].4.elements.is_empty() {
-                            raw_keys[idx].4.tween = None;
-                            raw_keys[idx].4.orient_to_path = false;
+                        } else if raw_keys[idx + 1].3.elements.is_empty() {
+                            raw_keys[idx].3.tween = None;
+                            raw_keys[idx].3.orient_to_path = false;
                             self.report.warning(
                                 "xfl_tween_dropped",
-                                prev_loc,
+                                self.location(prev_fnode, file),
                                 "Classic motion tween ends at a blank keyframe; its start pose is held.",
                             );
                         } else {
-                            raw_keys[idx].4.tween = None;
-                            raw_keys[idx].4.orient_to_path = false;
+                            raw_keys[idx].3.tween = None;
+                            raw_keys[idx].3.orient_to_path = false;
                             self.report.warning(
                                 "xfl_tween_dropped",
-                                prev_loc,
+                                self.location(prev_fnode, file),
                                 "Classic motion tween does not connect a single compatible element across keyframes; poses are held.",
                             );
                         }
@@ -690,27 +686,27 @@ impl Parser<'_> {
                                     | ElementKind::PaintedPath { .. }
                             )
                         };
-                        let valid_from = !raw_keys[idx].4.elements.is_empty()
-                            && raw_keys[idx].4.elements.iter().all(is_shape);
-                        let valid_to = !raw_keys[idx + 1].4.elements.is_empty()
-                            && raw_keys[idx + 1].4.elements.iter().all(is_shape);
+                        let valid_from = !raw_keys[idx].3.elements.is_empty()
+                            && raw_keys[idx].3.elements.iter().all(is_shape);
+                        let valid_to = !raw_keys[idx + 1].3.elements.is_empty()
+                            && raw_keys[idx + 1].3.elements.iter().all(is_shape);
                         if !valid_from || !valid_to {
-                            raw_keys[idx].4.tween = None;
-                            raw_keys[idx].4.tween_kind = TweenKind::Classic;
-                            raw_keys[idx].4.orient_to_path = false;
+                            raw_keys[idx].3.tween = None;
+                            raw_keys[idx].3.tween_kind = TweenKind::Classic;
+                            raw_keys[idx].3.orient_to_path = false;
                             self.report.warning(
                                 "xfl_tween_dropped",
-                                prev_loc,
+                                self.location(prev_fnode, file),
                                 "Shape tween requires vector shape elements on both start and end keyframes; tween dropped and poses held.",
                             );
                         } else if let Some(raw_hints) = pending_morph_hints.get(&raw_keys[idx].0) {
                             let hints = resolve_xfl_morph_hints(
                                 raw_hints,
-                                &raw_keys[idx].4.elements,
-                                &raw_keys[idx + 1].4.elements,
+                                &raw_keys[idx].3.elements,
+                                &raw_keys[idx + 1].3.elements,
                             );
                             if !hints.is_empty() {
-                                raw_keys[idx].4.shape_hints = hints;
+                                raw_keys[idx].3.shape_hints = hints;
                             }
                         }
                     }
@@ -720,31 +716,31 @@ impl Parser<'_> {
             if is_armature_layer && raw_keys.len() > 1 {
                 for idx in 0..raw_keys.len() - 1 {
                     if raw_keys[idx].1 == raw_keys[idx + 1].0
-                        && raw_keys[idx].4.elements.len() == raw_keys[idx + 1].4.elements.len()
+                        && raw_keys[idx].3.elements.len() == raw_keys[idx + 1].3.elements.len()
                         && raw_keys[idx]
-                            .4
+                            .3
                             .elements
                             .iter()
-                            .zip(raw_keys[idx + 1].4.elements.iter())
+                            .zip(raw_keys[idx + 1].3.elements.iter())
                             .all(|(a, b)| classic_tween_matches(a, b))
                     {
                         let prev_ids: Vec<Id> = raw_keys[idx]
-                            .4
+                            .3
                             .elements
                             .iter()
                             .map(|e| e.id.clone())
                             .collect();
                         for (ei, continued_id) in prev_ids.into_iter().enumerate() {
                             let prev_elem_id = std::mem::replace(
-                                &mut raw_keys[idx + 1].4.elements[ei].id,
+                                &mut raw_keys[idx + 1].3.elements[ei].id,
                                 continued_id.clone(),
                             );
-                            for bf in &mut raw_keys[idx + 1].4.bitmap_fills {
+                            for bf in &mut raw_keys[idx + 1].3.bitmap_fills {
                                 if bf.element_id == prev_elem_id {
                                     bf.element_id = continued_id.clone();
                                 }
                             }
-                            if let Some(slot) = raw_keys[idx + 1].3.get_mut(ei) {
+                            if let Some(slot) = raw_keys[idx + 1].2.get_mut(ei) {
                                 slot.0 = continued_id;
                             }
                         }
@@ -754,7 +750,7 @@ impl Parser<'_> {
             // Record true instance placement lifetimes (continuous classic-tween chains
             // share one element ID and do not end/restart at intermediate tween keys).
             let mut active_instances: HashMap<Id, (Id, u32)> = HashMap::new();
-            for (frame, end, _, elem_locs, key, _, _, _) in &raw_keys {
+            for (frame, end, elem_locs, key, _, frame_node, _) in &raw_keys {
                 let current_ids: BTreeSet<&str> =
                     key.elements.iter().map(|e| e.id.as_str()).collect();
                 active_instances.retain(|elem_id, (sym_id, prev_end)| {
@@ -773,15 +769,15 @@ impl Parser<'_> {
                         if let Some(entry) = active_instances.get_mut(&element.id) {
                             entry.1 = *end;
                         } else {
-                            let loc = elem_locs
+                            let loc_node = elem_locs
                                 .iter()
                                 .find(|(eid, _)| eid == &element.id)
-                                .map(|(_, l)| l.clone())
-                                .unwrap_or_default();
+                                .map(|(_, n)| *n)
+                                .unwrap_or(*frame_node);
                             instance_starts
                                 .entry(*frame)
                                 .or_default()
-                                .push((symbol_id.clone(), loc));
+                                .push((symbol_id.clone(), loc_node));
                             active_instances.insert(element.id.clone(), (symbol_id.clone(), *end));
                         }
                     }
@@ -796,9 +792,9 @@ impl Parser<'_> {
                 raw_keys
                     .first()
                     .and_then(|entry| {
-                        child(entry.6, "DOMIKTree")
-                            .or_else(|| child(entry.6, "IKTree"))
-                            .or_else(|| child(entry.6, "bones").map(|_| entry.6))
+                        child(entry.5, "DOMIKTree")
+                            .or_else(|| child(entry.5, "IKTree"))
+                            .or_else(|| child(entry.5, "bones").map(|_| entry.5))
                     })
                     .map(super::ik::parse_tree_bones)
                     .unwrap_or_default()
@@ -809,8 +805,9 @@ impl Parser<'_> {
             let mut saw_any_ik_frame = is_armature_layer;
             // Classic tween endpoints now have their continuing placement IDs. Build
             // MotionObjectXML and single-frame IK pose spans from those endpoints.
-            for (frame, end, frame_loc, _, mut key, wrapper, frame_node, elem_metas) in raw_keys {
+            for (frame, end, _, mut key, wrapper, frame_node, elem_metas) in raw_keys {
                 let poses = wrapper.map(|wrapper| {
+                    let frame_loc = self.location(frame_node, file);
                     self.motion_object_poses(wrapper, &mut key, end - frame, &frame_loc, file)
                 });
                 let frame_is_ik = is_armature_layer
@@ -840,7 +837,7 @@ impl Parser<'_> {
                     sampled_any_ik = true;
                     self.report.warning(
                         "xfl_ik_sampled",
-                        &frame_loc,
+                        self.location(frame_node, file),
                         "Sampled XFL inverse-kinematics armature poses into editable per-frame keyframes; runtime IK bone constraints are baked to frame poses.",
                     );
                 }
@@ -855,24 +852,46 @@ impl Parser<'_> {
                 }
             }
             if !sampled_any_ik && saw_any_ik_frame {
-                if super::ik::bake_multi_keyframe_armature_layer(
+                match super::ik::bake_multi_keyframe_armature_layer(
                     &mut layer.keyframes,
                     &all_metas,
                     &all_pose_overrides,
                     &effective_layer_bones,
                     &mut self.motion_pose_budget,
                 ) {
-                    self.report.warning(
-                        "xfl_ik_sampled",
-                        self.location(layer_node, file),
-                        "Sampled XFL inverse-kinematics armature poses into editable per-frame keyframes; runtime IK bone constraints are baked to frame poses.",
-                    );
-                } else {
-                    self.report.warning(
-                        "xfl_ik_sampled",
-                        self.location(layer_node, file),
-                        "Imported XFL inverse-kinematics armature layer using its authored frame poses; runtime IK bone constraints are baked to frame poses.",
-                    );
+                    super::ik::ArmatureBakeOutcome::Baked => {
+                        self.report.warning(
+                            "xfl_ik_sampled",
+                            self.location(layer_node, file),
+                            "Sampled XFL inverse-kinematics armature poses into editable per-frame keyframes; runtime IK bone constraints are baked to frame poses.",
+                        );
+                    }
+                    super::ik::ArmatureBakeOutcome::BakedWithUnrepresentedPose(detail) => {
+                        self.report.warning(
+                            "xfl_ik_sampled",
+                            self.location(layer_node, file),
+                            "Sampled XFL inverse-kinematics armature poses into editable per-frame keyframes; runtime IK bone constraints are baked to frame poses.",
+                        );
+                        self.report.warning(
+                            "xfl_ik_approximated",
+                            self.location(layer_node, file),
+                            detail,
+                        );
+                    }
+                    super::ik::ArmatureBakeOutcome::AuthoredPosesOnly => {
+                        self.report.warning(
+                            "xfl_ik_sampled",
+                            self.location(layer_node, file),
+                            "Imported XFL inverse-kinematics armature layer using its authored frame poses; runtime IK bone constraints are baked to frame poses.",
+                        );
+                    }
+                    super::ik::ArmatureBakeOutcome::UnrepresentedPose(detail) => {
+                        self.report.warning(
+                            "xfl_ik_approximated",
+                            self.location(layer_node, file),
+                            detail,
+                        );
+                    }
                 }
             }
             spans.push(ends);
@@ -911,11 +930,11 @@ impl Parser<'_> {
         }
         for (frame, starts) in instance_starts {
             if let Some(ends) = instance_ends.get(&frame) {
-                for (symbol, location) in starts {
+                for (symbol, loc_node) in starts {
                     if ends.contains(&symbol) {
                         self.report.warning(
                             "ambiguous_instance_continuity",
-                            location,
+                            self.location(loc_node, file),
                             "An adjacent key ends and places the same library symbol without a classic tween; the importer treats the second keyframe as a new placement span.",
                         );
                     }
@@ -974,12 +993,11 @@ impl Parser<'_> {
         bool,
         Option<super::custom_ease::PendingXflCustomEase>,
     ) {
-        let loc = self.location(frame_node, file);
         let accel = self.number(frame_node, "acceleration", 0., file);
         if !(-100.0..=100.0).contains(&accel) {
             self.report.error(
                 "invalid_acceleration",
-                &loc,
+                self.location(frame_node, file),
                 "Tween acceleration must be within [-100, 100].",
             );
         }
@@ -1052,7 +1070,7 @@ impl Parser<'_> {
         ) {
             self.report.error(
                 "invalid_tween_rotate",
-                &loc,
+                self.location(frame_node, file),
                 format!("Unsupported motionTweenRotate value {rotate_mode:?}."),
             );
         }
@@ -1062,7 +1080,7 @@ impl Parser<'_> {
         if !matches!(shape_blend, "distributive" | "angular") {
             self.report.error(
                 "invalid_shape_tween_blend",
-                &loc,
+                self.location(frame_node, file),
                 format!("Unsupported shapeTweenBlend value {shape_blend:?}."),
             );
         }
@@ -1072,7 +1090,7 @@ impl Parser<'_> {
                 if matches!(rotate_mode, "clockwise" | "counter-clockwise") || rotate_times > 0 {
                     self.report.warning(
                         "tween_rotation",
-                        &loc,
+                        self.location(frame_node, file),
                         "Directed classic-tween rotation (clockwise/counter-clockwise turns) is interpolated along the shortest angle.",
                     );
                 }
@@ -1088,14 +1106,14 @@ impl Parser<'_> {
                 if shape_blend == "angular" {
                     self.report.warning(
                         "shape_tween_blend",
-                        &loc,
+                        self.location(frame_node, file),
                         "Angular shape-tween vertex blending is approximated with distributive arc-length resampling.",
                     );
                 }
                 if deferred_custom.is_some() {
                     self.report.warning(
                         "xfl_tween_easing",
-                        &loc,
+                        self.location(frame_node, file),
                         "Multi-segment or per-property XFL CustomEase on a shape tween uses the primary easing curve.",
                     );
                 }
@@ -1105,7 +1123,7 @@ impl Parser<'_> {
                 if !has_motion_xml {
                     self.report.warning(
                         "motion_object_not_supported",
-                        &loc,
+                        self.location(frame_node, file),
                         "XFL motion-object property-track tween is approximated by holding the authored keyframe pose.",
                     );
                 }
@@ -1115,7 +1133,7 @@ impl Parser<'_> {
             Some(other) => {
                 self.report.error(
                     "tween_not_supported",
-                    &loc,
+                    self.location(frame_node, file),
                     format!("Unsupported XFL tweenType {other:?}."),
                 );
                 (None, TweenKind::Classic, false, tween_scale, None)

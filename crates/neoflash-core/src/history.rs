@@ -649,6 +649,45 @@ impl SharedSymbolSpine {
     }
 }
 
+/// Pre-commit baseline view passed to [`History::commit_with_baseline`] (`ED-10`).
+///
+/// `before` contains only symbols whose content changed relative to the transaction baseline
+/// (omitting untouched symbols to avoid cloning dense timelines), while `preexisting_symbol_ids`
+/// records every symbol ID that existed when `begin` captured the baseline so callers can
+/// distinguish an **unchanged** omitted symbol from a **newly added** symbol in `O(1)`.
+#[derive(Clone, Debug)]
+pub struct CommitBaseline {
+    pub before: Project,
+    preexisting_symbol_ids: std::collections::HashSet<Id>,
+    changed_symbol_ids: std::collections::HashSet<Id>,
+}
+
+impl CommitBaseline {
+    #[must_use]
+    pub fn preexisting_symbol_ids(&self) -> &std::collections::HashSet<Id> {
+        &self.preexisting_symbol_ids
+    }
+
+    #[must_use]
+    pub fn changed_symbol_ids(&self) -> &std::collections::HashSet<Id> {
+        &self.changed_symbol_ids
+    }
+
+    /// True when `symbol_id` existed in the pre-edit baseline AND is unchanged in `after`
+    /// (intentionally omitted from `self.before.symbols`).
+    #[must_use]
+    pub fn is_unchanged_symbol(&self, symbol_id: &str) -> bool {
+        self.preexisting_symbol_ids.contains(symbol_id)
+            && !self.changed_symbol_ids.contains(symbol_id)
+    }
+
+    /// True when `symbol_id` did not exist in the pre-edit baseline (newly created symbol).
+    #[must_use]
+    pub fn is_new_symbol(&self, symbol_id: &str) -> bool {
+        !self.preexisting_symbol_ids.contains(symbol_id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct CachedProjectBaseline {
     header: ProjectHeader,
@@ -663,13 +702,25 @@ impl CachedProjectBaseline {
         if let Some(p) = prev {
             share_resources_slice(&p.resources, &mut resources);
         }
+        let prev_by_id: Option<std::collections::HashMap<&str, &SharedSymbolSpine>> =
+            prev.map(|p| {
+                let mut map = std::collections::HashMap::with_capacity(p.symbols.len());
+                for spine in &p.symbols {
+                    map.entry(spine.meta.id.as_str()).or_insert(spine);
+                }
+                map
+            });
         let mut symbols = Vec::with_capacity(project.symbols.len());
         for (idx, sym) in project.symbols.iter().enumerate() {
             let cached_sym = prev.and_then(|p| {
                 p.symbols
                     .get(idx)
                     .filter(|s| s.meta.id == sym.id)
-                    .or_else(|| p.symbols.iter().find(|s| s.meta.id == sym.id))
+                    .or_else(|| {
+                        prev_by_id
+                            .as_ref()
+                            .and_then(|m| m.get(sym.id.as_str()).copied())
+                    })
             });
             symbols.push(SharedSymbolSpine::from_symbol(sym, cached_sym));
         }
@@ -715,19 +766,31 @@ impl CachedProjectBaseline {
         }
     }
 
+    fn preexisting_symbol_ids(&self) -> std::collections::HashSet<Id> {
+        self.symbols.iter().map(|s| s.meta.id.clone()).collect()
+    }
+
     /// Materialize a lightweight `Project` containing only symbols that actually differ from
-    /// `after`, so pre-commit normalization hooks (`rebase_motion_paths`,
-    /// `record_motion_property_keys`) never clone untouched symbols.
-    fn to_changed_symbols_project(&self, after: &Project) -> Project {
+    /// `after`, paired with `O(1)` `preexisting_symbol_ids` / `changed_symbol_ids` sets (`ED-10`).
+    fn to_commit_baseline(&self, after: &Project) -> CommitBaseline {
+        let mut spine_by_id = std::collections::HashMap::with_capacity(self.symbols.len());
+        let mut preexisting_symbol_ids =
+            std::collections::HashSet::with_capacity(self.symbols.len());
+        for spine in &self.symbols {
+            spine_by_id.entry(spine.meta.id.as_str()).or_insert(spine);
+            preexisting_symbol_ids.insert(spine.meta.id.clone());
+        }
         let mut changed_symbols = Vec::new();
+        let mut changed_symbol_ids = std::collections::HashSet::new();
         for sym in &after.symbols {
-            if let Some(spine) = self.symbols.iter().find(|s| s.meta.id == sym.id)
+            if let Some(&spine) = spine_by_id.get(sym.id.as_str())
                 && !spine.matches_symbol(sym)
             {
+                changed_symbol_ids.insert(sym.id.clone());
                 changed_symbols.push(spine.to_symbol());
             }
         }
-        Project {
+        let before = Project {
             format_version: self.header.format_version,
             name: self.header.name.clone(),
             width: self.header.width,
@@ -743,7 +806,16 @@ impl CachedProjectBaseline {
             scenes: self.header.scenes.clone(),
             script_language: self.header.script_language,
             also_compile_compatible_scripts: self.header.also_compile_compatible_scripts,
+        };
+        CommitBaseline {
+            before,
+            preexisting_symbol_ids,
+            changed_symbol_ids,
         }
+    }
+
+    fn to_changed_symbols_project(&self, after: &Project) -> Project {
+        self.to_commit_baseline(after).before
     }
 }
 
@@ -754,15 +826,20 @@ enum KeyframeDelta {
         shell: Option<Box<crate::Keyframe>>,
         elements: Vec<(usize, crate::Element)>,
     },
-    /// Elements were added or removed on this keyframe.
-    Full(Box<crate::Keyframe>),
+    /// Elements were inserted, removed, or spliced; omits unchanged prefix/suffix elements (`ED-08`).
+    SlicePatch {
+        shell: Option<Box<crate::Keyframe>>,
+        prefix_len: usize,
+        suffix_len: usize,
+        replacement: Vec<crate::Element>,
+    },
 }
 
 impl KeyframeDelta {
     fn retained_elements(&self) -> usize {
         match self {
             Self::ElementPatch { elements, .. } => elements.len(),
-            Self::Full(kf) => kf.elements.len(),
+            Self::SlicePatch { replacement, .. } => replacement.len(),
         }
     }
 }
@@ -851,8 +928,8 @@ fn keyframe_shells_equal(a: &crate::Keyframe, b: &crate::Keyframe) -> bool {
 }
 
 fn diff_keyframe(before: &crate::Keyframe, after: &crate::Keyframe) -> Option<KeyframeDelta> {
+    let shell_same = keyframe_shells_equal(before, after);
     if before.elements.len() == after.elements.len() {
-        let shell_same = keyframe_shells_equal(before, after);
         let mut changed_elements = Vec::new();
         for (e_idx, (ea, eb)) in before.elements.iter().zip(&after.elements).enumerate() {
             if ea != eb {
@@ -868,7 +945,27 @@ fn diff_keyframe(before: &crate::Keyframe, after: &crate::Keyframe) -> Option<Ke
             elements: changed_elements,
         })
     } else {
-        Some(KeyframeDelta::Full(Box::new(before.clone())))
+        let prefix_len = before
+            .elements
+            .iter()
+            .zip(&after.elements)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix_len = before.elements[prefix_len..]
+            .iter()
+            .rev()
+            .zip(after.elements[prefix_len..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end_before = before.elements.len() - suffix_len;
+        let replacement = before.elements[prefix_len..end_before].to_vec();
+        let shell = (!shell_same).then(|| Box::new(keyframe_shell_without_elements(before)));
+        Some(KeyframeDelta::SlicePatch {
+            shell,
+            prefix_len,
+            suffix_len,
+            replacement,
+        })
     }
 }
 
@@ -897,9 +994,30 @@ fn apply_and_invert_keyframe_delta(
                 elements: inv_elements,
             }
         }
-        KeyframeDelta::Full(new_kf) => {
-            let prev_kf = std::mem::replace(slot, *new_kf);
-            KeyframeDelta::Full(Box::new(prev_kf))
+        KeyframeDelta::SlicePatch {
+            shell,
+            prefix_len,
+            suffix_len,
+            replacement,
+        } => {
+            let inv_shell = shell.map(|mut new_shell| {
+                let mut cur_elements = std::mem::take(&mut slot.elements);
+                std::mem::swap(&mut new_shell.elements, &mut cur_elements);
+                let mut old_kf = std::mem::replace(slot, *new_shell);
+                old_kf.elements = Vec::new();
+                Box::new(old_kf)
+            });
+            let cur_len = slot.elements.len();
+            let start = prefix_len.min(cur_len);
+            let end = cur_len.saturating_sub(suffix_len).max(start);
+            let prev_slice: Vec<crate::Element> =
+                slot.elements.splice(start..end, replacement).collect();
+            KeyframeDelta::SlicePatch {
+                shell: inv_shell,
+                prefix_len: start,
+                suffix_len: cur_len.saturating_sub(end),
+                replacement: prev_slice,
+            }
         }
     }
 }
@@ -1041,7 +1159,11 @@ fn diff_baseline_to_project(
     })
 }
 
-fn apply_and_invert_delta(project: &mut Project, delta: ProjectDelta) -> ProjectDelta {
+fn apply_and_invert_delta(
+    project: &mut Project,
+    delta: ProjectDelta,
+    prev_base: Option<&CachedProjectBaseline>,
+) -> ProjectDelta {
     let inv_header = delta.header.map(|h| Box::new(h.apply_to_project(project)));
     let inv_resources = delta.resources.map(|mut new_res| {
         share_resources_slice(&project.resources, &mut new_res);
@@ -1112,9 +1234,19 @@ fn apply_and_invert_delta(project: &mut Project, delta: ProjectDelta) -> Project
             let new_symbols: Vec<crate::Symbol> =
                 spines.iter().map(SharedSymbolSpine::to_symbol).collect();
             let old_symbols = std::mem::replace(&mut project.symbols, new_symbols);
+            let mut reuse_by_id: std::collections::HashMap<&str, &SharedSymbolSpine> =
+                std::collections::HashMap::with_capacity(spines.len());
+            if let Some(b) = prev_base {
+                for sp in &b.symbols {
+                    reuse_by_id.entry(sp.meta.id.as_str()).or_insert(sp);
+                }
+            }
+            for sp in &spines {
+                reuse_by_id.entry(sp.meta.id.as_str()).or_insert(sp);
+            }
             let old_spines = old_symbols
                 .iter()
-                .map(|s| SharedSymbolSpine::from_symbol(s, None))
+                .map(|s| SharedSymbolSpine::from_symbol(s, reuse_by_id.get(s.id.as_str()).copied()))
                 .collect();
             SymbolsDelta::Structural(old_spines)
         }
@@ -1349,12 +1481,12 @@ impl History {
 
     pub fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;
-        self.trim_undo_to_capacity();
+        self.trim_to_budget(false);
     }
 
     pub fn set_element_budget(&mut self, element_budget: usize) {
         self.element_budget = element_budget.max(1);
-        self.trim_undo_to_capacity();
+        self.trim_to_budget(false);
     }
 
     fn seed_baseline_layer_ptrs(&self) -> std::collections::HashSet<usize> {
@@ -1402,29 +1534,108 @@ impl History {
         }
     }
 
-    fn trim_undo_to_capacity(&mut self) {
+    fn peek_delta_cost(
+        d: &ProjectDelta,
+        seen_layers: &std::collections::HashSet<usize>,
+    ) -> (usize, Vec<usize>) {
+        let mut added_ptrs: Vec<usize> = Vec::new();
+        let mut charge_layer = |l: &std::sync::Arc<crate::Layer>| -> usize {
+            let ptr = std::sync::Arc::as_ptr(l) as usize;
+            if !seen_layers.contains(&ptr) && !added_ptrs.contains(&ptr) {
+                added_ptrs.push(ptr);
+                l.keyframes.iter().map(|k| k.elements.len()).sum()
+            } else {
+                0
+            }
+        };
+        let cost = match &d.symbols {
+            SymbolsDelta::InPlace(syms) => syms
+                .iter()
+                .map(|(_, sd)| match &sd.layers {
+                    LayersDelta::InPlace(layers) => layers
+                        .iter()
+                        .map(|(_, ld)| match ld {
+                            LayerDelta::InPlace { keyframes, .. } => keyframes
+                                .iter()
+                                .map(|(_, kd)| kd.retained_elements())
+                                .sum::<usize>(),
+                            LayerDelta::Full(l) => charge_layer(l),
+                        })
+                        .sum::<usize>(),
+                    LayersDelta::Structural(layers) => layers.iter().map(&mut charge_layer).sum(),
+                })
+                .sum(),
+            SymbolsDelta::Structural(spines) => spines
+                .iter()
+                .flat_map(|s| &s.layers)
+                .map(&mut charge_layer)
+                .sum(),
+        };
+        (cost, added_ptrs)
+    }
+
+    fn trim_to_budget(&mut self, active_is_redo: bool) {
         if self.undo.len() > self.capacity {
             let excess = self.undo.len() - self.capacity;
             self.undo.drain(..excess);
         }
-        if self.undo.len() > 1 {
-            // Walk newest-to-oldest, seeding with live `clean_baseline` Arc<Layer> pointers so
-            // untouched shared layers on structural edits are never double-charged, and determine
-            // the oldest suffix within `element_budget`.
-            let mut seen = self.seed_baseline_layer_ptrs();
-            let mut total = 0usize;
-            let mut keep_from = self.undo.len();
-            for idx in (0..self.undo.len()).rev() {
-                let cost = Self::delta_retained_elements_dedup(&self.undo[idx].delta, &mut seen);
-                if idx + 1 < self.undo.len() && total.saturating_add(cost) > self.element_budget {
-                    break;
+        if self.undo.len() + self.redo.len() <= 1 {
+            return;
+        }
+        let mut seen = self.seed_baseline_layer_ptrs();
+        let mut total = 0usize;
+        let mut keep_u = self.undo.len();
+        let mut keep_r = self.redo.len();
+
+        // Always retain at least the immediate active step even if it alone exceeds `element_budget`.
+        if active_is_redo && keep_r > 0 {
+            keep_r -= 1;
+            let (cost, ptrs) = Self::peek_delta_cost(&self.redo[keep_r].delta, &seen);
+            seen.extend(ptrs);
+            total = total.saturating_add(cost);
+        } else if keep_u > 0 {
+            keep_u -= 1;
+            let (cost, ptrs) = Self::peek_delta_cost(&self.undo[keep_u].delta, &seen);
+            seen.extend(ptrs);
+            total = total.saturating_add(cost);
+        } else if keep_r > 0 {
+            keep_r -= 1;
+            let (cost, ptrs) = Self::peek_delta_cost(&self.redo[keep_r].delta, &seen);
+            seen.extend(ptrs);
+            total = total.saturating_add(cost);
+        }
+
+        // Expand contiguous suffixes outward on both `undo` and `redo` while within `element_budget`.
+        let mut u_stopped = false;
+        let mut r_stopped = false;
+        while (!u_stopped && keep_u > 0) || (!r_stopped && keep_r > 0) {
+            if !u_stopped && keep_u > 0 {
+                let (cost, ptrs) = Self::peek_delta_cost(&self.undo[keep_u - 1].delta, &seen);
+                if total.saturating_add(cost) <= self.element_budget {
+                    keep_u -= 1;
+                    seen.extend(ptrs);
+                    total = total.saturating_add(cost);
+                } else {
+                    u_stopped = true;
                 }
-                total = total.saturating_add(cost);
-                keep_from = idx;
             }
-            if keep_from > 0 {
-                self.undo.drain(..keep_from);
+            if !r_stopped && keep_r > 0 {
+                let (cost, ptrs) = Self::peek_delta_cost(&self.redo[keep_r - 1].delta, &seen);
+                if total.saturating_add(cost) <= self.element_budget {
+                    keep_r -= 1;
+                    seen.extend(ptrs);
+                    total = total.saturating_add(cost);
+                } else {
+                    r_stopped = true;
+                }
             }
+        }
+
+        if keep_u > 0 {
+            self.undo.drain(..keep_u);
+        }
+        if keep_r > 0 {
+            self.redo.drain(..keep_r);
         }
     }
 
@@ -1493,6 +1704,14 @@ impl History {
         }
     }
 
+    /// Preexisting symbol IDs recorded in the open pending transaction baseline, if any (`ED-10`).
+    #[must_use]
+    pub fn pending_preexisting_symbol_ids(&self) -> Option<std::collections::HashSet<Id>> {
+        self.pending
+            .as_ref()
+            .map(|p| p.baseline.preexisting_symbol_ids())
+    }
+
     /// Commit after letting `normalize` adjust the edited project with a pre-edit view
     /// containing any modified symbols.
     pub fn commit_with(
@@ -1503,6 +1722,20 @@ impl History {
         if let Some(pending) = &self.pending {
             let before = pending.baseline.to_changed_symbols_project(project);
             normalize(&before, project);
+        }
+        self.commit(project)
+    }
+
+    /// Commit after letting `normalize` inspect both `before` (changed symbols only) and `O(1)`
+    /// `preexisting_symbol_ids` / `is_unchanged_symbol` membership (`ED-10`).
+    pub fn commit_with_baseline(
+        &mut self,
+        project: &mut Project,
+        normalize: impl FnOnce(&CommitBaseline, &mut Project),
+    ) -> bool {
+        if let Some(pending) = &self.pending {
+            let baseline = pending.baseline.to_commit_baseline(project);
+            normalize(&baseline, project);
         }
         self.commit(project)
     }
@@ -1529,7 +1762,7 @@ impl History {
                 label: pending.label,
                 command_step: pending.command_step,
             });
-            self.trim_undo_to_capacity();
+            self.trim_to_budget(false);
         }
         true
     }
@@ -1552,7 +1785,7 @@ impl History {
         let Some(entry) = self.undo.pop() else {
             return false;
         };
-        let redo_delta = apply_and_invert_delta(project, entry.delta);
+        let redo_delta = apply_and_invert_delta(project, entry.delta, self.clean_baseline.as_ref());
         if let Some(prev_base) = self.clean_baseline.take() {
             self.clean_baseline = Some(CachedProjectBaseline::capture(project, Some(&prev_base)));
         }
@@ -1561,6 +1794,7 @@ impl History {
             label: entry.label,
             command_step: entry.command_step,
         });
+        self.trim_to_budget(true);
         self.revision = next_revision();
         true
     }
@@ -1570,7 +1804,7 @@ impl History {
         let Some(entry) = self.redo.pop() else {
             return false;
         };
-        let undo_delta = apply_and_invert_delta(project, entry.delta);
+        let undo_delta = apply_and_invert_delta(project, entry.delta, self.clean_baseline.as_ref());
         if let Some(prev_base) = self.clean_baseline.take() {
             self.clean_baseline = Some(CachedProjectBaseline::capture(project, Some(&prev_base)));
         }
@@ -1580,7 +1814,7 @@ impl History {
                 label: entry.label,
                 command_step: entry.command_step,
             });
-            self.trim_undo_to_capacity();
+            self.trim_to_budget(false);
         }
         self.revision = next_revision();
         true
@@ -2010,30 +2244,52 @@ mod tests {
             200.0
         );
 
-        // Structural element-count mutations use KeyframeDelta::Full, bounded by element_budget
-        // while always retaining at least 1 Undo step.
-        let mut bounded = History::with_element_budget(300, 150_000);
+        // Append-only element-count mutations now use compact KeyframeDelta::SlicePatch (`ED-08`),
+        // retaining 0 cloned untouched prefix elements on Undo; genuine full-span replacements
+        // (touching both ends of the 105k list) are bounded by `element_budget` while keeping >= 1 step.
+        let mut slice_patched = History::with_element_budget(300, 150_000);
         for step in 0..3usize {
-            bounded.begin_named(&project, format!("Push {step}"));
+            slice_patched.begin_named(&project, format!("Push {step}"));
             project.symbols[0].timeline.layers[0].keyframes[0]
                 .elements
                 .push(Element {
                     id: format!("added-{step}"),
                     ..Element::default()
                 });
+            assert!(slice_patched.commit(&project));
+        }
+        assert_eq!(slice_patched.undo_len(), 3);
+        assert_eq!(slice_patched.retained_delta_elements(), 0);
+        assert!(slice_patched.undo(&mut project));
+        assert_eq!(
+            project.symbols[0].timeline.layers[0].keyframes[0]
+                .elements
+                .len(),
+            105_002
+        );
+
+        let mut bounded = History::with_element_budget(300, 150_000);
+        for step in 0..3usize {
+            bounded.begin_named(&project, format!("FullSpan {step}"));
+            let els = &mut project.symbols[0].timeline.layers[0].keyframes[0].elements;
+            els[0].transform.y += 1.0;
+            els.push(Element {
+                id: format!("full-added-{step}"),
+                ..Element::default()
+            });
             assert!(bounded.commit(&project));
         }
         assert_eq!(
             bounded.undo_len(),
             1,
-            "element_budget must evict older 105k snapshots while preserving the latest Undo step"
+            "element_budget must evict older 105k full-span snapshots while preserving the latest Undo step"
         );
         assert!(bounded.undo(&mut project));
         assert_eq!(
             project.symbols[0].timeline.layers[0].keyframes[0]
                 .elements
                 .len(),
-            105_002
+            105_004
         );
 
         // Structural layer additions that keep the 105k-element layer untouched via Arc<Layer>

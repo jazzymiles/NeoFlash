@@ -1,6 +1,176 @@
 use super::*;
 
 impl Editor {
+    pub(crate) fn has_active_drawing_bitmap_fill(&self) -> bool {
+        self.authoring_modify.drawing_bitmap_fill.is_some()
+            || self.authoring_modify.drawing_bitmap_resource_id.is_some()
+    }
+
+    /// Attach the active drawing `AuthoredBitmapFill` to all newly created fill-bearing elements on
+    /// `(layer_idx, frame)` inside an already-open transaction (`ED-78`).
+    pub(crate) fn attach_active_drawing_bitmap_fill_to_elements(
+        &mut self,
+        layer_idx: usize,
+        frame: u32,
+        element_ids: &[Id],
+    ) {
+        if element_ids.is_empty() || !self.has_active_drawing_bitmap_fill() {
+            return;
+        }
+        let active_rid = self.authoring_modify.drawing_bitmap_resource_id.clone();
+        let tile_idx = self.authoring_modify.drawing_bitmap_fill.unwrap_or(0);
+        let fallback_fill = ensure_solid_non_none(self.fill);
+        let resolved = if let Some(rid) = active_rid
+            && self
+                .project
+                .resources
+                .iter()
+                .any(|r| r.id == rid && r.is_image())
+        {
+            Some((rid, fallback_fill))
+        } else {
+            Self::ensure_procedural_tile_resource(&mut self.project, tile_idx).ok()
+        };
+        let Some((res_id, rep_color)) = resolved else {
+            return;
+        };
+        self.authoring_modify.drawing_bitmap_resource_id = Some(res_id.clone());
+        let lock_fill = self.authoring_modify.bitmap_lock_fill
+            || (self.tool == crate::app::Tool::Brush && self.authoring_tools.brush_lock_fill);
+        let id_set: HashSet<&str> = element_ids.iter().map(String::as_str).collect();
+        let Some(layer) = self.symbol_mut().timeline.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let Some(key) = layer.key_at_mut(frame) else {
+            return;
+        };
+        let mut to_attach = Vec::new();
+        for el in &mut key.elements {
+            if !id_set.contains(el.id.as_str()) || is_merge_stroke(el) {
+                continue;
+            }
+            let has_stroke = element_has_stroke(el);
+            let has_visible_fill = match &mut el.kind {
+                ElementKind::Rectangle { fill, .. }
+                | ElementKind::Ellipse { fill, .. }
+                | ElementKind::Path { fill, .. } => {
+                    if fill[3] == 0 && !has_stroke {
+                        *fill = rep_color;
+                    }
+                    fill[3] > 0
+                }
+                ElementKind::PaintedPath {
+                    fill,
+                    fill_gradient,
+                    ..
+                } => {
+                    *fill_gradient = None;
+                    if fill[3] == 0 && !has_stroke {
+                        *fill = rep_color;
+                    }
+                    fill[3] > 0
+                }
+                _ => false,
+            };
+            if has_visible_fill {
+                let matrix = Self::compute_bitmap_fill_matrix_for_element(el, lock_fill);
+                to_attach.push(AuthoredBitmapFill {
+                    element_id: el.id.clone(),
+                    resource_id: res_id.clone(),
+                    matrix,
+                    repeat: true,
+                    smoothing: true,
+                });
+            }
+        }
+        for bf in to_attach {
+            key.set_bitmap_fill(bf);
+        }
+    }
+
+    /// Create a shape via `add_element_transformed` while atomically attaching the active
+    /// `BitmapFill` (if selected) in one single Undo step (`ED-78`).
+    pub(crate) fn add_shape_with_active_paint(
+        &mut self,
+        mut kind: ElementKind,
+        transform: Transform,
+        wants_fill: bool,
+    ) {
+        if !wants_fill || !self.has_active_drawing_bitmap_fill() {
+            self.add_element_transformed(kind, transform);
+            return;
+        }
+        if !self.layer_editable() {
+            self.message("Select an unlocked, visible layer first.");
+            return;
+        }
+        match &mut kind {
+            ElementKind::Rectangle { fill, .. }
+            | ElementKind::Ellipse { fill, .. }
+            | ElementKind::Path { fill, .. }
+            | ElementKind::PaintedPath { fill, .. }
+                if fill[3] == 0 =>
+            {
+                *fill = ensure_solid_non_none(self.fill);
+            }
+            _ => {}
+        }
+        let step_label = match &kind {
+            ElementKind::Rectangle { .. } => "Rectangle",
+            ElementKind::Ellipse { .. } => "Oval",
+            ElementKind::Path { .. } | ElementKind::PaintedPath { .. } => "Path",
+            _ => "Path",
+        };
+        let mut scratch = self.clone_for_shape_txn();
+        scratch.add_element_transformed(kind, transform);
+        let created_ids: Vec<Id> = scratch
+            .selection
+            .targets
+            .iter()
+            .map(|t| t.element.clone())
+            .collect();
+        if created_ids.is_empty() {
+            return;
+        }
+        let layer_idx = scratch.layer;
+        let frame = scratch.frame;
+        scratch.attach_active_drawing_bitmap_fill_to_elements(layer_idx, frame, &created_ids);
+        scratch.project.upgrade_format_for_features();
+        if scratch.project.validate().is_err() {
+            return;
+        }
+        let next_project = scratch.project;
+        let next_selection = scratch.selection.targets;
+        let next_bmp_res = scratch.authoring_modify.drawing_bitmap_resource_id;
+        self.authoring_modify.drawing_bitmap_resource_id = next_bmp_res;
+        self.transact_named(step_label, |editor| {
+            editor.project = next_project;
+            editor.set_selection(next_selection);
+        });
+    }
+
+    fn clone_for_shape_txn(&self) -> Self {
+        let mut scratch = Self::from_project(&egui::Context::default(), self.project.clone());
+        scratch.layer = self.layer;
+        scratch.frame = self.frame;
+        scratch.tool = self.tool;
+        scratch.fill = self.fill;
+        scratch.stroke = self.stroke;
+        scratch.stroke_width = self.stroke_width;
+        scratch.workspace.drawing = self.workspace.drawing.clone();
+        scratch.edit_session = self.edit_session.clone();
+        scratch.selection = self.selection.clone();
+        scratch.solo_layers = self.solo_layers.clone();
+        scratch.authoring_tools.brush_paint_mode = self.authoring_tools.brush_paint_mode;
+        scratch.authoring_tools.brush_inside_seed = self.authoring_tools.brush_inside_seed;
+        scratch.authoring_tools.brush_lock_fill = self.authoring_tools.brush_lock_fill;
+        scratch.authoring_modify.drawing_bitmap_fill = self.authoring_modify.drawing_bitmap_fill;
+        scratch.authoring_modify.drawing_bitmap_resource_id =
+            self.authoring_modify.drawing_bitmap_resource_id.clone();
+        scratch.authoring_modify.bitmap_lock_fill = self.authoring_modify.bitmap_lock_fill;
+        scratch
+    }
+
     pub(crate) fn apply_drawing_gradients_to_element(&self, element: &mut Element) -> bool {
         if self.authoring_modify.drawing_fill_gradient.is_none()
             && self.authoring_modify.drawing_stroke_gradient.is_none()
@@ -134,15 +304,48 @@ impl Editor {
         }
         if mode == PaintFillType::BitmapFill {
             if !stroke_well {
-                let idx = self.authoring_modify.drawing_bitmap_fill.unwrap_or(0);
-                self.authoring_modify.drawing_bitmap_fill = Some(idx);
-                self.authoring_modify.drawing_fill_gradient = None;
-                let _ = self.apply_bitmap_swatch_tile(idx);
+                if let Some(res_id) = self.authoring_modify.drawing_bitmap_resource_id.clone()
+                    && self
+                        .project
+                        .resources
+                        .iter()
+                        .any(|r| r.id == res_id && r.is_image())
+                {
+                    self.authoring_modify.drawing_bitmap_fill.get_or_insert(0);
+                    self.authoring_modify.drawing_fill_gradient = None;
+                    if self.fill[3] == 0 {
+                        self.fill = ensure_solid_non_none(self.fill);
+                    }
+                    let rep_color = ensure_solid_non_none(self.fill);
+                    self.finish_edits();
+                    let mut candidate = self.project.clone();
+                    if self
+                        .apply_bitmap_resource_to_selected_on_candidate(
+                            &mut candidate,
+                            &res_id,
+                            rep_color,
+                        )
+                        .unwrap_or(false)
+                    {
+                        candidate.upgrade_format_for_features();
+                        if candidate.validate().is_ok() && candidate != self.project {
+                            self.transact_named("Bitmap fill", |editor| {
+                                editor.project = candidate;
+                            });
+                        }
+                    }
+                } else {
+                    let idx = self.authoring_modify.drawing_bitmap_fill.unwrap_or(0);
+                    self.authoring_modify.drawing_bitmap_fill = Some(idx);
+                    self.authoring_modify.drawing_fill_gradient = None;
+                    let _ = self.apply_bitmap_swatch_tile(idx);
+                }
             }
             return;
         }
         if !stroke_well {
             self.authoring_modify.drawing_bitmap_fill = None;
+            self.authoring_modify.drawing_bitmap_resource_id = None;
         }
         let targets: Vec<_> = self
             .sampled_targets()
@@ -233,15 +436,33 @@ impl Editor {
     pub(crate) fn set_drawing_fill_type(&mut self, stroke_well: bool, mode: PaintFillType) {
         if mode == PaintFillType::BitmapFill {
             if !stroke_well {
-                let idx = self.authoring_modify.drawing_bitmap_fill.unwrap_or(0);
-                self.authoring_modify.drawing_bitmap_fill = Some(idx);
-                self.authoring_modify.drawing_fill_gradient = None;
-                let _ = self.apply_bitmap_swatch_tile(idx);
+                let prev_sel_mode = self.authoring_modify.color_selection;
+                self.authoring_modify.color_selection = false;
+                if let Some(res_id) = self.authoring_modify.drawing_bitmap_resource_id.clone()
+                    && self
+                        .project
+                        .resources
+                        .iter()
+                        .any(|r| r.id == res_id && r.is_image())
+                {
+                    self.authoring_modify.drawing_bitmap_fill.get_or_insert(0);
+                    self.authoring_modify.drawing_fill_gradient = None;
+                    if self.fill[3] == 0 {
+                        self.fill = ensure_solid_non_none(self.fill);
+                    }
+                } else {
+                    let idx = self.authoring_modify.drawing_bitmap_fill.unwrap_or(0);
+                    self.authoring_modify.drawing_bitmap_fill = Some(idx);
+                    self.authoring_modify.drawing_fill_gradient = None;
+                    let _ = self.apply_bitmap_swatch_tile(idx);
+                }
+                self.authoring_modify.color_selection = prev_sel_mode;
             }
             return;
         }
         if !stroke_well {
             self.authoring_modify.drawing_bitmap_fill = None;
+            self.authoring_modify.drawing_bitmap_resource_id = None;
         }
         let (color, grad) = if stroke_well {
             (
@@ -504,6 +725,7 @@ impl Editor {
         self.authoring_modify.drawing_fill_gradient = None;
         self.authoring_modify.drawing_stroke_gradient = None;
         self.authoring_modify.drawing_bitmap_fill = None;
+        self.authoring_modify.drawing_bitmap_resource_id = None;
         if !self.authoring_modify.color_selection {
             return;
         }

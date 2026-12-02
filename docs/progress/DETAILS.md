@@ -538,7 +538,7 @@ Publishing websites, apps, games and animation; JS/TS and the browser runtime.
 - Working: Export project, scene or symbol to MP4, WebM, MOV, GIF or PNG sequence and publish Video (MP4) in Publish settings
 - Working: Export frames as SVG (--svg) and animations/bitmaps as Texture Atlases (File ▸ Export ▸ Export Texture Atlas…, --atlas) in JSON-Hash, JSON-Array, Starling XML, EaselJS or CSS format with PNG/WebP/JPEG, POT, extrude, trim and multi-page packing
 - Working: Duplicate and exchange publish profiles, preserve authored text in custom HTML wrappers and simulate network startup in Publish settings and CLI
-- Working: Playable AS2 and AS3 Snake, Arkanoid and Tetris .nflash example games verified through script compilation, HTML5 export and WASM execution
+- Working: Play editable AS2 and AS3 Snake, Arkanoid and Tetris examples with coordinated arcade artwork, dimensional pieces and readable score panels
 - Working: Export image dialog for single frames and manual/scripted frame sequences inside a project-named folder
 - Working: HTML5 Stage scaleMode, nine-anchor Stage.align, fullscreen toggle/API and high-DPI pointer hit-testing
 - Working: Publish settings, Preferences ▸ Publish and export dialogs: persistent target routes, project-named default output folders, profiles and clean preview

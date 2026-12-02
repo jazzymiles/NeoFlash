@@ -4276,3 +4276,739 @@ fn headless_export_xcode_preserves_app_shell_by_default_and_rolls_back_in_batch(
         "batch rollback must remove newly exported xcode project directory"
     );
 }
+
+#[test]
+fn t511_headless_export_source_guards_compound_transactions_profile_routes_and_xfl_ownership() {
+    let tmp = TempDirGuard::new("t511-headless");
+    let mut proj = Project::blank();
+    proj.name = "Headless Review".into();
+    proj.width = 100;
+    proj.height = 60;
+    let root_id = proj.root.clone();
+    proj.symbol_mut(&root_id).unwrap().timeline.frame_count = 2;
+    let orig_json = proj.to_json().unwrap();
+    let proj_path = tmp.path.join("doc.nflash");
+    fs::write(&proj_path, &orig_json).unwrap();
+
+    // IO-01: Extension-normalized `--target image --out doc --image-format png` when source is `doc.png`,
+    // plus source situated inside an owned output directory (`html5`, `xfl`, `xcode`, `desktop`).
+    let png_named_proj = tmp.path.join("doc.png");
+    fs::write(&png_named_proj, &orig_json).unwrap();
+    let extless_out = tmp.path.join("doc");
+    let (code_img, out_img, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            png_named_proj.to_str().unwrap(),
+            "--target",
+            "image",
+            "--image-format",
+            "png",
+            "--out",
+            extless_out.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(
+        code_img, 1,
+        "expected extension-normalized collision refusal: {out_img}"
+    );
+    assert_eq!(fs::read_to_string(&png_named_proj).unwrap(), orig_json);
+
+    let owned_dir = tmp.path.join("owned_out");
+    fs::create_dir_all(&owned_dir).unwrap();
+    let inside_proj = owned_dir.join("inside.nflash");
+    fs::write(&inside_proj, &orig_json).unwrap();
+    for target in ["html5", "desktop", "xfl", "xcode"] {
+        let (c, o, _) = run_args(
+            &[
+                "--headless",
+                "export",
+                "--project",
+                inside_proj.to_str().unwrap(),
+                "--target",
+                target,
+                "--out",
+                owned_dir.to_str().unwrap(),
+            ],
+            "",
+        );
+        assert_eq!(c, 1, "expected {target} containment refusal: {o}");
+        assert_eq!(fs::read_to_string(&inside_proj).unwrap(), orig_json);
+    }
+
+    // IO-07: Compound `--target` + `--out` + `--export-profile`
+    // (a) Same path for `--out` and `--export-profile` rejected;
+    let shared_path = tmp.path.join("collision.svg");
+    let (c_same, o_same, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "svg",
+            "--out",
+            shared_path.to_str().unwrap(),
+            "--export-profile",
+            shared_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(
+        c_same, 1,
+        "same --out and --export-profile must fail: {o_same}"
+    );
+    assert!(!shared_path.exists());
+
+    // (b) `--export-profile` inside fresh HTML5 `--out` directory rejected before creating directory;
+    let fresh_html = tmp.path.join("fresh_html");
+    let nested_prof = fresh_html.join("prof.json");
+    let (c_nest, o_nest, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "html5",
+            "--out",
+            fresh_html.to_str().unwrap(),
+            "--export-profile",
+            nested_prof.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(
+        c_nest, 1,
+        "nested --export-profile inside html5 dir must fail: {o_nest}"
+    );
+    assert!(!fresh_html.exists());
+
+    // (c) Primary export failure (`--width 0` or missing symbol) preserves pre-existing `--export-profile`!
+    let existing_prof = tmp.path.join("preserve_me.json");
+    let sentinel = b"{\"sentinel\":true}\n";
+    fs::write(&existing_prof, sentinel).unwrap();
+    let bad_svg = tmp.path.join("bad.svg");
+    let (c_fail, o_fail, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "svg",
+            "--symbol",
+            "nonexistent-symbol",
+            "--out",
+            bad_svg.to_str().unwrap(),
+            "--export-profile",
+            existing_prof.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_fail, 1, "expected primary export failure: {o_fail}");
+    assert_eq!(fs::read(&existing_prof).unwrap(), sentinel);
+    assert!(!bad_svg.exists());
+
+    // (d) Disjoint compound export commits both primary output and profile JSON!
+    let good_svg = tmp.path.join("good.svg");
+    let (c_ok, o_ok, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "svg",
+            "--out",
+            good_svg.to_str().unwrap(),
+            "--export-profile",
+            existing_prof.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_ok, 0, "expected disjoint compound export success: {o_ok}");
+    assert!(good_svg.is_file());
+    assert_ne!(fs::read(&existing_prof).unwrap(), sentinel);
+
+    // IO-08: Built-in Criteo and Native Banner presets round-trip through `--export-profile` -> `--import-profile`!
+    let criteo_prof_json = tmp.path.join("criteo_rt.json");
+    let (c_cp, o_cp, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--profile",
+            "criteo",
+            "--export-profile",
+            criteo_prof_json.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_cp, 0, "{o_cp}");
+    let criteo_out = tmp.path.join("criteo_zip_dir");
+    let (c_ci, o_ci, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "html5",
+            "--import-profile",
+            criteo_prof_json.to_str().unwrap(),
+            "--out",
+            criteo_out.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_ci, 0, "reimported Criteo export failed: {o_ci}");
+    let v_ci: Value = serde_json::from_str(&o_ci).unwrap();
+    assert_eq!(v_ci["render_mode"], "criteo-native");
+    assert!(criteo_out.join("Headless Review.zip").is_file());
+
+    let banner_prof_json = tmp.path.join("banner_rt.json");
+    let (c_bp, _, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--profile",
+            "Web Banner · Native",
+            "--export-profile",
+            banner_prof_json.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_bp, 0);
+    let banner_out = tmp.path.join("banner_rt_dir");
+    let (c_bi, o_bi, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "html5",
+            "--import-profile",
+            banner_prof_json.to_str().unwrap(),
+            "--out",
+            banner_out.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_bi, 0, "{o_bi}");
+    let v_bi: Value = serde_json::from_str(&o_bi).unwrap();
+    assert_eq!(v_bi["render_mode"], "native-banner");
+    assert!(banner_out.join("index.html").is_file());
+
+    // IO-10: Uncompressed XFL export refuses unrelated occupied folder and preserves all bytes,
+    // while supporting clean same-project re-export.
+    let occupied_xfl = tmp.path.join("unrelated_dir");
+    fs::create_dir_all(occupied_xfl.join("sub")).unwrap();
+    fs::write(occupied_xfl.join("notes.txt"), b"keep these notes").unwrap();
+    fs::write(occupied_xfl.join("sub/file.as"), b"trace('user');").unwrap();
+    let (c_xfl_bad, o_xfl_bad, _) = run_args(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--target",
+            "xfl",
+            "--out",
+            occupied_xfl.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(
+        c_xfl_bad, 1,
+        "expected occupied unrelated dir refusal: {o_xfl_bad}"
+    );
+    assert_eq!(
+        fs::read(occupied_xfl.join("notes.txt")).unwrap(),
+        b"keep these notes"
+    );
+    assert_eq!(
+        fs::read(occupied_xfl.join("sub/file.as")).unwrap(),
+        b"trace('user');"
+    );
+
+    let clean_xfl = tmp.path.join("clean_doc.xfl");
+    for _ in 0..2 {
+        let (c_xfl_ok, o_xfl_ok, _) = run_args(
+            &[
+                "--headless",
+                "export",
+                "--project",
+                proj_path.to_str().unwrap(),
+                "--target",
+                "xfl",
+                "--out",
+                clean_xfl.to_str().unwrap(),
+            ],
+            "",
+        );
+        assert_eq!(
+            c_xfl_ok, 0,
+            "expected owned XFL export/re-export success: {o_xfl_ok}"
+        );
+    }
+    assert!(clean_xfl.join("DOMDocument.xml").is_file());
+}
+
+#[test]
+fn t511_ed94_parse_color_unicode_hex_returns_structured_invalid_color() {
+    let tmp = TempDirGuard::new("ed94");
+    for bad in ["#0я000", "#я0", "#日本語12", "#00é0", "#€"] {
+        let err = parse_color(bad).expect_err(bad);
+        assert_eq!(err.code, "invalid_color", "{bad}: {err:?}");
+        assert_eq!(err.exit_code, 2, "{bad}: {err:?}");
+
+        let out_doc = tmp.path.join("never_created.nflash");
+        let (code, stdout, _) = run_args(
+            &[
+                "--headless",
+                "new",
+                "--bg",
+                bad,
+                "--out",
+                out_doc.to_str().unwrap(),
+            ],
+            "",
+        );
+        assert_eq!(code, 2, "expected exit 2 for '{bad}', stdout={stdout}");
+        let v: Value = serde_json::from_str(&stdout).expect("structured JSON error");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "invalid_color");
+        assert!(!out_doc.exists());
+    }
+
+    // All four supported ASCII hex widths and named colors continue to parse identically.
+    assert_eq!(parse_color("#f0a").unwrap(), [255, 0, 170, 255]);
+    assert_eq!(parse_color("#f0a8").unwrap(), [255, 0, 170, 136]);
+    assert_eq!(parse_color("#123456").unwrap(), [0x12, 0x34, 0x56, 255]);
+    assert_eq!(parse_color("#12345678").unwrap(), [0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(parse_color("white").unwrap(), [255, 255, 255, 255]);
+}
+
+#[test]
+fn t511_ed95_batch_set_script_layer_ownership_eval_and_scoped_removal() {
+    let tmp = TempDirGuard::new("ed95");
+    let proj_path = tmp.path.join("actions_layers.nflash");
+    let proj = Project::blank();
+    fs::write(&proj_path, proj.to_json().unwrap()).unwrap();
+
+    // 1. Add two Actions layers + folder layer, write frame-0 scripts onto each Actions layer,
+    //    and evaluate scripts in the same batch: both traces ("A" and "B") must execute!
+    let batch1 = json!({
+        "ops": [
+            { "op": "add_layer", "name": "Actions A" },
+            { "op": "add_layer", "name": "Actions B" },
+            { "op": "add_layer", "name": "Group", "role": "folder" },
+            { "op": "set_script", "layer": "Actions A", "frame": 0, "language": "as2", "source": "trace('A');" },
+            { "op": "set_script", "layer": "Actions B", "frame": 0, "language": "as2", "source": "trace('B');" },
+            { "op": "eval", "frame": 0, "scripts": true }
+        ]
+    });
+    let (c1, o1, _) = run_args(
+        &[
+            "--headless",
+            "batch",
+            "--stdin",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--in-place",
+        ],
+        &batch1.to_string(),
+    );
+    assert_eq!(c1, 0, "batch1 failed: {o1}");
+    let v1: Value = serde_json::from_str(&o1).unwrap();
+    let traces: Vec<&str> = v1["results"][5]["result"]["trace_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        traces.contains(&"A") && traces.contains(&"B"),
+        "expected both A and B traces, got {traces:?}"
+    );
+
+    let saved1 = load_project_valid(&proj_path).unwrap();
+    saved1.validate().unwrap();
+    assert_eq!(saved1.symbols[0].timeline.scripts.len(), 2);
+
+    // 2. Unqualified `set_script` without `layer` when >= 2 scripts exist at frame 0 returns `ambiguous_script_layer`.
+    let ambig = json!({
+        "ops": [
+            { "op": "set_script", "frame": 0, "source": "trace('oops');" }
+        ]
+    });
+    let (c_amb, o_amb, _) = run_args(
+        &[
+            "--headless",
+            "batch",
+            "--stdin",
+            "--project",
+            proj_path.to_str().unwrap(),
+        ],
+        &ambig.to_string(),
+    );
+    assert_eq!(c_amb, 2, "expected usage refusal: {o_amb}");
+    let v_amb: Value = serde_json::from_str(&o_amb).unwrap();
+    assert_eq!(v_amb["error"]["code"], "ambiguous_script_layer");
+
+    // 3. Folder layer rejected with `invalid_layer`.
+    let folder_bad = json!({
+        "ops": [
+            { "op": "set_script", "layer": "Group", "frame": 0, "source": "trace('bad');" }
+        ]
+    });
+    let (c_fld, o_fld, _) = run_args(
+        &[
+            "--headless",
+            "batch",
+            "--stdin",
+            "--project",
+            proj_path.to_str().unwrap(),
+        ],
+        &folder_bad.to_string(),
+    );
+    assert_eq!(c_fld, 1, "expected folder layer refusal: {o_fld}");
+    let v_fld: Value = serde_json::from_str(&o_fld).unwrap();
+    assert_eq!(v_fld["error"]["code"], "invalid_layer");
+
+    // 4. Layer-scoped `remove_empty: true` removes ONLY "Actions A", leaving "Actions B" intact!
+    let rm_a = json!({
+        "ops": [
+            { "op": "set_script", "layer": "Actions A", "frame": 0, "source": "   ", "remove_empty": true },
+            { "op": "eval", "frame": 0, "scripts": true }
+        ]
+    });
+    let (c_rm, o_rm, _) = run_args(
+        &[
+            "--headless",
+            "batch",
+            "--stdin",
+            "--project",
+            proj_path.to_str().unwrap(),
+            "--in-place",
+        ],
+        &rm_a.to_string(),
+    );
+    assert_eq!(c_rm, 0, "remove_empty failed: {o_rm}");
+    let v_rm: Value = serde_json::from_str(&o_rm).unwrap();
+    let traces_after: Vec<&str> = v_rm["results"][1]["result"]["trace_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(traces_after, vec!["B"]);
+    let saved2 = load_project_valid(&proj_path).unwrap();
+    saved2.validate().unwrap();
+    assert_eq!(saved2.symbols[0].timeline.scripts.len(), 1);
+}
+
+#[test]
+fn t511_ed96_concurrent_batch_sequence_exports_order_locks_and_bound_dynamic_leases() {
+    let tmp = TempDirGuard::new("ed96");
+    let mut proj = Project::blank();
+    proj.width = 32;
+    proj.height = 32;
+    let root_id = proj.root.clone();
+    proj.symbol_mut(&root_id).unwrap().timeline.frame_count = 2;
+    let proj_json = proj.to_json().unwrap();
+    let proj_a = tmp.path.join("proj_a.nflash");
+    let proj_b = tmp.path.join("proj_b.nflash");
+    fs::write(&proj_a, &proj_json).unwrap();
+    fs::write(&proj_b, &proj_json).unwrap();
+
+    let dir_1 = tmp.path.join("seq_dir_1");
+    let dir_2 = tmp.path.join("seq_dir_2");
+    fs::create_dir_all(&dir_1).unwrap();
+    fs::create_dir_all(&dir_2).unwrap();
+
+    // 1. Concurrent opposite-order multi-directory sequence exports `(dir_1, dir_2)` vs `(dir_2, dir_1)`
+    //    complete cleanly without AB-BA deadlock because `run_cmd_batch` preplans and canonical-sorts leases.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for (tag, p_path, first_out, second_out) in [
+        (
+            "ab",
+            proj_a.clone(),
+            dir_1.join("ab_first.png"),
+            dir_2.join("ab_second.png"),
+        ),
+        (
+            "ba",
+            proj_b.clone(),
+            dir_2.join("ba_first.png"),
+            dir_1.join("ba_second.png"),
+        ),
+    ] {
+        let bar = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let batch_json = json!({
+                "ops": [
+                    { "op": "export", "target": "png-sequence", "out": first_out },
+                    { "op": "export", "target": "png-sequence", "out": second_out }
+                ]
+            })
+            .to_string();
+            bar.wait();
+            for _ in 0..4 {
+                let (code, out, err) = run_args(
+                    &[
+                        "--headless",
+                        "batch",
+                        "--stdin",
+                        "--project",
+                        p_path.to_str().unwrap(),
+                    ],
+                    &batch_json,
+                );
+                assert_eq!(code, 0, "worker {tag} failed: out={out} err={err}");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    assert!(dir_1.join("ab_first_0001.png").is_file());
+    assert!(dir_2.join("ab_second_0001.png").is_file());
+    assert!(dir_2.join("ba_first_0001.png").is_file());
+    assert!(dir_1.join("ba_second_0001.png").is_file());
+
+    // 2. Bounded `SequenceCommitLease::acquire_bounded` times out cleanly on contention instead of hanging,
+    //    and late dynamic lock contention in `HeadlessEffectTransaction` triggers rollback.
+    let contended_dir = tmp.path.join("contended_seq");
+    fs::create_dir_all(&contended_dir).unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let contended_clone = contended_dir.clone();
+    let holder = std::thread::spawn(move || {
+        let _lease = neoflash_export::SequenceCommitLease::acquire(&contended_clone).unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    let start = std::time::Instant::now();
+    let timeout_err = neoflash_export::SequenceCommitLease::acquire_bounded(
+        &contended_dir,
+        std::time::Duration::from_millis(60),
+    )
+    .expect_err("must time out while another thread holds sequence lease");
+    assert!(
+        timeout_err.to_string().contains("timed out"),
+        "unexpected error: {timeout_err}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+
+    // Also test late dynamic acquisition after `effects.activate()` rolling back an earlier staged file!
+    let sentinel_file = tmp.path.join("rollback_target.txt");
+    fs::write(&sentinel_file, b"original-before-tx").unwrap();
+    let tx = super::effects::HeadlessEffectTransaction::default();
+    tx.plan_path(&sentinel_file).unwrap();
+    tx.activate().unwrap();
+    fs::write(&sentinel_file, b"mutated-during-tx").unwrap();
+    // Contended dynamic `plan_numbered_files` while `tx` is active:
+    unsafe {
+        std::env::set_var("NEOFLASH_SEQUENCE_LOCK_TIMEOUT_MS", "50");
+    }
+    let dyn_err = tx.plan_numbered_files(&contended_dir, "frame", ["png"], false, false);
+    unsafe {
+        std::env::remove_var("NEOFLASH_SEQUENCE_LOCK_TIMEOUT_MS");
+    }
+    assert!(dyn_err.is_err(), "expected bounded timeout error");
+    tx.rollback().unwrap();
+    assert_eq!(fs::read(&sentinel_file).unwrap(), b"original-before-tx");
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+#[test]
+fn t511_ed98_joint_multi_audio_and_video_imports_create_layers_and_reject_slot_conflict() {
+    let tmp = TempDirGuard::new("ed98");
+
+    // Create two valid 0.25s 44.1kHz PCM WAV files (`11025` mono 16-bit samples = 22050 bytes -> ~6 frames @ 24fps).
+    let make_wav = |sample_val: i16| -> Vec<u8> {
+        let num_samples = 11_025u32;
+        let data_bytes = num_samples * 2;
+        let riff_len = 36 + data_bytes;
+        let mut out = Vec::with_capacity((44 + data_bytes) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&88_200u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for _ in 0..num_samples {
+            out.extend_from_slice(&sample_val.to_le_bytes());
+        }
+        out
+    };
+    let wav_a = tmp.path.join("kick.wav");
+    let wav_b = tmp.path.join("snare.wav");
+    fs::write(&wav_a, make_wav(1000)).unwrap();
+    fs::write(&wav_b, make_wav(-1000)).unwrap();
+
+    // 1. Standalone `--headless import --input kick.wav --input snare.wav --out two_sounds.nflash`:
+    //    both resources AND both Timeline `FrameSound` placements survive on distinct layers,
+    //    and `frame_count` expands beyond 1!
+    let two_sounds_out = tmp.path.join("two_sounds.nflash");
+    let (c_snd, o_snd, _) = run_args(
+        &[
+            "--headless",
+            "import",
+            "--input",
+            wav_a.to_str().unwrap(),
+            "--input",
+            wav_b.to_str().unwrap(),
+            "--out",
+            two_sounds_out.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_snd, 0, "joint 2-WAV import failed: {o_snd}");
+    let p_snd = load_project_valid(&two_sounds_out).unwrap();
+    p_snd.validate().unwrap();
+    assert_eq!(p_snd.resources.len(), 2);
+    let root_tl = &p_snd.symbols[0].timeline;
+    assert!(
+        root_tl.frame_count >= 6,
+        "expected frame_count expanded to fit 0.25s audio, got {}",
+        root_tl.frame_count
+    );
+    let sound_layers: Vec<(&str, &str)> = root_tl
+        .layers
+        .iter()
+        .filter_map(|l| {
+            l.keyframes
+                .iter()
+                .find(|k| k.frame == 0)
+                .and_then(|k| k.sound.as_ref())
+                .map(|s| (l.name.as_str(), s.resource.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        sound_layers.len(),
+        2,
+        "expected 2 distinct layers with FrameSound, got {sound_layers:?}"
+    );
+    assert_ne!(sound_layers[0].1, sound_layers[1].1);
+    assert!(sound_layers.iter().any(|(name, _)| *name == "snare"));
+
+    // 2. Explicit `--layer "Layer 1"` on >= 2 WAVs refuses with `slot_conflict` (exit 2).
+    let conflict_out = tmp.path.join("conflict.nflash");
+    let (c_conf, o_conf, _) = run_args(
+        &[
+            "--headless",
+            "import",
+            "--input",
+            wav_a.to_str().unwrap(),
+            "--input",
+            wav_b.to_str().unwrap(),
+            "--layer",
+            "Layer 1",
+            "--out",
+            conflict_out.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(c_conf, 2, "expected slot_conflict refusal: {o_conf}");
+    let v_conf: Value = serde_json::from_str(&o_conf).unwrap();
+    assert_eq!(v_conf["error"]["code"], "slot_conflict");
+    assert!(!conflict_out.exists());
+
+    // 3. Batch joint 2-AVI video import without `library_only`: 2 resources + 2 distinct video layers!
+    let make_avi = |rgb: [u8; 3]| -> Vec<u8> {
+        let mut img = image::RgbImage::new(16, 16);
+        for px in img.pixels_mut() {
+            *px = image::Rgb(rgb);
+        }
+        let mut jpeg = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        neoflash_core::build_minimal_mjpeg_avi(16, 16, 12, &[jpeg.clone(), jpeg], None)
+    };
+    let avi_a = tmp.path.join("intro.avi");
+    let avi_b = tmp.path.join("overlay.avi");
+    fs::write(&avi_a, make_avi([220, 40, 40])).unwrap();
+    fs::write(&avi_b, make_avi([40, 180, 90])).unwrap();
+
+    let vid_proj_path = tmp.path.join("two_videos.nflash");
+    fs::write(&vid_proj_path, Project::blank().to_json().unwrap()).unwrap();
+    let vid_batch = json!({
+        "ops": [
+            { "op": "import", "inputs": [avi_a, avi_b] }
+        ]
+    });
+    let (c_vid, o_vid, _) = run_args(
+        &[
+            "--headless",
+            "batch",
+            "--stdin",
+            "--project",
+            vid_proj_path.to_str().unwrap(),
+            "--in-place",
+        ],
+        &vid_batch.to_string(),
+    );
+    assert_eq!(c_vid, 0, "joint 2-AVI batch import failed: {o_vid}");
+    let p_vid = load_project_valid(&vid_proj_path).unwrap();
+    p_vid.validate().unwrap();
+    assert_eq!(p_vid.resources.len(), 2);
+    let video_layers: Vec<(&str, &str)> = p_vid.symbols[0]
+        .timeline
+        .layers
+        .iter()
+        .filter_map(|l| {
+            l.keyframes
+                .iter()
+                .find(|k| k.frame == 0)
+                .and_then(|k| k.video.as_ref())
+                .map(|v| (l.name.as_str(), v.resource.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        video_layers.len(),
+        2,
+        "expected 2 distinct layers with TimelineVideoSpan, got {video_layers:?}"
+    );
+    assert_ne!(video_layers[0].1, video_layers[1].1);
+    assert!(video_layers.iter().any(|(name, _)| *name == "overlay"));
+
+    // Explicit `layer` on 2 videos in batch also fails with `slot_conflict`!
+    let vid_conflict_batch = json!({
+        "ops": [
+            { "op": "import", "inputs": [avi_a, avi_b], "layer": "Layer 1" }
+        ]
+    });
+    let (c_vconf, o_vconf, _) = run_args(
+        &[
+            "--headless",
+            "batch",
+            "--stdin",
+            "--project",
+            vid_proj_path.to_str().unwrap(),
+        ],
+        &vid_conflict_batch.to_string(),
+    );
+    assert_eq!(c_vconf, 2, "expected video slot_conflict: {o_vconf}");
+    let v_vconf: Value = serde_json::from_str(&o_vconf).unwrap();
+    assert_eq!(v_vconf["error"]["code"], "slot_conflict");
+}

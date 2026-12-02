@@ -177,13 +177,38 @@ pub(crate) fn paste_generation(ctx: &egui::Context) -> Option<u64> {
     .flatten()
 }
 
-fn copy_rich_text(ctx: &egui::Context, text: &str) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardWriteOutcome {
+    Committed(Option<u64>),
+    Superseded,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FORCE_CLIPBOARD_SUPERSEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_force_clipboard_superseded_for_test(force: bool) {
+    TEST_FORCE_CLIPBOARD_SUPERSEDED.with(|c| c.set(force));
+}
+
+#[cfg(test)]
+fn take_forced_clipboard_superseded() -> bool {
+    TEST_FORCE_CLIPBOARD_SUPERSEDED.with(|c| c.get())
+}
+
+fn copy_rich_text(ctx: &egui::Context, text: &str) -> ClipboardWriteOutcome {
+    #[cfg(test)]
+    if take_forced_clipboard_superseded() {
+        return ClipboardWriteOutcome::Superseded;
+    }
     #[cfg(target_os = "macos")]
     if native_rich_clipboard_enabled(ctx) {
         return copy_native_rich_text(ctx, text, || native::write_text(text));
     }
     ctx.copy_text(text.to_owned());
-    Some(0)
+    ClipboardWriteOutcome::Committed(Some(0))
 }
 
 #[cfg(target_os = "macos")]
@@ -191,7 +216,7 @@ fn copy_native_rich_text(
     ctx: &egui::Context,
     text: &str,
     write: impl FnOnce() -> native::WriteResult,
-) -> Option<u64> {
+) -> ClipboardWriteOutcome {
     // Retire earlier deferred writes before the new synchronous Copy. They
     // must not overwrite it (or a newer external owner) at frame end.
     ctx.output_mut(|output| {
@@ -203,14 +228,16 @@ fn copy_native_rich_text(
         });
     });
     match write() {
-        native::WriteResult::Written(generation) => Some(generation),
+        native::WriteResult::Written(generation) => {
+            ClipboardWriteOutcome::Committed(Some(generation))
+        }
         native::WriteResult::Unavailable => {
             // Keep the existing plain-text fallback, without trusting an
             // unconfirmed rich-cache generation.
             ctx.copy_text(text.to_owned());
-            None
+            ClipboardWriteOutcome::Committed(None)
         }
-        native::WriteResult::Superseded => None,
+        native::WriteResult::Superseded => ClipboardWriteOutcome::Superseded,
     }
 }
 
@@ -219,7 +246,7 @@ pub(crate) fn copy_native_stage_clipboard(
     ctx: &egui::Context,
     fallback_text: &str,
     write: impl FnOnce() -> native::WriteResult,
-) -> Option<u64> {
+) -> ClipboardWriteOutcome {
     // Retire any deferred egui CopyText / CopyImage commands so end-of-frame platform
     // output NEVER overwrites our multi-flavor NSPasteboard generation!
     ctx.output_mut(|output| {
@@ -231,12 +258,14 @@ pub(crate) fn copy_native_stage_clipboard(
         });
     });
     match write() {
-        native::WriteResult::Written(generation) => Some(generation),
+        native::WriteResult::Written(generation) => {
+            ClipboardWriteOutcome::Committed(Some(generation))
+        }
         native::WriteResult::Unavailable => {
             ctx.copy_text(fallback_text.to_owned());
-            None
+            ClipboardWriteOutcome::Committed(None)
         }
-        native::WriteResult::Superseded => None,
+        native::WriteResult::Superseded => ClipboardWriteOutcome::Superseded,
     }
 }
 
@@ -544,10 +573,21 @@ impl Editor {
             .replace("\r\n", "\n")
             .replace('\r', "\n");
         let runs = state.slice_runs_utf16(lo, hi);
+        let generation = match copy_rich_text(ctx, &plain_text) {
+            ClipboardWriteOutcome::Committed(generation) => generation,
+            ClipboardWriteOutcome::Superseded => {
+                self.message(if cut {
+                    "Cut cancelled: clipboard changed while copying; try again."
+                } else {
+                    "Copy cancelled: clipboard changed while copying; try again."
+                });
+                return true;
+            }
+        };
         let rich = RichTextClipboard {
             plain_text: plain_text.clone(),
             runs,
-            generation: copy_rich_text(ctx, &plain_text),
+            generation,
         };
         for sess in self.sessions.iter_mut().flatten() {
             sess.clipboard.rich_text = None;
@@ -713,18 +753,25 @@ impl Editor {
             return;
         }
         clear_egui_label_selection(ctx);
-        for sess in self.sessions.iter_mut().flatten() {
-            sess.clipboard.rich_text = None;
-        }
-        self.clipboard.rich_text = None;
-        self.stage_text_edit.copied_rich_text = None;
-        store_process_rich_clipboard(None);
+
+        let clear_cached_rich_text = |s: &mut Self| {
+            for sess in s.sessions.iter_mut().flatten() {
+                sess.clipboard.rich_text = None;
+            }
+            s.clipboard.rich_text = None;
+            s.stage_text_edit.copied_rich_text = None;
+            store_process_rich_clipboard(None);
+        };
 
         #[cfg(target_os = "macos")]
         if native_rich_clipboard_enabled(ctx) {
             match self.capture_stage_clipboard_bundle(ctx) {
                 Ok((bundle, count)) => {
-                    copy_native_stage_clipboard(ctx, &bundle.neoflash_text, || {
+                    let outcome = copy_native_stage_clipboard(ctx, &bundle.neoflash_text, || {
+                        #[cfg(test)]
+                        if take_forced_clipboard_superseded() {
+                            return native::WriteResult::Superseded;
+                        }
                         native::write_stage_clipboard(&native::StageClipboardWritePayload {
                             neoflash_text: &bundle.neoflash_text,
                             pdf_bytes: bundle.pdf_bytes.as_deref(),
@@ -732,6 +779,15 @@ impl Editor {
                             svg_text: bundle.svg_text.as_deref(),
                         })
                     });
+                    if outcome == ClipboardWriteOutcome::Superseded {
+                        self.message(if cut {
+                            "Cut cancelled: clipboard changed while copying; try again."
+                        } else {
+                            "Copy cancelled: clipboard changed while copying; try again."
+                        });
+                        return;
+                    }
+                    clear_cached_rich_text(self);
                     if cut {
                         self.transact_named("Cut", |s| {
                             s.delete_selected();
@@ -789,6 +845,16 @@ impl Editor {
                 .and_then(|payload| payload.to_text());
         match prepared {
             Ok(text) => {
+                #[cfg(test)]
+                if take_forced_clipboard_superseded() {
+                    self.message(if cut {
+                        "Cut cancelled: clipboard changed while copying; try again."
+                    } else {
+                        "Copy cancelled: clipboard changed while copying; try again."
+                    });
+                    return;
+                }
+                clear_cached_rich_text(self);
                 ctx.copy_text(text);
                 if cut {
                     // Prepare the complete clipboard before removing any artwork.
@@ -2817,6 +2883,7 @@ fn parse_image_data_url(text: &str) -> Option<(String, Vec<u8>)> {
         data_base64: clean.into(),
         audio_export: None,
         bitmap_export: None,
+        video_source: None,
     };
     let bytes = unit.decoded_bytes().ok()?;
     Some((media_type, bytes))
@@ -3184,11 +3251,11 @@ fn is_same_or_disambiguated_space(existing: &str, base: &str) -> bool {
         return true;
     }
     if existing.len() > base.len() + 1
+        && existing.is_char_boundary(base.len())
         && existing[..base.len()].eq_ignore_ascii_case(base)
-        && existing.as_bytes()[base.len()] == b' '
-        && existing[base.len() + 1..]
-            .chars()
-            .all(|c| c.is_ascii_digit())
+        && let Some(digits) = existing[base.len()..].strip_prefix(' ')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
     {
         return true;
     }
@@ -3836,6 +3903,7 @@ pub(crate) fn import_cross_document_assets(
             !is_internal_registry_resource_path(&r.path)
                 && r.media_type == donor_res.media_type
                 && r.data_base64 == donor_res.data_base64
+                && r.video_source == donor_res.video_source
                 && (!donor_res.data_base64.is_empty() || r.path == donor_res.path)
         }) {
             res_map.insert(res_id.clone(), existing.id.clone());
@@ -3865,6 +3933,7 @@ pub(crate) fn import_cross_document_assets(
         let mut imported = donor_res.clone();
         imported.id = new_id.clone();
         imported.path = new_path;
+        imported.video_source = donor_res.video_source.clone();
         candidate.resources.push(imported);
         res_map.insert(res_id.clone(), new_id);
         candidate.format_version = candidate.format_version.max(3);
@@ -4141,22 +4210,26 @@ pub(crate) fn import_cross_document_assets(
         }
 
         let new_linkage = donor_sym.linkage_id.as_ref().map(|dl| {
-            if !candidate
-                .symbols
-                .iter()
-                .any(|s| s.linkage_id.as_deref() == Some(dl.as_str()))
-            {
+            let linkage_taken = |cand: &str| {
+                candidate
+                    .symbols
+                    .iter()
+                    .any(|s| s.linkage_id.as_deref() == Some(cand))
+            };
+            if dl.len() <= 512 && !linkage_taken(dl) {
                 dl.clone()
             } else {
                 let mut n = 2usize;
                 loop {
-                    let cand = format!("{dl}_{n}");
-                    if cand.len() <= 512
-                        && !candidate
-                            .symbols
-                            .iter()
-                            .any(|s| s.linkage_id.as_deref() == Some(cand.as_str()))
-                    {
+                    let suffix = format!("_{n}");
+                    let max_prefix = 512usize.saturating_sub(suffix.len());
+                    let prefix = &dl[..dl.floor_char_boundary(max_prefix)];
+                    let cand = if prefix.is_empty() {
+                        format!("link_{n}")
+                    } else {
+                        format!("{prefix}{suffix}")
+                    };
+                    if cand.len() <= 512 && !linkage_taken(&cand) {
                         break cand;
                     }
                     n += 1;
@@ -4172,13 +4245,20 @@ pub(crate) fn import_cross_document_assets(
                         .iter()
                         .any(|s| s.class_name.as_deref() == Some(c))
             };
-            if !class_taken(dc) {
+            if dc.len() <= 1024 && !class_taken(dc) {
                 dc.clone()
             } else {
                 let mut n = 2usize;
                 loop {
-                    let cand = format!("{dc}_{n}");
-                    if !class_taken(&cand) {
+                    let suffix = format!("_{n}");
+                    let max_prefix = 1024usize.saturating_sub(suffix.len());
+                    let prefix = dc[..dc.floor_char_boundary(max_prefix)].trim_end_matches('.');
+                    let cand = if prefix.is_empty() {
+                        format!("Class_{n}")
+                    } else {
+                        format!("{prefix}{suffix}")
+                    };
+                    if cand.len() <= 1024 && !class_taken(&cand) {
                         break cand;
                     }
                     n += 1;

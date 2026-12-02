@@ -323,6 +323,20 @@ pub enum VideoCommand {
 #[derive(Clone, Debug)]
 struct ActiveVideo {
     target_time_ms: u32,
+    owner_frame: u32,
+    initial_fired: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveEventVideo {
+    layer_id: Id,
+    resource: Id,
+    start_offset_ms: u32,
+    end_offset_ms: Option<u32>,
+    loop_video: bool,
+    cue_points: Vec<VideoCuePoint>,
+    current_time_ms: u32,
+    elapsed_ticks: u32,
 }
 
 /// Stateful authored-video scheduler. Like timeline sound, this is owned by `Player`: Rust
@@ -331,8 +345,10 @@ struct ActiveVideo {
 pub(crate) struct TimelineVideoState {
     commands: Vec<VideoCommand>,
     streams: HashMap<String, ActiveVideo>,
+    event_clocks: std::collections::BTreeMap<String, ActiveEventVideo>,
     entries: HashMap<String, u32>,
     started: bool,
+    tick_pending: bool,
 }
 
 struct ActiveSpan<'a> {
@@ -457,6 +473,10 @@ impl TimelineVideoState {
         self.commands.push(command);
     }
 
+    pub(crate) fn mark_tick_pending(&mut self) {
+        self.tick_pending = true;
+    }
+
     /// Reconcile every visible authored Video placement with the span on its owning layer.
     /// A placement is intentionally required: importing media without "Place instance on Stage"
     /// keeps it in the document without inventing an invisible decoder surface.
@@ -467,6 +487,12 @@ impl TimelineVideoState {
         items: &[DrawItem],
         running: impl Fn(&[Id]) -> bool,
     ) {
+        let advance_events = std::mem::take(&mut self.tick_pending);
+        let mut preexisting_events: HashSet<String> = self.event_clocks.keys().cloned().collect();
+        let root_frame = nodes
+            .iter()
+            .find(|n| n.path.is_empty())
+            .map_or(0, |n| n.frame);
         let mut video_items: Vec<_> = items
             .iter()
             .filter(|item| matches!(item.kind, ElementKind::Video { .. }))
@@ -495,6 +521,7 @@ impl TimelineVideoState {
             };
             match active.span.sync {
                 VideoSyncMode::Stream => {
+                    let is_running = running(&active.owner.path);
                     let target_time_ms = compute_trimmed_video_time_ms(
                         active.key.frame,
                         active.owner.frame,
@@ -504,20 +531,131 @@ impl TimelineVideoState {
                         None,
                         active.span.loop_video,
                     );
-                    if let Some(previous) = self.streams.get(&channel) {
-                        for cue_point in collect_crossed_cue_points(
-                            &active.span.cue_points,
-                            previous.target_time_ms,
-                            target_time_ms,
-                        ) {
-                            self.push(VideoCommand::CuePointTriggered {
-                                layer_id: active.layer.id.clone(),
-                                resource: effective_resource.clone(),
-                                cue_point,
-                                frame: active.owner.frame,
-                            });
-                        }
-                    }
+                    let prev_snapshot = self
+                        .streams
+                        .get(&channel)
+                        .map(|p| (p.owner_frame, p.target_time_ms, p.initial_fired));
+                    let initial_fired =
+                        if let Some((prev_owner_frame, prev_target_time_ms, prev_initial_fired)) =
+                            prev_snapshot
+                        {
+                            let same_frame = active.owner.frame == prev_owner_frame
+                                && target_time_ms == prev_target_time_ms;
+                            let timeline_looped = is_running
+                                && active.owner.frame < prev_owner_frame
+                                && active.owner.frame == active.key.frame;
+                            let trim_looped = active.span.loop_video
+                                && active.owner.frame > prev_owner_frame
+                                && target_time_ms <= prev_target_time_ms
+                                && active
+                                    .span
+                                    .end_offset_ms
+                                    .is_some_and(|end_ms| end_ms > active.span.start_offset_ms);
+                            let crossed = if same_frame {
+                                if !prev_initial_fired && is_running {
+                                    active
+                                        .span
+                                        .cue_points
+                                        .iter()
+                                        .filter(|cp| cp.time_ms == target_time_ms)
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            } else if trim_looped {
+                                let end_ms = active.span.end_offset_ms.unwrap();
+                                collect_crossed_cue_points_wrapped(
+                                    &active.span.cue_points,
+                                    prev_target_time_ms,
+                                    target_time_ms,
+                                    Some((active.span.start_offset_ms, end_ms)),
+                                    true,
+                                )
+                            } else if timeline_looped {
+                                let tail_end_ms = active.span.end_offset_ms.unwrap_or_else(|| {
+                                    compute_trimmed_video_time_ms(
+                                        active.key.frame,
+                                        prev_owner_frame.saturating_add(1),
+                                        project.fps as f32,
+                                        active.span.start_offset_ms,
+                                        active.span.end_offset_ms,
+                                        None,
+                                        false,
+                                    )
+                                });
+                                collect_crossed_cue_points_wrapped(
+                                    &active.span.cue_points,
+                                    prev_target_time_ms,
+                                    target_time_ms,
+                                    Some((active.span.start_offset_ms, tail_end_ms)),
+                                    true,
+                                )
+                            } else if target_time_ms > prev_target_time_ms {
+                                let include_start = !prev_initial_fired
+                                    && prev_target_time_ms == active.span.start_offset_ms;
+                                let mut list: Vec<VideoCuePoint> = active
+                                    .span
+                                    .cue_points
+                                    .iter()
+                                    .filter(|cp| {
+                                        if include_start {
+                                            cp.time_ms >= prev_target_time_ms
+                                                && cp.time_ms <= target_time_ms
+                                        } else {
+                                            cp.time_ms > prev_target_time_ms
+                                                && cp.time_ms <= target_time_ms
+                                        }
+                                    })
+                                    .cloned()
+                                    .collect();
+                                list.sort_by(|a, b| {
+                                    a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name))
+                                });
+                                list
+                            } else if target_time_ms < prev_target_time_ms {
+                                collect_crossed_cue_points(
+                                    &active.span.cue_points,
+                                    prev_target_time_ms,
+                                    target_time_ms,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            for cue_point in crossed {
+                                self.push(VideoCommand::CuePointTriggered {
+                                    layer_id: active.layer.id.clone(),
+                                    resource: effective_resource.clone(),
+                                    cue_point,
+                                    frame: active.owner.frame,
+                                });
+                            }
+                            prev_initial_fired
+                                || is_running
+                                || target_time_ms > active.span.start_offset_ms
+                        } else {
+                            if is_running {
+                                let mut initial_cues: Vec<VideoCuePoint> = active
+                                    .span
+                                    .cue_points
+                                    .iter()
+                                    .filter(|cp| cp.time_ms == target_time_ms)
+                                    .cloned()
+                                    .collect();
+                                initial_cues.sort_by(|a, b| {
+                                    a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name))
+                                });
+                                for cue_point in initial_cues {
+                                    self.push(VideoCommand::CuePointTriggered {
+                                        layer_id: active.layer.id.clone(),
+                                        resource: effective_resource.clone(),
+                                        cue_point,
+                                        frame: active.owner.frame,
+                                    });
+                                }
+                            }
+                            is_running
+                        };
                     self.push(VideoCommand::SeekAndPresent {
                         channel: channel.clone(),
                         target_path: item.instance_path.clone(),
@@ -527,12 +665,18 @@ impl TimelineVideoState {
                         target_time_ms,
                         in_point_ms: active.span.start_offset_ms,
                         out_point_ms: active.span.end_offset_ms,
-                        playing: running(&active.owner.path),
+                        playing: is_running,
                         muted: active.span.muted,
                         loop_video: active.span.loop_video,
                     });
-                    self.streams
-                        .insert(channel.clone(), ActiveVideo { target_time_ms });
+                    self.streams.insert(
+                        channel.clone(),
+                        ActiveVideo {
+                            target_time_ms,
+                            owner_frame: active.owner.frame,
+                            initial_fired,
+                        },
+                    );
                     alive_streams.insert(channel);
                 }
                 VideoSyncMode::Event => {
@@ -540,17 +684,51 @@ impl TimelineVideoState {
                     if active.owner.frame == active.key.frame
                         && previous != Some(active.owner.frame)
                     {
+                        let mut initial_cues: Vec<VideoCuePoint> = active
+                            .span
+                            .cue_points
+                            .iter()
+                            .filter(|cp| cp.time_ms == active.span.start_offset_ms)
+                            .cloned()
+                            .collect();
+                        initial_cues.sort_by(|a, b| {
+                            a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name))
+                        });
+                        for cue_point in initial_cues {
+                            self.push(VideoCommand::CuePointTriggered {
+                                layer_id: active.layer.id.clone(),
+                                resource: effective_resource.clone(),
+                                cue_point,
+                                frame: active.owner.frame,
+                            });
+                        }
                         self.push(VideoCommand::StartEvent {
                             channel: channel.clone(),
                             target_path: item.instance_path.clone(),
                             layer_id: active.layer.id.clone(),
-                            resource: effective_resource,
+                            resource: effective_resource.clone(),
                             source,
                             start_offset_ms: active.span.start_offset_ms,
                             out_point_ms: active.span.end_offset_ms,
                             loop_video: active.span.loop_video,
                             muted: active.span.muted,
                         });
+                        preexisting_events.remove(&channel);
+                        if !active.span.cue_points.is_empty() {
+                            self.event_clocks.insert(
+                                channel.clone(),
+                                ActiveEventVideo {
+                                    layer_id: active.layer.id.clone(),
+                                    resource: effective_resource,
+                                    start_offset_ms: active.span.start_offset_ms,
+                                    end_offset_ms: active.span.end_offset_ms,
+                                    loop_video: active.span.loop_video,
+                                    cue_points: active.span.cue_points.clone(),
+                                    current_time_ms: active.span.start_offset_ms,
+                                    elapsed_ticks: 0,
+                                },
+                            );
+                        }
                     }
                     self.entries.insert(channel.clone(), active.owner.frame);
                     alive_entries.insert(channel);
@@ -597,10 +775,72 @@ impl TimelineVideoState {
                     } else {
                         span.resource.clone()
                     };
+                    self.event_clocks.retain(|ev_ch, ev| {
+                        let keep = ev.resource != resource;
+                        if !keep {
+                            preexisting_events.remove(ev_ch);
+                        }
+                        keep
+                    });
                     self.push(VideoCommand::Stop { resource });
                 }
                 self.entries.insert(channel.clone(), owner.frame);
                 alive_entries.insert(channel);
+            }
+        }
+
+        if advance_events && !preexisting_events.is_empty() {
+            let mut finished_events = Vec::new();
+            let mut fired_cues = Vec::new();
+            for (ev_ch, ev) in &mut self.event_clocks {
+                if !preexisting_events.contains(ev_ch) {
+                    continue;
+                }
+                let prev_ms = ev.current_time_ms;
+                ev.elapsed_ticks = ev.elapsed_ticks.saturating_add(1);
+                let next_ms = compute_trimmed_video_time_ms(
+                    0,
+                    ev.elapsed_ticks,
+                    project.fps as f32,
+                    ev.start_offset_ms,
+                    ev.end_offset_ms,
+                    None,
+                    ev.loop_video,
+                );
+                let crossed = if ev.loop_video
+                    && ev
+                        .end_offset_ms
+                        .is_some_and(|end_ms| end_ms > ev.start_offset_ms)
+                    && next_ms <= prev_ms
+                {
+                    collect_crossed_cue_points_wrapped(
+                        &ev.cue_points,
+                        prev_ms,
+                        next_ms,
+                        Some((ev.start_offset_ms, ev.end_offset_ms.unwrap())),
+                        true,
+                    )
+                } else {
+                    collect_crossed_cue_points_wrapped(&ev.cue_points, prev_ms, next_ms, None, true)
+                };
+                for cue_point in crossed {
+                    fired_cues.push(VideoCommand::CuePointTriggered {
+                        layer_id: ev.layer_id.clone(),
+                        resource: ev.resource.clone(),
+                        cue_point,
+                        frame: root_frame,
+                    });
+                }
+                ev.current_time_ms = next_ms;
+                if !ev.loop_video && ev.end_offset_ms.is_some_and(|end_ms| next_ms >= end_ms) {
+                    finished_events.push(ev_ch.clone());
+                }
+            }
+            for cmd in fired_cues {
+                self.push(cmd);
+            }
+            for ch in finished_events {
+                self.event_clocks.remove(&ch);
             }
         }
 
@@ -626,8 +866,14 @@ impl TimelineVideoState {
     }
 
     pub(crate) fn stop_streams(&mut self) {
-        let mut channels: Vec<_> = self.streams.drain().map(|(channel, _)| channel).collect();
+        let mut channels: Vec<_> = self
+            .streams
+            .drain()
+            .map(|(channel, _)| channel)
+            .chain(std::mem::take(&mut self.event_clocks).into_keys())
+            .collect();
         channels.sort();
+        channels.dedup();
         for channel in channels {
             self.push(VideoCommand::StopChannel { channel });
         }
@@ -641,8 +887,92 @@ impl TimelineVideoState {
         }
     }
 
+    pub(crate) fn has_started(&self) -> bool {
+        self.started
+    }
+
+    pub(crate) fn extend(&mut self, commands: Vec<VideoCommand>) {
+        if !commands.is_empty() {
+            self.started = true;
+            self.commands.extend(commands);
+        }
+    }
+
+    pub(crate) fn prepend_stop_all(&mut self) {
+        self.started = true;
+        if self.commands.first() != Some(&VideoCommand::StopAll) {
+            self.commands.insert(0, VideoCommand::StopAll);
+        }
+    }
+
     pub(crate) fn drain(&mut self) -> Vec<VideoCommand> {
         std::mem::take(&mut self.commands)
+    }
+}
+
+impl VideoCommand {
+    /// Scope a child timeline's video command under `namespace` (`RT-72`).
+    pub(crate) fn scoped(self, scope: &str, namespace: &crate::ObjectRef) -> Self {
+        let scoped_target = |mut target_path: Vec<Id>| {
+            let mut out = Vec::with_capacity(3 + target_path.len());
+            out.push("__nflink__".to_owned());
+            out.push(namespace.id.clone());
+            out.push(namespace.generation.clone());
+            out.append(&mut target_path);
+            out
+        };
+        match self {
+            Self::SeekAndPresent {
+                channel,
+                target_path,
+                layer_id,
+                resource,
+                source,
+                target_time_ms,
+                in_point_ms,
+                out_point_ms,
+                playing,
+                muted,
+                loop_video,
+            } => Self::SeekAndPresent {
+                channel: format!("{scope}:{channel}"),
+                target_path: scoped_target(target_path),
+                layer_id,
+                resource,
+                source,
+                target_time_ms,
+                in_point_ms,
+                out_point_ms,
+                playing,
+                muted,
+                loop_video,
+            },
+            Self::StartEvent {
+                channel,
+                target_path,
+                layer_id,
+                resource,
+                source,
+                start_offset_ms,
+                out_point_ms,
+                loop_video,
+                muted,
+            } => Self::StartEvent {
+                channel: format!("{scope}:{channel}"),
+                target_path: scoped_target(target_path),
+                layer_id,
+                resource,
+                source,
+                start_offset_ms,
+                out_point_ms,
+                loop_video,
+                muted,
+            },
+            Self::StopChannel { channel } => Self::StopChannel {
+                channel: format!("{scope}:{channel}"),
+            },
+            other => other,
+        }
     }
 }
 
@@ -1203,6 +1533,63 @@ pub fn resolve_scene_video_placements(
     out
 }
 
+/// Collect cue points crossed across forward playback, loop wrap, or backward scrub (`RT-80`).
+///
+/// When `forward` is `true` and `loop_bounds_ms` is `Some((in_ms, out_ms))` with `curr_time_ms <= prev_time_ms`,
+/// emits cue points in `(prev_time_ms ..= out_ms]` (ascending) followed by `[in_ms ..= curr_time_ms]` (ascending)
+/// instead of misinterpreting the wrap as a backward seek. Stationary `prev_time_ms == curr_time_ms` without
+/// a loop wrap returns an empty vector so paused playback at `0 ms` never re-fires cue `0`.
+pub fn collect_crossed_cue_points_wrapped(
+    cue_points: &[VideoCuePoint],
+    prev_time_ms: u32,
+    curr_time_ms: u32,
+    loop_bounds_ms: Option<(u32, u32)>,
+    forward: bool,
+) -> Vec<VideoCuePoint> {
+    if forward {
+        if let Some((in_ms, out_ms)) = loop_bounds_ms
+            && out_ms > in_ms
+            && curr_time_ms <= prev_time_ms
+        {
+            let mut tail: Vec<VideoCuePoint> = cue_points
+                .iter()
+                .filter(|cp| cp.time_ms > prev_time_ms && cp.time_ms <= out_ms)
+                .cloned()
+                .collect();
+            tail.sort_by(|a, b| a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name)));
+            let mut head: Vec<VideoCuePoint> = cue_points
+                .iter()
+                .filter(|cp| cp.time_ms >= in_ms && cp.time_ms <= curr_time_ms)
+                .cloned()
+                .collect();
+            head.sort_by(|a, b| a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name)));
+            tail.extend(head);
+            return tail;
+        }
+        if curr_time_ms <= prev_time_ms {
+            return Vec::new();
+        }
+        let mut crossed: Vec<VideoCuePoint> = cue_points
+            .iter()
+            .filter(|cp| cp.time_ms > prev_time_ms && cp.time_ms <= curr_time_ms)
+            .cloned()
+            .collect();
+        crossed.sort_by(|a, b| a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name)));
+        return crossed;
+    }
+    if curr_time_ms < prev_time_ms {
+        let mut crossed: Vec<VideoCuePoint> = cue_points
+            .iter()
+            .filter(|cp| cp.time_ms >= curr_time_ms && cp.time_ms < prev_time_ms)
+            .cloned()
+            .collect();
+        crossed.sort_by(|a, b| a.time_ms.cmp(&b.time_ms).then_with(|| a.name.cmp(&b.name)));
+        crossed
+    } else {
+        Vec::new()
+    }
+}
+
 /// Collect cue points crossed between `prev_time_ms` and `curr_time_ms` in deterministic chronological order.
 ///
 /// - On forward playback or scrub (`curr_time_ms > prev_time_ms`), matches cue points in `(prev_time_ms, curr_time_ms]`
@@ -1454,6 +1841,8 @@ pub fn resolve_video_source(
         VideoDeploymentMode::Progressive
     } else if span.external_path.is_some() {
         VideoDeploymentMode::External
+    } else if let Some(vs) = resource.and_then(|r| r.video_source.as_ref()) {
+        vs.deployment
     } else if let Some(res) = resource
         && res.data_base64.is_empty()
     {
@@ -1473,12 +1862,30 @@ pub fn resolve_video_source(
             .external_path
             .clone()
             .or_else(|| span.stream_url.clone())
+            .or_else(|| {
+                resource.and_then(|r| {
+                    r.video_source
+                        .as_ref()
+                        .filter(|vs| vs.deployment == VideoDeploymentMode::External)
+                        .map(|vs| vs.source_url_or_path.clone())
+                        .filter(|s| !s.is_empty())
+                })
+            })
             .or_else(|| resource.map(|r| r.path.clone()))
             .unwrap_or_default(),
         VideoDeploymentMode::Progressive => span
             .stream_url
             .clone()
             .or_else(|| span.external_path.clone())
+            .or_else(|| {
+                resource.and_then(|r| {
+                    r.video_source
+                        .as_ref()
+                        .filter(|vs| vs.deployment == VideoDeploymentMode::Progressive)
+                        .map(|vs| vs.source_url_or_path.clone())
+                        .filter(|s| !s.is_empty())
+                })
+            })
             .or_else(|| resource.map(|r| r.path.clone()))
             .unwrap_or_default(),
     };
@@ -1522,6 +1929,18 @@ pub fn resolve_video_resource_source(
         .resources
         .iter()
         .find(|r| r.id == resource_id && r.is_video())?;
+    if let Some(vs) = &resource.video_source {
+        let url_or_path = if vs.deployment.is_embedded() || vs.source_url_or_path.is_empty() {
+            resource.path.clone()
+        } else {
+            vs.source_url_or_path.clone()
+        };
+        return Some(VideoSourceSpec {
+            mode: vs.deployment,
+            url_or_path,
+            mime_type: resource.media_type.trim().to_ascii_lowercase(),
+        });
+    }
     let mode = if resource.data_base64.is_empty() {
         let lower = resource.path.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -1585,7 +2004,36 @@ pub fn timeline_video_sources(project: &Project) -> Vec<(Id, VideoSourceSpec)> {
     out
 }
 
-/// Collect external video assets (`VideoDeploymentMode::External`) for the export/publish pipeline (`T-178`).
+/// Fallible external video asset collector (`VideoDeploymentMode::External`) that decodes bundled
+/// video payloads up to [`crate::MAX_BUNDLE_RESOURCE_BYTES`] (`128 MiB`) and propagates corrupt or
+/// over-budget base64 errors instead of silently emitting empty 0-byte files (`T-178`, `IO-73`).
+pub fn try_collect_external_video_assets(
+    project: &Project,
+) -> Result<Vec<ExternalVideoAsset>, crate::ResourceError> {
+    let mut assets = Vec::new();
+    let mut seen = HashSet::new();
+    for (resource_id, spec) in timeline_video_sources(project) {
+        if spec.mode != VideoDeploymentMode::External {
+            continue;
+        }
+        if !seen.insert((resource_id.clone(), spec.url_or_path.clone())) {
+            continue;
+        }
+        let bytes = match project.resources.iter().find(|r| r.id == resource_id) {
+            Some(r) if !r.data_base64.is_empty() => r.decoded_bundle_bytes()?,
+            _ => Vec::new(),
+        };
+        assets.push(ExternalVideoAsset {
+            resource_id,
+            relative_path: spec.url_or_path,
+            mime_type: spec.mime_type,
+            bytes,
+        });
+    }
+    Ok(assets)
+}
+
+/// Collect external video assets (`VideoDeploymentMode::External`) for the export/publish pipeline (`T-178`, `IO-73`).
 pub fn collect_external_video_assets(project: &Project) -> Vec<ExternalVideoAsset> {
     let mut assets = Vec::new();
     let mut seen = HashSet::new();
@@ -1604,7 +2052,7 @@ pub fn collect_external_video_assets(project: &Project) -> Vec<ExternalVideoAsse
                 if r.data_base64.is_empty() {
                     None
                 } else {
-                    r.decoded_bytes().ok()
+                    r.decoded_bundle_bytes().ok()
                 }
             })
             .unwrap_or_default();
@@ -1618,7 +2066,7 @@ pub fn collect_external_video_assets(project: &Project) -> Vec<ExternalVideoAsse
     assets
 }
 
-/// Produce package manifest entries for all videos in `project` (`Embedded`, `External`, `Progressive`, `T-178`).
+/// Produce package manifest entries for all videos in `project` (`Embedded`, `External`, `Progressive`, `T-178`, `IO-73`).
 pub fn video_manifest_entries(project: &Project) -> Vec<VideoManifestEntry> {
     let mut entries = Vec::new();
     for (resource_id, source) in timeline_video_sources(project) {
@@ -1627,7 +2075,7 @@ pub fn video_manifest_entries(project: &Project) -> Vec<VideoManifestEntry> {
                 .resources
                 .iter()
                 .find(|r| r.id == resource_id)
-                .and_then(|r| r.decoded_bytes().ok())
+                .and_then(|r| r.decoded_bundle_bytes().ok())
                 .map_or(0, |b| b.len()),
             VideoDeploymentMode::External | VideoDeploymentMode::Progressive => 0,
         };
@@ -1641,6 +2089,34 @@ pub fn video_manifest_entries(project: &Project) -> Vec<VideoManifestEntry> {
         });
     }
     entries
+}
+
+/// Fallible variant of [`strip_non_embedded_video_bytes`] propagating corrupt/over-budget base64
+/// decode errors before mutating `project` (`IO-73`).
+pub fn try_strip_non_embedded_video_bytes(
+    project: &mut Project,
+) -> Result<Vec<ExternalVideoAsset>, crate::ResourceError> {
+    let external_assets = try_collect_external_video_assets(project)?;
+    let sources = timeline_video_sources(project);
+    let embedded_ids: HashSet<&str> = sources
+        .iter()
+        .filter(|(_, spec)| spec.mode.is_embedded())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let non_embedded_ids: HashSet<&str> = sources
+        .iter()
+        .filter(|(_, spec)| !spec.mode.is_embedded())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for res in &mut project.resources {
+        if res.is_video()
+            && non_embedded_ids.contains(res.id.as_str())
+            && !embedded_ids.contains(res.id.as_str())
+        {
+            res.data_base64 = "".into();
+        }
+    }
+    Ok(external_assets)
 }
 
 /// Extract external video assets and clear `data_base64` on all non-Embedded (`External` and `Progressive`)

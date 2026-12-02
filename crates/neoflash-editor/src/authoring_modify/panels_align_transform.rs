@@ -359,7 +359,7 @@ impl Editor {
                 );
             });
         });
-        let count = self.modify_layout_units(ui.ctx()).len();
+        let count = self.count_modify_layout_units_up_to(3);
         let to_stage = self.authoring_modify.to_stage;
         inspector_section(ui, "Align", |ui| {
             let align_resp = ui

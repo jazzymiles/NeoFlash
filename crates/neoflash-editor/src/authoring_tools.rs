@@ -253,6 +253,7 @@ struct PressureContact {
     device: egui::TouchDeviceId,
     id: egui::TouchId,
     force: f32,
+    tilt: [f32; 2],
 }
 
 fn brush_force(force: Option<f32>) -> f32 {
@@ -273,6 +274,77 @@ fn multiply_matrices(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+fn invert_affine_or_identity(m: [f64; 6]) -> [f64; 6] {
+    let [a, b, c, d, e, f] = m;
+    let det = a * d - b * c;
+    if det.is_finite() && det.abs() > 1e-12 {
+        let inv = [
+            d / det,
+            -b / det,
+            -c / det,
+            a / det,
+            (c * f - d * e) / det,
+            (b * e - a * f) / det,
+        ];
+        if inv.iter().all(|v| v.is_finite() && v.abs() <= 1e9) {
+            return inv;
+        }
+    }
+    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+}
+
+struct EraserCandidate {
+    target: SelectionTarget,
+    bounds: Rect,
+    item: DrawItem,
+    clip_ids: Vec<Id>,
+    vector: bool,
+    mesh: Option<Option<egui::Mesh>>,
+}
+
+impl EraserCandidate {
+    fn ensure_mesh(
+        &mut self,
+        clips: &crate::stage_clipping::ClipMeshes,
+        p: &egui::Painter,
+    ) -> Option<&egui::Mesh> {
+        if self.mesh.is_none() {
+            let built = (|| -> Option<egui::Mesh> {
+                let raw_mesh = if self.vector {
+                    crate::stage_clipping::vector_mesh(&self.item, Pos2::ZERO, 1.)
+                        .ok()
+                        .flatten()?
+                } else {
+                    let bounds = crate::stage::local_bounds(&self.item, p);
+                    if !bounds.is_finite() || bounds.is_negative() || self.item.alpha <= 0. {
+                        return None;
+                    }
+                    let mut mesh = egui::Mesh::default();
+                    for point in [
+                        bounds.left_top(),
+                        bounds.right_top(),
+                        bounds.right_bottom(),
+                        bounds.left_bottom(),
+                    ] {
+                        mesh.colored_vertex(affine(self.item.transform, point), Color32::WHITE);
+                    }
+                    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                    mesh
+                };
+                let clipped = clips.clip_mesh(&raw_mesh, &self.clip_ids).ok()?;
+                (!clipped.indices.is_empty()).then_some(clipped)
+            })();
+            self.mesh = Some(built);
+        }
+        self.mesh.as_ref().and_then(Option::as_ref)
+    }
+}
+
+struct EraserSceneState {
+    clips: crate::stage_clipping::ClipMeshes,
+    candidates: Vec<EraserCandidate>,
+}
+
 struct Gesture {
     tool: Tool,
     symbol: Id,
@@ -286,10 +358,11 @@ struct Gesture {
     latest: Pos2,
     points: Vec<Pos2>,
     pressures: Vec<f32>,
+    tilts: Vec<[f32; 2]>,
     shift: bool,
     alt: bool,
     targets: Vec<SelectionTarget>,
-    eraser_meshes: Vec<(SelectionTarget, egui::Mesh)>,
+    eraser_state: Option<EraserSceneState>,
     gradient: Option<GradientGesture>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,6 +727,9 @@ impl Editor {
             .into_iter()
             .map(|target| (target.element.clone(), target))
             .collect();
+        if eligible.is_empty() {
+            return None;
+        }
         let authored = evaluate_scene(
             &self.project,
             self.symbol_id(),
@@ -661,16 +737,29 @@ impl Editor {
             true,
             self.show_layer_masking(p.ctx()),
         );
+        let hit_index = authored.hit_index_with_coverage(&self.project);
+        let pt_f64 = [point.x as f64, point.y as f64];
         scene.iter().rev().find_map(|item| {
-            if item.instance_path.len() != 1
-                || !authored.contains_point(&item.instance_path, [point.x as f64, point.y as f64])
-            {
+            if item.instance_path.len() != 1 {
                 return None;
             }
             let target = eligible.get(item.instance_path.first()?)?;
             let local = inverse(item.transform, point)?;
             let (commands, rule, closed) = path_geometry(&item.kind)?;
             let (_, stroke, width) = paint_parts(&item.kind)?;
+            let gap_allowance = if self.tool == Tool::Bucket {
+                self.authoring_tools.gap_close.max_gap_px() as f32
+            } else {
+                0.0
+            };
+            let local_bbox = crate::stage::local_bounds(item, p);
+            let local_slop = (width as f32 * 0.5 + 8.0 + gap_allowance).max(8.0);
+            if local_bbox.is_finite() && !local_bbox.expand(local_slop).contains(local) {
+                return None;
+            }
+            if !hit_index.contains_point(&item.instance_path, pt_f64) {
+                return None;
+            }
             let metric = mapping.map_matrix(item.transform);
             let contour_hit = contour_hit_in_screen_metric(
                 &commands,
@@ -791,11 +880,11 @@ impl Editor {
                     .first()
                     .is_some_and(|id| boundary_ids.contains(id.as_str()))
                 && !draw.clip_ids.is_empty()
-        }) && !authored.contains_point(
-            &masked_boundary.item.instance_path,
-            [f64::from(point.x), f64::from(point.y)],
-        ) {
-            return false;
+        }) {
+            let hit_index = authored.hit_index_with_coverage(&self.project);
+            if !hit_index.contains_draw(masked_boundary, [f64::from(point.x), f64::from(point.y)]) {
+                return false;
+            }
         }
         let mut screen_metric = mapping.matrix();
         for value in &mut screen_metric {
@@ -820,6 +909,11 @@ impl Editor {
             }
         };
         let id = new_id("object");
+        let base_fill = if self.has_active_drawing_bitmap_fill() {
+            crate::authoring_modify::ensure_solid_non_none(self.fill)
+        } else {
+            self.fill
+        };
         let mut element = Element {
             id: id.clone(),
             name: format!("fill_{}", id.rsplit('-').next().unwrap_or("1")),
@@ -827,7 +921,7 @@ impl Editor {
             kind: ElementKind::Path {
                 commands,
                 fill_rule: FillRule::NonZero,
-                fill: self.fill,
+                fill: base_fill,
                 stroke: [0; 4],
                 stroke_width: 0.0,
             },
@@ -849,6 +943,7 @@ impl Editor {
                 |elements| apply_merge_shape_to_keyframe(elements, element),
             )
             .unwrap_or_default();
+            editor.attach_active_drawing_bitmap_fill_to_elements(layer, frame, &created);
             let layer_id = editor.symbol().timeline.layers[layer].id.clone();
             editor.set_selection(
                 created
@@ -1014,14 +1109,73 @@ impl Editor {
                 .flatten()
                 .map(|end| (hit.local, end)),
         );
-        self.change_tool_elements(vec![(hit.target.clone(), Some(element.kind))]);
+        if tool == Tool::Bucket {
+            let attach_bmp = self.has_active_drawing_bitmap_fill();
+            if attach_bmp {
+                match &mut element.kind {
+                    ElementKind::Rectangle { fill, .. }
+                    | ElementKind::Ellipse { fill, .. }
+                    | ElementKind::Path { fill, .. }
+                    | ElementKind::PaintedPath { fill, .. }
+                        if fill[3] == 0 =>
+                    {
+                        *fill = crate::authoring_modify::ensure_solid_non_none(self.fill);
+                    }
+                    _ => {}
+                }
+            }
+            let target = hit.target.clone();
+            let next_kind = element.kind;
+            self.transact_named("Paint Bucket", |editor| {
+                let before = editor.project.clone();
+                if editor.target_editable(&target) {
+                    editor.ensure_key_for(&target.layer, false);
+                    if let Some(index) = editor.target_layer_index(&target) {
+                        let frame = editor.frame;
+                        if let Some(key) =
+                            editor.symbol_mut().timeline.layers[index].key_at_mut(frame)
+                        {
+                            if let Some(slot) =
+                                key.elements.iter_mut().find(|e| e.id == target.element)
+                            {
+                                if !matches!(
+                                    next_kind,
+                                    ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. }
+                                ) {
+                                    slot.transform.primitive = None;
+                                }
+                                slot.kind = next_kind;
+                            }
+                            if !attach_bmp {
+                                key.bitmap_fills
+                                    .retain(|bf| bf.element_id != target.element);
+                            }
+                        }
+                        if attach_bmp {
+                            let elem_ids = std::slice::from_ref(&target.element);
+                            editor.attach_active_drawing_bitmap_fill_to_elements(
+                                index, frame, elem_ids,
+                            );
+                        }
+                    }
+                }
+                editor.project.upgrade_format_for_features();
+                if let Err(error) = editor.project.validate() {
+                    editor.project = before;
+                    editor.message(error.to_string());
+                }
+            });
+            self.normalize_targets();
+        } else {
+            self.change_tool_elements(vec![(hit.target.clone(), Some(element.kind))]);
+        }
         self.set_selection(vec![hit.target]);
     }
 
     /// Cut through raw Merge fills and strokes with the swept eraser. Object Drawing paths retain
     /// the established stroke-segment behavior so filters, groups and instance identity are never
     /// silently flattened.
-    fn erase_stroke_parts(&mut self, gesture: &Gesture, painter: &egui::Painter) {
+    fn erase_stroke_parts(&mut self, gesture: &mut Gesture, painter: &egui::Painter) {
         let mode = self.authoring_tools.eraser_mode;
         let square = self.authoring_tools.eraser_shape == EraserShape::Square;
         let selected_ids: std::collections::HashSet<Id> = self
@@ -1032,25 +1186,43 @@ impl Editor {
             .collect();
         let inside_target_id: Option<Id> = (mode == EraserMode::Inside)
             .then(|| {
+                let state = gesture.eraser_state.as_mut()?;
                 let start_metric = gesture.mapping.edit_to_stage_pos(gesture.points[0]);
                 let start_radius = self.authoring_tools.eraser_size / 2. / gesture.zoom;
-                gesture
-                    .eraser_meshes
-                    .iter()
-                    .rev()
-                    .find(|(_, mesh)| swept_disk_hits_mesh(mesh, start_metric, start_metric, 0.5))
-                    .or_else(|| {
-                        gesture.eraser_meshes.iter().rev().find(|(_, mesh)| {
-                            swept_brush_hits_mesh(
+                let probe_rect =
+                    Rect::from_center_size(start_metric, Vec2::splat(start_radius.max(0.5) * 2.0));
+                let clips = &state.clips;
+                let mut disk_hit = None;
+                for cand in state.candidates.iter_mut().rev() {
+                    if !cand.bounds.intersects(probe_rect) {
+                        continue;
+                    }
+                    if let Some(mesh) = cand.ensure_mesh(clips, painter)
+                        && swept_disk_hits_mesh(mesh, start_metric, start_metric, 0.5)
+                    {
+                        disk_hit = Some(cand.target.element.clone());
+                        break;
+                    }
+                }
+                disk_hit.or_else(|| {
+                    for cand in state.candidates.iter_mut().rev() {
+                        if !cand.bounds.intersects(probe_rect) {
+                            continue;
+                        }
+                        if let Some(mesh) = cand.ensure_mesh(clips, painter)
+                            && swept_brush_hits_mesh(
                                 mesh,
                                 start_metric,
                                 start_metric,
                                 start_radius,
                                 square,
                             )
-                        })
-                    })
-                    .map(|(t, _)| t.element.clone())
+                        {
+                            return Some(cand.target.element.clone());
+                        }
+                    }
+                    None
+                })
             })
             .flatten();
         let local_points: Vec<_> = gesture
@@ -1069,6 +1241,15 @@ impl Editor {
             .collect();
         let authored =
             self.presented_interactive_authored_scene(self.show_layer_masking(painter.ctx()));
+        let mut draw_by_elem_id: HashMap<&str, &AuthoredDraw> =
+            HashMap::with_capacity(authored.draws.len());
+        for draw in &authored.draws {
+            if draw.item.instance_path.len() == 1
+                && let Some(id) = draw.item.instance_path.first()
+            {
+                draw_by_elem_id.entry(id.as_str()).or_insert(draw);
+            }
+        }
         let mut changes = Vec::new();
         for target in &gesture.targets {
             if mode == EraserMode::SelectedFills && !selected_ids.contains(&target.element) {
@@ -1079,10 +1260,7 @@ impl Editor {
             {
                 continue;
             }
-            let Some(draw) = authored.draws.iter().find(|draw| {
-                draw.item.instance_path.len() == 1
-                    && draw.item.instance_path.first() == Some(&target.element)
-            }) else {
+            let Some(&draw) = draw_by_elem_id.get(target.element.as_str()) else {
                 continue;
             };
             let Some(index) = self.target_layer_index(target) else {
@@ -1793,14 +1971,13 @@ impl Editor {
         };
     }
 
-    /// Snapshot the visible geometry once per eraser gesture. Mask clipping and
-    /// vector tessellation are shared with the stage rather than sampled at a
-    /// handful of points inside the displayed eraser circle.
-    fn eraser_meshes(
+    /// Snapshot lightweight bounding boxes per eraser gesture; tessellate and clip candidate
+    /// meshes lazily only when the swept eraser pointer AABB intersects `cand.bounds` (`ED-71`).
+    fn prepare_eraser_state(
         &self,
         p: &egui::Painter,
         mapping: StageMapping,
-    ) -> Result<Vec<(SelectionTarget, egui::Mesh)>, String> {
+    ) -> Result<EraserSceneState, String> {
         let eligible: HashMap<_, _> = self
             .editable_targets()
             .into_iter()
@@ -1810,7 +1987,13 @@ impl Editor {
             &self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx())),
         );
         let clips = crate::stage_clipping::ClipMeshes::new(&authored.clips, Pos2::ZERO, 1.)?;
-        let mut meshes = Vec::new();
+        let selected_set: std::collections::HashSet<&SelectionTarget> =
+            if self.authoring_tools.eraser_mode == EraserMode::SelectedFills {
+                self.selection.targets.iter().collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+        let mut candidates = Vec::new();
         for draw in &authored.draws {
             let Some(target) = draw
                 .item
@@ -1821,15 +2004,13 @@ impl Editor {
                 continue;
             };
             if self.authoring_tools.eraser_mode == EraserMode::SelectedFills
-                && !self.selection.targets.contains(target)
+                && !selected_set.contains(target)
             {
                 continue;
             }
             let mut item = draw.item.clone();
             let vector = paint_parts(&item.kind).is_some();
             if self.authoring_tools.eraser_mode != EraserMode::Objects {
-                // Whole-fill/stroke operations edit raw vector artwork, never a
-                // containing symbol merely because a child was touched.
                 if !vector || item.instance_path.len() != 1 {
                     continue;
                 }
@@ -1842,43 +2023,54 @@ impl Editor {
                         item.bitmap_fill = None;
                         item.mesh_fill = None;
                     }
-                    // The default partial mode cuts through both raw Merge fills and strokes.
-                    // Keep the full visible mesh so a fill-only shape becomes a gesture target.
-                    EraserMode::StrokeSegments => {}
-                    EraserMode::Objects => {}
+                    EraserMode::StrokeSegments | EraserMode::Objects => {}
                 }
+            } else if !vector && item.alpha <= 0. {
+                continue;
             }
-            let mesh = if vector {
-                let Some(mesh) = crate::stage_clipping::vector_mesh(&item, Pos2::ZERO, 1.)? else {
-                    continue;
-                };
-                mesh
-            } else {
-                // Text/bitmap placements use their local bounds, like selection;
-                // preserve the affine transform instead of using a world AABB.
-                let bounds = crate::stage::local_bounds(&item, p);
-                if !bounds.is_finite() || bounds.is_negative() || item.alpha <= 0. {
-                    continue;
-                }
-                let mut mesh = egui::Mesh::default();
-                for point in [
-                    bounds.left_top(),
-                    bounds.right_top(),
-                    bounds.right_bottom(),
-                    bounds.left_bottom(),
-                ] {
-                    mesh.colored_vertex(affine(item.transform, point), Color32::WHITE);
-                }
-                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-                mesh
-            };
-            let mesh = clips.clip_mesh(&mesh, &draw.clip_ids)?;
-            if !mesh.indices.is_empty() {
-                meshes.push((target.clone(), mesh));
+            let local_b = crate::stage::local_bounds(&item, p);
+            if !local_b.is_finite() || local_b.is_negative() {
+                continue;
             }
+            let mut bounds = Rect::NOTHING;
+            for pt in [
+                local_b.left_top(),
+                local_b.right_top(),
+                local_b.right_bottom(),
+                local_b.left_bottom(),
+            ] {
+                bounds.extend_with(affine(item.transform, pt));
+            }
+            if !bounds.is_finite() {
+                continue;
+            }
+            candidates.push(EraserCandidate {
+                target: target.clone(),
+                bounds: bounds.expand(1.0),
+                item,
+                clip_ids: draw.clip_ids.clone(),
+                vector,
+                mesh: None,
+            });
         }
-        Ok(meshes)
+        Ok(EraserSceneState { clips, candidates })
     }
+
+    fn effective_stage_tool(&self, ctx: &egui::Context, space: bool) -> Tool {
+        if space {
+            Tool::Hand
+        } else if crate::tablet_input::ctx_active_pointer_kind(ctx)
+            == crate::tablet_input::TabletPointerKind::Eraser
+            && self.stage_text_edit.active_target.is_none()
+        {
+            crate::tablet_input::TabletInput::tool_for_pointer_kind(
+                crate::tablet_input::TabletPointerKind::Eraser,
+            )
+        } else {
+            self.tool
+        }
+    }
+
     /// Returns true when extended tools/temporary Hand own this pointer phase.
     pub(crate) fn authoring_tool_stage(
         &mut self,
@@ -1891,7 +2083,11 @@ impl Editor {
     ) -> bool {
         let space =
             ui.input(|i| i.key_down(egui::Key::Space)) && !self.blocks_stage_space_pan(ui.ctx());
+        let stylus_eraser = crate::tablet_input::ctx_active_pointer_kind(ui.ctx())
+            == crate::tablet_input::TabletPointerKind::Eraser
+            && self.stage_text_edit.active_target.is_none();
         let owned = extended(self.tool)
+            || stylus_eraser
             || space
             || self.authoring_tools.gesture.is_some()
             || !self.authoring_tools.lasso_polygon.is_empty();
@@ -1980,7 +2176,7 @@ impl Editor {
                     match phase {
                         egui::TouchPhase::Start
                             if self.authoring_tools.pressure_contact.is_none()
-                                && self.tool == Tool::Brush
+                                && self.effective_stage_tool(ui.ctx(), space) == Tool::Brush
                                 && !space
                                 && view.contains(pos)
                                 && ui
@@ -1992,11 +2188,16 @@ impl Editor {
                                 device: device_id,
                                 id,
                                 force: brush_force(force),
+                                tilt: crate::tablet_input::ctx_active_tilt(ui.ctx())
+                                    .unwrap_or([0.0, 0.0]),
                             });
                         }
                         egui::TouchPhase::Move if current => {
+                            let next_tilt = crate::tablet_input::ctx_active_tilt(ui.ctx())
+                                .unwrap_or([0.0, 0.0]);
                             if let Some(contact) = &mut self.authoring_tools.pressure_contact {
                                 contact.force = brush_force(force);
+                                contact.tilt = next_tilt;
                             }
                             self.update_authoring_gesture(pos, scene, p);
                         }
@@ -2019,7 +2220,7 @@ impl Editor {
                         .layer_id_at(pos)
                         .is_none_or(|layer| layer == ui.layer_id()) =>
                 {
-                    let tool = if space { Tool::Hand } else { self.tool };
+                    let tool = self.effective_stage_tool(ui.ctx(), space);
                     if matches!(tool, Tool::Line | Tool::PolyStar | Tool::Brush)
                         && !self.layer_editable()
                     {
@@ -2154,16 +2355,16 @@ impl Editor {
                     } else {
                         None
                     };
-                    let eraser_meshes = if tool == Tool::Eraser {
-                        match self.eraser_meshes(p, mapping) {
-                            Ok(meshes) => meshes,
+                    let eraser_state = if tool == Tool::Eraser {
+                        match self.prepare_eraser_state(p, mapping) {
+                            Ok(state) => Some(state),
                             Err(error) => {
                                 self.message(error);
                                 continue;
                             }
                         }
                     } else {
-                        Vec::new()
+                        None
                     };
                     if matches!(tool, Tool::PolyStar | Tool::Line)
                         || (tool == Tool::Brush
@@ -2190,10 +2391,18 @@ impl Editor {
                                 .as_ref()
                                 .map_or(1., |c| c.force),
                         ],
+                        tilts: vec![
+                            self.authoring_tools
+                                .pressure_contact
+                                .as_ref()
+                                .map(|c| c.tilt)
+                                .or_else(|| crate::tablet_input::ctx_active_tilt(ui.ctx()))
+                                .unwrap_or([0.0, 0.0]),
+                        ],
                         shift: modifiers.shift,
                         alt: modifiers.alt,
                         targets: vec![],
-                        eraser_meshes,
+                        eraser_state,
                         gradient,
                     });
                     self.update_authoring_gesture(pos, scene, p);
@@ -2203,8 +2412,39 @@ impl Editor {
                     pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
-                    ..
+                    modifiers,
                 } => {
+                    if self.effective_stage_tool(ui.ctx(), space) == Tool::Lasso
+                        && !self.authoring_tools.lasso_polygon.is_empty()
+                        && ui.input(|i| {
+                            i.pointer
+                                .button_double_clicked(egui::PointerButton::Primary)
+                        })
+                    {
+                        let mut pts = std::mem::take(&mut self.authoring_tools.lasso_polygon);
+                        if pts.len() >= 4 {
+                            let last_s =
+                                mapping.edit_to_screen(origin, self.zoom, pts[pts.len() - 1]);
+                            let prev_s =
+                                mapping.edit_to_screen(origin, self.zoom, pts[pts.len() - 2]);
+                            if last_s.distance(prev_s) <= 4.0 {
+                                pts.pop();
+                            }
+                        }
+                        if pts.len() >= 3 {
+                            self.finish_lasso_points(
+                                &pts,
+                                modifiers.shift,
+                                modifiers.alt,
+                                scene,
+                                p,
+                            );
+                        } else {
+                            self.authoring_tools.lasso_polygon = pts;
+                        }
+                        self.authoring_tools.pressure_contact = None;
+                        continue;
+                    }
                     self.update_authoring_gesture(pos, scene, p);
                     if let Some(gesture) = self.authoring_tools.gesture.take() {
                         self.finish_authoring_gesture(gesture, scene, p, view);
@@ -2218,7 +2458,7 @@ impl Editor {
         if let Some(pos) = ui.input(|i| i.pointer.latest_pos())
             && view.contains(pos)
         {
-            let tool = if space { Tool::Hand } else { self.tool };
+            let tool = self.effective_stage_tool(ui.ctx(), space);
             use neoflash_ui::cursors as nf;
             self.stage_cursor = Some(match tool {
                 Tool::Hand if self.authoring_tools.gesture.is_some() => nf::HAND_CLOSED,
@@ -2249,13 +2489,21 @@ impl Editor {
                     .round()
                 );
                 if tool == Tool::Brush {
+                    let preview_shape = if self.authoring_tools.brush_tilt
+                        && let Some([tx, ty]) = crate::tablet_input::ctx_active_tilt(ui.ctx())
+                        && crate::tablet_input::tilt_to_nib_angle_deg(tx, ty).is_some()
+                    {
+                        crate::tablet_input::tilt_to_brush_shape(tx, ty)
+                    } else {
+                        self.authoring_tools.brush_shape
+                    };
                     paint_mapped_brush_cursor(
                         p,
                         origin,
                         self.zoom,
                         mapping,
                         pos,
-                        self.authoring_tools.brush_shape,
+                        preview_shape,
                         self.authoring_tools.brush_size,
                         neoflash_ui::components::BrushCursorState::Idle,
                         Some(&chip),
@@ -2327,14 +2575,31 @@ impl Editor {
                             .as_ref()
                             .map_or(1., |c| c.force),
                     );
+                    g.tilts.push(
+                        self.authoring_tools
+                            .pressure_contact
+                            .as_ref()
+                            .map(|c| c.tilt)
+                            .or_else(|| crate::tablet_input::ctx_active_tilt(p.ctx()))
+                            .unwrap_or([0.0, 0.0]),
+                    );
                 } else if g.tool == Tool::Brush {
-                    // Stationary pressure changes update the current contact, not a duplicate point.
+                    // Stationary pressure/tilt changes update the current contact, not a duplicate point.
                     if let Some(last) = g.pressures.last_mut() {
                         *last = self
                             .authoring_tools
                             .pressure_contact
                             .as_ref()
                             .map_or(1., |c| c.force);
+                    }
+                    if let Some(last_tilt) = g.tilts.last_mut() {
+                        *last_tilt = self
+                            .authoring_tools
+                            .pressure_contact
+                            .as_ref()
+                            .map(|c| c.tilt)
+                            .or_else(|| crate::tablet_input::ctx_active_tilt(p.ctx()))
+                            .unwrap_or(*last_tilt);
                     }
                 }
             }
@@ -2344,17 +2609,24 @@ impl Editor {
                 let previous = *g.points.last().unwrap_or(&point);
                 let previous_metric = g.mapping.edit_to_stage_pos(previous);
                 let point_metric = g.mapping.edit_to_stage_pos(point);
-                for (target, mesh) in &g.eraser_meshes {
-                    if !g.targets.contains(target)
-                        && swept_brush_hits_mesh(
-                            mesh,
-                            previous_metric,
-                            point_metric,
-                            radius,
-                            square,
-                        )
-                    {
-                        g.targets.push(target.clone());
+                let swept_aabb = Rect::from_two_pos(previous_metric, point_metric).expand(radius);
+                if let Some(state) = g.eraser_state.as_mut() {
+                    let clips = &state.clips;
+                    for cand in &mut state.candidates {
+                        if !cand.bounds.intersects(swept_aabb) || g.targets.contains(&cand.target) {
+                            continue;
+                        }
+                        if let Some(mesh) = cand.ensure_mesh(clips, p)
+                            && swept_brush_hits_mesh(
+                                mesh,
+                                previous_metric,
+                                point_metric,
+                                radius,
+                                square,
+                            )
+                        {
+                            g.targets.push(cand.target.clone());
+                        }
                     }
                 }
                 if point != previous {
@@ -2367,7 +2639,7 @@ impl Editor {
     }
     fn finish_authoring_gesture(
         &mut self,
-        g: Gesture,
+        mut g: Gesture,
         scene: &[DrawItem],
         p: &egui::Painter,
         view: Rect,
@@ -2419,7 +2691,7 @@ impl Editor {
                         .first()
                         .map(|pt| [f64::from(pt.x), f64::from(pt.y)]);
                 }
-                self.add_element_transformed(
+                self.add_shape_with_active_paint(
                     ElementKind::Path {
                         commands,
                         fill_rule: FillRule::NonZero,
@@ -2438,6 +2710,7 @@ impl Editor {
                         },
                     },
                     Transform::default(),
+                    g.tool == Tool::Brush,
                 );
                 self.authoring_tools.primitive_drawn_selection = true;
             }
@@ -2461,24 +2734,29 @@ impl Editor {
             Tool::Eraser => {
                 let mode = self.authoring_tools.eraser_mode;
                 if mode != EraserMode::Objects {
-                    self.erase_stroke_parts(&g, p);
+                    self.erase_stroke_parts(&mut g, p);
                     return;
                 }
+                let mut sampled_ids_by_layer: HashMap<usize, std::collections::HashSet<Id>> =
+                    HashMap::new();
                 let mut changes = vec![];
                 for target in g.targets {
                     let Some(index) = self.target_layer_index(&target) else {
                         continue;
                     };
-                    let Some(_element) = sample_layer_at_fps(
-                        &self.symbol().timeline.layers[index],
-                        self.frame,
-                        f64::from(self.project.fps),
-                    )
-                    .into_iter()
-                    .find(|e| e.id == target.element) else {
-                        continue;
-                    };
-                    changes.push((target, None));
+                    let ids = sampled_ids_by_layer.entry(index).or_insert_with(|| {
+                        sample_layer_at_fps(
+                            &self.symbol().timeline.layers[index],
+                            self.frame,
+                            f64::from(self.project.fps),
+                        )
+                        .into_iter()
+                        .map(|e| e.id)
+                        .collect()
+                    });
+                    if ids.contains(&target.element) {
+                        changes.push((target, None));
+                    }
                 }
                 self.change_tool_elements(changes);
             }
@@ -2513,6 +2791,9 @@ impl Editor {
                 self.mark_manual_stage_view();
             }
             Tool::Gradient => {
+                if g.latest == g.start {
+                    return;
+                }
                 if let Some(gradient) = &g.gradient {
                     if gradient.handle_kind == GradientHandleKind::Focal {
                         if let Some(focal_ratio) = gradient_focal_ratio(&g, gradient) {
@@ -2578,7 +2859,7 @@ impl Editor {
                 if commands.len() < 3 {
                     return;
                 }
-                self.add_element_transformed(
+                self.add_shape_with_active_paint(
                     ElementKind::Path {
                         commands,
                         fill_rule: FillRule::NonZero,
@@ -2591,6 +2872,7 @@ impl Editor {
                         y: origin_xy[1],
                         ..Default::default()
                     },
+                    true,
                 );
                 self.authoring_tools.primitive_drawn_selection = true;
             }
@@ -3632,9 +3914,12 @@ fn gradient_handle_positions(
 }
 
 fn gradient_focal_ratio(g: &Gesture, gradient: &GradientGesture) -> Option<f64> {
-    let elem_local = inverse(gradient.element_matrix, g.local(g.latest))?;
-    let grad_local = inverse(gradient.matrix, elem_local)?;
-    Some((f64::from(grad_local.x) / 819.2).clamp(-0.98, 0.98))
+    let start_elem = inverse(gradient.element_matrix, g.local(g.start))?;
+    let curr_elem = inverse(gradient.element_matrix, g.local(g.latest))?;
+    let start_grad = inverse(gradient.matrix, start_elem)?;
+    let curr_grad = inverse(gradient.matrix, curr_elem)?;
+    let delta = f64::from(curr_grad.x - start_grad.x) / 819.2;
+    Some((gradient.focal_point_ratio + delta).clamp(-0.98, 0.98))
 }
 
 fn gradient_matrix(g: &Gesture, gradient: &GradientGesture) -> Option<[f64; 6]> {
@@ -3648,8 +3933,10 @@ fn gradient_matrix(g: &Gesture, gradient: &GradientGesture) -> Option<[f64; 6]> 
             matrix[5] += (current.y - start.y) as f64;
         }
         GradientHandleKind::Width => {
-            let grad_local = inverse(gradient.matrix, current)?;
-            let scale_x = (f64::from(grad_local.x).abs() / 819.2).clamp(0.01, 100.0);
+            let start_grad = inverse(gradient.matrix, start)?;
+            let curr_grad = inverse(gradient.matrix, current)?;
+            let denom = f64::from(start_grad.x).abs().max(1e-3);
+            let scale_x = (f64::from(curr_grad.x).abs() / denom).clamp(0.01, 100.0);
             matrix[0] = gradient.matrix[0] * scale_x;
             matrix[1] = gradient.matrix[1] * scale_x;
         }
@@ -3851,6 +4138,16 @@ impl Editor {
     /// only the enclosed fragments in one Undo step. Object Drawing and grouped artwork remain
     /// whole objects.
     pub fn lasso_select_partial_fill(&mut self, points: &[[f64; 2]]) -> Vec<Id> {
+        self.lasso_select_partial_fill_inner(points, None, false, "Lasso split geometry")
+    }
+
+    fn lasso_select_partial_fill_inner(
+        &mut self,
+        points: &[[f64; 2]],
+        pending_bitmap_break: Option<(Id, Id, u32, u32, bool)>,
+        shift_extend: bool,
+        undo_label: &str,
+    ) -> Vec<Id> {
         self.finish_edits();
         if points.len() < 3 || !self.layer_editable() {
             return Vec::new();
@@ -3869,33 +4166,85 @@ impl Editor {
         let frame = self.frame;
         let mut candidate = self.project.clone();
         let sym_id = self.symbol_id().to_owned();
+        let Some(layer_id) = candidate
+            .symbol(&sym_id)
+            .and_then(|s| s.timeline.layers.get(layer_idx))
+            .map(|l| l.id.clone())
+        else {
+            return Vec::new();
+        };
+
+        let mut saved_original_bitmap: Option<Element> = None;
+        if let Some((ref bmp_elem_id, ref res_id, bmp_w, bmp_h, bmp_smooth)) = pending_bitmap_break
+        {
+            Self::ensure_key_for_project(
+                &mut candidate,
+                &sym_id,
+                &layer_id,
+                frame,
+                false,
+                self.workspace.timeline_prefs.auto_keyframe,
+            );
+            if let Some(sym) = candidate.symbol_mut(&sym_id)
+                && let Some(layer) = sym.timeline.layers.get_mut(layer_idx)
+                && let Some(key) = layer.key_at_mut(frame)
+                && let Some(el) = key.elements.iter_mut().find(|e| e.id == *bmp_elem_id)
+            {
+                saved_original_bitmap = Some(el.clone());
+                el.scripts.clear();
+                el.accessibility = None;
+                el.transform.primitive = None;
+                el.merge = true;
+                el.kind = ElementKind::Path {
+                    commands: rectangle_path_commands(
+                        f64::from(bmp_w),
+                        f64::from(bmp_h),
+                        RectangleOptions::default(),
+                    ),
+                    fill_rule: FillRule::NonZero,
+                    fill: [255, 255, 255, 255],
+                    stroke: [0; 4],
+                    stroke_width: 0.0,
+                };
+                key.set_bitmap_fill(AuthoredBitmapFill {
+                    element_id: bmp_elem_id.clone(),
+                    resource_id: res_id.clone(),
+                    matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    repeat: false,
+                    smoothing: bmp_smooth,
+                });
+            }
+        }
+
         let Some(sym) = candidate.symbol_mut(&sym_id) else {
             return Vec::new();
         };
         let Some(layer) = sym.timeline.layers.get_mut(layer_idx) else {
             return Vec::new();
         };
-        let layer_id = layer.id.clone();
-        let prior_bitmap_fills: Vec<(Id, [f64; 6], AuthoredBitmapFill)> = layer
-            .key_at(frame)
-            .map(|key| {
-                key.bitmap_fills
-                    .iter()
-                    .filter_map(|bf| {
-                        let el = key.elements.iter().find(|e| e.id == bf.element_id)?;
-                        Some((
-                            bf.element_id.clone(),
+        let mut prior_bf_by_id: HashMap<Id, (Transform, [f64; 6], AuthoredBitmapFill)> =
+            HashMap::new();
+        let mut prior_ids: std::collections::HashSet<Id> = std::collections::HashSet::new();
+        let mut elem_count_before = 0usize;
+        if let Some(key) = layer.key_at(frame) {
+            elem_count_before = key.elements.len();
+            for el in &key.elements {
+                prior_ids.insert(el.id.clone());
+            }
+            for bf in &key.bitmap_fills {
+                if let Some(el) = key.elements.iter().find(|e| e.id == bf.element_id) {
+                    prior_bf_by_id.insert(
+                        bf.element_id.clone(),
+                        (
+                            el.transform,
                             multiply_matrices(transform_matrix(el.transform), bf.matrix),
                             bf.clone(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let prior_ids: std::collections::HashSet<Id> = layer
-            .key_at(frame)
-            .map(|key| key.elements.iter().map(|e| e.id.clone()).collect())
-            .unwrap_or_default();
+                        ),
+                    );
+                }
+            }
+        }
+
         let Some(selected_ids) =
             crate::stage_selection::edit_ungrouped_merge_shapes(layer, frame, |elements| {
                 lasso_split_merge_fills(elements, &lasso_cmds)
@@ -3906,53 +4255,109 @@ impl Editor {
         if selected_ids.is_empty() {
             return Vec::new();
         }
-        if !prior_bitmap_fills.is_empty()
+
+        // ED-69: If Magic Wand selected the entire bitmap without splitting it (`outside_pieces`
+        // was empty, so `selected_ids` still contains `bmp_elem_id`), preserve the original
+        // `ElementKind::Bitmap`, its `scripts`, and its `accessibility` instead of breaking it apart!
+        if let Some((ref bmp_elem_id, ..)) = pending_bitmap_break
+            && selected_ids.contains(bmp_elem_id)
+        {
+            let only_whole_bitmap = selected_ids.len() == 1
+                && layer
+                    .key_at(frame)
+                    .is_some_and(|k| k.elements.len() == elem_count_before);
+            if only_whole_bitmap {
+                let mut targets = if shift_extend {
+                    self.selection.targets.clone()
+                } else {
+                    Vec::new()
+                };
+                let target = SelectionTarget {
+                    layer: layer_id,
+                    element: bmp_elem_id.clone(),
+                };
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+                self.set_selection(targets);
+                return selected_ids;
+            }
+            if let Some(orig_el) = saved_original_bitmap
+                && let Some(key) = layer.key_at_mut(frame)
+            {
+                if let Some(slot) = key.elements.iter_mut().find(|e| e.id == *bmp_elem_id) {
+                    *slot = orig_el;
+                }
+                key.bitmap_fills.retain(|bf| bf.element_id != *bmp_elem_id);
+                prior_bf_by_id.remove(bmp_elem_id);
+            }
+        }
+
+        // ED-70: Propagate `AuthoredBitmapFill` provenance across all split fragments (`outside_pieces`
+        // and `inside_pieces`), even when `outside_pieces[0]` retained the source element ID.
+        if !prior_bf_by_id.is_empty()
             && let Some(key) = layer.key_at_mut(frame)
         {
             let current_ids: std::collections::HashSet<Id> =
                 key.elements.iter().map(|e| e.id.clone()).collect();
-            if let Some((_, world_matrix, template_bf)) = prior_bitmap_fills
-                .iter()
-                .find(|(old_id, _, _)| !current_ids.contains(old_id))
-                .cloned()
-            {
-                let new_elem_ids: Vec<Id> = key
-                    .elements
-                    .iter()
-                    .filter(|e| {
-                        e.merge
-                            && !prior_ids.contains(&e.id)
-                            && !matches!(e.kind, ElementKind::Path { fill, .. } | ElementKind::PaintedPath { fill, .. } if fill[3] == 0)
-                    })
-                    .map(|e| e.id.clone())
-                    .collect();
-                key.bitmap_fills
-                    .retain(|bf| current_ids.contains(&bf.element_id));
-                for new_id in new_elem_ids {
+            let mut active_parent_bf: Option<(Transform, [f64; 6], AuthoredBitmapFill)> = None;
+            let mut updated_bfs: Vec<AuthoredBitmapFill> = Vec::new();
+            for el in &key.elements {
+                if prior_ids.contains(&el.id) {
+                    active_parent_bf = prior_bf_by_id.get(&el.id).cloned();
+                    if let Some((prior_tf, world_matrix, ref template_bf)) = active_parent_bf {
+                        let mut bf = template_bf.clone();
+                        bf.element_id = el.id.clone();
+                        if el.transform != prior_tf {
+                            let inv = invert_affine_or_identity(transform_matrix(el.transform));
+                            bf.matrix = multiply_matrices(inv, world_matrix);
+                        }
+                        updated_bfs.push(bf);
+                    }
+                } else if el.merge
+                    && !matches!(
+                        el.kind,
+                        ElementKind::Path { fill, .. } | ElementKind::PaintedPath { fill, .. } if fill[3] == 0
+                    )
+                    && let Some((_, world_matrix, ref template_bf)) = active_parent_bf
+                {
+                    let inv = invert_affine_or_identity(transform_matrix(el.transform));
                     let mut bf = template_bf.clone();
-                    bf.element_id = new_id;
-                    bf.matrix = world_matrix;
-                    key.set_bitmap_fill(bf);
+                    bf.element_id = el.id.clone();
+                    bf.matrix = multiply_matrices(inv, world_matrix);
+                    updated_bfs.push(bf);
                 }
             }
+            key.bitmap_fills
+                .retain(|bf| current_ids.contains(&bf.element_id));
+            for bf in updated_bfs {
+                key.set_bitmap_fill(bf);
+            }
         }
+
         crate::timeline_commands::upgrade_all_format_versions(&mut candidate);
         if candidate.validate().is_err() {
             return Vec::new();
         }
         if candidate != self.project {
-            self.transact_named("Lasso split geometry", |s| {
+            self.transact_named(undo_label, |s| {
                 s.project = candidate;
             });
         }
-        let targets = selected_ids
-            .iter()
-            .cloned()
-            .map(|element| SelectionTarget {
+        let mut targets = if shift_extend {
+            self.selection.targets.clone()
+        } else {
+            Vec::new()
+        };
+        for element in &selected_ids {
+            let target = SelectionTarget {
                 layer: layer_id.clone(),
-                element,
-            })
-            .collect();
+                element: element.clone(),
+            };
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
         self.set_selection(targets);
         selected_ids
     }
@@ -4063,48 +4468,39 @@ impl Editor {
             if w > 0 && h > 0 {
                 let sx = (bmp_pt.x.floor() as isize).rem_euclid(w as isize) as usize;
                 let sy = (bmp_pt.y.floor() as isize).rem_euclid(h as isize) as usize;
-                let contour_bmp =
+                let (contour_bmp, covers_all_pixels) =
                     magic_wand_bitmap_contour(&decoded.rgba, w, h, sx, sy, threshold, smoothing);
-                if contour_bmp.len() >= 3 {
-                    let stage_poly: Vec<[f64; 2]> = contour_bmp
+                let effective_contour = if covers_all_pixels {
+                    vec![
+                        [0.0, 0.0],
+                        [w as f64, 0.0],
+                        [w as f64, h as f64],
+                        [0.0, h as f64],
+                    ]
+                } else {
+                    contour_bmp
+                };
+                if effective_contour.len() >= 3 {
+                    let stage_poly: Vec<[f64; 2]> = effective_contour
                         .into_iter()
                         .map(|[bx, by]| {
                             let p = affine(world_bmp_m, Pos2::new(bx as f32, by as f32));
                             [f64::from(p.x), f64::from(p.y)]
                         })
                         .collect();
-                    if needs_break_apart {
-                        let layer_id = self.symbol().timeline.layers[layer_idx].id.clone();
-                        self.ensure_key_for(&layer_id, false);
-                        if let Some(key) =
-                            self.symbol_mut().timeline.layers[layer_idx].key_at_mut(frame)
-                            && let Some(el) = key.elements.iter_mut().find(|e| e.id == elem_id)
-                        {
-                            el.scripts.clear();
-                            el.accessibility = None;
-                            el.transform.primitive = None;
-                            el.merge = true;
-                            el.kind = ElementKind::Path {
-                                commands: rectangle_path_commands(
-                                    decoded.width as f64,
-                                    decoded.height as f64,
-                                    RectangleOptions::default(),
-                                ),
-                                fill_rule: FillRule::NonZero,
-                                fill: [255, 255, 255, 255],
-                                stroke: [0; 4],
-                                stroke_width: 0.0,
-                            };
-                            key.set_bitmap_fill(AuthoredBitmapFill {
-                                element_id: elem_id.clone(),
-                                resource_id,
-                                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                                repeat: false,
-                                smoothing: bmp_smoothing,
-                            });
-                        }
-                    }
-                    return self.lasso_select_partial_fill(&stage_poly);
+                    let pending_break = needs_break_apart.then_some((
+                        elem_id,
+                        resource_id,
+                        decoded.width,
+                        decoded.height,
+                        bmp_smoothing,
+                    ));
+                    return self.lasso_select_partial_fill_inner(
+                        &stage_poly,
+                        pending_break,
+                        shift,
+                        "Magic Wand split",
+                    );
                 }
             }
         }
@@ -5161,32 +5557,71 @@ impl Editor {
             (points, pressure) = simplify_round_spine(&points, &pressure, pos_tol, 0.025);
         }
         let pos_tol = local_position_tolerance(gesture.mapping, gesture.zoom, 0.22);
+        let hardware_tilt: Option<[f32; 2]> = if self.authoring_tools.brush_tilt {
+            gesture
+                .tilts
+                .iter()
+                .rev()
+                .copied()
+                .find(|[tx, ty]| crate::tablet_input::tilt_to_nib_angle_rad(*tx, *ty).is_some())
+        } else {
+            None
+        };
         if let Some(preset) = self.authoring_tools.artistic_brush {
-            return artistic_brush_outline(
+            let nib_angle = hardware_tilt
+                .and_then(|[tx, ty]| crate::tablet_input::tilt_to_nib_angle_rad(tx, ty));
+            return artistic_brush_outline_with_tilt(
                 &points,
                 &pressure,
                 self.authoring_tools.brush_size,
                 preset,
                 self.authoring_tools.brush_tilt,
+                nib_angle,
                 pos_tol,
             );
         }
+        let shape = if let Some([tx, ty]) = hardware_tilt {
+            crate::tablet_input::tilt_to_brush_shape(tx, ty)
+        } else {
+            self.authoring_tools.brush_shape
+        };
         shaped_brush_outline_with_position_tolerance(
             &points,
             &pressure,
             self.authoring_tools.brush_size,
-            self.authoring_tools.brush_shape,
+            shape,
             pos_tol,
         )
     }
 }
 
+#[cfg(test)]
 pub(crate) fn artistic_brush_outline(
     points: &[Pos2],
     pressures: &[f32],
     size: f32,
     preset: ArtisticBrushPreset,
     tilt_controls_angle: bool,
+    position_tolerance: f32,
+) -> Vec<PathCommand> {
+    artistic_brush_outline_with_tilt(
+        points,
+        pressures,
+        size,
+        preset,
+        tilt_controls_angle,
+        None,
+        position_tolerance,
+    )
+}
+
+pub(crate) fn artistic_brush_outline_with_tilt(
+    points: &[Pos2],
+    pressures: &[f32],
+    size: f32,
+    preset: ArtisticBrushPreset,
+    tilt_controls_angle: bool,
+    hardware_nib_angle_rad: Option<f32>,
     position_tolerance: f32,
 ) -> Vec<PathCommand> {
     if points.is_empty() || !size.is_finite() || size <= 0. {
@@ -5288,7 +5723,11 @@ pub(crate) fn artistic_brush_outline(
                     } else {
                         0.0
                     };
-                    let rot = egui::emath::Rot2::from_angle(base_angle + tangent_mod);
+                    let rot = if let Some(hw_angle) = hardware_nib_angle_rad {
+                        egui::emath::Rot2::from_angle(hw_angle)
+                    } else {
+                        egui::emath::Rot2::from_angle(base_angle + tangent_mod)
+                    };
                     [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
                         .into_iter()
                         .map(|(sx, sy)| p + rot * Vec2::new(sx * half.x, sy * half.y))
@@ -5591,9 +6030,9 @@ fn magic_wand_bitmap_contour(
     sy: usize,
     threshold: u8,
     smoothing: MagicWandSmoothing,
-) -> Vec<[f64; 2]> {
+) -> (Vec<[f64; 2]>, bool) {
     if w == 0 || h == 0 || sx >= w || sy >= h || rgba.len() < w * h * 4 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let pixel = |x: usize, y: usize| -> [u8; 4] {
         let idx = (y * w + x) * 4;
@@ -5604,6 +6043,7 @@ fn magic_wand_bitmap_contour(
     let mut queue = std::collections::VecDeque::new();
     mask[sy * w + sx] = true;
     queue.push_back((sx, sy));
+    let mut filled_count = 1usize;
     let mut top_left = (sx, sy);
     while let Some((x, y)) = queue.pop_front() {
         if (y, x) < (top_left.1, top_left.0) {
@@ -5621,10 +6061,12 @@ fn magic_wand_bitmap_contour(
                 && color_within_threshold(pixel(nx, ny), seed, threshold)
             {
                 mask[ny * w + nx] = true;
+                filled_count += 1;
                 queue.push_back((nx, ny));
             }
         }
     }
+    let covers_all_pixels = filled_count == w * h;
 
     let is_filled = |px: isize, py: isize| -> bool {
         px >= 0
@@ -5690,10 +6132,10 @@ fn magic_wand_bitmap_contour(
         }
     }
     if corners.len() < 3 {
-        return raw_vertices;
+        return (raw_vertices, covers_all_pixels);
     }
 
-    match smoothing {
+    let poly = match smoothing {
         MagicWandSmoothing::Pixels => corners,
         MagicWandSmoothing::Rough => simplify_closed_polygon_rdp(&corners, 1.4),
         MagicWandSmoothing::Normal => {
@@ -5704,7 +6146,8 @@ fn magic_wand_bitmap_contour(
             let simplified = simplify_closed_polygon_rdp(&corners, 1.6);
             chaikin_smooth_closed(&simplified, 2)
         }
-    }
+    };
+    (poly, covers_all_pixels)
 }
 
 fn simplify_closed_polygon_rdp(poly: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
@@ -6001,10 +6444,11 @@ mod round_brush_overlap_tests {
             latest: Pos2::new(130.0, 110.0),
             points: vec![Pos2::new(100.0, 100.0), Pos2::new(130.0, 110.0)],
             pressures: vec![1.0, 1.0],
+            tilts: vec![[0.0, 0.0], [0.0, 0.0]],
             shift: false,
             alt: true,
             targets: Vec::new(),
-            eraser_meshes: Vec::new(),
+            eraser_state: None,
             gradient: None,
         };
         assert_eq!(
@@ -6084,9 +6528,10 @@ mod round_brush_overlap_tests {
                 bmp_rgba[i..i + 4].copy_from_slice(&[200, 50, 50, 255]);
             }
         }
-        let contour =
+        let (contour, full_cov) =
             magic_wand_bitmap_contour(&bmp_rgba, 4, 4, 1, 1, 10, MagicWandSmoothing::Pixels);
         assert_eq!(contour.len(), 4);
+        assert!(!full_cov);
 
         // 7. Info panel 9-point registration anchor (`TopLeft` vs `Center` vs `BottomRight`).
         editor.symbol_mut().timeline.layers[0].keyframes[0].elements = vec![Element {

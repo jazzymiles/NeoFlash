@@ -329,7 +329,18 @@ pub(crate) fn hit_item_with_slop(
     zoom: f32,
     slop_px: f32,
 ) -> bool {
-    let Some(local) = inverse(item.transform, point) else {
+    hit_item_mapped_with_slop(item, item.transform, painter, point, zoom, slop_px)
+}
+
+pub(crate) fn hit_item_mapped_with_slop(
+    item: &DrawItem,
+    transform: [f64; 6],
+    painter: &egui::Painter,
+    point: Pos2,
+    zoom: f32,
+    slop_px: f32,
+) -> bool {
+    let Some(local) = inverse(transform, point) else {
         return false;
     };
     let bounds = local_bounds(item, painter);
@@ -337,7 +348,7 @@ pub(crate) fn hit_item_with_slop(
         return false;
     }
     let zoom = zoom.max(1e-3);
-    let [a, b, c, d, _, _] = item.transform;
+    let [a, b, c, d, _, _] = transform;
     let det_abs = (a * d - b * c).abs().max(1e-6);
     let trace = a * a + b * b + c * c + d * d;
     let disc = (trace * trace - 4.0 * det_abs * det_abs).max(0.0).sqrt();
@@ -485,32 +496,37 @@ fn draw_item(p: &egui::Painter, item: &DrawItem, style: DrawStyle, retain_solid_
         };
         if !cmds.is_empty() {
             let tess = mesh_paint.tessellate(None, item.color_transform);
-            let mut raw_mesh = egui::Mesh::default();
-            raw_mesh.vertices.reserve(tess.vertices.len());
-            for (pt, col) in &tess.vertices {
-                raw_mesh.colored_vertex(
-                    screen(Pos2::new(pt[0] as f32, pt[1] as f32)),
-                    self::color(*col, alpha, tint),
-                );
-            }
-            raw_mesh.indices.clone_from(&tess.indices);
-            if reflected {
-                reverse_mesh_winding(&mut raw_mesh);
-            }
-            match crate::stage_clipping::clip_mesh_to_fill_commands(
-                &raw_mesh,
-                cmds,
-                item.path_fingerprint,
-                rule,
-                item.transform,
-                origin,
-                zoom,
-            ) {
-                Ok(clipped) if !clipped.indices.is_empty() => {
-                    p.add(Shape::mesh(clipped));
+            for batch in tess.partition_u16_batches() {
+                let mut raw_mesh = egui::Mesh::default();
+                raw_mesh.vertices.reserve(batch.vertices.len());
+                for (pt, col) in &batch.vertices {
+                    raw_mesh.colored_vertex(
+                        screen(Pos2::new(pt[0] as f32, pt[1] as f32)),
+                        self::color(*col, alpha, tint),
+                    );
                 }
-                Ok(_) => {}
-                Err(error) => paint_stage_error_plate(p, screen(Pos2::ZERO), &error),
+                raw_mesh.indices.clone_from(&batch.indices);
+                if reflected {
+                    reverse_mesh_winding(&mut raw_mesh);
+                }
+                match crate::stage_clipping::clip_mesh_to_fill_commands(
+                    &raw_mesh,
+                    cmds,
+                    item.path_fingerprint,
+                    rule,
+                    item.transform,
+                    origin,
+                    zoom,
+                ) {
+                    Ok(clipped) if !clipped.indices.is_empty() => {
+                        p.add(Shape::mesh(clipped));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        paint_stage_error_plate(p, screen(Pos2::ZERO), &error);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1106,20 +1122,39 @@ impl Editor {
                         })
                         .collect();
                     let outlines = self.onion_outlines && !multiple;
+                    type AuthoredKey<'a> = (&'a [Id], &'a [Id]);
+                    type AuthoredEntries<'a> = Vec<(usize, &'a DrawItem)>;
+                    let mut authored_by_key: std::collections::HashMap<
+                        AuthoredKey<'_>,
+                        AuthoredEntries<'_>,
+                    > = std::collections::HashMap::new();
+                    if !multiple && !raw_ghosts.is_empty() {
+                        authored_by_key.reserve(authored_scene.draws.len());
+                        for (idx, cur) in authored_scene.draws.iter().enumerate() {
+                            authored_by_key
+                                .entry((cur.item.instance_path.as_slice(), cur.clip_ids.as_slice()))
+                                .or_default()
+                                .push((idx, &cur.item));
+                        }
+                    }
                     let backdrop_len = if outlines || multiple || raw_ghosts.is_empty() {
                         0
                     } else {
-                        let count = authored_scene
-                            .draws
-                            .iter()
-                            .take_while(|cur| {
-                                raw_ghosts.iter().any(|(_, g)| {
-                                    g.draws
-                                        .iter()
-                                        .any(|d| d.item == cur.item && d.clip_ids == cur.clip_ids)
-                                })
-                            })
-                            .count();
+                        let mut matched_authored = vec![false; authored_scene.draws.len()];
+                        for (_, g) in &raw_ghosts {
+                            for d in &g.draws {
+                                if let Some(entries) = authored_by_key
+                                    .get(&(d.item.instance_path.as_slice(), d.clip_ids.as_slice()))
+                                {
+                                    for &(idx, cur_item) in entries {
+                                        if !matched_authored[idx] && *cur_item == d.item {
+                                            matched_authored[idx] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let count = matched_authored.iter().take_while(|&&m| m).count();
                         if count < authored_scene.draws.len() {
                             count
                         } else {
@@ -1165,10 +1200,14 @@ impl Editor {
                                 .draws
                                 .iter()
                                 .filter(|d| {
-                                    !authored_scene
-                                        .draws
-                                        .iter()
-                                        .any(|cur| cur.item == d.item && cur.clip_ids == d.clip_ids)
+                                    !authored_by_key
+                                        .get(&(
+                                            d.item.instance_path.as_slice(),
+                                            d.clip_ids.as_slice(),
+                                        ))
+                                        .is_some_and(|entries| {
+                                            entries.iter().any(|(_, cur_item)| *cur_item == &d.item)
+                                        })
                                 })
                                 .cloned()
                                 .collect();
@@ -2213,6 +2252,10 @@ impl Editor {
         let zoom = self.zoom.max(MIN_STAGE_ZOOM);
         let context_point = mapping.edit_to_stage_pos(stage_point);
 
+        let hit_index = authored_scene.hit_index_with_coverage(&self.project);
+        type ButtonCandidateMap = std::collections::HashMap<Vec<Id>, (Id, [f64; 6])>;
+        let mut button_candidates_cache: Option<ButtonCandidateMap> = None;
+
         // 1. Front-to-back hit-test against presented draws (covers MovieClips, Buttons with visible
         //    Up/Over/Down geometry, and nested interactive clips respecting active layer masks).
         for draw in authored_scene.draws.iter().rev() {
@@ -2222,25 +2265,26 @@ impl Editor {
             else {
                 continue;
             };
-            if !authored_scene.contains_point(
-                &draw.item.instance_path,
-                [stage_point.x as f64, stage_point.y as f64],
-            ) {
+            if !hit_index.contains_draw(draw, [stage_point.x as f64, stage_point.y as f64]) {
                 continue;
             }
             // If `target_path` is a Button with a dedicated Frame 3 (`Hit`) shape, prefer Frame 3
             // hit geometry over visual Up/Over/Down geometry.
-            if let Some((_, btn_sym_id, world)) = preview
-                .playback
-                .button_hit_candidates(&self.project)
-                .into_iter()
-                .find(|(p, _, _)| *p == target_path)
-                && let Some(btn_sym) = self.project.symbol(&btn_sym_id)
+            let candidates = button_candidates_cache.get_or_insert_with(|| {
+                preview
+                    .playback
+                    .button_hit_candidates(&self.project)
+                    .into_iter()
+                    .map(|(p, sym_id, world)| (p, (sym_id, world)))
+                    .collect()
+            });
+            if let Some((btn_sym_id, world)) = candidates.get(&target_path)
+                && let Some(btn_sym) = self.project.symbol(btn_sym_id)
                 && btn_sym.timeline.frame_count > 3
             {
-                let hit_items = evaluate(&self.project, &btn_sym_id, 3);
+                let hit_items = evaluate(&self.project, btn_sym_id, 3);
                 if !hit_items.is_empty() {
-                    if let Some(local_pt) = inverse(world, stage_point)
+                    if let Some(local_pt) = inverse(*world, stage_point)
                         && hit_items
                             .iter()
                             .rev()
@@ -2251,9 +2295,15 @@ impl Editor {
                     continue;
                 }
             }
-            let mut mapped = draw.item.clone();
-            mapped.transform = mapping.map_matrix(mapped.transform);
-            if hit_item_with_slop(&mapped, painter, context_point, zoom, 0.0) {
+            let mapped_transform = mapping.map_matrix(draw.item.transform);
+            if hit_item_mapped_with_slop(
+                &draw.item,
+                mapped_transform,
+                painter,
+                context_point,
+                zoom,
+                0.0,
+            ) {
                 return Some(target_path);
             }
         }
@@ -4115,33 +4165,31 @@ impl Editor {
         };
         let nf = neoflash_ui::palette(painter.ctx());
         let pins = self.asset_warp_stage_pins();
-        if let Some(el) = self.selected_element() {
-            let warp_pins: Vec<WarpPin> = pins
-                .iter()
-                .map(|(id, pos, kind)| WarpPin {
-                    id: id.clone(),
-                    kind: *kind,
-                    pos: *pos,
-                    rest_pos: *pos,
-                    rotation: 0.0,
-                    stiffness: 0.5,
-                })
-                .collect();
-            let rig = AssetWarpRig {
-                element_id: el.id.clone(),
-                pins: warp_pins,
-                envelop_subdivisions: 4,
+        if let Some(el) = self.selected_element()
+            && let Some(rig) = self
+                .symbol()
+                .timeline
+                .layers
+                .get(self.layer)
+                .and_then(|l| l.key_at(self.frame))
+                .and_then(|k| k.asset_warp(&el.id))
+            && let Some(mesh) = neoflash_core::ik_puppet_3d::build_asset_warp_mesh(el, rig)
+        {
+            let mat = neoflash_core::transform_matrix(el.transform);
+            let apply_mat = |v: [f64; 2]| -> [f64; 2] {
+                [
+                    mat[0] * v[0] + mat[2] * v[1] + mat[4],
+                    mat[1] * v[0] + mat[3] * v[1] + mat[5],
+                ]
             };
-            if let Some(mesh) = neoflash_core::ik_puppet_3d::build_asset_warp_mesh(el, &rig) {
-                let mesh_stroke = Stroke::new(1.0_f32, nf.border_subtle);
-                for tri in &mesh.triangles {
-                    let p0 = to_screen(mesh.deformed_vertices[tri[0]]);
-                    let p1 = to_screen(mesh.deformed_vertices[tri[1]]);
-                    let p2 = to_screen(mesh.deformed_vertices[tri[2]]);
-                    painter.line_segment([p0, p1], mesh_stroke);
-                    painter.line_segment([p1, p2], mesh_stroke);
-                    painter.line_segment([p2, p0], mesh_stroke);
-                }
+            let mesh_stroke = Stroke::new(1.0_f32, nf.border_subtle);
+            for tri in &mesh.triangles {
+                let p0 = to_screen(apply_mat(mesh.deformed_vertices[tri[0]]));
+                let p1 = to_screen(apply_mat(mesh.deformed_vertices[tri[1]]));
+                let p2 = to_screen(apply_mat(mesh.deformed_vertices[tri[2]]));
+                painter.line_segment([p0, p1], mesh_stroke);
+                painter.line_segment([p1, p2], mesh_stroke);
+                painter.line_segment([p2, p0], mesh_stroke);
             }
         }
         let selected_pin = self.vector.selected_warp_pin.as_deref();
@@ -5481,10 +5529,17 @@ mod stage_tools_and_context_menu_tests {
         );
         assert!(
             matches!(
-                editor.selected_element().unwrap().kind,
+                editor.selected_sampled().unwrap().kind,
                 ElementKind::Path { .. } | ElementKind::PaintedPath { .. }
             ),
-            "dragging a WarpPin on Stage should deform the vector shape"
+            "dragging a WarpPin on Stage should deform the live sampled vector shape"
+        );
+        assert!(
+            matches!(
+                editor.selected_element().unwrap().kind,
+                ElementKind::Rectangle { .. }
+            ),
+            "authored element must retain undeformed rest geometry until Bake"
         );
 
         // 4. 1-step Undo restores pin2 to its pre-drag position

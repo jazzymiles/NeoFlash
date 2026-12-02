@@ -1,5 +1,24 @@
 use super::*;
 
+pub(crate) struct ActiveAepExport {
+    pub(crate) aep_path: PathBuf,
+    pub(crate) normalized_target: PathBuf,
+    pub(crate) rx: std::sync::mpsc::Receiver<Result<neoflash_export::AepExportReport, String>>,
+}
+
+fn normalize_aep_target_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        && let Some(name) = path.file_name()
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
 impl Editor {
     fn log_export_report(&mut self, project: &Project) {
         if let Ok(summary) = neoflash_export::compute_load_summary(project) {
@@ -637,6 +656,24 @@ impl Editor {
         } else {
             return false;
         };
+        self.poll_aep_exports(None);
+        let normalized_target = normalize_aep_target_path(&aep_path);
+        if self
+            .aep_exports
+            .iter()
+            .any(|active| active.normalized_target == normalized_target)
+        {
+            let _ = self.message_event(
+                crate::output_pipeline::OutputSeverity::Warning,
+                crate::output_pipeline::OutputSource::Publish,
+                format!(
+                    "After Effects export is already in progress for {}",
+                    aep_path.display()
+                ),
+                Some(crate::output_pipeline::OutputLocation::for_file(aep_path)),
+            );
+            return false;
+        }
         let opts = neoflash_export::AepOptions {
             symbol: symbol_id.map(str::to_owned),
             jpeg_quality: self.workspace.publish.jpeg_quality,
@@ -648,50 +685,132 @@ impl Editor {
                 .map(std::path::Path::to_path_buf),
             ..neoflash_export::AepOptions::default()
         };
-        match neoflash_export::export_project_aep(&self.project, &aep_path, &opts) {
-            Ok(report) => {
-                let aep_loc =
-                    crate::output_pipeline::OutputLocation::for_file(report.output_path.clone());
-                let mut seen_diags = std::collections::HashSet::new();
-                for diag in &report.diagnostics {
-                    let line = format!("[aep:{}] {}: {}", diag.code, diag.location, diag.message);
-                    if seen_diags.insert(line.clone()) {
-                        self.push_output_coalesced(
-                            crate::output_pipeline::OutputEvent::new(
-                                crate::output_pipeline::OutputSeverity::Warning,
-                                crate::output_pipeline::OutputSource::Publish,
-                                line,
-                            )
-                            .with_location(aep_loc.clone()),
-                        );
-                    }
-                }
-                let _ = self.message_event(
-                    crate::output_pipeline::OutputSeverity::Info,
-                    crate::output_pipeline::OutputSource::Publish,
-                    format!(
-                        "After Effects exported: {} ({} comp(s), {} vector layer(s), {} expression(s), {} footage)",
-                        report.output_path.display(),
-                        report.composition_count,
-                        report.vector_shape_layer_count,
-                        report.expression_count,
-                        report.footage_files.len()
-                    ),
-                    Some(aep_loc),
-                );
+        let project_snapshot = self.project.clone();
+        let worker_path = aep_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("neoflash-aep-export".into())
+            .spawn(move || {
+                let res =
+                    neoflash_export::export_project_aep(&project_snapshot, &worker_path, &opts)
+                        .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+        match spawned {
+            Ok(_) => {
+                self.status = format!("Exporting After Effects project: {}…", aep_path.display());
+                self.aep_exports.push(ActiveAepExport {
+                    aep_path,
+                    normalized_target,
+                    rx,
+                });
                 true
             }
             Err(e) => {
                 let _ = self.message_event(
                     crate::output_pipeline::OutputSeverity::Error,
                     crate::output_pipeline::OutputSource::Publish,
-                    format!("After Effects export failed: {e}"),
+                    format!("After Effects export failed: could not spawn export worker: {e}"),
                     Some(crate::output_pipeline::OutputLocation::for_file(aep_path)),
                 );
                 self.show_panel(PanelId::Output);
                 false
             }
         }
+    }
+
+    pub(crate) fn poll_aep_exports(&mut self, ctx: Option<&egui::Context>) {
+        if self.aep_exports.is_empty() {
+            return;
+        }
+        let mut finished = Vec::new();
+        let mut idx = 0;
+        while idx < self.aep_exports.len() {
+            match self.aep_exports[idx].rx.try_recv() {
+                Ok(res) => {
+                    let job = self.aep_exports.remove(idx);
+                    finished.push((job.aep_path, res));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    idx += 1;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let job = self.aep_exports.remove(idx);
+                    finished.push((
+                        job.aep_path,
+                        Err(
+                            "background After Effects export worker terminated unexpectedly".into(),
+                        ),
+                    ));
+                }
+            }
+        }
+        for (aep_path, res) in finished {
+            match res {
+                Ok(report) => {
+                    let aep_loc = crate::output_pipeline::OutputLocation::for_file(
+                        report.output_path.clone(),
+                    );
+                    let mut seen_diags = std::collections::HashSet::new();
+                    for diag in &report.diagnostics {
+                        let line =
+                            format!("[aep:{}] {}: {}", diag.code, diag.location, diag.message);
+                        if seen_diags.insert(line.clone()) {
+                            self.push_output_coalesced(
+                                crate::output_pipeline::OutputEvent::new(
+                                    crate::output_pipeline::OutputSeverity::Warning,
+                                    crate::output_pipeline::OutputSource::Publish,
+                                    line,
+                                )
+                                .with_location(aep_loc.clone()),
+                            );
+                        }
+                    }
+                    let _ = self.message_event(
+                        crate::output_pipeline::OutputSeverity::Info,
+                        crate::output_pipeline::OutputSource::Publish,
+                        format!(
+                            "After Effects exported: {} ({} comp(s), {} vector layer(s), {} expression(s), {} footage)",
+                            report.output_path.display(),
+                            report.composition_count,
+                            report.vector_shape_layer_count,
+                            report.expression_count,
+                            report.footage_files.len()
+                        ),
+                        Some(aep_loc),
+                    );
+                }
+                Err(e) => {
+                    let _ = self.message_event(
+                        crate::output_pipeline::OutputSeverity::Error,
+                        crate::output_pipeline::OutputSource::Publish,
+                        format!("After Effects export failed: {e}"),
+                        Some(crate::output_pipeline::OutputLocation::for_file(aep_path)),
+                    );
+                    self.show_panel(PanelId::Output);
+                }
+            }
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        }
+        if !self.aep_exports.is_empty()
+            && let Some(ctx) = ctx
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_aep_exports(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !self.aep_exports.is_empty() && std::time::Instant::now() < deadline {
+            self.poll_aep_exports(None);
+            if !self.aep_exports.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        self.poll_aep_exports(None);
     }
 
     /// Export a packed Texture Atlas (`JSON-Hash`, `JSON-Array`, `Starling XML`, `EaselJS`, `CSS`) (`T-250`).

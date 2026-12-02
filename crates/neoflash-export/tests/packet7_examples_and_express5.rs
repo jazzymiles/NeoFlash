@@ -343,6 +343,7 @@ fn verify_midnight_express_episode(
     let swf_opts = SwfPublishOptions {
         profile: SwfPublishProfile::FlashPlayer10Avm2,
         compression: SwfCompression::DeflateCws,
+        swf_version_override: None,
         bake_unsupported_tweens: true,
         expand_variable_width_strokes: true,
         outline_text: true,

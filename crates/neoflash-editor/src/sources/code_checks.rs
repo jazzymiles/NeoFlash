@@ -1,10 +1,92 @@
 use super::*;
 
 impl Editor {
-    pub(super) fn code_fingerprint(&self, script: &Script) -> u64 {
+    fn project_code_dependency_quick_probe(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.project.script_language.hash(&mut h);
+        self.project.also_compile_compatible_scripts.hash(&mut h);
+        self.project.root.hash(&mut h);
+        self.project.document_class.hash(&mut h);
+        self.standalone_script.hash(&mut h);
+        self.project.sources.len().hash(&mut h);
+        for unit in &self.project.sources {
+            unit.id.hash(&mut h);
+            unit.path.hash(&mut h);
+            std::mem::discriminant(&unit.language).hash(&mut h);
+            unit.source.len().hash(&mut h);
+            (unit.source.as_ptr() as usize).hash(&mut h);
+            if unit.source.len() <= 256 {
+                unit.source.hash(&mut h);
+            } else {
+                unit.source.as_bytes()[..64].hash(&mut h);
+                unit.source.as_bytes()[unit.source.len() - 64..].hash(&mut h);
+            }
+        }
+        self.project.resources.len().hash(&mut h);
+        for res in &self.project.resources {
+            if res.path.ends_with(".as") || res.path.ends_with(".asi") {
+                res.id.hash(&mut h);
+                res.path.hash(&mut h);
+                res.data_base64.len().hash(&mut h);
+                (res.data_base64.as_ptr() as usize).hash(&mut h);
+                if res.data_base64.len() <= 256 {
+                    res.data_base64.hash(&mut h);
+                } else {
+                    res.data_base64.as_bytes()[..64].hash(&mut h);
+                    res.data_base64.as_bytes()[res.data_base64.len() - 64..].hash(&mut h);
+                }
+            }
+        }
+        self.project.symbols.len().hash(&mut h);
+        for (sym_idx, symbol) in self.project.symbols.iter().enumerate() {
+            symbol.id.hash(&mut h);
+            std::mem::discriminant(&symbol.kind).hash(&mut h);
+            symbol.class_name.hash(&mut h);
+            symbol.linkage_id.hash(&mut h);
+            symbol.timeline.scripts.len().hash(&mut h);
+            for entry in symbol.timeline.scripts.iter().take(8) {
+                entry.frame.hash(&mut h);
+                std::mem::discriminant(&entry.script.language).hash(&mut h);
+                entry.script.source.len().hash(&mut h);
+                (entry.script.source.as_ptr() as usize).hash(&mut h);
+            }
+            if sym_idx < 4
+                && let Some(layer) = symbol.timeline.layers.first()
+                && let Some(kf) = layer.keyframes.first()
+            {
+                kf.elements.len().hash(&mut h);
+                for el in kf.elements.iter().take(8) {
+                    el.id.hash(&mut h);
+                    el.name.hash(&mut h);
+                    el.scripts.len().hash(&mut h);
+                    if let Some(last_os) = el.scripts.last() {
+                        std::mem::discriminant(&last_os.event).hash(&mut h);
+                        last_os.script.source.len().hash(&mut h);
+                        (last_os.script.source.as_ptr() as usize).hash(&mut h);
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
+    fn cached_project_code_dependency_digest(&self) -> u64 {
+        let history_revision = self.history.revision();
+        let quick_probe = self.project_code_dependency_quick_probe();
+        let include_fingerprint = self.hydrated_project_fingerprint();
+        if let Some(cached) = self
+            .standalone_hydration_cache
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.code_dep_digest)
+            && cached.history_revision == history_revision
+            && cached.quick_probe == quick_probe
+            && cached.include_fingerprint == include_fingerprint
+        {
+            return cached.digest;
+        }
+
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        script.source.hash(&mut hash);
-        std::mem::discriminant(&script.language).hash(&mut hash);
         self.project.script_language.hash(&mut hash);
         self.project.also_compile_compatible_scripts.hash(&mut hash);
         self.project.root.hash(&mut hash);
@@ -25,7 +107,7 @@ impl Editor {
             }
         }
         self.standalone_script.hash(&mut hash);
-        self.hydrated_project_and_fingerprint().1.hash(&mut hash);
+        include_fingerprint.hash(&mut hash);
         for symbol in &self.project.symbols {
             symbol.id.hash(&mut hash);
             std::mem::discriminant(&symbol.kind).hash(&mut hash);
@@ -56,6 +138,26 @@ impl Editor {
                 }
             }
         }
+        let digest = hash.finish();
+        let mut guard = self.standalone_hydration_cache.borrow_mut();
+        let cache = guard
+            .get_or_insert_with(crate::app::standalone_script::StandaloneHydrationCache::default);
+        cache.code_dep_digest = Some(
+            crate::app::standalone_script::CodeDependencyDigestCacheEntry {
+                history_revision,
+                quick_probe,
+                include_fingerprint,
+                digest,
+            },
+        );
+        digest
+    }
+
+    pub(super) fn code_fingerprint(&self, script: &Script) -> u64 {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        script.source.hash(&mut hash);
+        std::mem::discriminant(&script.language).hash(&mut hash);
+        self.cached_project_code_dependency_digest().hash(&mut hash);
         hash.finish()
     }
 

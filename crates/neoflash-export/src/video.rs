@@ -597,6 +597,7 @@ struct PreparedTimeline {
     start_frame: u32,
     frame_count: u32,
     authored_span: u32,
+    is_subrange: bool,
 }
 
 fn prepare_timeline(
@@ -691,6 +692,10 @@ fn prepare_timeline(
         }
     }
 
+    let root_total_frames = eval_project
+        .symbol(&root_id)
+        .map(|s| s.timeline.frame_count.max(1))
+        .unwrap_or(1);
     let from_1 = options
         .from_frame
         .max(1)
@@ -702,6 +707,8 @@ fn prepare_timeline(
         .min(scene_default_end.max(from_1));
     let start_frame = from_1 - 1;
     let authored_span = (to_1 - from_1 + 1).max(1);
+    let end_frame_exclusive = start_frame.saturating_add(authored_span);
+    let is_subrange = start_frame > 0 || end_frame_exclusive < root_total_frames;
 
     let fps = options.resolved_fps(project);
     let frame_count = match options.stop_mode {
@@ -722,6 +729,7 @@ fn prepare_timeline(
         start_frame,
         frame_count,
         authored_span,
+        is_subrange,
     })
 }
 

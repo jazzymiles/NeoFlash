@@ -170,13 +170,19 @@ impl Analysis {
                 s.owner.is_none()
                     && s.scope.start <= at
                     && at <= s.scope.end
-                    && (s.range.start <= at || s.kind == SymbolKind::Function)
+                    && (s.range.start <= at
+                        || matches!(s.kind, SymbolKind::Function | SymbolKind::Variable))
             })
             .collect();
         found.sort_by_key(|s| {
             (
                 s.scope.end - s.scope.start,
-                std::cmp::Reverse(s.range.start),
+                s.range.start > at,
+                if s.range.start <= at {
+                    usize::MAX - s.range.start
+                } else {
+                    s.range.start
+                },
             )
         });
         let mut names = std::collections::HashSet::new();
@@ -231,7 +237,7 @@ impl Analysis {
             {
                 if j > i + 1
                     && self.source[self.tokens[j - 1].range.end..self.tokens[j].range.start]
-                        .contains('\n')
+                        .contains(['\n', '\r', '\u{2028}', '\u{2029}'])
                 {
                     break;
                 }
@@ -286,12 +292,22 @@ impl Analysis {
     fn text(&self, i: usize) -> &str {
         self.tokens.get(i).map_or("", |t| t.text.as_str())
     }
-    fn qualified(&self, mut i: usize) -> (String, usize) {
+    fn qualified(&self, i: usize) -> (String, usize) {
+        let (value, next_i, _) = self.qualified_at(i, 0);
+        (value, next_i)
+    }
+    fn qualified_at(&self, mut i: usize, sub: usize) -> (String, usize, usize) {
+        if sub != 0 {
+            return (String::new(), i, sub);
+        }
         let mut value = String::new();
         while i < self.tokens.len() {
             let t = self.text(i);
+            if t == "*=" && value.is_empty() {
+                return ("*".into(), i, 1);
+            }
             if t == "*" && value.is_empty() {
-                return ("*".into(), i + 1);
+                return ("*".into(), i + 1, 0);
             }
             if !is_ident(t) {
                 break;
@@ -305,15 +321,20 @@ impl Analysis {
                 break;
             }
         }
-        // Preserve Vector.<T> annotations for typed element completion.
-        if self.text(i) == "." && self.text(i + 1) == "<" {
-            let (element, next) = self.qualified(i + 2);
-            if self.text(next) == ">" {
+        // Preserve Vector.<T> annotations (including nested Vector.<Vector.<int>> and >>= closers).
+        if !value.is_empty() && self.text(i) == "." && self.text(i + 1) == "<" {
+            let (element, next_i, next_sub) = self.qualified_at(i + 2, 0);
+            let rem = self.text(next_i).get(next_sub..).unwrap_or("");
+            if !element.is_empty() && matches!(rem, ">" | ">>" | ">>>" | ">=" | ">>=" | ">>>=") {
                 value.push_str(&format!(".<{element}>"));
-                i = next + 1;
+                let after_sub = next_sub + 1;
+                if after_sub >= self.text(next_i).len() {
+                    return (value, next_i + 1, 0);
+                }
+                return (value, next_i, after_sub);
             }
         }
-        (value, i)
+        (value, i, 0)
     }
     fn collect(&mut self) {
         let len = self.source.len();

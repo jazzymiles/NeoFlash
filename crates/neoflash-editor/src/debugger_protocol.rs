@@ -184,15 +184,11 @@ if (d) { Object.defineProperty(out, i, d); count++; } \
 } \
 } \
 if (count < limit && len > 4096) { \
-for (let step = 4096; step < len && step <= 65536 && count < limit; step *= 2) { \
-if (Object.prototype.hasOwnProperty.call(this, step)) { \
-for (let i = step; i < len && count < limit && i < step + limit; i++) { \
-if (Object.prototype.hasOwnProperty.call(this, i)) { \
-const d = Object.getOwnPropertyDescriptor(this, i); \
-if (d) { Object.defineProperty(out, i, d); count++; } \
-} \
-} \
-} \
+for (const k in this) { \
+if (count >= limit) break; \
+if (k === \"length\" || !Object.prototype.hasOwnProperty.call(this, k) || Object.prototype.hasOwnProperty.call(out, k)) continue; \
+const d = Object.getOwnPropertyDescriptor(this, k); \
+if (d) { Object.defineProperty(out, k, d); count++; } \
 } \
 } \
 if (count < limit && len <= 65536) { \
@@ -204,9 +200,7 @@ const d = Object.getOwnPropertyDescriptor(this, k); \
 if (d) { Object.defineProperty(out, k, d); count++; } \
 } \
 } \
-if (count < limit) { \
 Object.defineProperty(out, \"length\", { value: len, writable: true, enumerable: false, configurable: false }); \
-} \
 return out; \
 } \
 return this; \

@@ -94,6 +94,7 @@ pub(crate) struct AiConnectionModal {
     /// Typed replacement secret. Never populated from stored secrets; cleared when dropped.
     pub(crate) api_key_input: String,
     pub(crate) has_stored_key: bool,
+    pub(crate) original_destination_key: Option<String>,
     pub(crate) timeout_secs: f64,
     pub(crate) max_retries: f64,
     pub(crate) streaming: bool,
@@ -131,6 +132,7 @@ impl AiConnectionModal {
             default_model: kind.default_model_hint().to_owned(),
             api_key_input: String::new(),
             has_stored_key: false,
+            original_destination_key: None,
             timeout_secs: 15.0,
             max_retries: 2.0,
             streaming: true,
@@ -154,6 +156,7 @@ impl AiConnectionModal {
             default_model: profile.default_model.clone(),
             api_key_input: String::new(),
             has_stored_key,
+            original_destination_key: Some(profile.destination_key()),
             timeout_secs: (profile.timeout_ms as f64 / 1000.0).clamp(1.0, 300.0),
             max_retries: f64::from(profile.max_retries.min(5)),
             streaming: profile.capabilities.streaming,
@@ -232,16 +235,37 @@ impl AiConnectionModal {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn run_test(&mut self, ai_manager: &AiConnectionManager) {
+        self.run_test_with_staged_secret(ai_manager, None);
+    }
+
+    pub(crate) fn run_test_with_staged_secret(
+        &mut self,
+        ai_manager: &AiConnectionManager,
+        staged_secret: Option<&str>,
+    ) {
         let profile = self.build_profile();
         let draft_secret = self.api_key_input.trim().to_owned();
         if !draft_secret.is_empty() {
             crate::ai_connections::register_redacted_secret(&draft_secret);
         }
+        let destination_changed = self
+            .original_destination_key
+            .as_deref()
+            .is_some_and(|orig| orig != profile.destination_key());
+        let effective_draft_secret = if !draft_secret.is_empty() {
+            Some(draft_secret)
+        } else if !destination_changed {
+            staged_secret.map(str::to_owned)
+        } else {
+            None
+        };
         let store = DraftOverlaySecretStore {
             profile_id: profile.id.clone(),
-            draft_secret: (!draft_secret.is_empty()).then_some(draft_secret),
-            inner: ai_manager.secret_store(),
+            draft_secret: effective_draft_secret,
+            block_stored_fallback: destination_changed,
+            inner: ai_manager.secret_store_for_profile(&profile),
         };
         self.test_outcome = Some(
             test_provider_connection(&profile, &store)
@@ -253,6 +277,7 @@ impl AiConnectionModal {
 struct DraftOverlaySecretStore {
     profile_id: String,
     draft_secret: Option<String>,
+    block_stored_fallback: bool,
     inner: Arc<dyn SecretStore>,
 }
 
@@ -267,10 +292,13 @@ impl std::fmt::Debug for DraftOverlaySecretStore {
 
 impl SecretStore for DraftOverlaySecretStore {
     fn get_secret(&self, profile_id: &str) -> Result<Option<String>, AiConnectionError> {
-        if profile_id == self.profile_id
-            && let Some(secret) = &self.draft_secret
-        {
-            return Ok(Some(secret.clone()));
+        if profile_id == self.profile_id {
+            if let Some(secret) = &self.draft_secret {
+                return Ok(Some(secret.clone()));
+            }
+            if self.block_stored_fallback {
+                return Ok(None);
+            }
         }
         self.inner.get_secret(profile_id)
     }
@@ -368,6 +396,7 @@ pub(crate) enum AiAnswerPhase {
 #[derive(Clone, Debug)]
 pub(crate) struct AiAnswerDialog {
     pub(crate) profile_id: String,
+    pub(crate) consented_destination: String,
     pub(crate) connection_label: String,
     pub(crate) model_label: String,
     pub(crate) max_retries: u32,
@@ -388,6 +417,7 @@ impl AiAnswerDialog {
     ) -> Self {
         Self {
             profile_id: profile.id.clone(),
+            consented_destination: profile.destination_key(),
             connection_label: profile.display_name.clone(),
             model_label: profile.default_model.clone(),
             max_retries: profile.max_retries,
@@ -809,6 +839,10 @@ impl Editor {
     }
 
     /// Retry a failed request from `Dialog / AI answer` (`Try again`).
+    ///
+    /// If the profile's `(provider, normalized_endpoint_url)` changed since the user confirmed
+    /// `Dialog / Send to AI` (`ED-42`), reopens `SendToAiDialog` instead of transmitting the
+    /// context pack to the new destination without fresh consent.
     pub fn retry_ai_request(&mut self) -> bool {
         let Some(answer) = self.ai_session.answer_dialog.clone() else {
             return false;
@@ -818,6 +852,14 @@ impl Editor {
         };
         if let Some(old_worker) = self.ai_session.worker.take() {
             old_worker.cancel();
+        }
+        if profile.destination_key() != answer.consented_destination {
+            let mut reopened = answer.origin_send;
+            reopened.profile_id = profile.id;
+            reopened.context_pack = self.build_ai_context_pack();
+            self.ai_session.answer_dialog = None;
+            self.ai_session.send_dialog = Some(reopened);
+            return false;
         }
         self.ai_session.next_request_seq = self.ai_session.next_request_seq.saturating_add(1);
         let mut req = answer.sent_request;
@@ -1111,53 +1153,101 @@ impl Editor {
 
     pub(crate) fn save_ai_connection_modal(&mut self, mut modal: AiConnectionModal) {
         let profile = modal.build_profile();
-        if profile.kind.requires_secret()
-            && !modal.api_key_input.trim().is_empty()
-            && let Err(err) = self
-                .ai_manager
-                .set_secret(&profile.id, modal.api_key_input.trim())
-        {
-            let redacted = redact_sensitive_tokens(&err.to_string());
-            modal.test_outcome = Some(Err(redacted.clone()));
-            self.ai_manager.set_test_state(
-                profile.id,
-                AiProfileTestState::Failed {
-                    message: redacted.clone(),
-                },
-            );
-            self.notify(c::ToastType::Error, &redacted);
-            self.message(redacted);
-            self.ai_connection_modal = Some(modal);
-            return;
-        }
-        match modal.test_outcome {
-            Some(Ok(_)) => {
-                self.ai_manager.set_test_state(
-                    profile.id.clone(),
-                    AiProfileTestState::Connected {
-                        model: profile.default_model.clone(),
-                    },
-                );
-            }
-            Some(Err(err)) => {
-                self.ai_manager.set_test_state(
-                    profile.id.clone(),
-                    AiProfileTestState::Failed { message: err },
-                );
-            }
-            None => {
-                self.ai_manager.clear_test_state(&profile.id);
-            }
+        let new_secret = modal.api_key_input.trim().to_owned();
+        if !new_secret.is_empty() {
+            crate::ai_connections::register_redacted_secret(&new_secret);
         }
         match modal.target {
             AiConnectionModalTarget::Preferences => {
+                // ED-46: Stage nested AI credential and readiness mutations inside `PreferencesDraft`
+                // until outer `Preferences` `OK` is confirmed so `Cancel` discards them cleanly.
                 if let Some(draft) = &mut self.preferences {
+                    let prev_dest = draft
+                        .ai
+                        .profile(&profile.id)
+                        .map(AiProviderProfile::destination_key)
+                        .or_else(|| modal.original_destination_key.clone());
+                    let dest = profile.destination_key();
+                    if profile.kind.requires_secret() && !new_secret.is_empty() {
+                        draft.staged_ai_secrets.insert(
+                            profile.id.clone(),
+                            super::preferences::StagedAiSecret::Set {
+                                destination_key: dest.clone(),
+                                secret: new_secret,
+                            },
+                        );
+                        draft.removed_ai_secrets.retain(|id| id != &profile.id);
+                    } else if prev_dest.as_deref().is_some_and(|prev| prev != dest) {
+                        draft.staged_ai_secrets.insert(
+                            profile.id.clone(),
+                            super::preferences::StagedAiSecret::InvalidateDestination {
+                                previous_destination_key: prev_dest.unwrap_or_default(),
+                            },
+                        );
+                    }
+                    let staged_state = match modal.test_outcome {
+                        Some(Ok(_)) => Some((
+                            dest,
+                            AiProfileTestState::Connected {
+                                model: profile.default_model.clone(),
+                            },
+                        )),
+                        Some(Err(err)) => Some((dest, AiProfileTestState::Failed { message: err })),
+                        None => None,
+                    };
+                    draft
+                        .staged_ai_test_states
+                        .insert(profile.id.clone(), staged_state);
                     draft.ai.upsert_profile(profile.clone());
                     draft.selected_ai_profile = Some(profile.id);
-                    draft.has_ready_ai = self.ai_manager.has_ready_connection(&draft.ai);
+                    draft.has_ready_ai = draft.compute_has_ready_ai(&self.ai_manager);
                 }
             }
             AiConnectionModalTarget::Workspace => {
+                if let Some(prev) = self.workspace.ai.profile(&profile.id).cloned()
+                    && new_secret.is_empty()
+                {
+                    self.ai_manager
+                        .note_profile_destination_change(&prev, &profile);
+                }
+                if profile.kind.requires_secret()
+                    && !new_secret.is_empty()
+                    && let Err(err) = self
+                        .ai_manager
+                        .set_secret_for_profile(&profile, &new_secret)
+                {
+                    let redacted = redact_sensitive_tokens(&err.to_string());
+                    modal.test_outcome = Some(Err(redacted.clone()));
+                    self.ai_manager.set_test_state_for_profile(
+                        &profile,
+                        AiProfileTestState::Failed {
+                            message: redacted.clone(),
+                        },
+                    );
+                    self.notify(c::ToastType::Error, &redacted);
+                    self.message(redacted);
+                    self.ai_connection_modal = Some(modal);
+                    return;
+                }
+                match modal.test_outcome {
+                    Some(Ok(_)) => {
+                        self.ai_manager.set_test_state_for_profile(
+                            &profile,
+                            AiProfileTestState::Connected {
+                                model: profile.default_model.clone(),
+                            },
+                        );
+                    }
+                    Some(Err(err)) => {
+                        self.ai_manager.set_test_state_for_profile(
+                            &profile,
+                            AiProfileTestState::Failed { message: err },
+                        );
+                    }
+                    None => {
+                        self.ai_manager.clear_test_state(&profile.id);
+                    }
+                }
                 self.workspace.ai.upsert_profile(profile.clone());
                 self.request_workspace_persist();
                 if let Some(answer) = &mut self.ai_session.answer_dialog
@@ -1357,9 +1447,15 @@ impl Editor {
                         }
                     });
                     let requires_secret = modal_state.kind.requires_secret();
+                    let cur_dest = modal_state.build_profile().destination_key();
+                    let dest_unchanged = modal_state
+                        .original_destination_key
+                        .as_deref()
+                        .is_none_or(|orig| orig == cur_dest);
+                    let show_stored_key_hint = modal_state.has_stored_key && dest_unchanged;
                     form_row(ui, "API key", |ui| {
                         if requires_secret {
-                            let hint = if modal_state.has_stored_key {
+                            let hint = if show_stored_key_hint {
                                 MASKED_KEY_HINT
                             } else {
                                 ""
@@ -1451,7 +1547,15 @@ impl Editor {
             });
 
         if trigger_test {
-            modal_state.run_test(&self.ai_manager);
+            let staged_secret = (modal_state.target == AiConnectionModalTarget::Preferences)
+                .then(|| {
+                    self.preferences.as_ref().and_then(|draft| {
+                        let built = modal_state.build_profile();
+                        draft.staged_secret_for_profile(&built).map(str::to_owned)
+                    })
+                })
+                .flatten();
+            modal_state.run_test_with_staged_secret(&self.ai_manager, staged_secret.as_deref());
         }
 
         if !close_cancel && !close_save {
@@ -1891,7 +1995,7 @@ impl Editor {
             if edit_connection
                 && let Some(prof) = self.workspace.ai.profile(&answer.profile_id).cloned()
             {
-                let has_key = self.ai_manager.has_secret(&prof.id);
+                let has_key = self.ai_manager.has_secret_for_profile(&prof);
                 self.ai_connection_modal = Some(AiConnectionModal::new_edit(
                     &prof,
                     has_key,

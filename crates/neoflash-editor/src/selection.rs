@@ -726,17 +726,34 @@ impl Editor {
         if targets.is_empty() {
             return;
         }
+        let mut layer_order = Vec::<Id>::new();
+        let mut by_layer = std::collections::HashMap::<Id, std::collections::HashSet<Id>>::new();
+        for (target, _) in targets {
+            let entry = by_layer.entry(target.layer.clone()).or_insert_with(|| {
+                layer_order.push(target.layer);
+                std::collections::HashSet::new()
+            });
+            entry.insert(target.element);
+        }
         self.playing = false;
         self.transact(|editor| {
-            for (target, _) in &targets {
-                editor.ensure_key_for(&target.layer, false);
-                let index = editor.target_layer_index(target).unwrap();
-                let frame = editor.frame;
-                editor.symbol_mut().timeline.layers[index]
-                    .key_at_mut(frame)
-                    .unwrap()
-                    .elements
-                    .retain(|element| element.id != target.element);
+            let frame = editor.frame;
+            for layer_id in &layer_order {
+                let Some(remove_ids) = by_layer.get(layer_id) else {
+                    continue;
+                };
+                editor.ensure_key_for(layer_id, false);
+                if let Some(layer) = editor
+                    .symbol_mut()
+                    .timeline
+                    .layers
+                    .iter_mut()
+                    .find(|l| &l.id == layer_id)
+                    && let Some(key) = layer.key_at_mut(frame)
+                {
+                    key.elements
+                        .retain(|element| !remove_ids.contains(&element.id));
+                }
             }
             editor.prune_authoring_groups();
             editor.clear_selection();

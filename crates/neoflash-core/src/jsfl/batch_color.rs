@@ -538,6 +538,441 @@ pub fn run_change_color_jsfl(
     sandbox.execute(project, state, "change_color.jsfl", &invoke)
 }
 
+/// Pre-indexed appearance and vector-effect side tables for a single [`Keyframe`] (`ED-38`).
+pub struct KeyframeColorSideIndex<'a> {
+    appearances_by_el: HashMap<&'a str, Vec<&'a crate::ElementAppearance>>,
+    effects_by_el: HashMap<&'a str, Vec<&'a crate::ElementVectorEffects>>,
+}
+
+impl<'a> KeyframeColorSideIndex<'a> {
+    #[must_use]
+    pub fn new(key: &'a Keyframe) -> Self {
+        let mut appearances_by_el: HashMap<&'a str, Vec<&'a crate::ElementAppearance>> =
+            HashMap::with_capacity(key.appearances.len());
+        for app in &key.appearances {
+            appearances_by_el
+                .entry(app.element_id.as_str())
+                .or_default()
+                .push(app);
+        }
+        let mut effects_by_el: HashMap<&'a str, Vec<&'a crate::ElementVectorEffects>> =
+            HashMap::with_capacity(key.vector_effects.len());
+        for fx in &key.vector_effects {
+            effects_by_el
+                .entry(fx.element_id.as_str())
+                .or_default()
+                .push(fx);
+        }
+        Self {
+            appearances_by_el,
+            effects_by_el,
+        }
+    }
+}
+
+/// Memoized transitive symbol color lookup for `O(1)`-amortized per-placement Stage color
+/// selection (`ED-38`).
+pub struct ProjectColorCache<'a> {
+    symbol_by_id: HashMap<&'a str, &'a Symbol>,
+    symbol_colors: HashMap<&'a str, HashSet<Color>>,
+}
+
+impl<'a> ProjectColorCache<'a> {
+    #[must_use]
+    pub fn new(project: &'a Project) -> Self {
+        let mut symbol_by_id = HashMap::with_capacity(project.symbols.len());
+        for sym in &project.symbols {
+            symbol_by_id.entry(sym.id.as_str()).or_insert(sym);
+        }
+        Self {
+            symbol_by_id,
+            symbol_colors: HashMap::new(),
+        }
+    }
+
+    /// Return the memoized transitive visible color set of `symbol_id` (cycle-safe across nested
+    /// `Instance` placements).
+    pub fn symbol_colors(&mut self, symbol_id: &str) -> &HashSet<Color> {
+        if !self.symbol_colors.contains_key(symbol_id) {
+            let mut visiting = HashSet::new();
+            let computed = self.compute_symbol_colors(symbol_id, &mut visiting);
+            if let Some((&canonical_key, _)) = self.symbol_by_id.get_key_value(symbol_id) {
+                self.symbol_colors.insert(canonical_key, computed);
+            } else {
+                static EMPTY: std::sync::OnceLock<HashSet<Color>> = std::sync::OnceLock::new();
+                return EMPTY.get_or_init(HashSet::new);
+            }
+        }
+        self.symbol_colors
+            .get(symbol_id)
+            .expect("inserted canonical symbol_id")
+    }
+
+    fn compute_symbol_colors(
+        &mut self,
+        symbol_id: &str,
+        visiting: &mut HashSet<&'a str>,
+    ) -> HashSet<Color> {
+        let Some((&sym_key, &sym)) = self.symbol_by_id.get_key_value(symbol_id) else {
+            return HashSet::new();
+        };
+        if let Some(existing) = self.symbol_colors.get(sym_key) {
+            return existing.clone();
+        }
+        if !visiting.insert(sym_key) {
+            return HashSet::new();
+        }
+        let mut out = HashSet::new();
+        let mut child_syms = Vec::new();
+        for layer in &sym.timeline.layers {
+            for key in &layer.keyframes {
+                for el in &key.elements {
+                    visit_direct_element_colors(el, |c| {
+                        if c[3] != 0 {
+                            out.insert(c);
+                        }
+                    });
+                    if let ElementKind::Instance {
+                        symbol_id: child_id,
+                        ..
+                    } = &el.kind
+                    {
+                        child_syms.push(child_id.as_str());
+                    }
+                }
+                for app in &key.appearances {
+                    visit_appearance_colors(app, |c| {
+                        if c[3] != 0 {
+                            out.insert(c);
+                        }
+                    });
+                }
+                for fx in &key.vector_effects {
+                    visit_vector_effects_colors(fx, |c| {
+                        if c[3] != 0 {
+                            out.insert(c);
+                        }
+                    });
+                }
+            }
+        }
+        for child_id in child_syms {
+            let child_set = self.compute_symbol_colors(child_id, visiting);
+            out.extend(child_set);
+        }
+        visiting.remove(sym_key);
+        self.symbol_colors.insert(sym_key, out.clone());
+        out
+    }
+
+    /// Collect all visible colors on `el` (including `key` side tables and memoized transitive
+    /// `Instance` symbol colors) using a pre-built [`KeyframeColorSideIndex`].
+    pub fn collect_indexed_element_colors(
+        &mut self,
+        side_index: &KeyframeColorSideIndex<'a>,
+        el: &'a Element,
+    ) -> HashSet<Color> {
+        let mut out = HashSet::new();
+        visit_direct_element_colors(el, |c| {
+            if c[3] != 0 {
+                out.insert(c);
+            }
+        });
+        if let Some(apps) = side_index.appearances_by_el.get(el.id.as_str()) {
+            for app in apps {
+                visit_appearance_colors(app, |c| {
+                    if c[3] != 0 {
+                        out.insert(c);
+                    }
+                });
+            }
+        }
+        if let Some(fxs) = side_index.effects_by_el.get(el.id.as_str()) {
+            for fx in fxs {
+                visit_vector_effects_colors(fx, |c| {
+                    if c[3] != 0 {
+                        out.insert(c);
+                    }
+                });
+            }
+        }
+        if let ElementKind::Instance { symbol_id, .. } = &el.kind {
+            out.extend(self.symbol_colors(symbol_id).iter().copied());
+        }
+        out
+    }
+
+    /// Return `true` in `O(1)` amortized time when `el` (or its `key` appearance/vector-effects or
+    /// transitive `Instance` symbol) uses visible `target` color (`ED-38`).
+    pub fn indexed_element_uses_color(
+        &mut self,
+        side_index: &KeyframeColorSideIndex<'a>,
+        el: &'a Element,
+        target: Color,
+    ) -> bool {
+        if target[3] == 0 {
+            return false;
+        }
+        let mut matched = false;
+        visit_direct_element_colors(el, |c| {
+            if c == target {
+                matched = true;
+            }
+        });
+        if matched {
+            return true;
+        }
+        if let Some(apps) = side_index.appearances_by_el.get(el.id.as_str()) {
+            for app in apps {
+                visit_appearance_colors(app, |c| {
+                    if c == target {
+                        matched = true;
+                    }
+                });
+                if matched {
+                    return true;
+                }
+            }
+        }
+        if let Some(fxs) = side_index.effects_by_el.get(el.id.as_str()) {
+            for fx in fxs {
+                visit_vector_effects_colors(fx, |c| {
+                    if c == target {
+                        matched = true;
+                    }
+                });
+                if matched {
+                    return true;
+                }
+            }
+        }
+        if let ElementKind::Instance { symbol_id, .. } = &el.kind {
+            return self.symbol_colors(symbol_id).contains(&target);
+        }
+        false
+    }
+}
+
+/// Collect all visible colors used by placement `el` on `key` (including transitive `Instance`
+/// symbol colors memoized in `cache`, `ED-38`).
+pub fn collect_element_colors_with_cache<'a>(
+    key: &'a Keyframe,
+    el: &'a Element,
+    cache: &mut ProjectColorCache<'a>,
+) -> HashSet<Color> {
+    let mut out = HashSet::new();
+    visit_direct_element_colors(el, |c| {
+        if c[3] != 0 {
+            out.insert(c);
+        }
+    });
+    for app in &key.appearances {
+        if app.element_id == el.id {
+            visit_appearance_colors(app, |c| {
+                if c[3] != 0 {
+                    out.insert(c);
+                }
+            });
+        }
+    }
+    for fx in &key.vector_effects {
+        if fx.element_id == el.id {
+            visit_vector_effects_colors(fx, |c| {
+                if c[3] != 0 {
+                    out.insert(c);
+                }
+            });
+        }
+    }
+    if let ElementKind::Instance { symbol_id, .. } = &el.kind {
+        out.extend(cache.symbol_colors(symbol_id).iter().copied());
+    }
+    out
+}
+
+/// Fast `O(1)`-amortized check whether placement `el` on `key` uses visible `target` color (`ED-38`).
+pub fn element_uses_color_with_cache<'a>(
+    key: &'a Keyframe,
+    el: &'a Element,
+    target: Color,
+    cache: &mut ProjectColorCache<'a>,
+) -> bool {
+    if target[3] == 0 {
+        return false;
+    }
+    let mut matched = false;
+    visit_direct_element_colors(el, |c| {
+        if c == target {
+            matched = true;
+        }
+    });
+    if matched {
+        return true;
+    }
+    for app in &key.appearances {
+        if app.element_id == el.id {
+            visit_appearance_colors(app, |c| {
+                if c == target {
+                    matched = true;
+                }
+            });
+            if matched {
+                return true;
+            }
+        }
+    }
+    for fx in &key.vector_effects {
+        if fx.element_id == el.id {
+            visit_vector_effects_colors(fx, |c| {
+                if c == target {
+                    matched = true;
+                }
+            });
+            if matched {
+                return true;
+            }
+        }
+    }
+    if let ElementKind::Instance { symbol_id, .. } = &el.kind {
+        return cache.symbol_colors(symbol_id).contains(&target);
+    }
+    false
+}
+
+fn visit_direct_element_colors(el: &Element, mut f: impl FnMut(Color)) {
+    match &el.kind {
+        ElementKind::Rectangle {
+            fill,
+            stroke,
+            stroke_width,
+            ..
+        }
+        | ElementKind::Ellipse {
+            fill,
+            stroke,
+            stroke_width,
+            ..
+        }
+        | ElementKind::Path {
+            fill,
+            stroke,
+            stroke_width,
+            ..
+        } => {
+            f(*fill);
+            if *stroke_width > 0.0 {
+                f(*stroke);
+            }
+        }
+        ElementKind::PaintedPath {
+            fill,
+            stroke,
+            fill_gradient,
+            stroke_gradient,
+            stroke_width,
+            ..
+        } => {
+            if let Some(grad) = fill_gradient {
+                for stop in &grad.stops {
+                    f(stop.color);
+                }
+            } else {
+                f(*fill);
+            }
+            if let Some(grad) = stroke_gradient {
+                for stop in &grad.stops {
+                    f(stop.color);
+                }
+            } else if *stroke_width > 0.0 {
+                f(*stroke);
+            }
+        }
+        ElementKind::Text { color, .. } => {
+            f(*color);
+        }
+        ElementKind::TextBox { format, .. } => {
+            f([
+                ((format.color >> 16) & 0xFF) as u8,
+                ((format.color >> 8) & 0xFF) as u8,
+                (format.color & 0xFF) as u8,
+                255,
+            ]);
+            if let Some(opts) = format.field_options() {
+                for run in &opts.format_runs {
+                    f([
+                        ((run.format.color >> 16) & 0xFF) as u8,
+                        ((run.format.color >> 8) & 0xFF) as u8,
+                        (run.format.color & 0xFF) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_appearance_colors(app: &crate::ElementAppearance, mut f: impl FnMut(Color)) {
+    for entry in &app.entries {
+        match entry {
+            crate::AppearancePaintEntry::Fill {
+                color, gradient, ..
+            } => {
+                if let Some(grad) = gradient {
+                    for s in &grad.stops {
+                        f(s.color);
+                    }
+                } else {
+                    f(*color);
+                }
+            }
+            crate::AppearancePaintEntry::Stroke {
+                color,
+                gradient,
+                width,
+                ..
+            } => {
+                if let Some(grad) = gradient {
+                    for s in &grad.stops {
+                        f(s.color);
+                    }
+                } else if *width > 0.0 {
+                    f(*color);
+                }
+            }
+        }
+    }
+}
+
+fn visit_vector_effects_colors(fx: &crate::ElementVectorEffects, mut f: impl FnMut(Color)) {
+    if let Some(fg) = &fx.freeform_gradient {
+        for pt in &fg.points {
+            f(pt.color);
+        }
+        for line in &fg.lines {
+            f(line.start_color);
+            f(line.end_color);
+        }
+    }
+    if let Some(mesh) = &fx.gradient_mesh {
+        for v in &mesh.vertices {
+            f(v.color);
+        }
+    }
+    if let Some(vm) = &fx.vector_mesh {
+        for patch in &vm.patches {
+            for c in &patch.colors {
+                f(*c);
+            }
+        }
+        for tri in &vm.triangles {
+            for c in &tri.colors {
+                f(*c);
+            }
+        }
+    }
+}
+
 /// Collect all unique visible colours used across `project` (or a scoped subset of symbols/elements)
 /// in deterministic authoring order (`T-197`).
 pub fn collect_project_colors(project: &Project) -> Vec<ProjectColorEntry> {
@@ -585,22 +1020,56 @@ pub fn collect_project_colors_scoped(
         }
     };
 
+    #[allow(clippy::type_complexity)]
+    let scoped_index: Option<HashMap<&str, HashMap<&str, HashMap<u32, HashSet<&str>>>>> =
+        target_elements.map(|els| {
+            let mut by_sym: HashMap<&str, HashMap<&str, HashMap<u32, HashSet<&str>>>> =
+                HashMap::new();
+            for (s_id, l_id, frame, e_id) in els {
+                by_sym
+                    .entry(s_id.as_str())
+                    .or_default()
+                    .entry(l_id.as_str())
+                    .or_default()
+                    .entry(*frame)
+                    .or_default()
+                    .insert(e_id.as_str());
+            }
+            by_sym
+        });
+
     for sym in &project.symbols {
         if let Some(syms) = target_symbol_ids
             && !syms.contains(&sym.id)
         {
             continue;
         }
+        let sym_filter = match &scoped_index {
+            Some(by_sym) => match by_sym.get(sym.id.as_str()) {
+                Some(layers_map) => Some(layers_map),
+                None => continue,
+            },
+            None => None,
+        };
         for layer in &sym.timeline.layers {
+            let layer_filter = match sym_filter {
+                Some(layers_map) => match layers_map.get(layer.id.as_str()) {
+                    Some(frames_map) => Some(frames_map),
+                    None => continue,
+                },
+                None => None,
+            };
             for key in &layer.keyframes {
+                let frame_filter = match layer_filter {
+                    Some(frames_map) => match frames_map.get(&key.frame) {
+                        Some(elem_set) => Some(elem_set),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 for el in &key.elements {
-                    if let Some(els) = target_elements
-                        && !els.contains(&(
-                            sym.id.clone(),
-                            layer.id.clone(),
-                            key.frame,
-                            el.id.clone(),
-                        ))
+                    if let Some(elem_set) = frame_filter
+                        && !elem_set.contains(el.id.as_str())
                     {
                         continue;
                     }
@@ -662,18 +1131,24 @@ pub fn collect_project_colors_scoped(
                                 255,
                             ];
                             record(c, Role::Text);
+                            if let Some(opts) = format.field_options() {
+                                for run in &opts.format_runs {
+                                    let rc = [
+                                        ((run.format.color >> 16) & 0xFF) as u8,
+                                        ((run.format.color >> 8) & 0xFF) as u8,
+                                        (run.format.color & 0xFF) as u8,
+                                        255,
+                                    ];
+                                    record(rc, Role::Text);
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
                 for app in &key.appearances {
-                    if let Some(els) = target_elements
-                        && !els.contains(&(
-                            sym.id.clone(),
-                            layer.id.clone(),
-                            key.frame,
-                            app.element_id.clone(),
-                        ))
+                    if let Some(elem_set) = frame_filter
+                        && !elem_set.contains(app.element_id.as_str())
                     {
                         continue;
                     }
@@ -708,13 +1183,8 @@ pub fn collect_project_colors_scoped(
                     }
                 }
                 for fx in &key.vector_effects {
-                    if let Some(els) = target_elements
-                        && !els.contains(&(
-                            sym.id.clone(),
-                            layer.id.clone(),
-                            key.frame,
-                            fx.element_id.clone(),
-                        ))
+                    if let Some(elem_set) = frame_filter
+                        && !elem_set.contains(fx.element_id.as_str())
                     {
                         continue;
                     }
@@ -814,8 +1284,27 @@ pub fn change_project_color(
         }
     };
 
+    #[allow(clippy::type_complexity)]
+    let scoped_index: Option<HashMap<&str, HashMap<&str, HashMap<u32, HashSet<&str>>>>> =
+        target_els.as_ref().map(|els| {
+            let mut by_sym: HashMap<&str, HashMap<&str, HashMap<u32, HashSet<&str>>>> =
+                HashMap::new();
+            for (s_id, l_id, frame, e_id) in els {
+                by_sym
+                    .entry(s_id.as_str())
+                    .or_default()
+                    .entry(l_id.as_str())
+                    .or_default()
+                    .entry(*frame)
+                    .or_default()
+                    .insert(e_id.as_str());
+            }
+            by_sym
+        });
+
+    let mut affected_seen: HashSet<(Id, Id, u32, Id)> = HashSet::new();
     let mut push_affected = |loc: (Id, Id, u32, Id)| {
-        if !report.affected_elements.contains(&loc) {
+        if affected_seen.insert(loc.clone()) {
             report.affected_elements.push(loc);
         }
     };
@@ -826,15 +1315,35 @@ pub fn change_project_color(
         {
             continue;
         }
+        let sym_filter = match &scoped_index {
+            Some(by_sym) => match by_sym.get(sym.id.as_str()) {
+                Some(layers_map) => Some(layers_map),
+                None => continue,
+            },
+            None => None,
+        };
         let sym_id = sym.id.clone();
         for layer in &mut sym.timeline.layers {
+            let layer_filter = match sym_filter {
+                Some(layers_map) => match layers_map.get(layer.id.as_str()) {
+                    Some(frames_map) => Some(frames_map),
+                    None => continue,
+                },
+                None => None,
+            };
             let layer_id = layer.id.clone();
             for key in &mut layer.keyframes {
                 let kf_frame = key.frame;
+                let frame_filter = match layer_filter {
+                    Some(frames_map) => match frames_map.get(&kf_frame) {
+                        Some(elem_set) => Some(elem_set),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 for el in &mut key.elements {
-                    let loc = (sym_id.clone(), layer_id.clone(), kf_frame, el.id.clone());
-                    if let Some(els) = &target_els
-                        && !els.contains(&loc)
+                    if let Some(elem_set) = frame_filter
+                        && !elem_set.contains(el.id.as_str())
                     {
                         continue;
                     }
@@ -928,22 +1437,38 @@ pub fn change_project_color(
                                 report.replaced_texts += 1;
                                 el_changed = true;
                             }
+                            if let Some(mut opts) = format.field_options() {
+                                let mut runs_changed = false;
+                                for run in &mut opts.format_runs {
+                                    let mut rc = [
+                                        ((run.format.color >> 16) & 0xFF) as u8,
+                                        ((run.format.color >> 8) & 0xFF) as u8,
+                                        (run.format.color & 0xFF) as u8,
+                                        255,
+                                    ];
+                                    if apply_slot(&mut rc) {
+                                        run.format.color = (u32::from(rc[0]) << 16)
+                                            | (u32::from(rc[1]) << 8)
+                                            | u32::from(rc[2]);
+                                        report.replaced_texts += 1;
+                                        runs_changed = true;
+                                        el_changed = true;
+                                    }
+                                }
+                                if runs_changed {
+                                    format.set_field_options(Some(opts));
+                                }
+                            }
                         }
                         _ => {}
                     }
                     if el_changed {
-                        push_affected(loc);
+                        push_affected((sym_id.clone(), layer_id.clone(), kf_frame, el.id.clone()));
                     }
                 }
                 for app in &mut key.appearances {
-                    let loc = (
-                        sym_id.clone(),
-                        layer_id.clone(),
-                        kf_frame,
-                        app.element_id.clone(),
-                    );
-                    if let Some(els) = &target_els
-                        && !els.contains(&loc)
+                    if let Some(elem_set) = frame_filter
+                        && !elem_set.contains(app.element_id.as_str())
                     {
                         continue;
                     }
@@ -986,18 +1511,17 @@ pub fn change_project_color(
                         }
                     }
                     if app_changed {
-                        push_affected(loc);
+                        push_affected((
+                            sym_id.clone(),
+                            layer_id.clone(),
+                            kf_frame,
+                            app.element_id.clone(),
+                        ));
                     }
                 }
                 for fx in &mut key.vector_effects {
-                    let loc = (
-                        sym_id.clone(),
-                        layer_id.clone(),
-                        kf_frame,
-                        fx.element_id.clone(),
-                    );
-                    if let Some(els) = &target_els
-                        && !els.contains(&loc)
+                    if let Some(elem_set) = frame_filter
+                        && !elem_set.contains(fx.element_id.as_str())
                     {
                         continue;
                     }
@@ -1047,7 +1571,12 @@ pub fn change_project_color(
                         }
                     }
                     if fx_changed {
-                        push_affected(loc);
+                        push_affected((
+                            sym_id.clone(),
+                            layer_id.clone(),
+                            kf_frame,
+                            fx.element_id.clone(),
+                        ));
                     }
                 }
             }
@@ -1064,9 +1593,10 @@ pub fn change_project_color(
             }
         }
         if custom_changed {
+            let mut seen_sw = HashSet::with_capacity(custom.len());
             let mut deduped = Vec::with_capacity(custom.len());
             for sw in custom {
-                if !deduped.contains(&sw) {
+                if seen_sw.insert(sw) {
                     deduped.push(sw);
                 }
             }

@@ -402,6 +402,13 @@ pub(super) enum StmtKind {
     },
     ForOf {
         var_name: String,
+        declare: bool,
+        iterable: Expr,
+        body: Box<Stmt>,
+    },
+    ForIn {
+        var_name: String,
+        declare: bool,
         iterable: Expr,
         body: Box<Stmt>,
     },
@@ -694,13 +701,28 @@ impl<'a> Parser<'a> {
             self.match_ident("var") || self.match_ident("let") || self.match_ident("const");
         if has_var {
             let first_name = self.expect_ident("Expected loop variable name.")?;
-            if self.match_ident("of") || self.match_ident("in") {
+            if self.match_ident("of") {
                 let iterable = self.parse_expr()?;
                 self.expect_kind(&TokenKind::RParen, "Expected ')' after for-of header.")?;
                 let body = Box::new(self.parse_stmt()?);
                 return Ok(Stmt {
                     kind: StmtKind::ForOf {
                         var_name: first_name,
+                        declare: true,
+                        iterable,
+                        body,
+                    },
+                    span,
+                });
+            }
+            if self.match_ident("in") {
+                let iterable = self.parse_expr()?;
+                self.expect_kind(&TokenKind::RParen, "Expected ')' after for-in header.")?;
+                let body = Box::new(self.parse_stmt()?);
+                return Ok(Stmt {
+                    kind: StmtKind::ForIn {
+                        var_name: first_name,
+                        declare: true,
                         iterable,
                         body,
                     },
@@ -745,6 +767,46 @@ impl<'a> Parser<'a> {
                     cond,
                     update,
                     body,
+                },
+                span,
+            });
+        }
+
+        if let TokenKind::Ident(var_name) = &self.peek().kind
+            && let Some(next_tok) = self.tokens.get(self.pos + 1)
+            && matches!(&next_tok.kind, TokenKind::Ident(kw) if kw == "in" || kw == "of")
+        {
+            let var_name = var_name.clone();
+            self.advance();
+            let is_in = self.match_ident("in");
+            if !is_in {
+                let _ = self.match_ident("of");
+            }
+            let iterable = self.parse_expr()?;
+            self.expect_kind(
+                &TokenKind::RParen,
+                if is_in {
+                    "Expected ')' after for-in header."
+                } else {
+                    "Expected ')' after for-of header."
+                },
+            )?;
+            let body = Box::new(self.parse_stmt()?);
+            return Ok(Stmt {
+                kind: if is_in {
+                    StmtKind::ForIn {
+                        var_name,
+                        declare: false,
+                        iterable,
+                        body,
+                    }
+                } else {
+                    StmtKind::ForOf {
+                        var_name,
+                        declare: false,
+                        iterable,
+                        body,
+                    }
                 },
                 span,
             });

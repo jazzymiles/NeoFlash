@@ -10,7 +10,7 @@ archive. LICENSE-MIT and LICENSE-APACHE are retained from the same upstream comm
 upstream offers the crate under either license. NeoFlash modifications are dated
 2026-10-27.
 
-The source patch is limited to `src/native/wgpu_integration.rs`:
+The source patch is limited to `src/native/wgpu_integration.rs` and `src/native/file_storage.rs`:
 1. The root wgpu window already initializes its egui-winit AccessKit adapter, but dynamically
    created child windows do not. Their widgets render and handle ordinary input,
    yet native accessibility sees only the OS window controls. Carry a clone of the
@@ -31,6 +31,9 @@ The source patch is limited to `src/native/wgpu_integration.rs`:
    creating a maximized window with `.with_visible(false)` and showing it after frame 1 or resizing
    without an intermediate `WindowEvent::Resized` could otherwise leave the OpenGL swapchain extent
    out of sync with Win32 `GetClientRect` top-left mouse coordinates (`T-505`).
+3. Persist `FileStorage` (`app.ron`) via a sibling temporary file, `sync_all()`, and atomic rename,
+   tracking `current_revision` against `persisted_revision` so transient write failures never
+   truncate the previous preferences file and automatically retry on subsequent `flush()` calls (`T-511`).
 
 The existing upstream event routing already selects the target viewport using
 the AccessKit event's window ID. The existing per-window input processing and

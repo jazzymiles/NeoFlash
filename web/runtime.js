@@ -1686,9 +1686,35 @@
     });
   }
 
+  function createDisposedModuleHandle(container) {
+    const destroyedErr = () => {
+      throw new Error('This NeoFlash module instance has been destroyed.');
+    };
+    return Object.freeze({
+      get root() { return null; },
+      container,
+      get measuredFps() { return 0; },
+      get targetFps() { return 0; },
+      get isPlaying() { return false; },
+      get currentFrame() { return 0; },
+      get totalFrames() { return 0; },
+      get disposed() { return true; },
+      play: destroyedErr,
+      pause: destroyedErr,
+      resume: destroyedErr,
+      restart: destroyedErr,
+      gotoAndPlay: destroyedErr,
+      gotoAndStop: destroyedErr,
+      loadPublish: destroyedErr,
+      destroy: () => {},
+    });
+  }
+
   async function mountInstance(containerTarget, mountOptions = {}) {
     const isStandaloneInstance = Boolean(mountOptions?.__standalone);
     let container = null;
+    let mountSlot = null;
+    const isCurrentMountOwner = () => !mountSlot || (!mountSlot.cancelled && mountedContainers.get(container) === mountSlot);
     let instanceDoc = typeof document !== 'undefined' ? document : global.document;
     if (!isStandaloneInstance) {
       const lookupDoc = mountOptions?.document || instanceDoc;
@@ -1704,9 +1730,30 @@
       }
       instanceDoc = mountOptions?.document || container.ownerDocument || lookupDoc;
       const previousMounted = mountedContainers.get(container);
-      if (previousMounted && !previousMounted.disposed) {
-        try { previousMounted.destroy(); } catch (_) {}
+      if (previousMounted) {
+        try {
+          if (typeof previousMounted.cancel === 'function') previousMounted.cancel();
+          else if (!previousMounted.disposed && typeof previousMounted.destroy === 'function') previousMounted.destroy();
+        } catch (_) {}
       }
+      mountSlot = {
+        cancelled: false,
+        handle: null,
+        cleanup: null,
+        cancel() {
+          if (this.cancelled) return;
+          this.cancelled = true;
+          if (mountedContainers.get(container) === this) {
+            mountedContainers.delete(container);
+          }
+          if (this.handle && !this.handle.disposed) {
+            try { this.handle.destroy(); } catch (_) {}
+          } else if (typeof this.cleanup === 'function') {
+            try { this.cleanup(); } catch (_) {}
+          }
+        },
+      };
+      mountedContainers.set(container, mountSlot);
     }
 
     const ownedListeners = [];
@@ -1715,6 +1762,30 @@
       target.addEventListener(type, handler, listenerOpts);
       ownedListeners.push([target, type, handler, listenerOpts]);
     }
+
+    let scopedDom = null;
+    let activePlayer = null;
+    const cleanupEarlySetup = () => {
+      if (container && mountSlot && mountedContainers.get(container) === mountSlot) {
+        mountedContainers.delete(container);
+      }
+      for (const [target, type, handler, listenerOpts] of ownedListeners.splice(0, ownedListeners.length)) {
+        try { target.removeEventListener?.(type, handler, listenerOpts); } catch (_) {}
+      }
+      if (scopedDom?.ownedRoot) {
+        try {
+          if (typeof scopedDom.ownedRoot.remove === 'function') scopedDom.ownedRoot.remove();
+          else if (scopedDom.ownedRoot.parentNode) scopedDom.ownedRoot.parentNode.removeChild(scopedDom.ownedRoot);
+        } catch (_) {}
+        scopedDom.ownedRoot = null;
+      }
+      if (activePlayer) {
+        const p = activePlayer;
+        activePlayer = null;
+        try { p.free?.(); } catch (_) {}
+      }
+    };
+    if (mountSlot) mountSlot.cleanup = cleanupEarlySetup;
 
     let onPageHide = null;
     addOwnedListener(global, 'pagehide', event => onPageHide?.(event));
@@ -1726,7 +1797,16 @@
         ? resolveModuleAssetUrl(mountOptions.bundleUrl.trim(), instanceDoc?.baseURI || global.location?.href || instanceBaseUrl)
         : (instanceBaseUrl ? resolveModuleAssetUrl('bundle.js', instanceBaseUrl) : '');
       if (explicitBundleUrl && typeof mountOptions?.baseUrl === 'string') {
-        rawBundle = await fetchModuleBundle(explicitBundleUrl);
+        try {
+          rawBundle = await fetchModuleBundle(explicitBundleUrl);
+        } catch (bundleFetchErr) {
+          cleanupEarlySetup();
+          throw bundleFetchErr;
+        }
+        if (!isCurrentMountOwner()) {
+          cleanupEarlySetup();
+          return createDisposedModuleHandle(container);
+        }
       } else {
         rawBundle = global.NeoFlashBundle || null;
       }
@@ -1805,9 +1885,11 @@
     const baseWasmBindings = mountOptions?.wasmBindings || (typeof NeoFlashWasm !== 'undefined' ? NeoFlashWasm : global.NeoFlashWasm);
     const hasWasmFactory = !isStandaloneInstance && typeof global.NeoFlashWasmFactory === 'function' && !mountOptions?.wasmBindings;
     if (!bundle || (typeof baseWasmBindings !== 'function' && !hasWasmFactory)) {
+      cleanupEarlySetup();
       throw new Error('The HTML5 runtime is incomplete. Re-export this project from NeoFlash.');
     }
     if (bundle.runtime_id && global.NeoFlashRuntimeId !== bundle.runtime_id) {
+      cleanupEarlySetup();
       throw new Error(`This project was published against NeoFlash runtime ${bundle.runtime_id}, but the shared runtime provides ${global.NeoFlashRuntimeId || 'none'}. Publish the shared runtime again from the NeoFlash build that published this project.`);
     }
 
@@ -1823,8 +1905,11 @@
       chromeConfig.show_trace === false
     );
 
-    let scopedDom = null;
     if (!isStandaloneInstance) {
+      if (!isCurrentMountOwner()) {
+        cleanupEarlySetup();
+        return createDisposedModuleHandle(container);
+      }
       scopedDom = buildScopedModuleDom(instanceDoc, container, bundle.project, playerConfig, isDomModeBundle, isCleanMount);
     }
 
@@ -1832,25 +1917,6 @@
       const loadingTarget = isStandaloneInstance ? instanceDoc?.getElementById?.('loading') : scopedDom?.loadingEl;
       if (loadingTarget?.style) loadingTarget.style.display = 'none';
     }
-
-    let activePlayer = null;
-    const cleanupEarlySetup = () => {
-      for (const [target, type, handler, listenerOpts] of ownedListeners.splice(0, ownedListeners.length)) {
-        try { target.removeEventListener?.(type, handler, listenerOpts); } catch (_) {}
-      }
-      if (scopedDom?.ownedRoot) {
-        try {
-          if (typeof scopedDom.ownedRoot.remove === 'function') scopedDom.ownedRoot.remove();
-          else if (scopedDom.ownedRoot.parentNode) scopedDom.ownedRoot.parentNode.removeChild(scopedDom.ownedRoot);
-        } catch (_) {}
-        scopedDom.ownedRoot = null;
-      }
-      if (activePlayer) {
-        const p = activePlayer;
-        activePlayer = null;
-        try { p.free?.(); } catch (_) {}
-      }
-    };
 
     const ensureFallbackBase64Wasm = async () => {
       if (typeof global.NeoFlashWasmBase64 === 'string') return global.NeoFlashWasmBase64;
@@ -1943,6 +2009,10 @@
       cleanupEarlySetup();
       throw wasmBootErr;
     }
+    if (!isCurrentMountOwner()) {
+      cleanupEarlySetup();
+      return createDisposedModuleHandle(container);
+    }
 
     const project = bundle.project;
     const bundleAssetUrls = bundle.asset_urls || null;
@@ -1971,6 +2041,10 @@
           sheetImgResp.arrayBuffer(),
           sheetMetaResp.text(),
         ]);
+        if (!isCurrentMountOwner()) {
+          cleanupEarlySetup();
+          return createDisposedModuleHandle(container);
+        }
         player.hydrate_sprite_sheet(new Uint8Array(sheetPngBuf), sheetManifestText);
       }
     } catch (playerBootErr) {
@@ -2190,7 +2264,79 @@
     let display = null, eventHub = null, stageHost = null, legacyHost = null, legacyGlobals = null, timerHost = null, binaryHost = null, netHost = null, bitmapHost = null, textHost = null, filterHost = null, audioHost = null, videoHost = null, xmlHost = null, loaderHost = null, amfHost = null, storageHost = null, textInputHost = null, externalHost = null, program = null, as2PlatformHost = null, as2ObjectHost = null, as2TextHost = null, as2DataHost = null, as2BindingHost = null, as2NetworkHost = null, as2FilesHost = null, as2LocaleHost = null, as2MediaHost = null, as2ServicesHost = null, as2TransitionsHost = null, as2DepthManagerHost = null, as2StageHost = null, as2CaptureHost = null, as2ConnectionsHost = null, as2BoxingHost = null, as2PrintHost = null;
     let geometryHost = null, geometry3dHost = null, easingHost = null, broadcasterHost = null, airHost = null, as3NetSysHost = null, fte3dHost = null, as3MediaEventsHost = null, domStageHost = null, currentBuiltins = null;
     let frameLabelType = null, sceneValueFactory = null;
-    let drainRetiredPublishedHook = () => {}, releaseAllMountedPublished = () => {}, resolveMountedSwfEnvHook = () => null, hasMountedSwfClassesHook = () => false;
+    let drainRetiredPublishedHook = () => {}, releaseAllMountedPublished = () => {}, resolveMountedSwfEnvHook = () => null, resolveMountedBundleHook = () => null, hasMountedSwfClassesHook = () => false;
+    const mountResourceScopeStack = [];
+    const currentMountResourcePrefix = () => mountResourceScopeStack.length ? mountResourceScopeStack[mountResourceScopeStack.length - 1] : '';
+    function withMountResourcePrefix(prefix, fn) {
+      const norm = typeof prefix === 'string' ? prefix : '';
+      mountResourceScopeStack.push(norm);
+      try {
+        return netHost?.withResourcePrefix ? netHost.withResourcePrefix(norm, fn) : fn();
+      } finally {
+        mountResourceScopeStack.pop();
+      }
+    }
+    function editTextTarget(target, begin, end, insertText, meta = null) {
+      if (!target || !references.has(target) || !display?.alive(target) || display.descriptor(target).owner !== 'text' || !textHost || typeof player.object_text_input !== 'function') {
+        return null;
+      }
+      const ref = references.get(target), key = ref.key, field = textHost.info(key);
+      if (field.field_type !== 'input') return false;
+      let nextInsert = String(insertText ?? '');
+      if (meta?.isUndo) {
+        const prevText = field.text;
+        textHost.update(key, {
+          text: nextInsert,
+          selection: {
+            begin: Math.max(0, Math.min(nextInsert.length, Number(meta.restoreBegin) || 0)),
+            end: Math.max(0, Math.min(nextInsert.length, Number(meta.restoreEnd ?? meta.restoreBegin) || 0)),
+          },
+        });
+        (domStageHost || textInputHost)?.sync?.(key, true);
+        if (nextInsert !== prevText) {
+          if (eventHub && global.NeoFlashEvents?.Event) {
+            eventHub.dispatch(target, new global.NeoFlashEvents.Event(global.NeoFlashEvents.Event.CHANGE || 'change', true, false));
+          }
+          if (display.alive(target)) {
+            as2ObjectHost?.textChanged?.(target);
+            const fn = target.onChanged;
+            if (typeof fn === 'function') Reflect.apply(fn, target, [target]);
+            as2TextHost?.textEvent?.(key, 'onChanged', [target]);
+          }
+        }
+        return true;
+      }
+      if (nextInsert.length > 0 && eventHub && global.NeoFlashEvents?.TextEvent) {
+        const te = new global.NeoFlashEvents.TextEvent(global.NeoFlashEvents.TextEvent.TEXT_INPUT || 'textInput', true, true, nextInsert);
+        if (!eventHub.dispatch(target, te)) {
+          (domStageHost || textInputHost)?.sync?.(key, true);
+          return false;
+        }
+        if (!display.alive(target)) return false;
+        nextInsert = String(te.text ?? '');
+      }
+      const lo = Math.max(0, Math.min(field.text.length, Number(begin) || 0));
+      const hi = Math.max(lo, Math.min(field.text.length, Number(end ?? lo) || lo));
+      const result = JSON.parse(player.object_text_input(key, JSON.stringify({
+        expected_revision: field.revision,
+        begin: lo,
+        end: hi,
+        text: nextInsert,
+      })));
+      (domStageHost || textInputHost)?.sync?.(key, true);
+      if (result.text !== field.text) {
+        if (eventHub && global.NeoFlashEvents?.Event) {
+          eventHub.dispatch(target, new global.NeoFlashEvents.Event(global.NeoFlashEvents.Event.CHANGE || 'change', true, false));
+        }
+        if (display.alive(target)) {
+          as2ObjectHost?.textChanged?.(target);
+          const fn = target.onChanged;
+          if (typeof fn === 'function') Reflect.apply(fn, target, [target]);
+          as2TextHost?.textEvent?.(key, 'onChanged', [target]);
+        }
+      }
+      return true;
+    }
     const consoleFormatHook = args => ({
       message: formatTraceArgs(args, { program }),
       location: sourceFrames(new Error())[0] || null,
@@ -2483,7 +2629,7 @@
         }});
       if(global.NeoFlashFilters&&typeof player.filter_rgba==='function')filterHost=global.NeoFlashFilters.create({player,getBitmap:()=>bitmapHost,geometry:geometryHost});
       if(global.NeoFlashText&&typeof player.object_text_info==='function'){
-        textHost=global.NeoFlashText.create({player,wasm,events:global.NeoFlashEvents,project:typeof project==='undefined'?null:project,document:activeDoc,getProgram:()=>program,geometry:geometryHost,fontMetrics:bundle?.fonts?.metrics||null,onUpdate:ref=>(domStageHost||textInputHost)?.sync(ref),onScroll:ref=>{if(eventHub&&global.NeoFlashEvents&&player.object_alive(ref))eventHub.dispatch(proxyForRef(JSON.parse(ref)),new global.NeoFlashEvents.Event('scroll',false,false));},measureText:(text,format)=>{if(typeof context==='undefined')throw new Error('Text layout requires the Canvas font measurement service.');context.save();try{global.NeoFlashText.applyFont(context,format,true);return context.measureText(text).width;}finally{context.restore();}}});
+        textHost=global.NeoFlashText.create({player,wasm,events:global.NeoFlashEvents,project:typeof project==='undefined'?null:project,document:activeDoc,getProgram:()=>program,geometry:geometryHost,fontMetrics:bundle?.fonts?.metrics||null,fontCssRules:bundle?.fonts?.css_rules||'',onUpdate:ref=>(domStageHost||textInputHost)?.sync(ref),onScroll:ref=>{if(eventHub&&global.NeoFlashEvents&&player.object_alive(ref))eventHub.dispatch(proxyForRef(JSON.parse(ref)),new global.NeoFlashEvents.Event('scroll',false,false));},measureText:(text,format)=>{if(typeof context==='undefined')throw new Error('Text layout requires the Canvas font measurement service.');context.save();try{global.NeoFlashText.applyFont(context,format,true);return context.measureText(text).width;}finally{context.restore();}}});
         if(activeDoc?.fonts?.addEventListener){
           if(fontLoadingDoneHandler)activeDoc.fonts.removeEventListener('loadingdone',fontLoadingDoneHandler);
           fontLoadingDoneHandler=()=>{textHost?.invalidateCache?.();if(typeof context!=='undefined')render();};
@@ -2492,7 +2638,7 @@
       }
       let invokeAsfunction=()=>{};
       if(textHost&&global.NeoFlashAS2Text)as2TextHost=global.NeoFlashAS2Text.create({broadcaster:global.NeoFlashBroadcaster,wasm,player,text:textHost,getNet:()=>netHost,onAsfunction:(ref,spec)=>{const tf=proxyForRef(JSON.parse(ref));invokeAsfunction(tf?._parent||proxyFor([]),spec);afterTimerEvent();},targetForRef:key=>proxyForRef(JSON.parse(key)),afterCallback:afterTimerEvent,project:typeof project==='undefined'?null:project,document:activeDoc});
-      display=global.NeoFlashDisplay.create({player,geometry:geometryHost,getGeom3D:()=>geometry3dHost,proxyFor,proxyForRef,onObserveUnload:observeTimelineEvents,onMutation:deliverDisplayEvents,onSuperConstruct:handleSuperConstruct,isRetiring:target=>retiringTargets.has(target),isRetiringReference:key=>pendingRetirementRefs.has(key)||retiringTargets.has(proxies.get(key)?.proxy),onTabChange:(target,type)=>{if(eventHub&&global.NeoFlashEvents)eventHub.dispatch(target,new global.NeoFlashEvents.Event(type,true,false));},onTextLink:(target,text)=>{if(eventHub&&global.NeoFlashEvents&&display.alive(target)){eventHub.dispatch(target,new global.NeoFlashEvents.TextEvent('link',true,false,text));afterTimerEvent();}},project:typeof project==='undefined'?undefined:project,prepareLinked,getBitmap:()=>bitmapHost,getText:()=>textHost,getAS2Text:()=>as2TextHost,getLoader:()=>loaderHost,getVideo:()=>videoHost,getFilters:()=>filterHost,getNet:()=>netHost,getNetSys:()=>as3NetSysHost,getAudio:()=>audioHost,getFte3D:()=>fte3dHost,as2,getLegacyCaller:()=>activeLegacyCaller,onRedrawRegionsChange:next=>{if(!next?.redraw_regions)clearRedrawRegions();else{prevRedrawSignatures.clear();lastRedrawFrame=-1;}if(!inDispatch&&typeof context!=='undefined'&&typeof render==='function')render();},
+      display=global.NeoFlashDisplay.create({player,geometry:geometryHost,getGeom3D:()=>geometry3dHost,proxyFor,proxyForRef,onObserveUnload:observeTimelineEvents,onMutation:deliverDisplayEvents,onDiscardProvisional:(receiver,ref)=>{if(ref?.key){attachedClasses.delete(ref.key);constructedNodes.delete(ref.key);superConstructedNodes.delete(ref.key);offstageLinkedTargets.delete(ref.key);boundTextVariables.delete(ref.key);proxies.delete(ref.key);}constructedNames.delete(receiver);},onSuperConstruct:handleSuperConstruct,isRetiring:target=>retiringTargets.has(target),isRetiringReference:key=>pendingRetirementRefs.has(key)||retiringTargets.has(proxies.get(key)?.proxy),onTabChange:(target,type)=>{if(eventHub&&global.NeoFlashEvents)eventHub.dispatch(target,new global.NeoFlashEvents.Event(type,true,false));},onTextLink:(target,text)=>{if(eventHub&&global.NeoFlashEvents&&display.alive(target)){eventHub.dispatch(target,new global.NeoFlashEvents.TextEvent('link',true,false,text));afterTimerEvent();}},project:typeof project==='undefined'?undefined:project,prepareLinked,getBitmap:()=>bitmapHost,getText:()=>textHost,getAS2Text:()=>as2TextHost,getLoader:()=>loaderHost,getVideo:()=>videoHost,getFilters:()=>filterHost,getNet:()=>netHost,getNetSys:()=>as3NetSysHost,getAudio:()=>audioHost,getFte3D:()=>fte3dHost,as2,getLegacyCaller:()=>activeLegacyCaller,onRedrawRegionsChange:next=>{if(!next?.redraw_regions)clearRedrawRegions();else{prevRedrawSignatures.clear();lastRedrawFrame=-1;}if(!inDispatch&&typeof context!=='undefined'&&typeof render==='function')render();},
         shapeContains:(kind,x,y,world)=>{const hasCanvas=typeof context!=='undefined'&&typeof context.isPointInPath==='function'&&typeof Path2D==='function';if(hasCanvas)inputPaths??=new global.NeoFlashPaths.PathCache();return global.NeoFlashPaths.contains(hasCanvas?context:null,kind,x,y,hasCanvas?inputPaths.get(kind.commands):null,world);},
         clipsContain:(snapshot,ids,x,y)=>{const hasCanvas=typeof context!=='undefined'&&typeof context.isPointInPath==='function'&&typeof Path2D==='function';if(hasCanvas)inputPaths??=new global.NeoFlashPaths.PathCache();return global.NeoFlashPaths.clipsContain(hasCanvas?context:null,ids,global.NeoFlashPaths.clipTable(snapshot.clips||[],snapshot.filter_groups||[]),x,y,hasCanvas?inputPaths:null,bitmapHost?.cache);},
         beforeRaster:target=>assertUnfilteredEditing(stageHost?.stage.focus,target),beforeFilters:(target,specs)=>{if(specs.length)assertUnfilteredEditing(stageHost?.stage.focus,target);},referenceOf:target=>references.get(target),getStage:()=>stageHost?.stage||null,getStageHost:()=>stageHost||null,
@@ -2536,6 +2682,7 @@
           hitTest:event=>{const p=stagePointFromEvent(event);return p&&p.inside?display.pick(p.x,p.y):null;},
           coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:null;},
           isInputEnabled:()=>!familyDisposed&&(typeof failed==='undefined'||(!failed&&!preview.panMode&&!preview.suppressClick)),
+          editTextTarget,
           onLegacyInput:(type,target,event)=>{if(familyDisposed)return;display.pointer(type,target,event);},
           afterInput:()=>{if(familyDisposed)return;dispatchScripts();if(typeof context!=='undefined')render();},onError:inputFailure});
         if(global.NeoFlashLegacyInput){
@@ -2847,7 +2994,7 @@
         legacyGlobals=Object.freeze({...legacyGlobals,ExternalInterface:externalHost.LegacyExternalInterface});
       }
       if(global.NeoFlashNet&&binaryHost&&global.NeoFlashEvents){
-        netHost=global.NeoFlashNet.create({events:{...global.NeoFlashEvents,...eventFamilies},binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],assetUrls:typeof bundleAssetUrls==='undefined'?null:bundleAssetUrls,resourceAliases:typeof bundleResourceAliases==='undefined'?null:bundleResourceAliases,onError:netFailure,onAfterDispatch:afterTimerEvent,navigate:prepared=>{if(!externalHost)throw new Error('Browser navigation adapter is unavailable. Re-export this publication.');externalHost.navigate(prepared);},legacyVariables:legacyNavigationVariables});
+        netHost=global.NeoFlashNet.create({events:{...global.NeoFlashEvents,...eventFamilies},binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],assetUrls:typeof bundleAssetUrls==='undefined'?null:bundleAssetUrls,resourceAliases:typeof bundleResourceAliases==='undefined'?null:bundleResourceAliases,getResourcePrefix:currentMountResourcePrefix,onError:netFailure,onAfterDispatch:afterTimerEvent,navigate:prepared=>{if(!externalHost)throw new Error('Browser navigation adapter is unavailable. Re-export this publication.');externalHost.navigate(prepared);},legacyVariables:legacyNavigationVariables});
         legacyGlobals=Object.freeze({...legacyGlobals,LoadVars:netHost.LoadVars,getURL:function(url,target,method){const ctx=legacyContext(this);if(typeof url==='string'&&/^asfunction:/i.test(url)){invokeAsfunction(ctx.base,url.slice(11));return;}const owner=ctx.raw!==null&&typeof ctx.raw==='object'?ctx.raw:proxyFor([]);return netHost.getURL(owner,url,target,method);}});
       }
       if(global.NeoFlashAS2Network&&netHost){
@@ -3222,24 +3369,58 @@
             const url=/^neoflash-script-\d+\.js$/.test(unit.source_url||'')?unit.source_url:'neoflash-user-script.js';
             rawFn=new Function(...fullDynamicBindings,'"use strict";\nreturn (function () {\n'+hydrateAsPrelude(unit.code,effPrelude)+'\n}).call(this);\n//# sourceURL='+url);
           }
-          const boundSwfGetURL=hardenSwfCallable((owner,url,target,flags)=>runSwfGetURL(owner,url,target,flags,swfEnv),null);
+          const boundSwfGetURL=hardenSwfCallable((owner,url,target,flags)=>withMountResourcePrefix(swfEnv?.resourcePrefix||'',()=>runSwfGetURL(owner,url,target,flags,swfEnv)),null);
           return function(...args){
             const padded=args.length>=dynamicScriptBindings.length?args.slice(0,dynamicScriptBindings.length):[...args,...new Array(dynamicScriptBindings.length-args.length)];
-            return Reflect.apply(rawFn,this,[...padded,...swfHelperValues,boundSwfGetURL,swfEnv]);
+            return withMountResourcePrefix(swfEnv?.resourcePrefix||'',()=>Reflect.apply(rawFn,this,[...padded,...swfHelperValues,boundSwfGetURL,swfEnv]));
           };
         };
         const mountedByPrefix=new Map();
+        const mountedByTargetKey=new Map();
         const mountedTargetUrl=new Map();
-        resolveMountedSwfEnvHook=node=>{
-          if(!node||!mountedByPrefix.size)return null;
-          const symId=node.symbol_id||node.kind?.symbol_id||'';
-          if(typeof symId==='string'&&symId){
-            for(const[pfx,clean]of mountedByPrefix.entries()){
-              if(pfx&&symId.startsWith(pfx)&&clean.swfEnv)return clean.swfEnv;
+        resolveMountedBundleHook=(itemOrNode,scopeProxy=null)=>{
+          if(!mountedByPrefix.size)return null;
+          if(itemOrNode&&typeof itemOrNode==='object'&&Object.hasOwn(itemOrNode,'namespace_ref')){
+            if(itemOrNode.namespace_ref===null)return null;
+            if(itemOrNode.namespace_ref){
+              const byNs=mountedByTargetKey.get(JSON.stringify(itemOrNode.namespace_ref));
+              if(byNs)return byNs;
+            }
+          }
+          if(itemOrNode&&typeof itemOrNode==='object'){
+            if(itemOrNode.object_ref){
+              const byObj=mountedByTargetKey.get(JSON.stringify(itemOrNode.object_ref));
+              if(byObj)return byObj;
+            }
+            const symId=itemOrNode.symbol_id||itemOrNode.kind?.symbol_id||'';
+            if(typeof symId==='string'&&symId){
+              for(const[pfx,clean]of mountedByPrefix.entries()){
+                if(pfx&&symId.startsWith(pfx))return clean;
+              }
+            }
+          }
+          if(scopeProxy&&display){
+            let cur=scopeProxy,depth=0;
+            while(cur&&cur!==stageHost?.stage&&depth++<64){
+              const ref=references.get(cur);
+              if(ref?.key){
+                const byTarget=mountedByTargetKey.get(ref.key);
+                if(byTarget)return byTarget;
+              }
+              let desc=null;
+              try{if(display.alive(cur))desc=display.descriptor(cur);}catch(_){desc=null;}
+              const symId=desc?.symbol_id||desc?.kind?.symbol_id||'';
+              if(typeof symId==='string'&&symId){
+                for(const[pfx,clean]of mountedByPrefix.entries()){
+                  if(pfx&&symId.startsWith(pfx))return clean;
+                }
+              }
+              try{cur=display.parentSpace?.(cur)||null;}catch(_){cur=null;}
             }
           }
           return null;
         };
+        resolveMountedSwfEnvHook=(node,scopeProxy=null)=>resolveMountedBundleHook(node,scopeProxy)?.swfEnv||null;
         hasMountedSwfClassesHook=()=>{
           for(const clean of mountedByPrefix.values()){
             if(clean.hasSymbolClasses)return true;
@@ -3257,13 +3438,10 @@
           if(Array.isArray(clean.scriptKeys)){
             for(const k of clean.scriptKeys)functions.delete(k);
           }
-          if(clean.prefix){
-            const pfxTag='/*'+clean.prefix+'*/';
-            for(const[fk,fv]of functions.entries()){
-              if(fv?.prefix===clean.prefix||fk.includes(pfxTag))functions.delete(fk);
-            }
+          if(clean.targetKey){
+            if(mountedByTargetKey.get(clean.targetKey)===clean)mountedByTargetKey.delete(clean.targetKey);
+            mountedTargetUrl.delete(clean.targetKey);
           }
-          if(clean.targetKey)mountedTargetUrl.delete(clean.targetKey);
         };
         const drainRetiredPublished=()=>{
           if(typeof player.drain_retired_published_prefixes!=='function')return;
@@ -3278,6 +3456,7 @@
         releaseAllMountedPublished=()=>{
           for(const clean of mountedByPrefix.values())releaseCleanEntry(clean);
           mountedByPrefix.clear();
+          mountedByTargetKey.clear();
           mountedTargetUrl.clear();
         };
         const cleanupPublishedResources=record=>{
@@ -3341,6 +3520,9 @@
           mountPublishedBundle:(record,childBundle,childUrl='',isCurrent)=>{
             const mount=()=>{
             if(typeof player.loader_mount_project!=='function')throw new Error('Published bundle mounting requires the NeoFlash WASM runtime.');
+            if(!childBundle||typeof childBundle.project!=='object'||childBundle.project===null){
+              throw new TypeError('Published bundle is missing a valid project definition.');
+            }
             const normUrl=String(childUrl||'').split('#')[0];
             if(display?.nodes&&record?.ref){
               const nodes=display.nodes(),byRef=new Map(nodes.map(n=>[JSON.stringify(n.object_ref),n]));
@@ -3355,55 +3537,120 @@
                 cur=cur.parent_ref?byRef.get(JSON.stringify(cur.parent_ref)):null;
               }
             }
+            let preflightSheet=null;
+            if(childBundle.__hydratedSpriteSheet&&typeof player.hydrate_sprite_sheet==='function'){
+              const rawSheet=childBundle.__hydratedSpriteSheet;
+              let parsedSheet;
+              try{
+                if(typeof rawSheet.manifestText!=='string')throw new TypeError('Sprite-sheet manifest must be a JSON string.');
+                parsedSheet=JSON.parse(rawSheet.manifestText);
+              }catch(err){
+                throw new Error(`Failed to parse child bundle sprite-sheet manifest: ${describeThrown(err)}`, {cause: err});
+              }
+              if(!parsedSheet||typeof parsedSheet!=='object'||Array.isArray(parsedSheet)||(parsedSheet.bitmaps!==undefined&&!Array.isArray(parsedSheet.bitmaps))){
+                throw new TypeError('Child bundle sprite-sheet manifest has an invalid structure.');
+              }
+              const pngBytes=rawSheet.pngBytes instanceof Uint8Array
+                ?rawSheet.pngBytes
+                :(rawSheet.pngBytes instanceof ArrayBuffer?new Uint8Array(rawSheet.pngBytes):(ArrayBuffer.isView(rawSheet.pngBytes)?new Uint8Array(rawSheet.pngBytes.buffer,rawSheet.pngBytes.byteOffset,rawSheet.pngBytes.byteLength):null));
+              const pngSig=[137,80,78,71,13,10,26,10];
+              if(!pngBytes||pngBytes.byteLength<8||pngSig.some((b,i)=>pngBytes[i]!==b)){
+                throw new TypeError('Child bundle sprite-sheet image is not a valid PNG.');
+              }
+              preflightSheet={parsedSheet,pngBytes};
+            }
+            const rawChildResources=Array.isArray(childBundle.project?.resources)?childBundle.project.resources:[];
+            if(netHost?.preflightResources&&rawChildResources.length){
+              const preflightList=rawChildResources.map((res,idx)=>{
+                const cleanOrig=typeof res?.path==='string'?res.path.replace(/^\/+/,''):'';
+                return {...res,path:cleanOrig?`__nfpub/__preflight__/${idx}/${cleanOrig}`:(res?.path||'')};
+              });
+              netHost.preflightResources(preflightList,record?.publishedCleanup?.resourcePaths||[]);
+            }
             if (needsTimelineConstruction(childBundle)) observeTimelineEvents();
-            detachOrCleanupRecord(record);
             const mounted=JSON.parse(player.loader_mount_project(JSON.stringify(record.ref),JSON.stringify(childBundle.project),Boolean(record.as2)));
-            drainRetiredPublished();
+            const mountedPrefix=mounted.prefix||mounted.mounted_prefix||null;
+            const seqMatch=typeof mountedPrefix==='string'?/^__nfpub[_:](\d+)[_:]$/.exec(mountedPrefix):null;
+            let mountResourcePrefix=seqMatch?`__nfpub/${seqMatch[1]}/`:'';
             const resMap=mounted.resource_id_map||mounted.resource_map||{};
             const pathMap=mounted.resource_path_map||{};
+            if(!mountResourcePrefix){
+              for(const mv of Object.values(pathMap)){
+                const pm=typeof mv==='string'?/^(__nfpub\/\d+\/)/.exec(mv):null;
+                if(pm){mountResourcePrefix=pm[1];break;}
+              }
+            }
             const remappedResources=[];
             const childAssetUrls={};
             const childAliases={};
             const origToRemapped=new Map();
             const rawChildAssets=(childBundle.asset_urls&&typeof childBundle.asset_urls==='object')?childBundle.asset_urls:null;
             const rawChildAliases=(childBundle.resource_aliases&&typeof childBundle.resource_aliases==='object')?childBundle.resource_aliases:null;
-            for(const res of childBundle.project?.resources||[]){
+            for(const res of rawChildResources){
               const mapped=resMap[res.id];
               const nextId=Array.isArray(mapped)?mapped[0]:(typeof mapped==='string'?mapped:res.id);
-              const nextPath=typeof pathMap[res.id]==='string'?pathMap[res.id]:(Array.isArray(mapped)?mapped[1]:res.path);
+              const rawOrigPath=typeof res.path==='string'?res.path.replace(/^\/+/,''):'';
+              const mappedFromPath=(typeof res.path==='string'&&typeof pathMap[res.path]==='string')
+                ?pathMap[res.path]
+                :(rawOrigPath&&typeof pathMap[rawOrigPath]==='string'?pathMap[rawOrigPath]:null);
+              const fallbackPath=Array.isArray(mapped)&&typeof mapped[1]==='string'
+                ?mapped[1]
+                :(mountResourcePrefix&&rawOrigPath&&!rawOrigPath.startsWith('__nfpub/')?mountResourcePrefix+rawOrigPath:res.path);
+              const nextPath=mappedFromPath||fallbackPath;
               remappedResources.push({...res,id:nextId,path:nextPath});
-              origToRemapped.set(res.path,nextPath);
-              if(rawChildAssets&&typeof rawChildAssets[res.path]==='string'){
-                const resolvedExt=resolveChildAssetUrl(rawChildAssets[res.path],normUrl);
-                if(resolvedExt)childAssetUrls[nextPath]=resolvedExt;
+              if(typeof res.path==='string')origToRemapped.set(res.path,nextPath);
+              if(rawOrigPath)origToRemapped.set(rawOrigPath,nextPath);
+              if(rawChildAssets){
+                const assetRaw=typeof rawChildAssets[res.path]==='string'?rawChildAssets[res.path]:(rawOrigPath&&typeof rawChildAssets[rawOrigPath]==='string'?rawChildAssets[rawOrigPath]:null);
+                if(assetRaw){
+                  const resolvedExt=resolveChildAssetUrl(assetRaw,normUrl);
+                  if(resolvedExt)childAssetUrls[nextPath]=resolvedExt;
+                }
               }
             }
             if(rawChildAliases){
               for(const[aliasKey,canonTarget]of Object.entries(rawChildAliases)){
-                const remappedTarget=origToRemapped.get(canonTarget);
-                if(typeof aliasKey==='string'&&typeof remappedTarget==='string'){
-                  const prefix=(typeof canonTarget==='string'&&remappedTarget.endsWith(canonTarget))?remappedTarget.slice(0,remappedTarget.length-canonTarget.length):'';
-                  childAliases[prefix+aliasKey]=remappedTarget;
-                }
+                if(typeof aliasKey!=='string'||typeof canonTarget!=='string')continue;
+                const cleanCanon=canonTarget.replace(/^\/+/,'');
+                const remappedTarget=origToRemapped.get(canonTarget)
+                  ||origToRemapped.get(cleanCanon)
+                  ||(mountResourcePrefix&&cleanCanon&&!cleanCanon.startsWith('__nfpub/')?mountResourcePrefix+cleanCanon:null);
+                if(typeof remappedTarget!=='string')continue;
+                const cleanAlias=aliasKey.replace(/^\/+/,'');
+                if(!cleanAlias)continue;
+                const prefixedAlias=mountResourcePrefix&&!cleanAlias.startsWith('__nfpub/')?mountResourcePrefix+cleanAlias:cleanAlias;
+                childAliases[prefixedAlias]=remappedTarget;
               }
             }
-            if(childBundle.__hydratedSpriteSheet&&typeof player.hydrate_sprite_sheet==='function'){
-              try{
-                const parsedSheet=JSON.parse(childBundle.__hydratedSpriteSheet.manifestText);
-                if(Array.isArray(parsedSheet?.bitmaps)){
+            let addedPaths=[];
+            let addedIds=[];
+            try{
+              if(preflightSheet){
+                const {parsedSheet,pngBytes}=preflightSheet;
+                if(Array.isArray(parsedSheet.bitmaps)){
                   parsedSheet.bitmaps=parsedSheet.bitmaps.map(b=>{
                     const m=b&&typeof b.id==='string'?resMap[b.id]:null;
                     const nid=Array.isArray(m)?m[0]:(typeof m==='string'?m:b?.id);
                     return nid?{...b,id:nid}:b;
                   });
                 }
-                player.hydrate_sprite_sheet(childBundle.__hydratedSpriteSheet.pngBytes,JSON.stringify(parsedSheet));
-              }catch(err){
-                throw new Error(`Failed to hydrate child bundle sprite sheet: ${describeThrown(err)}`, {cause: err});
+                player.hydrate_sprite_sheet(pngBytes,JSON.stringify(parsedSheet));
               }
+              detachOrCleanupRecord(record);
+              drainRetiredPublished();
+              addedPaths=netHost?.registerResources?netHost.registerResources(remappedResources,childAssetUrls,childAliases):[];
+              addedIds=audioHost?.registerResources?audioHost.registerResources(remappedResources):[];
+            }catch(err){
+              if(addedPaths.length)netHost?.unregisterResources?.(addedPaths);
+              if(addedIds.length)audioHost?.unregisterResources?.(addedIds);
+              try{
+                player.loader_unload_published?.(JSON.stringify(record.ref),Boolean(record.as2),true);
+                drainRetiredPublished();
+              }catch(_){}
+              throw preflightSheet&&!addedPaths.length
+                ?new Error(`Failed to hydrate child bundle sprite sheet: ${describeThrown(err)}`, {cause: err})
+                :err;
             }
-            const addedPaths=netHost?.registerResources?netHost.registerResources(remappedResources,childAssetUrls,childAliases):[];
-            const addedIds=audioHost?.registerResources?audioHost.registerResources(remappedResources):[];
             if(typeof project!=='undefined'&&Array.isArray(project?.resources)){
               const existingIds=new Set(project.resources.map(r=>r.id));
               for(const res of remappedResources){if(!existingIds.has(res.id))project.resources.push(res);}
@@ -3411,16 +3658,17 @@
             const mut=mounted.mutation||mounted;
             const contentTargetKey=JSON.stringify(mut.content_ref||record.ref);
             if(normUrl)mountedTargetUrl.set(contentTargetKey,normUrl);
-            const mountedPrefix=mounted.prefix||mounted.mounted_prefix||null;
+            const mountScopeKey=mountedPrefix||contentTargetKey||'__nfpub_child__';
             const scriptKeys=[];
             const swfEnv=Object.create(null);
             swfEnv.loaderRecord=record;
             swfEnv.prefix=mountedPrefix;
+            swfEnv.resourcePrefix=mountResourcePrefix;
             const targetAppDomain=record?.info?record.info.applicationDomain:null;
             swfEnv.applicationDomain=targetAppDomain;
             swfEnv.byteArrayCtor=binaryHost?.ByteArray||null;
             swfEnv.appDomainCtor=as3NetSysHost?.builtins?.['flash.system.ApplicationDomain']||null;
-            for(const hc of [binaryHost?.ByteArray,xmlHost?.XML,xmlHost?.XMLList,xmlHost?.Namespace,xmlHost?.QName,swfEnv.appDomainCtor]){
+            for(const hc of [binaryHost?.ByteArray,xmlHost?.XML,xmlHost?.XMLList,xmlHost?.Namespace,xmlHost?.QName,swfEnv.appDomainCtor,audioHost?.LegacySound]){
               if(typeof hc==='function')swfAllowedHostCtors.add(hc);
             }
             if(program?.classes){
@@ -3430,9 +3678,11 @@
             }
             let childProgram=program;
             const childPrelude=childBundle?.as_prelude||bundle?.as_prelude;
-            if(childBundle.program?.code&&typeof currentBuiltins==='object'&&currentBuiltins){
+            const childScopedNet=mountResourcePrefix&&netHost?.scoped?netHost.scoped(mountResourcePrefix):null;
+            const childBuiltins=currentBuiltins&&(childScopedNet?{...currentBuiltins,'flash.net.URLLoader':childScopedNet.URLLoader,URLLoader:childScopedNet.URLLoader,LoadVars:childScopedNet.LoadVars}:currentBuiltins);
+            if(childBundle.program?.code&&typeof childBuiltins==='object'&&childBuiltins){
               try{
-                childProgram=(typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL='+(childBundle.program.source_url||'neoflash-child-project.js')))(currentBuiltins);
+                childProgram=withMountResourcePrefix(mountResourcePrefix,()=>(typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL='+(childBundle.program.source_url||'neoflash-child-project.js')))(childBuiltins));
                 if(childProgram?.classes){
                   for(const [cq,cctor] of Object.entries(childProgram.classes)){
                     if(typeof cctor!=='function')continue;
@@ -3444,21 +3694,36 @@
                 }
               }catch(_){}
             }
+            swfEnv.program=childProgram;
             const childHasSymbolClasses=Boolean(childBundle.project?.symbols?.some(s=>s.class_name));
-            const cleanEntry={prefix:mountedPrefix,targetKey:contentTargetKey,resourcePaths:addedPaths,resourceIds:addedIds.length?addedIds:remappedResources.map(r=>r.id),scriptKeys,swfEnv,hasSymbolClasses:childHasSymbolClasses};
+            const cleanEntry={
+              prefix:mountedPrefix,
+              scopeKey:mountScopeKey,
+              resourcePrefix:mountResourcePrefix,
+              targetKey:contentTargetKey,
+              resourcePaths:addedPaths,
+              resourceIds:addedIds.length?addedIds:remappedResources.map(r=>r.id),
+              scriptKeys,
+              program:childProgram,
+              swfEnv,
+              hasSymbolClasses:childHasSymbolClasses,
+            };
             if(cleanEntry.prefix)mountedByPrefix.set(cleanEntry.prefix,cleanEntry);
+            if(contentTargetKey)mountedByTargetKey.set(contentTargetKey,cleanEntry);
             record.publishedCleanup=cleanEntry;
             const initReceiver=mut.content_ref?proxyForRef(mut.content_ref):proxyFor([]);
+            const childLegacyGlobals=(mountResourcePrefix&&netHost?.scoped&&legacyGlobals)?Object.freeze({...legacyGlobals,LoadVars:netHost.scoped(mountResourcePrefix).LoadVars}):legacyGlobals;
+            cleanEntry.legacyGlobals=childLegacyGlobals;
             for(const unit of childBundle.scripts||[]){
               if(unit.location==='avm2-abc-init'){
                 const initFn=compileDynamicBundleScript(unit,swfEnv,childPrelude);
-                initFn.call(initReceiver,null,initReceiver,initReceiver._parent,trace,initReceiver.play,initReceiver.stop,initReceiver.gotoAndPlay,initReceiver.gotoAndStop,initReceiver.nextFrame,initReceiver.prevFrame,as2.method,as2.value,childProgram,display,legacyGlobals,xmlHost);
+                withMountResourcePrefix(mountResourcePrefix,()=>initFn.call(initReceiver,null,initReceiver,initReceiver._parent,trace,initReceiver.play,initReceiver.stop,initReceiver.gotoAndPlay,initReceiver.gotoAndStop,initReceiver.nextFrame,initReceiver.prevFrame,as2.method,as2.value,childProgram,display,childLegacyGlobals,xmlHost));
                 continue;
               }
               const item=unit.script?unit:{...unit,language:unit.language,source:unit.source};
-              const k=sourceKey(item.script||item);
-              functions.set(k,{fn:compileDynamicBundleScript(unit,swfEnv,childPrelude),location:unit.location||'published-bundle',prefix:mountedPrefix});
-              scriptKeys.push(k);
+              const scopedKey=`${mountScopeKey}\0${sourceKey(item.script||item)}`;
+              functions.set(scopedKey,{fn:compileDynamicBundleScript(unit,swfEnv,childPrelude),location:unit.location||'published-bundle',prefix:mountedPrefix});
+              scriptKeys.push(scopedKey);
             }
             if(swfEnv.classes&&targetAppDomain){
               const seenEntries=new Set();
@@ -3520,9 +3785,10 @@
           }
         });
       }
+      legacyGlobals=Object.freeze({...legacyGlobals,stopAllSounds});
       if(global.NeoFlashAudio&&netHost&&binaryHost&&global.NeoFlashEvents){
         audioHost=global.NeoFlashAudio.create({player,wasm,events:{...global.NeoFlashEvents,...eventFamilies},net:netHost,binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],resolveSoundTarget:value=>{if(value===undefined||value===null)return null;const resolved=typeof value==='string'?(value===''?proxyFor([]):display.resolveTarget(value,proxyFor([]))):value;if(!resolved||!references.has(resolved)||!display.alive(resolved)||display.descriptor(resolved).owner!=='movie_clip')throw new TypeError('AS2 Sound target must be undefined, null, or a live MovieClip.');return resolved;},onStopAll:stopTimelineSounds,onError:audioFailure,afterEvent:afterTimerEvent,onState:updateAudioStatus});
-        legacyGlobals=Object.freeze({...legacyGlobals,Sound:audioHost.LegacySound,stopAllSounds:stopAllSounds});
+        legacyGlobals=Object.freeze({...legacyGlobals,Sound:audioHost.LegacySound,stopAllSounds});
       }
       if(global.NeoFlashAS2Connections&&netHost&&amfHost&&binaryHost){as2ConnectionsHost=global.NeoFlashAS2Connections.create({wasm,amf:amfHost,net:netHost,binary:binaryHost,getXML:()=>xmlHost?.LegacyXML,getSecurity:()=>as2PlatformHost,onError:netFailure,onSystemStatus:notifySystemStatus,afterEvent:afterTimerEvent});legacyGlobals=Object.freeze({...legacyGlobals,LocalConnection:as2ConnectionsHost.LocalConnection,XMLSocket:as2ConnectionsHost.XMLSocket});}
       if(global.NeoFlashAS2Print&&bitmapHost){as2PrintHost=global.NeoFlashAS2Print.create(wasm,{
@@ -3531,7 +3797,7 @@
         capture:(target,plan)=>{const bitmap=new bitmapHost.BitmapData(plan.width,plan.height,false,0xffffff);try{bitmap.draw(target,new geometryHost.Matrix(1,0,0,1,-plan.x,-plan.y));return player.bitmap_encode_png(JSON.stringify(bitmapHost.refOf(bitmap)),0,0,plan.width,plan.height,false);}finally{bitmap.dispose();}},onError:netFailure});legacyGlobals=Object.freeze({...legacyGlobals,PrintJob:as2PrintHost.PrintJob});}
       if(global.NeoFlashAS2Capture){as2CaptureHost=global.NeoFlashAS2Capture.create(wasm,{referenceOf:target=>references.get(target),display,getAudio:()=>audioHost,afterEvent:afterTimerEvent,onError:netFailure,onSystemStatus:notifySystemStatus});legacyGlobals=Object.freeze({...legacyGlobals,Camera:as2CaptureHost.Camera,Microphone:as2CaptureHost.Microphone});}
       if(global.NeoFlashVideo&&netHost&&global.NeoFlashEvents&&typeof player.object_video_info==='function'){
-        videoHost=global.NeoFlashVideo.create({getCapture:()=>as2CaptureHost,getAs3Camera:()=>as3MediaEventsHost?.cameraVideoAdapter,getRemoting:()=>as2ConnectionsHost?.remoting,player,wasm,events:global.NeoFlashEvents,net:netHost,getSoundTransform:()=>audioHost?.SoundTransform,getFrameRate:()=>runtimeFrameRate,resourcePath:id=>(typeof project==='undefined'?null:project.resources?.find(resource=>resource.id===id)?.path)||null,referenceOf:target=>references.get(target),proxyForRef,onError:netFailure,onSystemStatus:notifySystemStatus,afterEvent:afterTimerEvent,onFrame:()=>{if(typeof context!=='undefined')render();},onState:updateAudioStatus});
+        videoHost=global.NeoFlashVideo.create({getCapture:()=>as2CaptureHost,getAs3Camera:()=>as3MediaEventsHost?.cameraVideoAdapter,getRemoting:()=>as2ConnectionsHost?.remoting,player,wasm,events:global.NeoFlashEvents,net:netHost,getSoundTransform:()=>audioHost?.SoundTransform,getFrameRate:()=>runtimeFrameRate,resourcePath:id=>(typeof project==='undefined'?null:project.resources?.find(resource=>resource.id===id)?.path)||null,referenceOf:target=>references.get(target),proxyForRef,onCuePoint:(cuePayload,targetProxy)=>{const resolvedProxies=targetProxy?[targetProxy]:[];if(!resolvedProxies.length&&cuePayload?.layerId&&typeof project!=='undefined'&&Array.isArray(project?.symbols)){for(const sym of project.symbols){const lyr=sym?.timeline?.layers?.find(l=>l.id===cuePayload.layerId);if(!lyr)continue;for(const kf of lyr.keyframes||[]){for(const el of kf.elements||[]){if(el?.kind?.type==='video'&&el.id){try{const vp=proxyFor([el.id]);if(vp&&display?.alive?.(vp))resolvedProxies.push(vp);}catch(_){}}}}}}if(!resolvedProxies.length&&display?.nodes){for(const n of display.nodes()){if(n.owner==='video'&&n.object_ref){try{resolvedProxies.push(proxyForRef(n.object_ref));}catch(_){}}}}if(!resolvedProxies.length)resolvedProxies.push(proxyFor([]));for(const primary of resolvedProxies){const targets=[primary,primary?._parent,proxyFor([])].filter(Boolean);const seen=new Set();for(const tgt of targets){if(seen.has(tgt))continue;seen.add(tgt);const cb=tgt?.client?.onCuePoint||tgt?.onCuePoint;if(typeof cb==='function'){try{Reflect.apply(cb,tgt?.client?.onCuePoint?tgt.client:tgt,[cuePayload]);}catch(err){netFailure(err);}break;}}if(eventHub&&global.NeoFlashEvents&&primary){const ev=new global.NeoFlashEvents.Event('cuePoint',false,false);ev.info=cuePayload;eventHub.dispatch(primary,ev);}}},onError:netFailure,onSystemStatus:notifySystemStatus,afterEvent:afterTimerEvent,onFrame:()=>{if(typeof context!=='undefined')render();},onState:updateAudioStatus});
         const LegacyVideo=function(){throw new TypeError('AS2 Video must be an authored Video placement; new Video() is not available.');};
         Object.defineProperties(LegacyVideo,{__nfIs:{value:videoHost.Video.__nfIs},[Symbol.hasInstance]:{value:videoHost.Video.__nfIs}});
         legacyGlobals=Object.freeze({...legacyGlobals,Video:LegacyVideo,NetConnection:videoHost.LegacyNetConnection,NetStream:videoHost.LegacyNetStream});
@@ -3561,7 +3827,7 @@
             else proxyFor([])?.gotoAndStop?.(target+1);
           }
         };
-        as3MediaEventsHost=global.NeoFlashAS3MediaEvents.create({wasm,events:{...global.NeoFlashEvents,...eventFamilies},eventHub,binary:binaryHost,geometry:geometryHost,net:netHost,getAudio:()=>audioHost,getStage:()=>stageHost?.stage||null,StageClass:global.NeoFlashStage?.Stage,LoaderInfoClass:loaderHost?.LoaderInfo,getDRMContentData:()=>as3NetSysHost?.builtins?.['flash.net.drm.DRMContentData']||null,airBuiltins:airHost?.builtins||null,canvas:typeof canvas==='undefined'?null:canvas,menuContainer:typeof viewport==='undefined'?null:viewport,document:activeDoc,hitTest:event=>{if(typeof canvas==='undefined')return stageHost?.stage||null;const h=hitAt(event,true);return h?.target||(h?(graphMode?proxyForRef(h):proxyFor(h)):stageHost?.stage||null);},coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:[Number(event?.clientX)||0,Number(event?.clientY)||0];},localPoint:(target,x,y)=>{if(!target||target===stageHost?.stage||!display)return[x,y];const p=display.convert(target,{x,y},false);return[p.x,p.y];},onBuiltInMenuAction:key=>{if(key==='play'){if(typeof player.set_playing==='function')player.set_playing(!player.is_playing());else if(typeof player.play==='function')player.play();}else if(key==='rewind'){if(typeof player.set_playing==='function')player.set_playing(false);else if(typeof player.stop==='function')player.stop();if(typeof player.seek==='function')player.seek(0);else rootProxy.seek(0);}else if(key==='forwardAndBack'){const next=Math.min(player.total_frames()-1,player.current_frame()+1);if(typeof player.seek==='function')player.seek(next);else rootProxy.seek(next);}drainSounds();drainVideos();if(typeof context!=='undefined')render();},getAccessibilityActive:()=>Boolean(typeof semanticLayer!=='undefined'&&semanticLayer?.container),onAccessibilityUpdate:()=>updateAs2Accessibility(),afterEvent:afterTimerEvent,onError:netFailure});
+        as3MediaEventsHost=global.NeoFlashAS3MediaEvents.create({wasm,events:{...global.NeoFlashEvents,...eventFamilies},eventHub,binary:binaryHost,geometry:geometryHost,net:netHost,getAudio:()=>audioHost,getStage:()=>stageHost?.stage||null,StageClass:global.NeoFlashStage?.Stage,LoaderInfoClass:loaderHost?.LoaderInfo,getDRMContentData:()=>as3NetSysHost?.builtins?.['flash.net.drm.DRMContentData']||null,airBuiltins:airHost?.builtins||null,canvas:typeof canvas==='undefined'?null:canvas,menuContainer:typeof viewport==='undefined'?null:viewport,document:activeDoc,editTextTarget,hitTest:event=>{if(typeof canvas==='undefined')return stageHost?.stage||null;const h=hitAt(event,true);return h?.target||(h?(graphMode?proxyForRef(h):proxyFor(h)):stageHost?.stage||null);},coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:[Number(event?.clientX)||0,Number(event?.clientY)||0];},localPoint:(target,x,y)=>{if(!target||target===stageHost?.stage||!display)return[x,y];const p=display.convert(target,{x,y},false);return[p.x,p.y];},onBuiltInMenuAction:key=>{if(key==='play'){if(typeof player.set_playing==='function')player.set_playing(!player.is_playing());else if(typeof player.play==='function')player.play();}else if(key==='rewind'){if(typeof player.set_playing==='function')player.set_playing(false);else if(typeof player.stop==='function')player.stop();if(typeof player.seek==='function')player.seek(0);else rootProxy.seek(0);}else if(key==='forwardAndBack'){const next=Math.min(player.total_frames()-1,player.current_frame()+1);if(typeof player.seek==='function')player.seek(next);else rootProxy.seek(next);}drainSounds();drainVideos();if(typeof context!=='undefined')render();},getAccessibilityActive:()=>Boolean(typeof semanticLayer!=='undefined'&&semanticLayer?.container),onAccessibilityUpdate:()=>updateAs2Accessibility(),afterEvent:afterTimerEvent,onError:netFailure});
       }
       if(textHost)legacyGlobals=Object.freeze({...legacyGlobals,TextFormat:textHost.As2TextFormat||textHost.TextFormat});
       if(as2TextHost){
@@ -3780,7 +4046,6 @@
           if(qname==='flash.desktop.IFilePromise'||qname==='flash.security.IURIDereferencer')builtins[qname]=nativeInterface(qname,type);
           else if(!(qname in builtins))builtins[qname]=type;
         }
-        airHost.augmentBuiltins?.(builtins);
         builtins.__nfAirVectorFactory=airHost.setVectorFactory;
       }
       if(as3NetSysHost){
@@ -3791,6 +4056,9 @@
           builtins[qname]=type;
         }
         builtins.__nfAs3NetSysVectorFactory=as3NetSysHost.setVectorFactory;
+      }
+      if(airHost){
+        airHost.augmentBuiltins?.(builtins);
       }
       if(fte3dHost){
         for(const [qname,type] of Object.entries(fte3dHost.builtins)){
@@ -3888,6 +4156,7 @@
         if(!familyDisposed&&generation===timerRenderGeneration)audioFailure(error);
       });
     }
+    const baselineAuthoredResources = (typeof project !== 'undefined' && Array.isArray(project?.resources)) ? project.resources.slice() : null;
     function clearFamilyState() {
       proxies.clear(); attachedClasses.clear(); constructedNodes.clear(); superConstructedNodes.clear();
       offstageLinkedTargets.clear(); retiringTargets.clear(); pendingRetirementRefs.clear(); constructSessions.length = 0;
@@ -3895,6 +4164,7 @@
       executedInitClips.clear(); clipFrameLabels.clear(); callFrameDepth = 0;
       activeLegacyCaller = null; loopTimeline = hostPlayerConfig.loop_timeline !== false; clearRedrawRegions();
       releaseAllMountedPublished();
+      if(baselineAuthoredResources&&typeof project!=='undefined'&&project)project.resources=baselineAuthoredResources.slice();
       if(legacyGlobals?.__nfCallStack)legacyGlobals.__nfCallStack.length=0;
     }
     function clearPainters() {
@@ -3977,7 +4247,8 @@
     function assignTimelineChild(parentProxy, childNode, childProxy) {
       const name = childNode?.name;
       if (!parentProxy || !childProxy || !name) return;
-      if (program?.hasFixedProperty?.(parentProxy, name)) parentProxy[name] = childProxy;
+      const ownerProgram = resolveMountedBundleHook(childNode, parentProxy)?.program || program;
+      if (ownerProgram?.hasFixedProperty?.(parentProxy, name)) parentProxy[name] = childProxy;
     }
     function createConstructSession(events = []) {
       const addedByTarget = new Map();
@@ -4067,16 +4338,19 @@
         }
       } else if (className) {
         if (swfEnv?.hasClass?.(className)) {
-          swfEnv.attachClassToInstance(className, receiver, []);
+          withMountResourcePrefix(swfEnv?.resourcePrefix || '', () => swfEnv.attachClassToInstance(className, receiver, []));
           return;
         }
-        if (!program?.attach) throw new Error(`Linked class ${className} has no compiled project program.`);
-        program.attach(className, receiver);
-        if (program.dialect?.(className) === 'as2') display.refreshLegacyCallbacks(receiver, true);
+        const ownerProgram = swfEnv?.program || program;
+        if (!ownerProgram?.attach) throw new Error(`Linked class ${className} has no compiled project program.`);
+        withMountResourcePrefix(swfEnv?.resourcePrefix || '', () => {
+          ownerProgram.attach(className, receiver);
+          if (ownerProgram.dialect?.(className) === 'as2') display.refreshLegacyCallbacks(receiver, true);
+        });
       }
     }
     function attachNodeClass(node, receiver, key, lifetime, symLinkage, hasRegistered) {
-      attachLinkedClass(node.class_name, receiver, key, lifetime, symLinkage, hasRegistered, resolveMountedSwfEnvHook(node));
+      attachLinkedClass(node.class_name, receiver, key, lifetime, symLinkage, hasRegistered, resolveMountedSwfEnvHook(node, receiver));
     }
     const constructingNodeKeys = new Set();
     function constructChildrenOf(node, session, nodes, byKey, hasTextVars, needAddedProxy) {
@@ -4219,9 +4493,10 @@
     function prepareLinked(receiver,allocatedByProgram,linkageId=null) {
       const nodeDesc=display.descriptor(receiver);
       const nodeClassName=nodeDesc?.class_name||null;
-      const nodeSwfEnv=resolveMountedSwfEnvHook(nodeDesc);
+      const nodeSwfEnv=resolveMountedSwfEnvHook(nodeDesc,receiver);
+      const ownerProgram=nodeSwfEnv?.program||program;
       const hasRegistered=linkageId!==null&&registeredClasses.has(linkageId);
-      if(!hasRegistered&&!nodeSwfEnv?.hasClass?.(nodeClassName)&&!program?.attach&&nodeClassName)throw new Error('Linked symbol class construction requires an initialized project program; creation during static field initialization is not supported yet.');
+      if(!hasRegistered&&!nodeSwfEnv?.hasClass?.(nodeClassName)&&!ownerProgram?.attach&&nodeClassName)throw new Error('Linked symbol class construction requires an initialized project program; creation during static field initialization is not supported yet.');
       const ref=references.get(receiver);
       if(allocatedByProgram){
         attachedClasses.set(ref.key,ref.lifetime);
@@ -4293,13 +4568,16 @@
               display.refreshLegacyCallbacks(receiver,true);
             }
           }else if(node.class_name){
-            const nodeSwfEnv=resolveMountedSwfEnvHook(node);
+            const nodeSwfEnv=resolveMountedSwfEnvHook(node,receiver);
+            const ownerProgram=nodeSwfEnv?.program||program;
             if(nodeSwfEnv?.hasClass?.(node.class_name)){
-              nodeSwfEnv.attachClassToInstance(node.class_name,receiver,[]);
+              withMountResourcePrefix(nodeSwfEnv?.resourcePrefix||'',()=>nodeSwfEnv.attachClassToInstance(node.class_name,receiver,[]));
             }else{
-              if(!program?.attach)throw new Error(`Linked class ${node.class_name} has no compiled project program.`);
-              program.attach(node.class_name,receiver);
-              if(program.dialect?.(node.class_name)==='as2')display.refreshLegacyCallbacks(receiver,true);
+              if(!ownerProgram?.attach)throw new Error(`Linked class ${node.class_name} has no compiled project program.`);
+              withMountResourcePrefix(nodeSwfEnv?.resourcePrefix||'',()=>{
+                ownerProgram.attach(node.class_name,receiver);
+                if(ownerProgram.dialect?.(node.class_name)==='as2')display.refreshLegacyCallbacks(receiver,true);
+              });
             }
           }
         }
@@ -4365,7 +4643,8 @@
             const pRef=item.route[1],pKey=JSON.stringify(pRef);
             if(player.object_alive(pKey)){
               const parentProxy=proxyForRef(pRef);
-              if(program?.hasFixedProperty?.(parentProxy,childName)&&parentProxy[childName]===target)parentProxy[childName]=null;
+              const ownerProgram=resolveMountedBundleHook(null,parentProxy)?.program||program;
+              if(ownerProgram?.hasFixedProperty?.(parentProxy,childName)&&parentProxy[childName]===target)parentProxy[childName]=null;
             }
           }
         }
@@ -4814,9 +5093,16 @@
     let lifecycleStepCount = 0;
     function executeDispatchedScript(item, clickTargetScope) {
       if (!item.script.source.trim() || !player.is_dispatch_current(JSON.stringify(item))) return;
-      const compiled = functions.get(sourceKey(item.script));
-      if (!compiled) throw new Error('A script is missing from the compiled export. Re-export the project.');
       const scope = item.target_ref ? proxyForRef(item.target_ref) : proxyFor(item.target_path);
+      const owningMount = resolveMountedBundleHook(item, scope);
+      const rawScriptKey = sourceKey(item.script);
+      const compiled = owningMount
+        ? functions.get(`${owningMount.scopeKey}\0${rawScriptKey}`)
+        : functions.get(rawScriptKey);
+      if (!compiled) throw new Error('A script is missing from the compiled export. Re-export the project.');
+      const effectiveProgram = owningMount?.program || program;
+      const effectiveLegacyGlobals = owningMount?.legacyGlobals || legacyGlobals;
+      const effectiveResourcePrefix = owningMount?.resourcePrefix || '';
       const event = Object.freeze({
         type: typeof item.event === 'string' ? item.event : 'frame',
         target: item.event === 'click' && clickTargetScope ? clickTargetScope : scope,
@@ -4832,9 +5118,11 @@
         const prevCaller = activeLegacyCaller;
         if (isAs2) activeLegacyCaller = scope;
         try {
-          compiled.fn.call(scope, event, scriptRoot, scope._parent, trace,
-            scope.play, scope.stop, gotoPlay, gotoStop, nextF, prevF, as2.method, as2.value, program, display,
-            legacyGlobals, xmlHost);
+          withMountResourcePrefix(effectiveResourcePrefix, () => {
+            compiled.fn.call(scope, event, scriptRoot, scope._parent, trace,
+              scope.play, scope.stop, gotoPlay, gotoStop, nextF, prevF, as2.method, as2.value, effectiveProgram, display,
+              effectiveLegacyGlobals, xmlHost);
+          });
         } finally {
           activeLegacyCaller = prevCaller;
         }
@@ -5007,23 +5295,54 @@
     function prepareStageAccessibility(semNodes = [], snapshot = null) {
       const currentFrame = typeof player.current_frame === 'function' ? player.current_frame() : 0;
       const objects = snapshot?.objects || (graphMode && display?.nodes ? display.nodes() : []);
-      const byRef = new Map(objects.map(object => [JSON.stringify(object.object_ref), object]));
-      const byTarget = new Map();
-      for (const object of objects) if (object.object_ref) byTarget.set(proxyForRef(object.object_ref), object);
+      const byRef = new Map();
+      const depthOneByAuthoredId = new Map();
+      for (const object of objects) {
+        if (object.object_ref) byRef.set(JSON.stringify(object.object_ref), object);
+        if (graphMode && Array.isArray(object.authored_path) && object.authored_path.length === 1) {
+          const id = object.authored_path[0];
+          depthOneByAuthoredId.set(id, depthOneByAuthoredId.has(id) ? null : object);
+        }
+      }
+      let lazyByTarget = null;
+      const objectForTarget = target => {
+        if (!target) return null;
+        const refKey = references.get(target)?.key;
+        if (refKey) return byRef.get(refKey) || null;
+        if (!lazyByTarget) {
+          lazyByTarget = new Map();
+          for (const object of objects) if (object.object_ref) lazyByTarget.set(proxyForRef(object.object_ref), object);
+        }
+        return lazyByTarget.get(target) || null;
+      };
       const raw = (Array.isArray(semNodes) ? semNodes : []).filter(node => node && typeof node === 'object');
       const targetFor = node => node.owner_ref ? proxyForRef(node.owner_ref) : proxyFor(node.instance_path || []);
       const rawTargets = new Map(raw.map(node => [node, targetFor(node)]));
+      const AMBIGUOUS = Symbol('ambiguous');
+      const depthOneRawBySeg = new Map();
+      if (!graphMode) {
+        for (const node of raw) {
+          if (node.instance_path?.length === 1) {
+            const seg = node.instance_path[0];
+            depthOneRawBySeg.set(seg, depthOneRawBySeg.has(seg) ? AMBIGUOUS : node);
+          }
+        }
+      }
       const entries = global.NeoFlashStage?.collectProjectAccessibilityEntries
         ? global.NeoFlashStage.collectProjectAccessibilityEntries(project, currentFrame, {
             resolveTarget: el => {
               if (!el) return null;
               if (graphMode) {
                 // Root authored IDs cannot accidentally select a same-named linked/nested instance.
-                const matches = objects.filter(object => Array.isArray(object.authored_path) && object.authored_path.length === 1 && object.authored_path[0] === el.id);
-                return matches.length === 1 ? proxyForRef(matches[0].object_ref) : null;
+                const match = depthOneByAuthoredId.get(el.id);
+                return match?.object_ref ? proxyForRef(match.object_ref) : null;
               }
-              const matches = raw.filter(node => node.instance_path?.length === 1 && (node.instance_path[0] === el.id || (el.name && node.instance_path[0] === el.name)));
-              return matches.length === 1 ? rawTargets.get(matches[0]) : null;
+              const byId = depthOneRawBySeg.get(el.id);
+              const byName = (el.name && el.name !== el.id) ? depthOneRawBySeg.get(el.name) : undefined;
+              if (byId === AMBIGUOUS || byName === AMBIGUOUS) return null;
+              if (byId && byName && byId !== byName) return null;
+              const matchNode = byId || byName || null;
+              return matchNode ? rawTargets.get(matchNode) : null;
             },
           })
         : [];
@@ -5054,12 +5373,12 @@
       const nodes = raw.map(node => {
         const target = rawTargets.get(node), entry = entriesByTarget.get(target);
         if (entry) covered.add(entry);
-        return merge(node, entry, byTarget.get(target));
+        return merge(node, entry, objectForTarget(target));
       });
       const fallback = [];
       for (const entry of entries) {
         if (covered.has(entry)) continue;
-        const object = byTarget.get(entry.target);
+        const object = objectForTarget(entry.target);
         if (object) {
           // Static text/artwork with extended authoring metadata may have no legacy semantic node.
           // The runtime reference and draw coverage still own its identity and visibility.
@@ -5238,7 +5557,7 @@
       if (event?.key === 'Escape' || event?.metaKey || event?.ctrlKey) return;
       tryUnlockMediaFromInput(event);
     }, true);
-    canvas.addEventListener('click', event => {
+    addOwnedListener(canvas, 'click', event => {
       if (familyDisposed || failed || preview.panMode || preview.suppressClick) return;
       try {
         const hit=hitAt(event,true),target=hit?.target||(hit?(graphMode?proxyForRef(hit):proxyFor(hit)):null),authored=hit?.owner||target;
@@ -5257,14 +5576,14 @@
 
       } catch (error) { fail(error); }
     });
-    canvas.addEventListener('pointermove',guardHostCallback(event=>{const hit=hitAt(event);pointerOverContent=Boolean(hit&&display.handCursor(graphMode?proxyForRef(hit):proxyFor(hit)));updateCursor();}));
-    canvas.addEventListener('pointerleave', guardHostCallback(() => { pointerOverContent=false;updateCursor(); }));
+    addOwnedListener(canvas, 'pointermove', guardHostCallback(event=>{const hit=hitAt(event);pointerOverContent=Boolean(hit&&display.handCursor(graphMode?proxyForRef(hit):proxyFor(hit)));updateCursor();}));
+    addOwnedListener(canvas, 'pointerleave', guardHostCallback(() => { pointerOverContent=false;updateCursor(); }));
     function restoreStageFocus(fromControl = null) {
       if (familyDisposed || (typeof runtimeDisposed !== 'undefined' && runtimeDisposed)) return;
       const canvasHidden = !canvas || (typeof global.getComputedStyle === 'function' && global.getComputedStyle(canvas)?.visibility === 'hidden');
       const targetEl = (!canvasHidden && typeof canvas?.focus === 'function')
         ? canvas
-        : (typeof viewport !== 'undefined' && typeof viewport?.focus === 'function' ? viewport : null);
+        : (typeof viewport !== 'undefined' && typeof viewport?.focus === 'function') ? viewport : null;
       if (!targetEl) return;
       const active = instanceDoc?.activeElement || null;
       if (active && (domStageHost || textInputHost)?.owns?.(active)) return;
@@ -5273,7 +5592,7 @@
       }
       try { targetEl.focus({ preventScroll: true }); } catch (_) { try { targetEl.focus(); } catch (_) {} }
     }
-    toggle?.addEventListener('click', guardHostCallback(() => {
+    addOwnedListener(toggle, 'click', guardHostCallback(() => {
       player.set_playing(!player.is_playing());
       drainSounds();drainVideos();
       lastTime = null;
@@ -5294,15 +5613,15 @@
       try { resetProject(); render(); } catch (error) { fail(error); }
       restoreStageFocus(restartButton);
     }
-    restartButton?.addEventListener('click', restartInstance);
-    audioToggleButton?.addEventListener('click',guardHostCallback(()=>{
+    addOwnedListener(restartButton, 'click', restartInstance);
+    addOwnedListener(audioToggleButton, 'click', guardHostCallback(()=>{
       const services=[audioHost,videoHost].filter(host=>{if(!host)return false;const state=host.status();return state.state!=='idle'&&state.audible!==false;}),mute=services.length&&services.every(host=>{const state=host.status();return (state.unlocked||state.requiresGesture===false)&&!state.muted&&state.state!=='awaiting_gesture';});
       for(const host of services)mediaGesture(host,mute?'setMuted':'resumeFromGesture',...(mute?[true]:[]));
       restoreStageFocus(audioToggleButton);
     }));
     addOwnedListener(global, 'resize', guardHostCallback(() => { resize(); render(); }));
     addOwnedListener(instanceDoc, 'visibilitychange', () => { lastTime = null; accumulated = 0; resetMeasuredFps(); });
-    zoomSelect?.addEventListener('change', event => {
+    addOwnedListener(zoomSelect, 'change', event => {
       hostStageLayoutPinned = false;
       if (!as2StageHost?.isActive?.()) {
         preview.setStageLayout?.(null);
@@ -5318,7 +5637,7 @@
       preview.mode = initialMode;
       if (zoomSelect && (initialMode === 'fit' || initialMode === '1')) zoomSelect.value = initialMode;
     }
-    panButton?.addEventListener('click', () => { preview.setPan(!preview.panMode); panButton.setAttribute('aria-pressed', String(preview.panMode)); updateCursor(); restoreStageFocus(panButton); });
+    addOwnedListener(panButton, 'click', () => { preview.setPan(!preview.panMode); panButton.setAttribute('aria-pressed', String(preview.panMode)); updateCursor(); restoreStageFocus(panButton); });
     if (fullscreenToggle) {
       if (!allowFullscreen) fullscreenToggle.hidden = true;
       const syncFullscreenToggle = () => {
@@ -5330,7 +5649,7 @@
         resize();
         render();
       };
-      fullscreenToggle.addEventListener('click', () => {
+      addOwnedListener(fullscreenToggle, 'click', () => {
         if (failed || !allowFullscreen) return;
         try {
           if (ownsViewportFullscreen()) {
@@ -5399,7 +5718,7 @@
     if (bundle.size_report && sizeReportElement && reportToggle && chromeConfig.show_load_summary !== false && !isCleanChrome) {
       sizeReportElement.textContent = bundle.size_report;
       reportToggle.hidden = false;
-      reportToggle.addEventListener('click', () => {
+      addOwnedListener(reportToggle, 'click', () => {
         const open = sizeReportElement.style.display !== 'block';
         sizeReportElement.style.display = open ? 'block' : 'none';
         reportToggle.setAttribute('aria-pressed', String(open));
@@ -5414,6 +5733,7 @@
     function teardownRuntime(freeWasmPlayer = !isStandaloneInstance) {
       if (runtimeDisposed) return;
       runtimeDisposed = true;
+      if (mountSlot) mountSlot.cancelled = true;
       const animation = rafId, resizeAnimation = resizeRafId, observer = resizeObserver;
       const listenersToRemove = ownedListeners.splice(0, ownedListeners.length);
       const domRootToRemove = scopedDom?.ownedRoot || null;
@@ -5425,6 +5745,7 @@
         () => { if (animation) global.cancelAnimationFrame?.(animation); },
         () => { if (resizeAnimation) global.cancelAnimationFrame?.(resizeAnimation); },
         () => observer?.disconnect(),
+        () => preview?.dispose?.(),
         ...listenersToRemove.map(([target, type, handler, listenerOpts]) => () => target.removeEventListener?.(type, handler, listenerOpts)),
         disposeFamily,
         () => semanticLayer?.clear?.(),
@@ -5446,8 +5767,11 @@
         () => {
           functions.clear();
           if (mountedContainers.size <= 1) nextDomScriptLineBase = 200;
-          if (container && mountedContainers.get(container) === moduleHandle) {
-            mountedContainers.delete(container);
+          if (container) {
+            const curEntry = mountedContainers.get(container);
+            if (curEntry === mountSlot || curEntry === moduleHandle) {
+              mountedContainers.delete(container);
+            }
           }
         },
         () => {
@@ -5456,6 +5780,9 @@
           }
         },
       ]);
+    }
+    if (mountSlot) {
+      mountSlot.cleanup = () => teardownRuntime(true);
     }
     onPageHide = event => {
       if (runtimeDisposed) return;
@@ -5468,7 +5795,10 @@
     ]);
     if (isStandaloneInstance) mountOptions.setExternalStopAsync?.(stopAsyncOnFailure);
     await ensureBundleFontsLoaded(instanceDoc || null, bundle?.fonts?.css_rules || '');
-    if (runtimeDisposed) return null;
+    if (runtimeDisposed || !isCurrentMountOwner()) {
+      teardownRuntime(true);
+      return createDisposedModuleHandle(container);
+    }
     initializeFamily(false);
     canvas.tabIndex=-1;
     stageHost?.attach();
@@ -5699,7 +6029,9 @@
         teardownRuntime(true);
       },
     });
-    if (container) {
+    if (mountSlot) {
+      mountSlot.handle = moduleHandle;
+    } else if (container) {
       mountedContainers.set(container, moduleHandle);
     }
     return moduleHandle;

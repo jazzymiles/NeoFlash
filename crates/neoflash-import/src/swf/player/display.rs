@@ -291,22 +291,48 @@ pub(super) fn pending_action(target: String, actions: Vec<u8>) -> PendingAvm1Wor
     PendingAvm1Work::Action { target, actions }
 }
 
-pub(super) fn prune_dangling_masks_in_map(
-    display_list: &mut BTreeMap<u16, LiveSlot>,
+pub(super) fn has_any_masked_slot(display_list: &BTreeMap<u16, LiveSlot>) -> bool {
+    display_list
+        .values()
+        .any(|slot| slot.masked_by.is_some() || has_any_masked_slot(&slot.children))
+}
+
+fn collect_dangling_mask_paths(
+    display_list: &BTreeMap<u16, LiveSlot>,
     root_display_list: &BTreeMap<u16, LiveSlot>,
+    path_prefix: &mut Vec<u16>,
+    out_dangling: &mut Vec<Vec<u16>>,
 ) {
-    let depths: Vec<u16> = display_list.keys().copied().collect();
-    for depth in depths {
-        let clear_mask = display_list
-            .get(&depth)
-            .and_then(|s| s.masked_by.as_deref())
-            .is_some_and(|mask_id| find_slot_by_identity(root_display_list, mask_id).is_none());
-        if let Some(slot) = display_list.get_mut(&depth) {
-            if clear_mask {
-                slot.masked_by = None;
-            }
-            prune_dangling_masks_in_map(&mut slot.children, root_display_list);
+    for (&depth, slot) in display_list {
+        path_prefix.push(depth);
+        if let Some(mask_id) = slot.masked_by.as_deref()
+            && find_slot_by_identity(root_display_list, mask_id).is_none()
+        {
+            out_dangling.push(path_prefix.clone());
         }
+        if !slot.children.is_empty() {
+            collect_dangling_mask_paths(
+                &slot.children,
+                root_display_list,
+                path_prefix,
+                out_dangling,
+            );
+        }
+        path_prefix.pop();
+    }
+}
+
+fn clear_mask_at_depth_path(display_list: &mut BTreeMap<u16, LiveSlot>, path: &[u16]) {
+    let Some((&depth, rest)) = path.split_first() else {
+        return;
+    };
+    let Some(slot) = display_list.get_mut(&depth) else {
+        return;
+    };
+    if rest.is_empty() {
+        slot.masked_by = None;
+    } else {
+        clear_mask_at_depth_path(&mut slot.children, rest);
     }
 }
 
@@ -892,17 +918,38 @@ impl SwfBytecodePlayer {
     }
 
     pub(super) fn prune_dangling_masks(&mut self) {
-        let snapshot = self.display_list.clone();
-        prune_dangling_masks_in_map(&mut self.display_list, &snapshot);
+        if !has_any_masked_slot(&self.display_list) {
+            return;
+        }
+        let mut path_prefix = Vec::new();
+        let mut dangling_paths = Vec::new();
+        collect_dangling_mask_paths(
+            &self.display_list,
+            &self.display_list,
+            &mut path_prefix,
+            &mut dangling_paths,
+        );
+        for path in dangling_paths {
+            clear_mask_at_depth_path(&mut self.display_list, &path);
+        }
     }
 
     pub(super) fn step_sprite_frame_actions(&mut self, depth: u16, advance_timeline: bool) {
+        if let Some(slot) = self.display_list.get(&depth)
+            && !self.sprites.contains_key(&slot.character_id)
+            && slot.children.is_empty()
+            && (!advance_timeline
+                || (slot.clip_handlers.is_empty() && !slot.props.contains_key("onEnterFrame")))
+        {
+            return;
+        }
         let mut pending_actions = Vec::new();
         let mut diagnostics = Vec::new();
         let mut next_id = self.next_slot_instance_id;
+        let mut mutated_display = false;
         if let Some(slot) = self.display_list.get_mut(&depth) {
             let target_name = live_slot_segment(depth, slot);
-            Self::sync_sprite_slot_recursive(
+            mutated_display = Self::sync_sprite_slot_recursive(
                 slot,
                 &self.sprites,
                 self.swf_version,
@@ -915,7 +962,9 @@ impl SwfBytecodePlayer {
             );
         }
         self.next_slot_instance_id = next_id;
-        self.prune_dangling_masks();
+        if mutated_display {
+            self.prune_dangling_masks();
+        }
         for diagnostic in diagnostics {
             self.record_unsupported_diagnostic(diagnostic);
         }
@@ -933,13 +982,14 @@ impl SwfBytecodePlayer {
         pending_actions: &mut Vec<PendingAvm1Work>,
         diagnostics: &mut Vec<String>,
         next_instance_id: &mut u64,
-    ) {
+    ) -> bool {
         if runtime_depth >= MAX_RUNTIME_SPRITE_DEPTH {
             diagnostics.push(format!(
                 "SWF nested sprite depth exceeded the {MAX_RUNTIME_SPRITE_DEPTH}-level runtime limit"
             ));
-            return;
+            return false;
         }
+        let mut mutated_display = false;
 
         if advance_current {
             pending_actions.extend(
@@ -968,6 +1018,7 @@ impl SwfBytecodePlayer {
             let previous_frame = slot.last_applied_frame;
             let frame_idx = slot.current_frame;
             if previous_frame != Some(frame_idx) {
+                mutated_display = true;
                 slot.last_applied_frame = Some(frame_idx);
                 slot.entered_this_step = true;
                 if previous_frame.is_some_and(|prev| frame_idx <= prev) {
@@ -1082,7 +1133,7 @@ impl SwfBytecodePlayer {
 
         for (&child_depth, child) in &mut slot.children {
             let child_path = join_target_path(target_path, &live_slot_segment(child_depth, child));
-            Self::sync_sprite_slot_recursive(
+            mutated_display |= Self::sync_sprite_slot_recursive(
                 child,
                 sprites,
                 swf_version,
@@ -1094,6 +1145,7 @@ impl SwfBytecodePlayer {
                 next_instance_id,
             );
         }
+        mutated_display
     }
 
     pub(super) fn apply_place_tag(

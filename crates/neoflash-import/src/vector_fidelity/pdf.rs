@@ -72,7 +72,7 @@ pub(super) struct PdfImageXObject {
 #[derive(Clone, Debug)]
 pub(super) struct PdfResourceScope {
     pub doc: Arc<Document>,
-    pub(super) caches: Arc<Mutex<PdfParseCaches>>,
+    pub(super) caches: std::sync::Weak<Mutex<PdfParseCaches>>,
     pub color_spaces: BTreeMap<String, PdfColorSpace>,
     pub shadings: BTreeMap<String, PdfShadingPaint>,
     pub patterns: BTreeMap<String, PdfShadingPaint>,
@@ -84,11 +84,15 @@ pub(super) struct PdfResourceScope {
     pub warnings: Vec<(String, String)>,
 }
 
+pub(super) fn pdf_bytes_to_latin1_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
 impl PdfResourceScope {
     pub fn empty() -> Self {
         Self {
             doc: Arc::new(Document::new()),
-            caches: Arc::new(Mutex::new(PdfParseCaches::new(0))),
+            caches: std::sync::Weak::new(),
             color_spaces: BTreeMap::new(),
             shadings: BTreeMap::new(),
             patterns: BTreeMap::new(),
@@ -102,8 +106,11 @@ impl PdfResourceScope {
     }
 
     pub fn resolve_form(&self, form_ref: &PdfFormRef) -> Result<Arc<PdfFormXObject>, ImportError> {
+        let caches = self.caches.upgrade().ok_or_else(|| {
+            ImportError::Container("PDF parser cache scope has already been released.".into())
+        })?;
         if let Some(oid) = form_ref.id
-            && let Ok(guard) = self.caches.lock()
+            && let Ok(guard) = caches.lock()
             && let Some(existing) = guard.parsed_forms.get(&oid)
         {
             return Ok(Arc::clone(existing));
@@ -127,8 +134,7 @@ impl PdfResourceScope {
             .filter(|m| m.iter().all(|v| v.is_finite()))
             .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
-        let remaining = self
-            .caches
+        let remaining = caches
             .lock()
             .map(|g| MAX_PDF_DECODED_STREAM_BYTES.saturating_sub(g.total_decoded_bytes))
             .unwrap_or(0);
@@ -138,7 +144,7 @@ impl PdfResourceScope {
             ));
         }
         let raw = decode_pdf_stream_bounded(&form_ref.stream, remaining.min(16 * 1024 * 1024))?;
-        if let Ok(mut guard) = self.caches.lock() {
+        if let Ok(mut guard) = caches.lock() {
             if guard.total_decoded_bytes.saturating_add(raw.len()) > MAX_PDF_DECODED_STREAM_BYTES {
                 return Err(ImportError::Container(
                     "PDF Form XObject streams exceed the cumulative 64 MiB decoding budget.".into(),
@@ -154,24 +160,19 @@ impl PdfResourceScope {
             }
             Err(_) => (None, None),
         };
-        let scope = parse_resource_scope_with_cache(
-            &self.doc,
-            res_oid,
-            res_dict,
-            Some(self),
-            &self.caches,
-        )?;
+        let scope =
+            parse_resource_scope_with_cache(&self.doc, res_oid, res_dict, Some(self), &caches)?;
 
         let built = Arc::new(PdfFormXObject {
             id: form_ref.id,
             name: form_ref.name.clone(),
             bbox,
             matrix,
-            content: String::from_utf8_lossy(&raw).into_owned(),
+            content: pdf_bytes_to_latin1_string(&raw),
             scope: Box::new(scope),
         });
         if let Some(oid) = form_ref.id
-            && let Ok(mut guard) = self.caches.lock()
+            && let Ok(mut guard) = caches.lock()
         {
             guard.parsed_forms.insert(oid, Arc::clone(&built));
         }
@@ -672,7 +673,7 @@ fn parse_resource_scope_with_cache(
     } else {
         let mut s = PdfResourceScope::empty();
         s.doc = Arc::clone(doc);
-        s.caches = Arc::clone(caches);
+        s.caches = Arc::downgrade(caches);
         s
     };
 
@@ -690,7 +691,7 @@ fn parse_resource_scope_with_cache(
 
     let mut local_overlay = PdfResourceScope::empty();
     local_overlay.doc = Arc::clone(doc);
-    local_overlay.caches = Arc::clone(caches);
+    local_overlay.caches = Arc::downgrade(caches);
 
     let cs_dict = res
         .get(b"ColorSpace")
@@ -870,7 +871,12 @@ fn parse_resource_scope_with_cache(
     Ok(scope)
 }
 
-pub(super) fn pages(bytes: &[u8]) -> Result<Vec<Page>, ImportError> {
+pub(super) struct PdfParsedPages {
+    pub pages: Vec<Page>,
+    pub caches: Arc<Mutex<PdfParseCaches>>,
+}
+
+pub(super) fn pages(bytes: &[u8]) -> Result<PdfParsedPages, ImportError> {
     let error = |msg: &str| ImportError::Container(format!("PDF page import: {msg}"));
     let (loaded_doc, initial_decoded_bytes) = load_pdf_document_bounded(bytes)?;
     let doc = Arc::new(loaded_doc);
@@ -934,7 +940,7 @@ pub(super) fn pages(bytes: &[u8]) -> Result<Vec<Page>, ImportError> {
         let scope = parse_resource_scope_with_cache(&doc, None, res_dict, None, &caches)?;
 
         result.push(Page {
-            content: String::from_utf8_lossy(&content).into_owned(),
+            content: pdf_bytes_to_latin1_string(&content),
             bounds,
             media_box,
             rotation,
@@ -944,7 +950,10 @@ pub(super) fn pages(bytes: &[u8]) -> Result<Vec<Page>, ImportError> {
     if result.is_empty() {
         return Err(error("document has no readable pages"));
     }
-    Ok(result)
+    Ok(PdfParsedPages {
+        pages: result,
+        caches,
+    })
 }
 
 pub(super) fn tokenize_pdf_content(stream: &str) -> Result<Vec<String>, ImportError> {

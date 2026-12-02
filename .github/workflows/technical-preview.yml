@@ -382,6 +382,7 @@ jobs:
 
   common-source:
     name: Publish matching portable-media source
+    if: ${{ always() && !cancelled() && needs.portable-media.result == 'success' && (needs.windows-x64.result == 'success' || needs.linux-x64.result == 'success') }}
     needs:
       - portable-media
       - windows-x64
@@ -407,7 +408,7 @@ jobs:
 
   cleanup-intermediate:
     name: Remove one-run portable-media cache
-    if: ${{ always() && needs.common-source.result == 'success' }}
+    if: ${{ always() && needs.portable-media.result == 'success' && (needs.common-source.result == 'success' || needs.common-source.result == 'skipped') }}
     needs:
       - portable-media
       - windows-x64

@@ -751,6 +751,9 @@ fn pass4_all_publish_and_export_targets_desktop_images_spritesheet_svg_lottie_vi
         let swf_path = dir.join(format!("movie-{profile:?}-{compression:?}.swf"));
         let mut swf_opts = SwfPublishOptions::for_profile(profile);
         swf_opts.compression = compression;
+        if compression == SwfCompression::LzmaZws {
+            swf_opts.swf_version_override = Some(13);
+        }
         let report =
             publish_swf_to_path(&swf_proj, &swf_path, &swf_opts).expect("compile and export SWF");
         assert!(report.can_proceed());

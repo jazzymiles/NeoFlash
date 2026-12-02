@@ -261,7 +261,7 @@
   }
   const RICH_CLIPBOARD_MIME='application/x-neoflash-runs+json';
   const UNHANDLED=Symbol('unhandled text member');
-  function create({player,wasm=null,events=null,project=null,document=global.document,getProgram=null,geometry,measureText,createCanvas=null,deviceFontHasGlyphs=null,portableMetrics=false,fontMetrics=null,onUpdate=()=>{},onScroll=null}={}){
+  function create({player,wasm=null,events=null,project=null,document=global.document,getProgram=null,geometry,measureText,createCanvas=null,deviceFontHasGlyphs=null,portableMetrics=false,fontMetrics=null,fontCssRules='',onUpdate=()=>{},onScroll=null}={}){
     if(!player)throw new TypeError('TextField requires the shared Player.');
     const getRuntimeWasm=()=>wasm||(typeof NeoFlashWasm==='undefined'?global.NeoFlashWasm:NeoFlashWasm);
     let sharedRichClipboard=null;
@@ -766,10 +766,18 @@
       const out=[],rtWasm=getRuntimeWasm();
       if(typeof rtWasm?.sfnt_font_info_json!=='function')return out;
       const metaById=new Map(embeddedFaces.map(f=>[f.id,f]));
+      const cssFontPayloads=[];
+      if(typeof fontCssRules==='string'&&fontCssRules.includes('base64,')){
+        const re=/src\s*:\s*url\(\s*['"]?data:[^;,'"]+;base64,([A-Za-z0-9+/=]+)['"]?\s*\)/g;
+        let m;
+        while((m=re.exec(fontCssRules))!==null)cssFontPayloads.push(m[1]);
+      }
+      let cssFontIdx=0;
       for(const r of projectResources){
         const id=String(r?.id||'');
         if(!projectFontResourceIds.has(id))continue;
-        const bytes=decodeBase64Bytes(r?.data_base64);
+        const cssFallbackB64=cssFontIdx<cssFontPayloads.length?cssFontPayloads[cssFontIdx++]:'';
+        const bytes=decodeBase64Bytes(r?.data_base64||cssFallbackB64);
         if(!bytes||bytes.length<12)continue;
         const meta=metaById.get(id);
         const fallbackFamily=String(meta?.family||r?.name||r?.path||id||'');

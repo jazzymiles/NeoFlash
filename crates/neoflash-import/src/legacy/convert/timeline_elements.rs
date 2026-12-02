@@ -349,79 +349,168 @@ impl Context<'_> {
                     }
                 } else if let Some(span) = b.inline_raster
                     && let Some(raw) = s.original_bytes.get(span.start..span.end)
-                    && let Ok(mut decoded) = crate::legacy::media::decode_binary_bitmap(raw, 0)
                 {
-                    let (orig_w, orig_h) = (decoded.width, decoded.height);
-                    if decoded.width > MAX_BITMAP_DIMENSION || decoded.height > MAX_BITMAP_DIMENSION
-                    {
-                        let Some((nw, nh, resized)) =
-                            crate::legacy::media::resize_rgba_proportional(
-                                &decoded.rgba,
-                                decoded.width,
-                                decoded.height,
-                                MAX_BITMAP_DIMENSION,
-                            )
-                        else {
-                            return Err("Inline bitmap exceeds 4096 px per-axis limit".into());
+                    let apply_inline_bitmap_transform =
+                        |orig_w: u32,
+                         orig_h: u32,
+                         width: u32,
+                         height: u32,
+                         bounds_words: [i32; 4]|
+                         -> Result<Transform, String> {
+                            let [xmin, xmax, ymin, ymax] = bounds_words;
+                            let mut scaled_mat = raw_mat;
+                            let mut sx = f64::from(orig_w) / f64::from(width);
+                            let mut sy = f64::from(orig_h) / f64::from(height);
+                            if xmin != i32::MIN
+                                && i64::from(xmax) > i64::from(xmin)
+                                && i64::from(ymax) > i64::from(ymin)
+                            {
+                                let ox = f64::from(xmin) / 20.0;
+                                let oy = f64::from(ymin) / 20.0;
+                                let bw = (f64::from(xmax) - f64::from(xmin)) / 20.0;
+                                let bh = (f64::from(ymax) - f64::from(ymin)) / 20.0;
+                                let ox_shift = raw_mat[0] * ox + raw_mat[2] * oy;
+                                let oy_shift = raw_mat[1] * ox + raw_mat[3] * oy;
+                                if ox_shift.is_finite() && oy_shift.is_finite() {
+                                    scaled_mat[4] += ox_shift;
+                                    scaled_mat[5] += oy_shift;
+                                }
+                                sx *= (bw / f64::from(orig_w)).clamp(1e-4, 1e4);
+                                sy *= (bh / f64::from(orig_h)).clamp(1e-4, 1e4);
+                            }
+                            scaled_mat[0] *= sx;
+                            scaled_mat[1] *= sx;
+                            scaled_mat[2] *= sy;
+                            scaled_mat[3] *= sy;
+                            Transform::from_matrix(scaled_mat)
+                                .or_else(|| Transform::from_matrix(raw_mat))
+                                .ok_or_else(|| "Invalid bitmap matrix".into())
                         };
-                        decoded.width = nw;
-                        decoded.height = nh;
-                        decoded.rgba = resized;
-                        self.report.warning(
-                            "fla_bitmap_downscaled",
-                            &location,
-                            format!(
-                                "Inline bitmap was downscaled from {orig_w}x{orig_h} px to {nw}x{nh} px (preserving Stage dimensions via transform scale) to fit project bitmap limits."
-                            ),
-                        );
-                    }
-                    let Ok(png) = decoded.png_bytes() else {
-                        return Err("Inline bitmap PNG encoding failed".into());
-                    };
-                    if png.len() > MAX_RESOURCE_BYTES {
-                        return Err("Inline bitmap resource exceeded limits".into());
-                    }
-                    let [xmin, xmax, ymin, ymax] = decoded.bounds_words;
-                    let mut scaled_mat = raw_mat;
-                    let mut sx = f64::from(orig_w) / f64::from(decoded.width);
-                    let mut sy = f64::from(orig_h) / f64::from(decoded.height);
-                    if xmin != i32::MIN
-                        && i64::from(xmax) > i64::from(xmin)
-                        && i64::from(ymax) > i64::from(ymin)
+
+                    let cache_key = (s.index, object_id);
+                    let cached = if let Some(existing) =
+                        self.inline_bitmap_cache.get(&cache_key).cloned()
                     {
-                        let ox = f64::from(xmin) / 20.0;
-                        let oy = f64::from(ymin) / 20.0;
-                        let bw = (f64::from(xmax) - f64::from(xmin)) / 20.0;
-                        let bh = (f64::from(ymax) - f64::from(ymin)) / 20.0;
-                        let ox_shift = raw_mat[0] * ox + raw_mat[2] * oy;
-                        let oy_shift = raw_mat[1] * ox + raw_mat[3] * oy;
-                        if ox_shift.is_finite() && oy_shift.is_finite() {
-                            scaled_mat[4] += ox_shift;
-                            scaled_mat[5] += oy_shift;
+                        existing
+                    } else if let Ok(mut decoded) =
+                        crate::legacy::media::decode_binary_bitmap(raw, 0)
+                    {
+                        let (orig_w, orig_h) = (decoded.width, decoded.height);
+                        let bounds_words = decoded.bounds_words;
+                        let mut downscale_failed = false;
+                        if decoded.width > MAX_BITMAP_DIMENSION
+                            || decoded.height > MAX_BITMAP_DIMENSION
+                        {
+                            if let Some((nw, nh, resized)) =
+                                crate::legacy::media::resize_rgba_proportional(
+                                    &decoded.rgba,
+                                    decoded.width,
+                                    decoded.height,
+                                    MAX_BITMAP_DIMENSION,
+                                )
+                            {
+                                decoded.width = nw;
+                                decoded.height = nh;
+                                decoded.rgba = resized;
+                                self.report.warning(
+                                    "fla_bitmap_downscaled",
+                                    &location,
+                                    format!(
+                                        "Inline bitmap was downscaled from {orig_w}x{orig_h} px to {nw}x{nh} px (preserving Stage dimensions via transform scale) to fit project bitmap limits."
+                                    ),
+                                );
+                            } else {
+                                downscale_failed = true;
+                            }
                         }
-                        sx *= (bw / f64::from(orig_w)).clamp(1e-4, 1e4);
-                        sy *= (bh / f64::from(orig_h)).clamp(1e-4, 1e4);
-                    }
-                    scaled_mat[0] *= sx;
-                    scaled_mat[1] *= sx;
-                    scaled_mat[2] *= sy;
-                    scaled_mat[3] *= sy;
-                    element.transform = Transform::from_matrix(scaled_mat)
-                        .or_else(|| Transform::from_matrix(raw_mat))
-                        .ok_or("Invalid bitmap matrix")?;
-                    let res_id = format!("legacy-inline-bitmap-{}-{object_id}", s.index);
-                    let res_path = format!("legacy/inline-bitmaps/{}-{object_id}.png", s.index);
-                    if let Ok(unit) = ResourceUnit::from_bytes(&res_id, res_path, "image/png", &png)
-                    {
-                        self.inline_resources.push(unit);
-                        element.kind = ElementKind::Bitmap {
-                            resource_id: res_id,
-                            width: decoded.width,
-                            height: decoded.height,
-                            smoothing: false,
+                        let res_id = super::inline_bitmap_resource_id(s.index, object_id);
+                        let res_path = format!("legacy/inline-bitmaps/{}-{object_id}.png", s.index);
+                        let unit_opt = if !downscale_failed
+                            && self.base_resource_count + self.inline_resources.len()
+                                < MAX_RESOURCES - 2
+                            && let Ok(png) = decoded.png_bytes()
+                            && png.len() <= MAX_RESOURCE_BYTES
+                            && self
+                                .base_resource_bytes
+                                .checked_add(self.inline_resource_bytes)
+                                .and_then(|u| u.checked_add(png.len()))
+                                .is_some_and(|n| n <= MAX_RESOURCE_TOTAL_BYTES - 512 * 1024)
+                        {
+                            ResourceUnit::from_bytes(&res_id, res_path, "image/png", &png).ok()
+                        } else {
+                            None
                         };
+                        let entry = if let Some(unit) = unit_opt {
+                            self.inline_resource_bytes =
+                                self.inline_resource_bytes.saturating_add(unit.byte_len());
+                            self.inline_resources.push(unit);
+                            super::CachedInlineBitmap::Imported {
+                                resource_id: res_id,
+                                orig_w,
+                                orig_h,
+                                width: decoded.width,
+                                height: decoded.height,
+                                bounds_words,
+                            }
+                        } else {
+                            let ph_id =
+                                format!("fla-missing-inline-bitmap-{}-{object_id}", s.index);
+                            self.generated.push(group_symbol(
+                                &ph_id,
+                                format!("Unresolved inline bitmap #{object_id}"),
+                                vec![],
+                            ));
+                            super::CachedInlineBitmap::Skipped {
+                                placeholder_symbol_id: ph_id,
+                            }
+                        };
+                        self.inline_bitmap_cache.insert(cache_key, entry.clone());
+                        entry
                     } else {
-                        return Err("Inline bitmap resource exceeded limits".into());
+                        return Err("Missing bitmap identity".into());
+                    };
+
+                    match cached {
+                        super::CachedInlineBitmap::Imported {
+                            resource_id,
+                            orig_w,
+                            orig_h,
+                            width,
+                            height,
+                            bounds_words,
+                        } => {
+                            element.transform = apply_inline_bitmap_transform(
+                                orig_w,
+                                orig_h,
+                                width,
+                                height,
+                                bounds_words,
+                            )?;
+                            element.kind = ElementKind::Bitmap {
+                                resource_id,
+                                width,
+                                height,
+                                smoothing: false,
+                            };
+                        }
+                        super::CachedInlineBitmap::Skipped {
+                            placeholder_symbol_id,
+                        } => {
+                            element.transform =
+                                Transform::from_matrix(raw_mat).ok_or("Invalid bitmap matrix")?;
+                            element.kind = ElementKind::Instance {
+                                symbol_id: placeholder_symbol_id,
+                                playback: InstancePlayback::SingleFrame(0),
+                            };
+                            element.name = format!("Unresolved inline bitmap #{object_id}");
+                            self.report.warning(
+                                "fla_bitmap_skipped",
+                                &location,
+                                format!(
+                                    "Inline bitmap #{object_id} could not be decoded or exceeded project resource limits; an unresolved placeholder preserves its stage transform."
+                                ),
+                            );
+                        }
                     }
                 } else {
                     return Err("Missing bitmap identity".into());

@@ -356,8 +356,9 @@ pub(super) fn inspect(
     stream: &mut BinaryStreamInspection,
     inventory: &Inventory,
     retain: bool,
+    allow_missing_streams: bool,
 ) -> BinaryContentsPrefix {
-    let mut reader = Reader::new(bytes, inventory);
+    let mut reader = Reader::new(bytes, inventory, allow_missing_streams);
     let mut out = BinaryContentsPrefix {
         revision: None,
         compatibility_marker: None,
@@ -408,12 +409,13 @@ struct Reader<'a> {
     inventory: &'a Inventory,
     claimed_streams: BTreeSet<usize>,
     counts: ContentsCounts,
+    allow_missing_streams: bool,
 }
 /// A document-page descriptor embedded in an OLE timeline reference has the
 /// same inline body as the one attached to a scene in Contents.
 pub(super) fn ole_page(data: &[u8], cursor: &mut usize, id: u32) -> Result<ContentsDescriptor> {
     let inventory = Inventory::new();
-    let mut reader = Reader::new(data, &inventory);
+    let mut reader = Reader::new(data, &inventory, false);
     reader.at = *cursor;
     let page = reader.descriptor(id, ContentsDescriptorClass::DocumentPage, 1);
     *cursor = reader.at;
@@ -421,7 +423,7 @@ pub(super) fn ole_page(data: &[u8], cursor: &mut usize, id: u32) -> Result<Conte
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], inventory: &'a Inventory) -> Self {
+    fn new(bytes: &'a [u8], inventory: &'a Inventory, allow_missing_streams: bool) -> Self {
         Self {
             bytes,
             at: 0,
@@ -432,6 +434,7 @@ impl<'a> Reader<'a> {
             inventory,
             claimed_streams: BTreeSet::new(),
             counts: ContentsCounts::default(),
+            allow_missing_streams,
         }
     }
 
@@ -611,30 +614,39 @@ impl<'a> Reader<'a> {
             if !class_valid {
                 return self.invalid("Descriptor class does not match its Contents list.");
             }
-            let target = self
+            match self
                 .inventory
                 .get(&descriptor.stream_name.to_ascii_uppercase())
-                .ok_or_else(|| BinaryContentsStop {
-                    code: "fla_contents_stream_reference".into(),
-                    offset: self.at,
-                    message:
-                        "Descriptor target stream is absent from the root container inventory."
-                            .into(),
-                })?;
-            if target.role != role {
-                return Err(self.error(
-                    "fla_contents_stream_reference",
-                    "Descriptor target stream role does not match its Contents list.",
-                ));
+            {
+                Some(target) => {
+                    if target.role != role {
+                        return Err(self.error(
+                            "fla_contents_stream_reference",
+                            "Descriptor target stream role does not match its Contents list.",
+                        ));
+                    }
+                    if !self.claimed_streams.insert(target.index) {
+                        return Err(self.error(
+                            "fla_contents_stream_reference",
+                            "Multiple Contents descriptors claim the same target stream.",
+                        ));
+                    }
+                    descriptor.stream_index = Some(target.index);
+                    self.counts.resolved_streams += 1;
+                }
+                None if self.allow_missing_streams => {
+                    descriptor.stream_index = None;
+                }
+                None => {
+                    return Err(BinaryContentsStop {
+                        code: "fla_contents_stream_reference".into(),
+                        offset: self.at,
+                        message:
+                            "Descriptor target stream is absent from the root container inventory."
+                                .into(),
+                    });
+                }
             }
-            if !self.claimed_streams.insert(target.index) {
-                return Err(self.error(
-                    "fla_contents_stream_reference",
-                    "Multiple Contents descriptors claim the same target stream.",
-                ));
-            }
-            descriptor.stream_index = Some(target.index);
-            self.counts.resolved_streams += 1;
             match role {
                 BinaryStreamRole::Scene => self.counts.scene_entries += 1,
                 BinaryStreamRole::Symbol => self.counts.library_entries += 1,

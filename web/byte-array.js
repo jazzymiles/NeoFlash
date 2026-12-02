@@ -62,7 +62,9 @@
     function transformed(operation,bytes,text='',parameter=''){
       return codec('as_binary_transform',operation,bytes,text,parameter,maxBytes);
     }
+    function writable(record){if(record.readOnly)throw new TypeError('Externalizable input stream is read-only.');return record;}
     function replaceBytes(record,bytes,atEnd){
+      writable(record);
       // Reserve before mutation: codec/allocation failures leave state intact.
       size(bytes.length,'codec result');reserve(record,bytes.length);
       record.bytes.set(bytes,0);
@@ -128,10 +130,11 @@
       record.bytes=next;allocated+=capacity-old;
     }
     function extend(record,end){
+      writable(record);
       reserve(record,end);
       if(end>record.length){record.bytes.fill(0,record.length,end);record.length=end;}
     }
-    function free(record){allocated-=record.bytes.length;record.bytes=new Uint8Array(0);record.length=0;record.position=0;}
+    function free(record){writable(record);allocated-=record.bytes.length;record.bytes=new Uint8Array(0);record.length=0;record.position=0;}
     function view(record){return new DataView(record.bytes.buffer,record.bytes.byteOffset,record.bytes.byteLength);}
     function readNumber(receiver,width,method){
       const record=state(receiver),end=readEnd(record,record.position,width);
@@ -187,7 +190,7 @@
       constructor(...args){return initialize(this,args);}
       get length(){return state(this).length;}
       set length(value){
-        const record=state(this);size(value,'length');reserve(record,value);
+        const record=writable(state(this));size(value,'length');reserve(record,value);
         if(value<record.length)record.bytes.fill(0,value,record.length);
         else record.bytes.fill(0,record.length,value);
         record.length=value;record.position=Math.min(record.position,value);
@@ -280,7 +283,7 @@
       toString(){const record=state(this);return decoded(record.bytes.subarray(0,record.length),false);}
       toJSON(){state(this);return 'ByteArray';}
       atomicCompareAndSwapIntAt(byteIndex,expectedValue,newValue){
-        const record=state(this),idx=Number(byteIndex);
+        const record=writable(state(this)),idx=Number(byteIndex);
         if(!Number.isInteger(idx)||idx<0||idx%4!==0||idx+4>record.length)throw new RangeError('ByteArray.atomicCompareAndSwapIntAt requires a 4-byte-aligned byteIndex within length.');
         const expected=Number(expectedValue)|0,next=Number(newValue)|0;
         const hostLittle=new Uint8Array(new Uint16Array([1]).buffer)[0]===1;
@@ -293,7 +296,7 @@
         return current;
       }
       atomicCompareAndSwapLength(expectedLength,newLength){
-        const record=state(this),expected=Number(expectedLength)|0,next=size(Number(newLength),'newLength'),current=record.length;
+        const record=writable(state(this)),expected=Number(expectedLength)|0,next=size(Number(newLength),'newLength'),current=record.length;
         if(current===expected)this.length=next;
         return current;
       }
@@ -321,7 +324,7 @@
       configurable:true,
       get(){return Boolean(state(this).shareable);},
       set(value){
-        const record=state(this);
+        const record=writable(state(this));
         if(typeof value!=='boolean')throw new TypeError('ByteArray.shareable requires a Boolean.');
         if(!record.shareable&&value){
           record.shareable=true;
@@ -374,9 +377,40 @@
       const end=writeEnd(record.position,bytes.byteLength);extend(record,end);
       record.bytes.set(new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength),record.position);record.position=end;
     }
+    function withScopedInput(sourceBytes,startOffset=0,objectEncoding=defaultEncoding,endian=Endian.BIG_ENDIAN,consume){
+      open();
+      if(!ArrayBuffer.isView(sourceBytes)||sourceBytes.BYTES_PER_ELEMENT!==1)throw new TypeError('Scoped input requires a byte view.');
+      const start=size(startOffset,'offset');
+      if(start>sourceBytes.byteLength)throw new RangeError('Scoped input offset exceeds source byteLength.');
+      if(endian!==Endian.BIG_ENDIAN&&endian!==Endian.LITTLE_ENDIAN)throw new TypeError('Scoped input endian must be Endian.BIG_ENDIAN or Endian.LITTLE_ENDIAN.');
+      if(typeof consume!=='function')throw new TypeError('Scoped input requires a callback function.');
+      const sub=new Uint8Array(sourceBytes.buffer,sourceBytes.byteOffset+start,sourceBytes.byteLength-start);
+      const target=Object.create(ByteArray.prototype);
+      const record={bytes:sub,length:sub.byteLength,position:0,little:endian===Endian.LITTLE_ENDIAN,objectEncoding:encoding(objectEncoding),generation,readOnly:true};
+      const proxy=new Proxy(target,{
+        get(object,key,receiver){const i=index(key);if(i===null)return Reflect.get(object,key,receiver);const r=state(receiver);size(i,'index');return i<r.length?r.bytes[i]:undefined;},
+        set(object,key,value,receiver){const i=index(key);if(i===null)return Reflect.set(object,key,value,receiver);writable(state(receiver));return false;},
+        has(object,key){const i=index(key);if(i===null)return Reflect.has(object,key);const r=state(proxy);size(i,'index');return i<r.length;},
+        deleteProperty(object,key){if(index(key)!==null)unsupported('delete indexed byte');return Reflect.deleteProperty(object,key);},
+        defineProperty(object,key,descriptor){if(index(key)!==null)unsupported('define indexed property');return Reflect.defineProperty(object,key,descriptor);},
+        getOwnPropertyDescriptor(object,key){const i=index(key);if(i===null)return Reflect.getOwnPropertyDescriptor(object,key);const r=state(proxy);size(i,'index');return i<r.length?{value:r.bytes[i],writable:false,enumerable:true,configurable:true}:undefined;},
+        ownKeys(){unsupported('indexed enumeration');},
+        preventExtensions(){unsupported('preventExtensions');}
+      });
+      states.set(target,record);states.set(proxy,record);
+      try{
+        consume(proxy);
+        const consumed=record.position;
+        if(!Number.isSafeInteger(consumed)||consumed<0||consumed>record.length)throw new RangeError('Externalizable readExternal cursor exceeded input bounds.');
+        return consumed;
+      }finally{
+        record.generation=-1;record.bytes=new Uint8Array(0);record.length=0;
+        states.delete(target);states.delete(proxy);
+      }
+    }
     function reset(){open();for(const record of records)free(record);records.clear();generation++;defaultEncoding=3;}
     function dispose(){if(disposed)return;reset();disposed=true;}
-    return Object.freeze({ByteArray,Endian,CompressionAlgorithm,IDataInput,IDataOutput,fromBytes,fromByteArrays,discardByteArrays,toBytes,isSharedBacking,readAvailable,writeFromHost,setObjectCodec,reset,dispose});
+    return Object.freeze({ByteArray,Endian,CompressionAlgorithm,IDataInput,IDataOutput,fromBytes,fromByteArrays,discardByteArrays,toBytes,isSharedBacking,readAvailable,writeFromHost,withScopedInput,setObjectCodec,reset,dispose});
   }
   const api=Object.freeze({create});
   if(typeof module!=='undefined'&&module.exports)module.exports=api;

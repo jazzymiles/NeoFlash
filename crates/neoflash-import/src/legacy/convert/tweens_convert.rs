@@ -903,36 +903,8 @@ pub(super) fn try_split_multi_segment_custom_ease(
                 )
             }),
         };
-        el.filters = if a_el.filters == b_el.filters {
-            a_el.filters.clone()
-        } else {
-            let probe_frame = (v.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
-            let probe_layer = Layer {
-                id: "probe".into(),
-                name: String::new(),
-                visible: true,
-                locked: false,
-                keyframes: vec![
-                    Keyframe {
-                        frame: 0,
-                        elements: vec![a_el.clone()],
-                        tween: Some(Easing::Linear),
-                        tween_kind: TweenKind::Classic,
-                        ..Default::default()
-                    },
-                    Keyframe {
-                        frame: 1_000_000,
-                        elements: vec![b_el.clone()],
-                        ..Default::default()
-                    },
-                ],
-                properties: LayerProperties::default(),
-            };
-            sample_layer(&probe_layer, probe_frame)
-                .into_iter()
-                .next()
-                .map_or_else(|| a_el.filters.clone(), |sampled| sampled.filters)
-        };
+        el.filters =
+            crate::filter_interp::interpolate_element_filters(&a_el.filters, &b_el.filters, v);
         match (&a_el.kind, &b_el.kind, &mut el.kind) {
             (
                 ElementKind::Rectangle {

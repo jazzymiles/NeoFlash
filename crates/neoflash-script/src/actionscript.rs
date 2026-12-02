@@ -158,13 +158,7 @@ pub(super) fn is_as2_frame_global(name: &str) -> bool {
     )
 }
 
-fn qualified_expr_name(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Name(n) => Some(n.clone()),
-        Expr::Member(base, n) => Some(format!("{}.{}", qualified_expr_name(base)?, n)),
-        _ => None,
-    }
-}
+use self::ast::qualified_expr_name;
 
 fn is_as2_legacy_instanceof_type(name: &str) -> bool {
     matches!(
@@ -614,20 +608,34 @@ fn canonical_legacy_callback(name: &str, legacy_case: bool) -> Option<&'static s
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StringDecodeError {
+    Syntax,
+    LoneSurrogate,
+}
+
+pub(crate) fn decode_as_string_literal(source: &str) -> Result<String, StringDecodeError> {
+    let allocator = oxc_allocator::Allocator::default();
+    let value = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::cjs())
+        .parse_expression()
+        .map_err(|_| StringDecodeError::Syntax)?;
+    match value {
+        oxc_ast::ast::Expression::StringLiteral(literal) => {
+            if literal.lone_surrogates {
+                Err(StringDecodeError::LoneSurrogate)
+            } else {
+                Ok(literal.value.to_string())
+            }
+        }
+        _ => Err(StringDecodeError::Syntax),
+    }
+}
+
 fn literal_property_name(expr: &Expr) -> Option<String> {
     let Expr::Literal(source) = expr else {
         return None;
     };
-    let allocator = oxc_allocator::Allocator::default();
-    let value = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::cjs())
-        .parse_expression()
-        .ok()?;
-    match value {
-        oxc_ast::ast::Expression::StringLiteral(literal) if !literal.lone_surrogates => {
-            Some(literal.value.to_string())
-        }
-        _ => None,
-    }
+    decode_as_string_literal(source).ok()
 }
 
 fn is_global(name: &str) -> bool {
@@ -1157,6 +1165,26 @@ pub(crate) fn resolve_function_defaults_in_expr(
             }
             Ok(())
         }
+        Expr::XmlSelect {
+            base,
+            local,
+            namespace,
+            ..
+        } => {
+            resolve_function_defaults_in_expr(script, base, types, class_consts)?;
+            if let Some(ns) = namespace {
+                resolve_function_defaults_in_expr(script, ns, types, class_consts)?;
+            }
+            resolve_function_defaults_in_expr(script, local, types, class_consts)
+        }
+        Expr::XmlWithAttr {
+            local, namespace, ..
+        } => {
+            if let Some(ns) = namespace {
+                resolve_function_defaults_in_expr(script, ns, types, class_consts)?;
+            }
+            resolve_function_defaults_in_expr(script, local, types, class_consts)
+        }
         Expr::NewError(_, args, _)
         | Expr::NewClass(_, args, _)
         | Expr::NewValue(_, args, _)
@@ -1168,7 +1196,9 @@ pub(crate) fn resolve_function_defaults_in_expr(
             }
             Ok(())
         }
-        _ => Ok(()),
+        Expr::Literal(_) | Expr::Name(_) | Expr::TypeValue(_, _) | Expr::RegExpLiteral(_, _) => {
+            Ok(())
+        }
     }
 }
 
@@ -1287,6 +1317,17 @@ pub(crate) fn resolve_function_defaults_in_stmts(
                     class_consts,
                 )?;
             }
+            Stmt::IfFrameLoaded(args, body) => {
+                for arg in args {
+                    resolve_function_defaults_in_expr(script, arg, types, class_consts)?;
+                }
+                resolve_function_defaults_in_stmts(
+                    script,
+                    std::slice::from_mut(body.as_mut()),
+                    types,
+                    class_consts,
+                )?;
+            }
             Stmt::Label(_, body) => {
                 resolve_function_defaults_in_stmts(
                     script,
@@ -1308,7 +1349,7 @@ pub(crate) fn resolve_function_defaults_in_stmts(
             Stmt::Return(Some(e), _) => {
                 resolve_function_defaults_in_expr(script, e, types, class_consts)?;
             }
-            _ => {}
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None, _) => {}
         }
     }
     Ok(())

@@ -963,7 +963,6 @@ impl Parser<'_> {
         frame_node: Node<'_, '_>,
         file: &str,
     ) -> Option<FrameSound> {
-        let loc = self.location(frame_node, file);
         let mut raw_env_points: Vec<(u64, u32, u32)> = Vec::new();
         let has_env_node = if let Some(env_node) = child(frame_node, "SoundEnvelope") {
             self.audit(env_node, file, &[], &["SoundEnvelopePoint"]);
@@ -977,7 +976,7 @@ impl Parser<'_> {
             if raw_env_points.is_empty() || raw_env_points.windows(2).any(|w| w[1].0 < w[0].0) {
                 self.report.error(
                     "invalid_sound_envelope",
-                    &loc,
+                    self.location(frame_node, file),
                     "SoundEnvelope must contain at least one SoundEnvelopePoint sorted by mark44.",
                 );
             }
@@ -994,12 +993,13 @@ impl Parser<'_> {
             if has_env_node {
                 self.report.error(
                     "invalid_sound_envelope",
-                    &loc,
+                    self.location(frame_node, file),
                     "SoundEnvelope requires a nonempty soundName on DOMFrame.",
                 );
             }
             return None;
         };
+        let loc = self.location(frame_node, file);
         let Some(asset) = self.sounds.get(sound_name).cloned() else {
             self.report.error(
                 "missing_sound",
@@ -1174,7 +1174,8 @@ pub(super) fn build_xfl_resource_path(
     let base = item_name.rsplit_once('/').map_or(item_name, |(_, b)| b);
     let dot_ext = format!(".{ext}");
     let stem = if base.len() > dot_ext.len()
-        && base[base.len() - dot_ext.len()..].eq_ignore_ascii_case(&dot_ext)
+        && base.as_bytes()[base.len() - dot_ext.len()..].eq_ignore_ascii_case(dot_ext.as_bytes())
+        && base.is_char_boundary(base.len() - dot_ext.len())
     {
         &base[..base.len() - dot_ext.len()]
     } else {

@@ -860,10 +860,8 @@ pub(super) fn emit_class(c: &Class) -> Result<String, Diagnostic> {
                     "A constructor cannot be static, override or have a return annotation.",
                 ));
             }
-            let super_stmt_idx = f.body.iter().position(stmt_contains_super_call);
-            let init_fields_idx = if let Some(idx) = super_stmt_idx {
-                idx + 1
-            } else {
+            let has_explicit_super = validate_constructor_super_calls(&c.header.script, &f, as3)?;
+            if !has_explicit_super {
                 f.body.insert(
                     0,
                     Stmt::Expr(Expr::Call(
@@ -872,23 +870,13 @@ pub(super) fn emit_class(c: &Class) -> Result<String, Diagnostic> {
                         f.offset,
                     )),
                 );
-                1
-            };
-            // Field initializers are executed after the selected base constructor.
-            f.body.insert(
-                init_fields_idx,
-                Stmt::Expr(Expr::Call(
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Name("__nfProgram".into())),
-                        "initializeFields".into(),
-                    )),
-                    vec![
-                        Expr::Literal(format!("{:?}", c.header.name)),
-                        Expr::Name("this".into()),
-                    ],
-                    f.offset,
-                )),
-            );
+            }
+        } else if as3 && let Some(off) = find_any_super_call_in_stmts(&f.body, true) {
+            return Err(Diagnostic::at(
+                &c.header.script,
+                off,
+                "A super() constructor call is only valid inside a class constructor.",
+            ));
         }
         let body = vec![Stmt::Function(Box::new(f.clone()))];
         let analysis = scope::Analysis::with_context(&c.header.script, &body, context)?;
@@ -964,46 +952,327 @@ pub(super) fn emit_class(c: &Class) -> Result<String, Diagnostic> {
     ))
 }
 
-fn expr_contains_super_call(expr: &Expr) -> bool {
-    if matches!(expr, Expr::Function(_)) {
-        return false;
+#[derive(Clone, Copy)]
+struct SuperFlow {
+    can_uncalled: bool,
+    can_called: bool,
+}
+
+fn find_any_super_call_in_expr(expr: &Expr, include_nested_fns: bool) -> Option<usize> {
+    if let Expr::Function(f) = expr {
+        return if include_nested_fns {
+            find_any_super_call_in_stmts(&f.body, true)
+        } else {
+            None
+        };
     }
-    if let Expr::Call(callee, _, _) = expr
-        && matches!(callee.as_ref(), Expr::Name(n) if n == "super")
-    {
-        return true;
+    if let Expr::Call(callee, args, offset) = expr {
+        if matches!(callee.as_ref(), Expr::Name(n) if n == "super") {
+            return Some(*offset);
+        }
+        return find_any_super_call_in_expr(callee, include_nested_fns).or_else(|| {
+            args.iter()
+                .find_map(|a| find_any_super_call_in_expr(a, include_nested_fns))
+        });
     }
     scope::children(expr)
         .into_iter()
-        .any(expr_contains_super_call)
+        .find_map(|child| find_any_super_call_in_expr(child, include_nested_fns))
 }
 
-fn stmt_contains_super_call(stmt: &Stmt) -> bool {
-    match stmt.unlocated() {
-        Stmt::Function(_) | Stmt::LegacyEvent(_, _) => false,
-        Stmt::Try(body, catches, finally) => {
-            body.iter().any(stmt_contains_super_call)
-                || catches
-                    .iter()
-                    .any(|c| c.body.iter().any(stmt_contains_super_call))
-                || finally
-                    .as_ref()
-                    .is_some_and(|f| f.iter().any(stmt_contains_super_call))
-        }
-        Stmt::Switch(e, cases) => {
-            expr_contains_super_call(e)
-                || cases.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_contains_super_call)
-                        || c.body.iter().any(stmt_contains_super_call)
-                })
-        }
-        other => {
-            scope::expressions(other)
-                .into_iter()
-                .any(expr_contains_super_call)
-                || scope::statements(other)
+fn find_any_super_call_in_stmts(stmts: &[Stmt], include_nested_fns: bool) -> Option<usize> {
+    for stmt in stmts {
+        match stmt.unlocated() {
+            Stmt::Function(f) | Stmt::LegacyEvent(_, f) => {
+                if include_nested_fns && let Some(off) = find_any_super_call_in_stmts(&f.body, true)
+                {
+                    return Some(off);
+                }
+            }
+            Stmt::Try(body, catches, finally) => {
+                if let Some(off) = find_any_super_call_in_stmts(body, include_nested_fns)
+                    .or_else(|| {
+                        catches
+                            .iter()
+                            .find_map(|c| find_any_super_call_in_stmts(&c.body, include_nested_fns))
+                    })
+                    .or_else(|| {
+                        finally
+                            .as_ref()
+                            .and_then(|fin| find_any_super_call_in_stmts(fin, include_nested_fns))
+                    })
+                {
+                    return Some(off);
+                }
+            }
+            Stmt::Switch(disc, cases) => {
+                if let Some(off) =
+                    find_any_super_call_in_expr(disc, include_nested_fns).or_else(|| {
+                        cases.iter().find_map(|c| {
+                            c.test
+                                .as_ref()
+                                .and_then(|t| find_any_super_call_in_expr(t, include_nested_fns))
+                                .or_else(|| {
+                                    find_any_super_call_in_stmts(&c.body, include_nested_fns)
+                                })
+                        })
+                    })
+                {
+                    return Some(off);
+                }
+            }
+            other => {
+                if let Some(off) = scope::expressions(other)
                     .into_iter()
-                    .any(stmt_contains_super_call)
+                    .find_map(|e| find_any_super_call_in_expr(e, include_nested_fns))
+                    .or_else(|| {
+                        scope::statements(other).into_iter().find_map(|s| {
+                            find_any_super_call_in_stmts(
+                                std::slice::from_ref(s),
+                                include_nested_fns,
+                            )
+                        })
+                    })
+                {
+                    return Some(off);
+                }
+            }
         }
     }
+    None
+}
+
+fn find_nested_fn_super_call(stmts: &[Stmt]) -> Option<usize> {
+    for stmt in stmts {
+        match stmt.unlocated() {
+            Stmt::Function(f) | Stmt::LegacyEvent(_, f) => {
+                if let Some(off) = find_any_super_call_in_stmts(&f.body, true) {
+                    return Some(off);
+                }
+            }
+            other => {
+                for e in scope::expressions(other) {
+                    if let Some(off) = find_nested_fn_super_call_in_expr(e) {
+                        return Some(off);
+                    }
+                }
+                for s in scope::statements(other) {
+                    if let Some(off) = find_nested_fn_super_call(std::slice::from_ref(s)) {
+                        return Some(off);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_nested_fn_super_call_in_expr(expr: &Expr) -> Option<usize> {
+    if let Expr::Function(f) = expr {
+        return find_any_super_call_in_stmts(&f.body, true);
+    }
+    scope::children(expr)
+        .into_iter()
+        .find_map(find_nested_fn_super_call_in_expr)
+}
+
+fn check_as3_ctor_stmt(
+    script: &Script,
+    stmt: &Stmt,
+    state: SuperFlow,
+) -> Result<SuperFlow, Diagnostic> {
+    match stmt.unlocated() {
+        Stmt::Empty => Ok(state),
+        Stmt::Block(body) => check_as3_ctor_stmts(script, body, state),
+        Stmt::Expr(Expr::Call(callee, args, off)) if matches!(callee.as_ref(), Expr::Name(n) if n == "super") =>
+        {
+            if let Some(bad) = args
+                .iter()
+                .find_map(|a| find_any_super_call_in_expr(a, true))
+            {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() cannot be nested inside another expression.",
+                ));
+            }
+            if state.can_called {
+                return Err(Diagnostic::at(
+                    script,
+                    *off,
+                    "A constructor cannot invoke super() more than once on an execution path.",
+                ));
+            }
+            if !state.can_uncalled {
+                return Err(Diagnostic::at(
+                    script,
+                    *off,
+                    "Unreachable super() after return or throw in constructor.",
+                ));
+            }
+            Ok(SuperFlow {
+                can_uncalled: false,
+                can_called: true,
+            })
+        }
+        Stmt::If(cond, yes, no) => {
+            if let Some(bad) = find_any_super_call_in_expr(cond, true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() must be a standalone constructor statement, not a condition expression.",
+                ));
+            }
+            let s_yes = check_as3_ctor_stmt(script, yes, state)?;
+            let s_no = match no {
+                Some(n) => check_as3_ctor_stmt(script, n, state)?,
+                None => state,
+            };
+            Ok(SuperFlow {
+                can_uncalled: s_yes.can_uncalled || s_no.can_uncalled,
+                can_called: s_yes.can_called || s_no.can_called,
+            })
+        }
+        Stmt::Return(val, off) => {
+            if let Some(e) = val
+                && let Some(bad) = find_any_super_call_in_expr(e, true)
+            {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() must be a standalone constructor statement.",
+                ));
+            }
+            if state.can_uncalled {
+                return Err(Diagnostic::at(
+                    script,
+                    *off,
+                    "A constructor with an explicit super() call cannot return before super() executes.",
+                ));
+            }
+            Ok(SuperFlow {
+                can_uncalled: false,
+                can_called: false,
+            })
+        }
+        Stmt::Throw(val) => {
+            if let Some(bad) = find_any_super_call_in_expr(val, true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() must be a standalone constructor statement.",
+                ));
+            }
+            Ok(SuperFlow {
+                can_uncalled: false,
+                can_called: false,
+            })
+        }
+        Stmt::While(..) | Stmt::DoWhile(..) | Stmt::For(..) | Stmt::ForIn(..) => {
+            if let Some(bad) = find_any_super_call_in_stmts(std::slice::from_ref(stmt), true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() cannot be placed inside a loop.",
+                ));
+            }
+            Ok(state)
+        }
+        Stmt::Try(..) => {
+            if let Some(bad) = find_any_super_call_in_stmts(std::slice::from_ref(stmt), true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() cannot be placed inside try, catch or finally.",
+                ));
+            }
+            Ok(state)
+        }
+        Stmt::Switch(..) => {
+            if let Some(bad) = find_any_super_call_in_stmts(std::slice::from_ref(stmt), true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() inside switch is unsupported; use if/else branches or call super() unconditionally.",
+                ));
+            }
+            Ok(state)
+        }
+        Stmt::With(..) | Stmt::TellTarget(..) => {
+            if let Some(bad) = find_any_super_call_in_stmts(std::slice::from_ref(stmt), true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() cannot be placed inside with.",
+                ));
+            }
+            Ok(state)
+        }
+        Stmt::Label(..) => {
+            if let Some(bad) = find_any_super_call_in_stmts(std::slice::from_ref(stmt), true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() cannot be placed inside a labelled statement.",
+                ));
+            }
+            Ok(state)
+        }
+        _ => {
+            if let Some(bad) = find_any_super_call_in_stmts(std::slice::from_ref(stmt), true) {
+                return Err(Diagnostic::at(
+                    script,
+                    bad,
+                    "super() must be a standalone constructor statement, not nested inside an expression.",
+                ));
+            }
+            Ok(state)
+        }
+    }
+}
+
+fn check_as3_ctor_stmts(
+    script: &Script,
+    stmts: &[Stmt],
+    mut state: SuperFlow,
+) -> Result<SuperFlow, Diagnostic> {
+    for stmt in stmts {
+        state = check_as3_ctor_stmt(script, stmt, state)?;
+    }
+    Ok(state)
+}
+
+fn validate_constructor_super_calls(
+    script: &Script,
+    f: &Function,
+    as3: bool,
+) -> Result<bool, Diagnostic> {
+    if let Some(off) = find_nested_fn_super_call(&f.body) {
+        return Err(Diagnostic::at(
+            script,
+            off,
+            "super() cannot be invoked inside a nested function.",
+        ));
+    }
+    let Some(_) = find_any_super_call_in_stmts(&f.body, false) else {
+        return Ok(false);
+    };
+    if as3 {
+        let end = check_as3_ctor_stmts(
+            script,
+            &f.body,
+            SuperFlow {
+                can_uncalled: true,
+                can_called: false,
+            },
+        )?;
+        if end.can_uncalled {
+            return Err(Diagnostic::at(
+                script,
+                f.offset,
+                "Every normal execution path in a constructor with explicit super() must invoke super().",
+            ));
+        }
+    }
+    Ok(true)
 }

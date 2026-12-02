@@ -5,10 +5,12 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap rescap">
 
+  <!-- Identity/@Version and Identity/@Publisher are rewritten before makeappx.exe pack by
+       scripts/package-windows.ps1 via derive_msix_identity_version ({major}.{minor}.{patch}.{build_u16}). -->
   <Identity
     Name="NeoFlash.Editor.Preview"
     Publisher="CN=NeoFlash Contributors"
-    Version="0.1.0.0"
+    Version="0.1.0.1"
     ProcessorArchitecture="x64" />
 
   <Properties>

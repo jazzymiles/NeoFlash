@@ -1878,3 +1878,212 @@ fn fla_oversized_multi_bitmap_runtime_rgba_budget_downscales_before_shedding() {
         }
     }
 }
+
+#[test]
+fn missing_optional_fla_streams_open_in_editable_import_while_strict_contents_stays_blocking() {
+    let tmp = TempDir::new();
+
+    // Valid Page 1 scene stream
+    let mut page1 = PageWriter::new();
+    page1.begin("CPicPage");
+    page1.base_start();
+    page1.begin("CPicLayer");
+    page1.base_start();
+    page1.begin("CPicFrame");
+    page1.base_start();
+    page1.base_end();
+    page1.empty_shape();
+    page1.bytes.push(1);
+    u16b(&mut page1.bytes, 1);
+    page1.bytes.push(0);
+    page1.base_end();
+    page1.bytes.push(2);
+    mfc_str(&mut page1.bytes, "Layer 1");
+    page1.bytes.extend_from_slice(&[1, 0, 0, 0, 1]);
+    page1.base_end();
+    page1.bytes.push(1);
+    u16b(&mut page1.bytes, 1);
+
+    // Contents references Page 1 (present), Page 2 (absent secondary scene),
+    // Symbol 1 (absent library symbol), and Media 1 (absent bitmap), followed by valid settings.
+    let mut contents = Vec::new();
+    contents.push(0x3f);
+    u32b(&mut contents, 1);
+    u32b(&mut contents, 0);
+    contents.push(0);
+    contents.push(0);
+    for _ in [0x21, 0x2b, 0x3b] {
+        u32b(&mut contents, 0);
+    }
+    mfc_class(&mut contents, "CDocumentPage"); // ref 1 (class), ref 2 (Scene 1)
+    push_cdocument_page_rev5(&mut contents, "Page 1", "Scene 1", 0, 2);
+    u16b(&mut contents, 0x8001); // ref 3 (Scene 2 - absent stream!)
+    push_cdocument_page_rev5(&mut contents, "Page 2", "Scene 2", 0, 2);
+    u16b(&mut contents, 0); // end scenes
+    u16b(&mut contents, 2); // next_scene_id
+    u16b(&mut contents, 1); // next_item_tag
+    u16b(&mut contents, 2); // selected_scene = ref 2
+
+    u16b(&mut contents, 0x8001); // ref 4 (Symbol 1 - absent stream!)
+    push_cdocument_page_rev5(&mut contents, "Symbol 1", "MissingSym", 100, 2);
+    u16b(&mut contents, 0); // end symbols
+    u16b(&mut contents, 101); // library_counter
+
+    let mut bmp_cls = None;
+    let mut next_ref = 5u16;
+    push_cmedia_bits_descriptor(
+        &mut contents,
+        &mut bmp_cls,
+        &mut next_ref,
+        "Media 1",
+        "MissingBmp",
+        1,
+        0,
+    );
+    push_contents_settings(&mut contents, 2);
+
+    let mut cfb_buf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cfb_buf
+        .create_stream("Contents")
+        .unwrap()
+        .write_all(&contents)
+        .unwrap();
+    cfb_buf
+        .create_stream("Page 1")
+        .unwrap()
+        .write_all(&page1.bytes)
+        .unwrap();
+    let fla_path = tmp.0.join("missing_optional_streams.fla");
+    fs::write(&fla_path, cfb_buf.into_inner().into_inner()).unwrap();
+
+    // 1. Strict preservation API (`read_binary_contents`) continues to stop on missing stream!
+    let strict = neoflash_import::read_binary_contents(&fla_path).unwrap();
+    assert_eq!(
+        strict.contents.stop.as_ref().map(|s| s.code.as_str()),
+        Some("fla_contents_stream_reference")
+    );
+    assert!(strict.contents.settings.is_none());
+
+    // 2. Editable import/inspect reaches settings and opens cleanly with placeholder warnings!
+    let (project, report) = neoflash_import::import_project_with_report(&fla_path)
+        .expect("editable import must open FLA with missing optional streams");
+    assert!(report.can_import);
+    project.validate().unwrap();
+    assert_eq!(project.scenes.len(), 2);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "fla_timeline_empty"),
+        "expected fla_timeline_empty warning: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "fla_bitmap_skipped"),
+        "expected fla_bitmap_skipped warning: {:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn repeated_inline_fla_bitmaps_deduplicate_resources_and_match_oversized_bundle_ids() {
+    let tmp = TempDir::new();
+
+    let mut w = PageWriter::new();
+    w.begin("CPicPage");
+    w.base_start();
+    w.begin("CPicLayer");
+    w.base_start();
+
+    // Frame 1: defines rev-0 inline CPicBitmap object
+    w.begin("CPicFrame");
+    w.base_start();
+    let bmp_obj_id = w.begin("CPicBitmap");
+    w.base_start();
+    w.base_end();
+    w.bytes.push(0); // rev 0 inline raster
+    for m in [65536_i32, 0, 0, 65536, 100, 200] {
+        i32b(&mut w.bytes, m);
+    }
+    let inline_raster = build_native_argb_media_stream(4, 4, false, false);
+    w.bytes.extend_from_slice(&inline_raster);
+    w.base_end();
+    w.empty_shape();
+    w.bytes.push(1); // frame rev 1
+    u16b(&mut w.bytes, 1);
+    w.bytes.push(0);
+
+    // Frame 2: references the SAME inline CPicBitmap object via MFC object back-reference!
+    w.begin("CPicFrame");
+    w.base_start();
+    u16b(&mut w.bytes, bmp_obj_id);
+    w.base_end();
+    w.empty_shape();
+    w.bytes.push(1);
+    u16b(&mut w.bytes, 1);
+    w.bytes.push(0);
+
+    w.base_end(); // end CPicLayer children
+    w.bytes.push(2);
+    mfc_str(&mut w.bytes, "InlineBmpLayer");
+    w.bytes.extend_from_slice(&[1, 0, 0, 0, 2]);
+    w.base_end(); // end CPicPage children
+    w.bytes.push(1);
+    u16b(&mut w.bytes, 1);
+
+    let mut contents = Vec::new();
+    push_minimal_contents_scene_and_symbol(&mut contents, false);
+    push_contents_settings(&mut contents, 1);
+
+    let mut cfb_buf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cfb_buf
+        .create_stream("Contents")
+        .unwrap()
+        .write_all(&contents)
+        .unwrap();
+    cfb_buf
+        .create_stream("Page 1")
+        .unwrap()
+        .write_all(&w.bytes)
+        .unwrap();
+    let fla_path = tmp.0.join("repeated_inline_bmp.fla");
+    fs::write(&fla_path, cfb_buf.into_inner().into_inner()).unwrap();
+
+    let (project, report) = neoflash_import::import_project_with_report(&fla_path)
+        .expect("repeated inline CPicBitmap placements must import and validate");
+    assert!(report.can_import);
+    project.validate().unwrap();
+
+    let inline_res: Vec<_> = project
+        .resources
+        .iter()
+        .filter(|r| r.id.starts_with("legacy-inline-bitmap-"))
+        .collect();
+    assert_eq!(
+        inline_res.len(),
+        1,
+        "repeated placements of same inline bitmap must share one ResourceUnit"
+    );
+    let root = project.symbol(&project.root).unwrap();
+    assert_eq!(root.timeline.layers[0].keyframes.len(), 2);
+    for kf in &root.timeline.layers[0].keyframes {
+        assert!(matches!(
+            &kf.elements[0].kind,
+            ElementKind::Bitmap { resource_id, .. } if resource_id == &inline_res[0].id
+        ));
+    }
+
+    let bundle = neoflash_import::import_legacy_fla_oversized_bundle(&fla_path)
+        .expect("oversized bundle import");
+    assert!(
+        !bundle
+            .full_resolution_resources
+            .contains_key(&inline_res[0].id)
+            && bundle.chunks.is_empty(),
+        "unscaled inline bitmap present in project.resources must be matched by ID, not misclassified as OmittedMedia"
+    );
+    assert!(bundle.full_resolution_resource(&inline_res[0].id).is_some());
+}

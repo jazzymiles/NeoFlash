@@ -70,15 +70,18 @@ pub(super) fn ensure_existing_merge_normalized(elements: &mut Vec<Element>) {
 ///
 /// Returns the IDs of the newly created Merge element(s).
 pub fn apply_merge_shape_to_keyframe(elements: &mut Vec<Element>, new_element: Element) -> Vec<Id> {
-    apply_merge_shape_to_keyframe_inner(elements, new_element, false)
+    apply_merge_shape_to_keyframe_inner(elements, new_element, false, false)
 }
 
 pub(super) fn apply_merge_shape_to_keyframe_inner(
     elements: &mut Vec<Element>,
     new_element: Element,
     already_dissolved: bool,
+    already_normalized: bool,
 ) -> Vec<Id> {
-    ensure_existing_merge_normalized(elements);
+    if !already_normalized {
+        ensure_existing_merge_normalized(elements);
+    }
     let Some((mut new_fill_opt, new_strokes)) = decompose_element_to_merge_parts(&new_element)
     else {
         let id = new_element.id.clone();
@@ -509,19 +512,23 @@ pub fn remerge_moved_elements_in_keyframe(
     }
 }
 
-pub(super) fn batch_flattened_point_count(commands: &[PathCommand]) -> Option<usize> {
+type Bounds2d = ([f64; 2], [f64; 2]);
+
+pub(super) fn batch_flattened_info(commands: &[PathCommand]) -> Option<(Bounds2d, usize)> {
     let rings = flatten_closed_rings(commands);
     if rings.is_empty() || rings.iter().any(|ring| signed_ring_area(ring) <= 0.0) {
         return None;
     }
+    let bbox = rings_bounds(&rings)?;
     // Concatenating NonZero paths is a union only when every candidate contributes non-negative
     // winding everywhere. Strictly positive rings prove that cheaply. Any hole, clockwise shell,
     // or degenerate contour takes the exact sequential path; containment alone is insufficient
     // because two overlapping negative rings can create negative winding that a later positive
     // candidate would cancel.
-    rings
+    let pts = rings
         .iter()
-        .try_fold(0usize, |total, ring| total.checked_add(ring.len()))
+        .try_fold(0usize, |total, ring| total.checked_add(ring.len()))?;
+    Some((bbox, pts))
 }
 
 /// Bake a Stage transform once so the existing normalized-fill batch can actually accept real
@@ -612,64 +619,175 @@ pub(super) fn merge_fill_batch_compatible(template: &Element, candidate: &Elemen
     }
 }
 
-pub(super) fn batch_interacts_with_same_paint_fill(
-    elements: &[Element],
-    new_rings: &[Vec<[f64; 2]>],
-    new_rule: FillRule,
-    new_paint: &FillPaint,
-) -> bool {
-    let Some(new_bbox) = rings_bounds(new_rings) else {
-        return false;
-    };
-    let is_bbox_candidate = |existing: &Element| {
-        is_merge_fill(existing)
-            && extract_fill_paint(&existing.kind).as_ref() == Some(new_paint)
-            && element_fast_world_bounds(existing)
-                .is_some_and(|bounds| bounds_overlap(bounds, new_bbox, SNAP_EPS * 2.0))
-    };
-    if !elements.iter().any(is_bbox_candidate) {
-        return false;
+const SLOT_SENTINEL_PREFIX: &str = "\0__nf_slot_";
+
+fn make_slot_sentinel(slot_idx: usize) -> Element {
+    Element {
+        id: format!("{SLOT_SENTINEL_PREFIX}{slot_idx}"),
+        merge: false,
+        ..Element::default()
     }
-    let prepared = PreparedMergeRings::new(new_rings, new_rule);
-    elements.iter().any(|existing| {
-        if !is_bbox_candidate(existing) {
-            return false;
-        }
-        let Some((ex_commands, ex_rule)) = element_world_commands(existing) else {
-            return false;
-        };
-        let ex_rings = flatten_closed_rings(&ex_commands);
-        let Some(ex_bbox) = rings_bounds(&ex_rings) else {
-            return false;
-        };
-        bounds_overlap(ex_bbox, new_bbox, SNAP_EPS * 2.0)
-            && rings_interact_with_prepared(
-                &ex_rings,
-                ex_rule,
-                ex_bbox,
-                &prepared.segments,
-                &prepared.segment_bvh,
-                &prepared.fill,
-            )
-    })
 }
 
-pub(super) fn apply_remerged_element(
+fn parse_slot_sentinel(el: &Element) -> Option<usize> {
+    (!el.merge)
+        .then(|| el.id.strip_prefix(SLOT_SENTINEL_PREFIX))
+        .flatten()
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+/// Apply one or more already-normalized moved elements sequentially against `elements` while
+/// restricting frame scans to stationary `merge == true` elements inside the transitive AABB
+/// closure of `items` (`ED-20`). Preserves exact back-to-front z-order and fragment IDs.
+fn apply_remerged_elements_localized(
     elements: &mut Vec<Element>,
-    result_ids: &mut Vec<Id>,
-    element: Element,
-) -> bool {
-    let already_dissolved = is_already_normalized_merge_part(&element)
-        && matches!(
-            element_world_commands(&element),
-            Some((_, FillRule::NonZero))
-        );
-    let ids = apply_merge_shape_to_keyframe_inner(elements, element, already_dissolved);
-    if ids.is_empty() {
-        return false;
+    items: Vec<Element>,
+) -> Option<(Vec<Vec<Id>>, Vec<Element>)> {
+    if items.is_empty() {
+        return Some((Vec::new(), Vec::new()));
     }
-    result_ids.extend(ids);
-    true
+    let mut union_bbox: Option<([f64; 2], [f64; 2])> = None;
+    let mut all_have_bounds = true;
+    for el in &items {
+        if let Some(b) = element_fast_world_bounds(el) {
+            union_bbox = Some(match union_bbox {
+                Some(acc) => (
+                    [acc.0[0].min(b.0[0]), acc.0[1].min(b.0[1])],
+                    [acc.1[0].max(b.1[0]), acc.1[1].max(b.1[1])],
+                ),
+                None => b,
+            });
+        } else {
+            all_have_bounds = false;
+            break;
+        }
+    }
+
+    if !all_have_bounds || elements.len() <= 64 {
+        let sentinel = make_slot_sentinel(0);
+        elements.push(sentinel);
+        let mut created_per_item = Vec::with_capacity(items.len());
+        for element in items {
+            let already_dissolved = is_already_normalized_merge_part(&element)
+                && matches!(
+                    element_world_commands(&element),
+                    Some((_, FillRule::NonZero))
+                );
+            let ids =
+                apply_merge_shape_to_keyframe_inner(elements, element, already_dissolved, true);
+            if ids.is_empty() {
+                return None;
+            }
+            created_per_item.push(ids);
+        }
+        let split_pos = elements
+            .iter()
+            .position(|el| parse_slot_sentinel(el) == Some(0))?;
+        let mut tail: Vec<Element> = elements.drain(split_pos..).collect();
+        tail.remove(0);
+        return Some((created_per_item, tail));
+    }
+
+    let mut active_bbox = union_bbox.unwrap();
+    let pad = SNAP_EPS * 4.0;
+    let stat_bounds: Vec<Option<([f64; 2], [f64; 2])>> = elements
+        .iter()
+        .map(|el| {
+            if el.merge {
+                element_fast_world_bounds(el)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut stat_boxes = Vec::new();
+    let mut box_to_elem = Vec::new();
+    for (idx, b_opt) in stat_bounds.iter().enumerate() {
+        if let Some(b) = *b_opt {
+            stat_boxes.push(b);
+            box_to_elem.push(idx);
+        }
+    }
+    let stat_bvh = SegmentBvh::from_segments(&stat_boxes);
+    let mut included = vec![false; elements.len()];
+    let mut extracted_indices = Vec::new();
+    loop {
+        let mut grew = false;
+        for box_idx in stat_bvh.bounds_overlap_indices(&stat_boxes, active_bbox, pad) {
+            let elem_idx = box_to_elem[box_idx];
+            if !included[elem_idx] {
+                included[elem_idx] = true;
+                extracted_indices.push(elem_idx);
+                let b = stat_boxes[box_idx];
+                let next_min = [active_bbox.0[0].min(b.0[0]), active_bbox.0[1].min(b.0[1])];
+                let next_max = [active_bbox.1[0].max(b.1[0]), active_bbox.1[1].max(b.1[1])];
+                if next_min != active_bbox.0 || next_max != active_bbox.1 {
+                    active_bbox = (next_min, next_max);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    extracted_indices.sort_unstable();
+
+    let mut slots: Vec<Option<Element>> = std::mem::take(elements).into_iter().map(Some).collect();
+    let mut local_elements = Vec::with_capacity(extracted_indices.len() * 2 + items.len() + 2);
+    for (slot_pos, &elem_idx) in extracted_indices.iter().enumerate() {
+        if let Some(el) = slots[elem_idx].take() {
+            local_elements.push(el);
+            local_elements.push(make_slot_sentinel(slot_pos));
+        }
+    }
+    if extracted_indices.is_empty() {
+        local_elements.push(make_slot_sentinel(0));
+    }
+
+    let mut created_per_item = Vec::with_capacity(items.len());
+    for element in items {
+        let already_dissolved = is_already_normalized_merge_part(&element)
+            && matches!(
+                element_world_commands(&element),
+                Some((_, FillRule::NonZero))
+            );
+        let ids = apply_merge_shape_to_keyframe_inner(
+            &mut local_elements,
+            element,
+            already_dissolved,
+            true,
+        );
+        if ids.is_empty() {
+            return None;
+        }
+        created_per_item.push(ids);
+    }
+
+    let mut slot_replacements: Vec<Vec<Element>> = vec![Vec::new(); extracted_indices.len().max(1)];
+    let mut current_bucket: Vec<Element> = Vec::new();
+    for el in local_elements {
+        if let Some(slot_pos) = parse_slot_sentinel(&el) {
+            slot_replacements[slot_pos] = std::mem::take(&mut current_bucket);
+        } else {
+            current_bucket.push(el);
+        }
+    }
+    let surviving_tail = current_bucket;
+
+    let mut rebuilt = Vec::with_capacity(slots.len() + 4);
+    let mut slot_cursor = 0usize;
+    for (idx, opt_el) in slots.into_iter().enumerate() {
+        if let Some(untouched) = opt_el {
+            rebuilt.push(untouched);
+        } else {
+            debug_assert_eq!(extracted_indices[slot_cursor], idx);
+            rebuilt.append(&mut slot_replacements[slot_cursor]);
+            slot_cursor += 1;
+        }
+    }
+    *elements = rebuilt;
+    Some((created_per_item, surviving_tail))
 }
 
 pub(super) fn remerge_moved_elements_inner(
@@ -701,12 +819,14 @@ pub(super) fn remerge_moved_elements_inner(
             && is_already_normalized_merge_part(&moved[idx])
             && is_merge_fill(&moved[idx])
             && let Some(fp) = extract_fill_paint(&moved[idx].kind)
-            && let Some((mut combined_cmds, FillRule::NonZero)) =
-                element_world_commands(&moved[idx])
-            && combined_cmds.len() <= REMERGE_BATCH_MAX_COMMANDS
-            && let Some(mut combined_points) = batch_flattened_point_count(&combined_cmds)
+            && let Some((first_cmds, FillRule::NonZero)) = element_world_commands(&moved[idx])
+            && first_cmds.len() <= REMERGE_BATCH_MAX_COMMANDS
+            && let Some((first_bbox, mut combined_points)) = batch_flattened_info(&first_cmds)
             && combined_points <= REMERGE_BATCH_MAX_POINTS
         {
+            let mut per_item_cmds: Vec<Vec<PathCommand>> = vec![first_cmds];
+            let mut moved_boxes: Vec<([f64; 2], [f64; 2])> = vec![first_bbox];
+            let mut combined_cmd_len = per_item_cmds[0].len();
             let mut end = idx + 1;
             while end < moved.len() {
                 if !is_already_normalized_merge_part(&moved[end])
@@ -719,70 +839,211 @@ pub(super) fn remerge_moved_elements_inner(
                 let Some((cmds, FillRule::NonZero)) = element_world_commands(&moved[end]) else {
                     break;
                 };
-                let Some(points) = batch_flattened_point_count(&cmds) else {
+                let Some((bbox, points)) = batch_flattened_info(&cmds) else {
                     break;
                 };
-                if combined_cmds.len().saturating_add(cmds.len()) > REMERGE_BATCH_MAX_COMMANDS
+                if combined_cmd_len.saturating_add(cmds.len()) > REMERGE_BATCH_MAX_COMMANDS
                     || combined_points.saturating_add(points) > REMERGE_BATCH_MAX_POINTS
                 {
                     break;
                 }
-                combined_cmds.extend(cmds);
+                combined_cmd_len += cmds.len();
                 combined_points += points;
+                per_item_cmds.push(cmds);
+                moved_boxes.push(bbox);
                 end += 1;
             }
-            if end > idx + 1 {
-                let batched = build_fill_element(
-                    &moved[idx],
-                    moved[idx].id.clone(),
-                    combined_cmds,
-                    FillRule::NonZero,
-                    &fp,
-                    true,
-                );
-                let (batch_commands, batch_rule) = element_world_commands(&batched)?;
-                let batch_rings = flatten_closed_rings(&batch_commands);
-                if batch_interacts_with_same_paint_fill(elements, &batch_rings, batch_rule, &fp) {
-                    // A real same-paint union must choose identities through the exact existing
-                    // order. Do not let the acceleration compound decide that policy.
+            let batch_len = end - idx;
+            if batch_len > 1 {
+                let pad = SNAP_EPS * 2.0;
+                let moved_bvh = SegmentBvh::from_segments(&moved_boxes);
+                let mut same_paint_stat_boxes = Vec::new();
+                for ex in elements.iter() {
+                    if is_merge_fill(ex)
+                        && extract_fill_paint(&ex.kind).as_ref() == Some(&fp)
+                        && let Some(b) = element_fast_world_bounds(ex)
+                    {
+                        same_paint_stat_boxes.push(b);
+                    }
+                }
+                let stat_bvh = SegmentBvh::from_segments(&same_paint_stat_boxes);
+
+                // Partition batch items into `needs_exact` (transitively overlapping any
+                // same-paint stationary fill or another moved fill in `idx..end`) vs disjoint
+                // non-unioning items (`ED-20`).
+                let mut needs_exact = vec![false; batch_len];
+                let mut stat_visited = vec![false; same_paint_stat_boxes.len()];
+                let mut queue_moved: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+                let mut queue_stat: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+
+                for (s_idx, &s_box) in same_paint_stat_boxes.iter().enumerate() {
+                    let hits = moved_bvh.bounds_overlap_indices(&moved_boxes, s_box, pad);
+                    if !hits.is_empty() {
+                        stat_visited[s_idx] = true;
+                        queue_stat.push_back(s_idx);
+                        for k in hits {
+                            if !needs_exact[k] {
+                                needs_exact[k] = true;
+                                queue_moved.push_back(k);
+                            }
+                        }
+                    }
+                }
+                for (k, &m_box) in moved_boxes.iter().enumerate() {
+                    let hits = moved_bvh.bounds_overlap_indices(&moved_boxes, m_box, pad);
+                    if hits.iter().any(|&other| other != k) && !needs_exact[k] {
+                        needs_exact[k] = true;
+                        queue_moved.push_back(k);
+                    }
+                }
+                while !queue_moved.is_empty() || !queue_stat.is_empty() {
+                    while let Some(k) = queue_moved.pop_front() {
+                        let m_box = moved_boxes[k];
+                        for other_k in moved_bvh.bounds_overlap_indices(&moved_boxes, m_box, pad) {
+                            if !needs_exact[other_k] {
+                                needs_exact[other_k] = true;
+                                queue_moved.push_back(other_k);
+                            }
+                        }
+                        for s_idx in
+                            stat_bvh.bounds_overlap_indices(&same_paint_stat_boxes, m_box, pad)
+                        {
+                            if !stat_visited[s_idx] {
+                                stat_visited[s_idx] = true;
+                                queue_stat.push_back(s_idx);
+                            }
+                        }
+                    }
+                    while let Some(s_idx) = queue_stat.pop_front() {
+                        let s_box = same_paint_stat_boxes[s_idx];
+                        for k in moved_bvh.bounds_overlap_indices(&moved_boxes, s_box, pad) {
+                            if !needs_exact[k] {
+                                needs_exact[k] = true;
+                                queue_moved.push_back(k);
+                            }
+                        }
+                        for other_s in
+                            stat_bvh.bounds_overlap_indices(&same_paint_stat_boxes, s_box, pad)
+                        {
+                            if !stat_visited[other_s] {
+                                stat_visited[other_s] = true;
+                                queue_stat.push_back(other_s);
+                            }
+                        }
+                    }
+                }
+
+                let exact_count = needs_exact.iter().filter(|&&b| b).count();
+                let non_exact_count = batch_len - exact_count;
+
+                if exact_count == 0 {
+                    let combined_cmds: Vec<PathCommand> =
+                        per_item_cmds.into_iter().flatten().collect();
+                    let batched = build_fill_element(
+                        &moved[idx],
+                        moved[idx].id.clone(),
+                        combined_cmds,
+                        FillRule::NonZero,
+                        &fp,
+                        true,
+                    );
+                    let compound_id = batched.id.clone();
+                    let ids = apply_merge_shape_to_keyframe_inner(elements, batched, true, true);
+                    if ids.len() != 1 || ids[0] != compound_id {
+                        return None;
+                    }
+                    let compound_position = elements
+                        .iter()
+                        .rposition(|element| element.id == compound_id)?;
+                    elements.remove(compound_position);
                     for element in &mut moved[idx..end] {
-                        if !apply_remerged_element(
-                            elements,
-                            &mut result_ids,
-                            std::mem::take(element),
-                        ) {
-                            return None;
+                        let element = std::mem::take(element);
+                        result_ids.push(element.id.clone());
+                        elements.push(element);
+                    }
+                    idx = end;
+                    continue;
+                }
+
+                if non_exact_count >= 2 {
+                    let first_non_exact = needs_exact.iter().position(|&b| !b).unwrap();
+                    let mut non_exact_cmds = Vec::new();
+                    for (k, cmds) in per_item_cmds.into_iter().enumerate() {
+                        if !needs_exact[k] {
+                            non_exact_cmds.extend(cmds);
+                        }
+                    }
+                    let cutter_tpl = &moved[idx + first_non_exact];
+                    let compound_id = format!("\0__nf_compound_{idx}");
+                    let batched = build_fill_element(
+                        cutter_tpl,
+                        compound_id.clone(),
+                        non_exact_cmds,
+                        FillRule::NonZero,
+                        &fp,
+                        true,
+                    );
+                    let ids = apply_merge_shape_to_keyframe_inner(elements, batched, true, true);
+                    if ids.len() != 1 || ids[0] != compound_id {
+                        return None;
+                    }
+                    let compound_position = elements
+                        .iter()
+                        .rposition(|element| element.id == compound_id)?;
+                    elements.remove(compound_position);
+
+                    let mut exact_items = Vec::with_capacity(exact_count);
+                    for k in 0..batch_len {
+                        if needs_exact[k] {
+                            exact_items.push(std::mem::take(&mut moved[idx + k]));
+                        }
+                    }
+                    let (exact_created, exact_tail) =
+                        apply_remerged_elements_localized(elements, exact_items)?;
+                    let mut surviving_by_id: std::collections::HashMap<Id, Element> = exact_tail
+                        .into_iter()
+                        .map(|el| (el.id.clone(), el))
+                        .collect();
+                    let mut exact_iter = exact_created.into_iter();
+                    for k in 0..batch_len {
+                        if !needs_exact[k] {
+                            let element = std::mem::take(&mut moved[idx + k]);
+                            result_ids.push(element.id.clone());
+                            elements.push(element);
+                        } else if let Some(c_ids) = exact_iter.next() {
+                            for cid in c_ids {
+                                if let Some(surviving) = surviving_by_id.remove(&cid) {
+                                    elements.push(surviving);
+                                }
+                                result_ids.push(cid);
+                            }
                         }
                     }
                     idx = end;
                     continue;
                 }
 
-                // Use the compound only as a single cutter against other paints and strokes. The
-                // moved fills themselves remain separate authored elements with their original
-                // IDs, names and order.
-                let compound_id = batched.id.clone();
-                let ids = apply_merge_shape_to_keyframe_inner(elements, batched, true);
-                if ids.len() != 1 || ids[0] != compound_id {
-                    return None;
+                // Mostly/all interacting batch: run exact localized remerge.
+                let batch_items: Vec<Element> =
+                    moved[idx..end].iter_mut().map(std::mem::take).collect();
+                let (created_lists, tail) =
+                    apply_remerged_elements_localized(elements, batch_items)?;
+                for c_ids in created_lists {
+                    result_ids.extend(c_ids);
                 }
-                let compound_position = elements
-                    .iter()
-                    .rposition(|element| element.id == compound_id)?;
-                elements.remove(compound_position);
-                for element in &mut moved[idx..end] {
-                    let element = std::mem::take(element);
-                    result_ids.push(element.id.clone());
-                    elements.push(element);
-                }
+                elements.extend(tail);
                 idx = end;
                 continue;
             }
         }
         let element = std::mem::take(&mut moved[idx]);
-        if !apply_remerged_element(elements, &mut result_ids, element) {
-            return None;
+        let (created_lists, tail) = apply_remerged_elements_localized(elements, vec![element])?;
+        for c_ids in created_lists {
+            result_ids.extend(c_ids);
         }
+        elements.extend(tail);
         idx += 1;
     }
     Some(result_ids)
@@ -874,27 +1135,54 @@ pub fn merge_connected_stroke_ids(elements: &[Element], stroke_id: &str) -> Vec<
     let Some(start_idx) = strokes.iter().position(|(id, _)| id == stroke_id) else {
         return Vec::new();
     };
+    let inv_cell = 1.0 / ADJACENT_TOL;
+    let mut cell_grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
+        std::collections::HashMap::with_capacity(strokes.len() * 2);
+    for (s_idx, (_, endpoints)) in strokes.iter().enumerate() {
+        for &pt in endpoints {
+            let cell = (
+                (pt[0] * inv_cell).floor() as i64,
+                (pt[1] * inv_cell).floor() as i64,
+            );
+            let bucket = cell_grid.entry(cell).or_default();
+            if bucket.last().copied() != Some(s_idx) {
+                bucket.push(s_idx);
+            }
+        }
+    }
+
     let mut visited = vec![false; strokes.len()];
     visited[start_idx] = true;
     let mut queue = std::collections::VecDeque::from([start_idx]);
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(strokes.len());
+    let mut neighbors = Vec::new();
+    let tol_sq = ADJACENT_TOL * ADJACENT_TOL;
 
     while let Some(curr) = queue.pop_front() {
         result.push(strokes[curr].0.clone());
-        for other in 0..strokes.len() {
-            if visited[other] {
-                continue;
+        neighbors.clear();
+        for &a in &strokes[curr].1 {
+            let gx = (a[0] * inv_cell).floor() as i64;
+            let gy = (a[1] * inv_cell).floor() as i64;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(bucket) = cell_grid.get(&(gx + dx, gy + dy)) {
+                        for &other in bucket {
+                            if !visited[other]
+                                && strokes[other].1.iter().any(|&b| dist_sq(a, b) <= tol_sq)
+                            {
+                                neighbors.push(other);
+                            }
+                        }
+                    }
+                }
             }
-            let connected = strokes[curr].1.iter().any(|&a| {
-                strokes[other]
-                    .1
-                    .iter()
-                    .any(|&b| dist_sq(a, b) <= ADJACENT_TOL * ADJACENT_TOL)
-            });
-            if connected {
-                visited[other] = true;
-                queue.push_back(other);
-            }
+        }
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        for &other in &neighbors {
+            visited[other] = true;
+            queue.push_back(other);
         }
     }
     result

@@ -136,10 +136,12 @@ impl Editor {
         let language = self.sidebar_language(script_language);
         let full = ui.available_rect_before_wrap();
         let navigator_h = navigator_height(full.height());
-        ui.add(nf::Search::new(
+        super::dialog_helpers::show_search_field(
+            ui,
             &mut self.actions_ui.search,
             "Search toolbox",
-        ));
+            None,
+        );
         ui.add_space(space::s1());
         let toolbox_h = (ui.available_height() - navigator_h - space::s2()).max(row_min());
         egui::ScrollArea::vertical()
@@ -434,6 +436,23 @@ impl Editor {
                 }
             })
             .collect();
+        let mut counts: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        for layer in &symbol.timeline.layers {
+            for key in &layer.keyframes {
+                for element in &key.elements {
+                    for script in element
+                        .scripts
+                        .iter()
+                        .filter(|s| !s.script.source.trim().is_empty())
+                    {
+                        *counts
+                            .entry((element.id.clone(), format!("{:?}", script.event)))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
         let mut seen = HashSet::new();
         for layer in &symbol.timeline.layers {
             for key in &layer.keyframes {
@@ -443,7 +462,13 @@ impl Editor {
                         .iter()
                         .filter(|s| !s.script.source.trim().is_empty())
                     {
-                        if !seen.insert((element.id.clone(), format!("{:?}", script.event))) {
+                        let event_key = format!("{:?}", script.event);
+                        if !seen.insert((
+                            layer.id.clone(),
+                            key.frame,
+                            element.id.clone(),
+                            event_key.clone(),
+                        )) {
                             continue;
                         }
                         let name = if element.name.is_empty() {
@@ -451,8 +476,18 @@ impl Editor {
                         } else {
                             &element.name
                         };
+                        let multi = counts
+                            .get(&(element.id.clone(), event_key))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1;
+                        let label = if multi {
+                            format!("{name} : {:?} · Frame {}", script.event, key.frame + 1)
+                        } else {
+                            format!("{name} : {:?}", script.event)
+                        };
                         entries.push(NavEntry {
-                            label: format!("{name} : {:?}", script.event),
+                            label,
                             icon: i16::MOVIECLIP,
                             location: ScriptLocation::Object {
                                 symbol: symbol.id.clone(),
@@ -481,14 +516,41 @@ impl Editor {
                 frame: self.frame,
             }),
             ScriptTarget::Object => self.selected_element().map(|element| {
+                let sym = self.symbol();
+                let count = sym.timeline.frame_count;
                 let frame = self
-                    .symbol()
-                    .timeline
-                    .layers
-                    .iter()
-                    .flat_map(|l| &l.keyframes)
-                    .find(|k| k.elements.iter().any(|e| e.id == element.id))
-                    .map_or(self.frame, |k| k.frame);
+                    .selection
+                    .single()
+                    .and_then(|target| {
+                        sym.timeline
+                            .layers
+                            .iter()
+                            .find(|l| l.id == target.layer)
+                            .and_then(|l| {
+                                let end = l.properties.end_frame.unwrap_or(count).min(count);
+                                (self.frame < end).then(|| l.key_at(self.frame))?
+                            })
+                            .filter(|k| k.elements.iter().any(|e| e.id == element.id))
+                            .map(|k| k.frame)
+                    })
+                    .or_else(|| {
+                        sym.timeline.layers.iter().find_map(|l| {
+                            let end = l.properties.end_frame.unwrap_or(count).min(count);
+                            (self.frame < end)
+                                .then(|| l.key_at(self.frame))?
+                                .filter(|k| k.elements.iter().any(|e| e.id == element.id))
+                                .map(|k| k.frame)
+                        })
+                    })
+                    .or_else(|| {
+                        sym.timeline
+                            .layers
+                            .iter()
+                            .flat_map(|l| &l.keyframes)
+                            .find(|k| k.elements.iter().any(|e| e.id == element.id))
+                            .map(|k| k.frame)
+                    })
+                    .unwrap_or(self.frame);
                 ScriptLocation::Object {
                     symbol: self.symbol_id().to_owned(),
                     frame,
@@ -642,18 +704,36 @@ impl Editor {
             }
             ScriptLocation::Object {
                 symbol,
-                frame: _,
+                frame,
                 element,
                 event,
             } => {
                 let sym = self.project.symbol(symbol)?;
+                let count = sym.timeline.frame_count;
                 let key_frame = sym
                     .timeline
                     .layers
                     .iter()
                     .flat_map(|l| &l.keyframes)
-                    .find(|k| k.elements.iter().any(|e| &e.id == element))
-                    .map(|k| k.frame)?;
+                    .find(|k| k.frame == *frame && k.elements.iter().any(|e| &e.id == element))
+                    .map(|k| k.frame)
+                    .or_else(|| {
+                        sym.timeline.layers.iter().find_map(|l| {
+                            let end = l.properties.end_frame.unwrap_or(count).min(count);
+                            (*frame < end)
+                                .then(|| l.key_at(*frame))?
+                                .filter(|k| k.elements.iter().any(|e| &e.id == element))
+                                .map(|k| k.frame)
+                        })
+                    })
+                    .or_else(|| {
+                        sym.timeline
+                            .layers
+                            .iter()
+                            .flat_map(|l| &l.keyframes)
+                            .find(|k| k.elements.iter().any(|e| &e.id == element))
+                            .map(|k| k.frame)
+                    })?;
                 Some(ScriptLocation::Object {
                     symbol: symbol.clone(),
                     frame: key_frame,
@@ -793,17 +873,45 @@ impl Editor {
             }
             ScriptLocation::Object {
                 symbol,
+                frame,
                 element,
                 event,
-                ..
             } => {
-                let el = self.project.symbol(symbol).and_then(|s| {
+                let sym = self.project.symbol(symbol);
+                let el = sym.and_then(|s| {
+                    let count = s.timeline.frame_count;
                     s.timeline
                         .layers
                         .iter()
                         .flat_map(|l| &l.keyframes)
-                        .flat_map(|k| &k.elements)
-                        .find(|e| &e.id == element)
+                        .find(|k| k.frame == *frame)
+                        .and_then(|k| k.elements.iter().find(|e| &e.id == element))
+                        .or_else(|| {
+                            s.timeline.layers.iter().find_map(|l| {
+                                let end = l.properties.end_frame.unwrap_or(count).min(count);
+                                (*frame < end)
+                                    .then(|| l.key_at(*frame))?
+                                    .and_then(|k| k.elements.iter().find(|e| &e.id == element))
+                            })
+                        })
+                        .or_else(|| {
+                            s.timeline
+                                .layers
+                                .iter()
+                                .flat_map(|l| &l.keyframes)
+                                .flat_map(|k| &k.elements)
+                                .find(|e| &e.id == element)
+                        })
+                });
+                let multi_key = sym.is_some_and(|s| {
+                    s.timeline
+                        .layers
+                        .iter()
+                        .flat_map(|l| &l.keyframes)
+                        .filter(|k| k.elements.iter().any(|e| &e.id == element))
+                        .take(2)
+                        .count()
+                        > 1
                 });
                 let name = el.map_or("Object", |e| {
                     if e.name.is_empty() {
@@ -812,7 +920,12 @@ impl Editor {
                         e.name.as_str()
                     }
                 });
-                (format!("{name} : {event:?}"), i16::MOVIECLIP)
+                let label = if multi_key {
+                    format!("{name} : {event:?} · Frame {}", frame + 1)
+                } else {
+                    format!("{name} : {event:?}")
+                };
+                (label, i16::MOVIECLIP)
             }
             ScriptLocation::Source(id) => {
                 let path = self

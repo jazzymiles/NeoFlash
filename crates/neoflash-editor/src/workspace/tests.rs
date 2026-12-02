@@ -1130,3 +1130,62 @@ fn nested_main_dock_repairs_broken_layout_without_losing_tabs() {
         }
     }
 }
+
+#[test]
+fn ed101_ed102_apply_template_preserves_unrelated_prefs_and_unicode_fonts_truncate_safely() {
+    let mut prefs = WorkspacePrefs::default();
+    prefs.updates.channel = crate::workspace::UpdateChannel::Beta;
+    prefs.updates.check_automatically = true;
+    prefs.sequence_import_options.frame_step = 7;
+    prefs.export_image_options = Some(neoflash_export::ImageExportOptions {
+        width: 1280,
+        height: 720,
+        jpeg_quality: 83,
+        ..neoflash_export::ImageExportOptions::default()
+    });
+    prefs
+        .ai
+        .profiles
+        .push(crate::ai_connections::AiProviderProfile::new(
+            "studio-ai",
+            "Studio AI",
+            crate::ai_connections::AiProviderKind::LocalOpenAiCompatible,
+            "http://127.0.0.1:11434/v1",
+            "qwen2.5-coder",
+        ));
+    prefs.ai.default_profile_id = Some("studio-ai".into());
+    prefs.set_placement(PanelId::Color, PanelPlacement::Detached);
+
+    // 95 three-byte CJK chars = 285 UTF-8 bytes; byte index 256 lands mid-codepoint (256 % 3 == 1).
+    let long_cjk = "日本語".repeat(32);
+    assert!(long_cjk.len() > 256 && !long_cjk.is_char_boundary(256));
+    prefs.text_font = long_cjk.clone();
+    prefs.code_editor.font = long_cjk;
+    prefs.code_editor.actions_sidebar = false;
+
+    prefs.apply_template(WorkspaceTemplate::Developer);
+    assert_eq!(prefs.template, WorkspaceTemplate::Developer);
+    assert!(prefs.floating.is_empty());
+    assert!(prefs.code_editor.actions_sidebar);
+    assert_eq!(prefs.updates.channel, crate::workspace::UpdateChannel::Beta);
+    assert!(prefs.updates.check_automatically);
+    assert_eq!(prefs.sequence_import_options.frame_step, 7);
+    assert_eq!(
+        prefs.export_image_options.as_ref().map(|o| o.jpeg_quality),
+        Some(83)
+    );
+    assert_eq!(prefs.ai.default_profile_id.as_deref(), Some("studio-ai"));
+    assert!(prefs.text_font.len() <= 256 && !prefs.text_font.is_empty());
+    assert!(prefs.code_editor.font.len() <= 256 && !prefs.code_editor.font.is_empty());
+
+    let serialized = serde_json::to_string(&prefs).unwrap();
+    let reloaded = WorkspacePrefs::from_json(&serialized);
+    assert_eq!(
+        reloaded.updates.channel,
+        crate::workspace::UpdateChannel::Beta
+    );
+    assert!(reloaded.updates.check_automatically);
+    assert_eq!(reloaded.sequence_import_options.frame_step, 7);
+    assert_eq!(reloaded.text_font, prefs.text_font);
+    assert_eq!(reloaded.code_editor.font, prefs.code_editor.font);
+}

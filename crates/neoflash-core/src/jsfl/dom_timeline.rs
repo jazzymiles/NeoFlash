@@ -34,18 +34,9 @@ impl<'a> JsflVm<'a> {
 }
 
 impl<'a> JsflVm<'a> {
-    pub(super) fn ensure_active_keyframe_mut(
-        &mut self,
-        span: Span,
-    ) -> Result<&mut Keyframe, JsflDiagnostic> {
-        let active_sym = self.state.active_symbol.clone();
-        let cur_layer = self.state.current_layer;
-        let cur_frame = self.state.current_frame;
-        let err_layer = self.err(span, "Active layer index is out of bounds.");
-        let sym = self.symbol_mut(&active_sym, span)?;
-        let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
+    fn ensure_layer_keyframe_mut(layer: &mut Layer, cur_frame: u32) -> &mut Keyframe {
         if let Some(pos) = layer.keyframes.iter().position(|k| k.frame == cur_frame) {
-            return Ok(&mut layer.keyframes[pos]);
+            return &mut layer.keyframes[pos];
         }
         let Some(pos) = layer
             .keyframes
@@ -59,9 +50,61 @@ impl<'a> JsflVm<'a> {
                 frame: 0,
                 ..Default::default()
             });
-            return Ok(&mut layer.keyframes[0]);
+            return &mut layer.keyframes[0];
         };
-        Ok(&mut layer.keyframes[pos])
+        &mut layer.keyframes[pos]
+    }
+
+    pub(super) fn ensure_active_keyframe_mut(
+        &mut self,
+        span: Span,
+    ) -> Result<&mut Keyframe, JsflDiagnostic> {
+        let active_sym = self.state.active_symbol.clone();
+        let cur_layer = self.state.current_layer;
+        let cur_frame = self.state.current_frame;
+        let err_layer = self.err(span, "Active layer index is out of bounds.");
+        let sym = self.symbol_mut(&active_sym, span)?;
+        let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
+        Ok(Self::ensure_layer_keyframe_mut(layer, cur_frame))
+    }
+
+    fn editable_selection_layer_indices(tl: &crate::Timeline, cur_layer: usize) -> Vec<usize> {
+        let mut indices: Vec<usize> = tl
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| {
+                layer.properties.role != LayerRole::Folder
+                    && crate::layer_effectively_visible(tl, layer)
+                    && !crate::layer_effectively_locked(tl, layer)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if indices.is_empty()
+            && let Some(layer) = tl.layers.get(cur_layer)
+            && layer.properties.role != LayerRole::Folder
+        {
+            indices.push(cur_layer);
+        }
+        indices
+    }
+
+    fn target_timeline_layer_indices(&self, sym: &Symbol, cur_layer: usize) -> Vec<usize> {
+        if self.has_explicit_layer_selection() && !self.state.selected_layers.is_empty() {
+            let mut out = Vec::new();
+            for &idx in &self.state.selected_layers {
+                if let Some(layer) = sym.timeline.layers.get(idx)
+                    && layer.properties.role != LayerRole::Folder
+                    && !out.contains(&idx)
+                {
+                    out.push(idx);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        vec![cur_layer]
     }
 
     pub(super) fn call_doc_method(
@@ -82,7 +125,10 @@ impl<'a> JsflVm<'a> {
                 let sym = self.symbol_ref(&self.state.active_symbol, span)?;
                 let mut ids = Vec::new();
                 for layer in &sym.timeline.layers {
-                    if !layer.visible || layer.locked {
+                    if layer.properties.role == LayerRole::Folder
+                        || !crate::layer_effectively_visible(&sym.timeline, layer)
+                        || crate::layer_effectively_locked(&sym.timeline, layer)
+                    {
                         continue;
                     }
                     if let Some(kf) = layer.key_at(self.state.current_frame) {
@@ -104,17 +150,48 @@ impl<'a> JsflVm<'a> {
                 if self.state.selected_element_ids.is_empty() {
                     return Err(self.err(span, "Document.group() requires a non-empty selection."));
                 }
-                let members = self.state.selected_element_ids.clone();
+                let fallback_members = self.state.selected_element_ids.clone();
+                let selected_set: HashSet<Id> = fallback_members.iter().cloned().collect();
                 let active_sym = self.state.active_symbol.clone();
                 let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
                 let err_layer = self.err(span, "Active layer index is out of bounds.");
                 let sym = self.symbol_mut(&active_sym, span)?;
-                let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
-                layer.properties.groups.push(AuthoringGroup {
-                    id: new_id("group"),
-                    name: "Group".to_owned(),
-                    members,
-                });
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
+                let mut grouped_any = false;
+                for li in layer_indices {
+                    let layer = &mut sym.timeline.layers[li];
+                    let layer_members: Vec<Id> = layer
+                        .key_at(cur_frame)
+                        .map(|kf| {
+                            kf.elements
+                                .iter()
+                                .filter(|el| selected_set.contains(&el.id))
+                                .map(|el| el.id.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !layer_members.is_empty() {
+                        layer.properties.groups.push(AuthoringGroup {
+                            id: new_id("group"),
+                            name: "Group".to_owned(),
+                            members: layer_members,
+                        });
+                        grouped_any = true;
+                    }
+                }
+                if !grouped_any {
+                    let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
+                    layer.properties.groups.push(AuthoringGroup {
+                        id: new_id("group"),
+                        name: "Group".to_owned(),
+                        members: fallback_members,
+                    });
+                }
                 Ok(JsflValue::Undefined)
             }
             "unGroup" => {
@@ -125,11 +202,17 @@ impl<'a> JsflVm<'a> {
                 let cur_layer = self.state.current_layer;
                 let err_layer = self.err(span, "Active layer index is out of bounds.");
                 let sym = self.symbol_mut(&active_sym, span)?;
-                let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
-                layer
-                    .properties
-                    .groups
-                    .retain(|g| !g.members.iter().any(|m| selected.contains(m)));
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
+                for li in layer_indices {
+                    sym.timeline.layers[li]
+                        .properties
+                        .groups
+                        .retain(|g| !g.members.iter().any(|m| selected.contains(m)));
+                }
                 Ok(JsflValue::Undefined)
             }
             "breakApart" => {
@@ -158,104 +241,124 @@ impl<'a> JsflVm<'a> {
                     })
                     .collect();
 
-                let kf = self.ensure_active_keyframe_mut(span)?;
-                let mut new_elements = Vec::new();
+                let active_sym = self.state.active_symbol.clone();
+                let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
+                let err_layer = self.err(span, "Active layer index is out of bounds.");
+                let sym = self.symbol_mut(&active_sym, span)?;
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
                 let mut new_selection = Vec::new();
-                for el in kf.elements.drain(..) {
-                    if !selected.contains(&el.id) {
-                        new_elements.push(el);
+                for li in layer_indices {
+                    let has_match = sym.timeline.layers[li]
+                        .key_at(cur_frame)
+                        .is_some_and(|kf| kf.elements.iter().any(|el| selected.contains(&el.id)));
+                    if !has_match {
                         continue;
                     }
-                    match &el.kind {
-                        ElementKind::Instance { symbol_id, .. } => {
-                            if let Some(children) = sym_map.get(symbol_id)
-                                && !children.is_empty()
-                            {
-                                for mut child in children.clone() {
-                                    child.id = new_id("el");
-                                    child.transform.x += el.transform.x;
-                                    child.transform.y += el.transform.y;
-                                    child.transform.scale_x *= el.transform.scale_x;
-                                    child.transform.scale_y *= el.transform.scale_y;
-                                    child.transform.rotation += el.transform.rotation;
-                                    new_selection.push(child.id.clone());
-                                    new_elements.push(child);
+                    let kf =
+                        Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[li], cur_frame);
+                    let mut new_elements = Vec::new();
+                    for el in kf.elements.drain(..) {
+                        if !selected.contains(&el.id) {
+                            new_elements.push(el);
+                            continue;
+                        }
+                        match &el.kind {
+                            ElementKind::Instance { symbol_id, .. } => {
+                                if let Some(children) = sym_map.get(symbol_id)
+                                    && !children.is_empty()
+                                {
+                                    for mut child in children.clone() {
+                                        child.id = new_id("el");
+                                        child.transform.x += el.transform.x;
+                                        child.transform.y += el.transform.y;
+                                        child.transform.scale_x *= el.transform.scale_x;
+                                        child.transform.scale_y *= el.transform.scale_y;
+                                        child.transform.rotation += el.transform.rotation;
+                                        new_selection.push(child.id.clone());
+                                        new_elements.push(child);
+                                    }
+                                } else {
+                                    let mut path_el = el.clone();
+                                    path_el.kind = ElementKind::Path {
+                                        commands: crate::geometry::rectangle_path_commands(
+                                            40.0,
+                                            40.0,
+                                            Default::default(),
+                                        ),
+                                        fill_rule: FillRule::NonZero,
+                                        fill: [128, 128, 128, 255],
+                                        stroke: [0, 0, 0, 0],
+                                        stroke_width: 0.0,
+                                    };
+                                    path_el.merge = true;
+                                    new_selection.push(path_el.id.clone());
+                                    new_elements.push(path_el);
                                 }
-                            } else {
-                                let mut path_el = el.clone();
-                                path_el.kind = ElementKind::Path {
-                                    commands: crate::geometry::rectangle_path_commands(
-                                        40.0,
-                                        40.0,
-                                        Default::default(),
-                                    ),
+                            }
+                            ElementKind::Rectangle {
+                                width,
+                                height,
+                                fill,
+                                stroke,
+                                stroke_width,
+                            } => {
+                                let cmds = crate::geometry::rectangle_path_commands(
+                                    *width,
+                                    *height,
+                                    el.rectangle_options(),
+                                );
+                                let mut broken = el.clone();
+                                broken.kind = ElementKind::Path {
+                                    commands: cmds,
                                     fill_rule: FillRule::NonZero,
-                                    fill: [128, 128, 128, 255],
-                                    stroke: [0, 0, 0, 0],
-                                    stroke_width: 0.0,
+                                    fill: *fill,
+                                    stroke: *stroke,
+                                    stroke_width: *stroke_width,
                                 };
-                                path_el.merge = true;
-                                new_selection.push(path_el.id.clone());
-                                new_elements.push(path_el);
+                                broken.merge = true;
+                                new_selection.push(broken.id.clone());
+                                new_elements.push(broken);
+                            }
+                            ElementKind::Ellipse {
+                                width,
+                                height,
+                                fill,
+                                stroke,
+                                stroke_width,
+                            } => {
+                                let cmds = crate::geometry::oval_path_commands(
+                                    *width,
+                                    *height,
+                                    el.oval_options(),
+                                );
+                                let mut broken = el.clone();
+                                broken.kind = ElementKind::Path {
+                                    commands: cmds,
+                                    fill_rule: FillRule::NonZero,
+                                    fill: *fill,
+                                    stroke: *stroke,
+                                    stroke_width: *stroke_width,
+                                };
+                                broken.merge = true;
+                                new_selection.push(broken.id.clone());
+                                new_elements.push(broken);
+                            }
+                            _ => {
+                                let mut broken = el;
+                                broken.merge = true;
+                                new_selection.push(broken.id.clone());
+                                new_elements.push(broken);
                             }
                         }
-                        ElementKind::Rectangle {
-                            width,
-                            height,
-                            fill,
-                            stroke,
-                            stroke_width,
-                        } => {
-                            let cmds = crate::geometry::rectangle_path_commands(
-                                *width,
-                                *height,
-                                el.rectangle_options(),
-                            );
-                            let mut broken = el.clone();
-                            broken.kind = ElementKind::Path {
-                                commands: cmds,
-                                fill_rule: FillRule::NonZero,
-                                fill: *fill,
-                                stroke: *stroke,
-                                stroke_width: *stroke_width,
-                            };
-                            broken.merge = true;
-                            new_selection.push(broken.id.clone());
-                            new_elements.push(broken);
-                        }
-                        ElementKind::Ellipse {
-                            width,
-                            height,
-                            fill,
-                            stroke,
-                            stroke_width,
-                        } => {
-                            let cmds = crate::geometry::oval_path_commands(
-                                *width,
-                                *height,
-                                el.oval_options(),
-                            );
-                            let mut broken = el.clone();
-                            broken.kind = ElementKind::Path {
-                                commands: cmds,
-                                fill_rule: FillRule::NonZero,
-                                fill: *fill,
-                                stroke: *stroke,
-                                stroke_width: *stroke_width,
-                            };
-                            broken.merge = true;
-                            new_selection.push(broken.id.clone());
-                            new_elements.push(broken);
-                        }
-                        _ => {
-                            let mut broken = el;
-                            broken.merge = true;
-                            new_selection.push(broken.id.clone());
-                            new_elements.push(broken);
-                        }
                     }
+                    kf.elements = new_elements;
+                    kf.prune_element_side_tables();
                 }
-                kf.elements = new_elements;
                 self.state.selected_element_ids = new_selection;
                 Ok(JsflValue::Undefined)
             }
@@ -299,27 +402,52 @@ impl<'a> JsflVm<'a> {
 
                 let selected: HashSet<Id> =
                     self.state.selected_element_ids.iter().cloned().collect();
-                let kf = self.ensure_active_keyframe_mut(span)?;
+                let active_sym = self.state.active_symbol.clone();
+                let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
+                let err_layer = self.err(span, "Active layer index is out of bounds.");
+                let err_missing = self.err(
+                    span,
+                    "Selected elements were not found on the active keyframe.",
+                );
+                let sym = self.symbol_mut(&active_sym, span)?;
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
                 let mut extracted = Vec::new();
-                let mut remaining = Vec::new();
-                let mut insert_idx = None;
-                for el in kf.elements.drain(..) {
-                    if selected.contains(&el.id) {
-                        if insert_idx.is_none() {
-                            insert_idx = Some(remaining.len());
+                let mut host_layer_and_idx: Option<(usize, usize)> = None;
+                for li in layer_indices {
+                    let has_match = sym.timeline.layers[li]
+                        .key_at(cur_frame)
+                        .is_some_and(|kf| kf.elements.iter().any(|el| selected.contains(&el.id)));
+                    if !has_match {
+                        continue;
+                    }
+                    let kf =
+                        Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[li], cur_frame);
+                    let mut remaining = Vec::new();
+                    let mut insert_idx = None;
+                    for el in kf.elements.drain(..) {
+                        if selected.contains(&el.id) {
+                            if insert_idx.is_none() {
+                                insert_idx = Some(remaining.len());
+                            }
+                            extracted.push(el);
+                        } else {
+                            remaining.push(el);
                         }
-                        extracted.push(el);
-                    } else {
-                        remaining.push(el);
+                    }
+                    kf.elements = remaining;
+                    kf.prune_element_side_tables();
+                    if li == cur_layer || host_layer_and_idx.is_none() {
+                        host_layer_and_idx = Some((li, insert_idx.unwrap_or(kf.elements.len())));
                     }
                 }
-                if extracted.is_empty() {
-                    kf.elements = remaining;
-                    return Err(self.err(
-                        span,
-                        "Selected elements were not found on the active keyframe.",
-                    ));
-                }
+                let Some((host_li, host_insert_idx)) = host_layer_and_idx else {
+                    return Err(err_missing);
+                };
 
                 let mut min_x = f64::INFINITY;
                 let mut min_y = f64::INFINITY;
@@ -361,9 +489,10 @@ impl<'a> JsflVm<'a> {
                     },
                     ..Default::default()
                 };
-                let idx = insert_idx.unwrap_or(remaining.len());
-                remaining.insert(idx, inst);
-                kf.elements = remaining;
+                let host_kf =
+                    Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[host_li], cur_frame);
+                let idx = host_insert_idx.min(host_kf.elements.len());
+                host_kf.elements.insert(idx, inst);
 
                 self.project.symbols.push(Symbol {
                     id: sym_id.clone(),
@@ -410,11 +539,30 @@ impl<'a> JsflVm<'a> {
                 let dy = map.get("y").and_then(JsflValue::as_number).unwrap_or(0.0);
                 let selected: HashSet<Id> =
                     self.state.selected_element_ids.iter().cloned().collect();
-                let kf = self.ensure_active_keyframe_mut(span)?;
-                for el in &mut kf.elements {
-                    if selected.contains(&el.id) {
-                        el.transform.x += dx;
-                        el.transform.y += dy;
+                let active_sym = self.state.active_symbol.clone();
+                let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
+                let err_layer = self.err(span, "Active layer index is out of bounds.");
+                let sym = self.symbol_mut(&active_sym, span)?;
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
+                for li in layer_indices {
+                    let has_match = sym.timeline.layers[li]
+                        .key_at(cur_frame)
+                        .is_some_and(|kf| kf.elements.iter().any(|el| selected.contains(&el.id)));
+                    if !has_match {
+                        continue;
+                    }
+                    let kf =
+                        Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[li], cur_frame);
+                    for el in &mut kf.elements {
+                        if selected.contains(&el.id) {
+                            el.transform.x += dx;
+                            el.transform.y += dy;
+                        }
                     }
                 }
                 Ok(JsflValue::Undefined)
@@ -431,11 +579,30 @@ impl<'a> JsflVm<'a> {
                 }
                 let selected: HashSet<Id> =
                     self.state.selected_element_ids.iter().cloned().collect();
-                let kf = self.ensure_active_keyframe_mut(span)?;
-                for el in &mut kf.elements {
-                    if selected.contains(&el.id) {
-                        el.transform.scale_x *= sx;
-                        el.transform.scale_y *= sy;
+                let active_sym = self.state.active_symbol.clone();
+                let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
+                let err_layer = self.err(span, "Active layer index is out of bounds.");
+                let sym = self.symbol_mut(&active_sym, span)?;
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
+                for li in layer_indices {
+                    let has_match = sym.timeline.layers[li]
+                        .key_at(cur_frame)
+                        .is_some_and(|kf| kf.elements.iter().any(|el| selected.contains(&el.id)));
+                    if !has_match {
+                        continue;
+                    }
+                    let kf =
+                        Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[li], cur_frame);
+                    for el in &mut kf.elements {
+                        if selected.contains(&el.id) {
+                            el.transform.scale_x *= sx;
+                            el.transform.scale_y *= sy;
+                        }
                     }
                 }
                 Ok(JsflValue::Undefined)
@@ -448,10 +615,29 @@ impl<'a> JsflVm<'a> {
                 }
                 let selected: HashSet<Id> =
                     self.state.selected_element_ids.iter().cloned().collect();
-                let kf = self.ensure_active_keyframe_mut(span)?;
-                for el in &mut kf.elements {
-                    if selected.contains(&el.id) {
-                        el.transform.rotation += angle;
+                let active_sym = self.state.active_symbol.clone();
+                let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
+                let err_layer = self.err(span, "Active layer index is out of bounds.");
+                let sym = self.symbol_mut(&active_sym, span)?;
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
+                for li in layer_indices {
+                    let has_match = sym.timeline.layers[li]
+                        .key_at(cur_frame)
+                        .is_some_and(|kf| kf.elements.iter().any(|el| selected.contains(&el.id)));
+                    if !has_match {
+                        continue;
+                    }
+                    let kf =
+                        Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[li], cur_frame);
+                    for el in &mut kf.elements {
+                        if selected.contains(&el.id) {
+                            el.transform.rotation += angle;
+                        }
                     }
                 }
                 Ok(JsflValue::Undefined)
@@ -460,9 +646,30 @@ impl<'a> JsflVm<'a> {
                 self.record_mutation(span)?;
                 let selected: HashSet<Id> =
                     self.state.selected_element_ids.iter().cloned().collect();
-                let kf = self.ensure_active_keyframe_mut(span)?;
-                kf.elements.retain(|el| !selected.contains(&el.id));
+                let active_sym = self.state.active_symbol.clone();
+                let cur_layer = self.state.current_layer;
+                let cur_frame = self.state.current_frame;
+                let err_layer = self.err(span, "Active layer index is out of bounds.");
+                let sym = self.symbol_mut(&active_sym, span)?;
+                if cur_layer >= sym.timeline.layers.len() {
+                    return Err(err_layer);
+                }
+                let layer_indices =
+                    Self::editable_selection_layer_indices(&sym.timeline, cur_layer);
+                for li in layer_indices {
+                    let has_match = sym.timeline.layers[li]
+                        .key_at(cur_frame)
+                        .is_some_and(|kf| kf.elements.iter().any(|el| selected.contains(&el.id)));
+                    if !has_match {
+                        continue;
+                    }
+                    let kf =
+                        Self::ensure_layer_keyframe_mut(&mut sym.timeline.layers[li], cur_frame);
+                    kf.elements.retain(|el| !selected.contains(&el.id));
+                    kf.prune_element_side_tables();
+                }
                 self.state.selected_element_ids.clear();
+                self.project.prune_authoring_groups();
                 Ok(JsflValue::Undefined)
             }
             "addNewRectangle" | "addNewOval" => {
@@ -851,12 +1058,15 @@ impl<'a> JsflVm<'a> {
                     },
                     properties: Default::default(),
                 };
+                let before_tl = sym.timeline.clone();
                 new_layer.properties.role = role;
                 sym.timeline.layers.push(new_layer);
+                sym.timeline.pin_displaced_frame_script_layers(&before_tl);
                 let new_idx = sym.timeline.layers.len() - 1;
                 self.state.current_layer = new_idx;
                 self.state.selected_layers = vec![new_idx];
                 self.record_auto_current_layer();
+                self.project.upgrade_format_for_features();
                 Ok(JsflValue::Number(new_idx as f64))
             }
             "deleteLayer" => {
@@ -875,12 +1085,19 @@ impl<'a> JsflVm<'a> {
                 if idx >= sym.timeline.layers.len() {
                     return Err(err_oob);
                 }
-                sym.timeline.layers.remove(idx);
+                let before_tl = sym.timeline.clone();
+                let removed = sym.timeline.layers.remove(idx);
+                sym.timeline
+                    .scripts
+                    .retain(|s| s.layer.as_ref() != Some(&removed.id));
+                sym.timeline.pin_displaced_frame_script_layers(&before_tl);
                 let max_idx = sym.timeline.layers.len() - 1;
                 self.state.current_layer = self.state.current_layer.min(max_idx);
                 self.state.selected_layers = vec![self.state.current_layer];
                 self.record_auto_current_layer();
                 self.project.prune_motion_guides();
+                self.project.prune_frame_script_layers();
+                self.project.upgrade_format_for_features();
                 Ok(JsflValue::Undefined)
             }
             "reorderLayer" => {
@@ -903,15 +1120,18 @@ impl<'a> JsflVm<'a> {
                     return Err(err_oob);
                 }
                 if from != to {
+                    let before_tl = sym.timeline.clone();
                     let layer = sym.timeline.layers.remove(from);
                     let mut target = if from < to { to - 1 } else { to };
                     if !add_before {
                         target = (target + 1).min(sym.timeline.layers.len());
                     }
                     sym.timeline.layers.insert(target, layer);
+                    sym.timeline.pin_displaced_frame_script_layers(&before_tl);
                     self.state.current_layer = target;
                     self.state.selected_layers = vec![target];
                     self.record_auto_current_layer();
+                    self.project.upgrade_format_for_features();
                 }
                 Ok(JsflValue::Undefined)
             }
@@ -929,14 +1149,15 @@ impl<'a> JsflVm<'a> {
                     .map(|n| n.max(0.0) as u32)
                     .unwrap_or(self.state.current_frame);
                 let cur_layer = self.state.current_layer;
-                let layer_ids = self
-                    .symbol_ref(&tl.symbol_id, span)?
+                let sym_ref = self.symbol_ref(&tl.symbol_id, span)?;
+                let target_indices = self.target_timeline_layer_indices(sym_ref, cur_layer);
+                let layer_ids = sym_ref
                     .timeline
                     .layers
                     .iter()
                     .enumerate()
                     .filter(|(index, layer)| {
-                        (all_layers || *index == cur_layer)
+                        (all_layers || target_indices.contains(index))
                             && layer.properties.role != LayerRole::Folder
                     })
                     .map(|(_, layer)| layer.id.clone())
@@ -961,34 +1182,71 @@ impl<'a> JsflVm<'a> {
             "removeFrames" => {
                 self.record_mutation(span)?;
                 let explicit_sel = self.has_explicit_layer_selection();
-                let (start_f, end_f) = if args.is_empty()
-                    && explicit_sel
-                    && let Some(&(_, sf, ef)) = self.state.selected_frames.first()
-                {
-                    (sf, ef.max(sf + 1))
-                } else {
-                    let sf = args
-                        .first()
-                        .and_then(JsflValue::as_number)
-                        .map(|n| n.max(0.0) as u32)
-                        .unwrap_or(self.state.current_frame);
-                    let ef = args
-                        .get(1)
-                        .and_then(JsflValue::as_number)
-                        .map(|n| n.max((sf + 1) as f64) as u32)
-                        .unwrap_or(sf + 1);
-                    (sf, ef)
-                };
                 let cur_layer = self.state.current_layer;
+                if args.is_empty() && explicit_sel && !self.state.selected_frames.is_empty() {
+                    let spans = self.state.selected_frames.clone();
+                    let mut grouped: Vec<(u32, u32, Vec<Id>)> = Vec::new();
+                    {
+                        let sym = self.symbol_ref(&tl.symbol_id, span)?;
+                        let tl_ref = &sym.timeline;
+                        for (li, sf, ef) in spans {
+                            let ef = ef.max(sf + 1);
+                            let Some(layer) = tl_ref.layers.get(li) else {
+                                continue;
+                            };
+                            if layer.properties.role == LayerRole::Folder {
+                                continue;
+                            }
+                            if let Some((_, _, ids)) = grouped
+                                .iter_mut()
+                                .find(|(gs, ge, _)| *gs == sf && *ge == ef)
+                            {
+                                if !ids.contains(&layer.id) {
+                                    ids.push(layer.id.clone());
+                                }
+                            } else {
+                                grouped.push((sf, ef, vec![layer.id.clone()]));
+                            }
+                        }
+                    }
+                    for (sf, ef, layer_ids) in grouped {
+                        let fc = self.symbol_ref(&tl.symbol_id, span)?.timeline.frame_count;
+                        if sf < fc && !layer_ids.is_empty() {
+                            let bounded_end = ef.min(fc);
+                            self.apply_jsfl_timeline_edit(
+                                &tl.symbol_id,
+                                crate::TimelineEdit::Delete {
+                                    range: crate::FrameRange {
+                                        layers: layer_ids,
+                                        start: sf,
+                                        end: bounded_end - 1,
+                                    },
+                                    include_scripts: true,
+                                },
+                                span,
+                            )?;
+                        }
+                    }
+                    let new_fc = self.symbol_ref(&tl.symbol_id, span)?.timeline.frame_count;
+                    self.state.current_frame = self.state.current_frame.min(new_fc - 1);
+                    return Ok(JsflValue::Undefined);
+                }
+                let sf = args
+                    .first()
+                    .and_then(JsflValue::as_number)
+                    .map(|n| n.max(0.0) as u32)
+                    .unwrap_or(self.state.current_frame);
+                let ef = args
+                    .get(1)
+                    .and_then(JsflValue::as_number)
+                    .map(|n| n.max((sf + 1) as f64) as u32)
+                    .unwrap_or(sf + 1);
+                let (start_f, end_f) = (sf, ef);
                 let (frame_count, layer_ids) = {
                     let sym = self.symbol_ref(&tl.symbol_id, span)?;
                     let tl_ref = &sym.timeline;
                     let ids = if explicit_sel {
-                        let indices: Vec<usize> = if self.state.selected_layers.is_empty() {
-                            vec![cur_layer]
-                        } else {
-                            self.state.selected_layers.clone()
-                        };
+                        let indices = self.target_timeline_layer_indices(sym, cur_layer);
                         let mut out = Vec::new();
                         for idx in indices {
                             if let Some(layer) = tl_ref.layers.get(idx)
@@ -1054,117 +1312,264 @@ impl<'a> JsflVm<'a> {
                 let cur_layer = self.state.current_layer;
                 let fps = self.project.fps as f64;
                 let err_layer = self.err(span, "Current layer out of bounds.");
+                let target_indices = {
+                    let sym_ref = self.symbol_ref(&tl.symbol_id, span)?;
+                    if cur_layer >= sym_ref.timeline.layers.len() {
+                        return Err(err_layer.clone());
+                    }
+                    self.target_timeline_layer_indices(sym_ref, cur_layer)
+                };
                 let sym = self.symbol_mut(&tl.symbol_id, span)?;
+                let before_tl = sym.timeline.clone();
                 if f >= sym.timeline.frame_count {
                     sym.timeline.frame_count = f + 1;
                 }
-                let sampled_elements = if blank {
-                    Vec::new()
-                } else {
-                    let layer_ref = sym
+                for li in target_indices {
+                    let sampled_elements = if blank {
+                        Vec::new()
+                    } else {
+                        let layer_ref = sym
+                            .timeline
+                            .layers
+                            .get(li)
+                            .ok_or_else(|| err_layer.clone())?;
+                        crate::evaluate::sample_layer_in_at_fps(&sym.timeline, layer_ref, f, fps)
+                    };
+                    let layer = sym
                         .timeline
                         .layers
-                        .get(cur_layer)
+                        .get_mut(li)
                         .ok_or_else(|| err_layer.clone())?;
-                    crate::evaluate::sample_layer_in_at_fps(&sym.timeline, layer_ref, f, fps)
-                };
-                let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
-                if let Some(existing) = layer.keyframes.iter_mut().find(|k| k.frame == f) {
-                    if blank {
-                        existing.elements.clear();
+                    if let Some(existing) = layer.keyframes.iter_mut().find(|k| k.frame == f) {
+                        if blank {
+                            existing.elements.clear();
+                            existing.prune_element_side_tables();
+                        }
+                    } else {
+                        layer.keyframes.push(Keyframe {
+                            frame: f,
+                            elements: sampled_elements,
+                            ..Default::default()
+                        });
+                        layer.keyframes.sort_by_key(|k| k.frame);
                     }
-                } else {
-                    layer.keyframes.push(Keyframe {
-                        frame: f,
-                        elements: sampled_elements,
-                        ..Default::default()
-                    });
-                    layer.keyframes.sort_by_key(|k| k.frame);
+                    layer.normalize_motion_keys();
                 }
+                sym.timeline.pin_displaced_frame_script_layers(&before_tl);
+                self.project.upgrade_format_for_features();
                 self.state.current_frame = f;
                 Ok(JsflValue::Undefined)
             }
             "clearKeyframes" => {
                 self.record_mutation(span)?;
-                let start_f = args
+                let explicit_sel = self.has_explicit_layer_selection();
+                let default_start = args
                     .first()
                     .and_then(JsflValue::as_number)
                     .map(|n| n.max(0.0) as u32)
                     .unwrap_or(self.state.current_frame);
-                let end_f = args
+                let default_end = args
                     .get(1)
                     .and_then(JsflValue::as_number)
-                    .map(|n| n.max((start_f + 1) as f64) as u32)
-                    .unwrap_or(start_f + 1);
+                    .map(|n| n.max((default_start + 1) as f64) as u32)
+                    .unwrap_or(default_start + 1);
                 let cur_layer = self.state.current_layer;
                 let err_layer = self.err(span, "Current layer out of bounds.");
+                let per_layer: Vec<(usize, u32, u32)> = {
+                    let sym_ref = self.symbol_ref(&tl.symbol_id, span)?;
+                    if cur_layer >= sym_ref.timeline.layers.len() {
+                        return Err(err_layer.clone());
+                    }
+                    if args.is_empty() && explicit_sel && !self.state.selected_frames.is_empty() {
+                        self.state
+                            .selected_frames
+                            .iter()
+                            .filter(|(li, _, _)| {
+                                sym_ref
+                                    .timeline
+                                    .layers
+                                    .get(*li)
+                                    .is_some_and(|l| l.properties.role != LayerRole::Folder)
+                            })
+                            .map(|&(li, sf, ef)| (li, sf, ef.max(sf + 1)))
+                            .collect()
+                    } else {
+                        self.target_timeline_layer_indices(sym_ref, cur_layer)
+                            .into_iter()
+                            .map(|li| (li, default_start, default_end))
+                            .collect()
+                    }
+                };
                 let sym = self.symbol_mut(&tl.symbol_id, span)?;
-                let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
-                layer
-                    .keyframes
-                    .retain(|k| k.frame == 0 || k.frame < start_f || k.frame >= end_f);
-                layer.normalize_motion_keys();
+                let before_tl = sym.timeline.clone();
+                for (li, start_f, end_f) in per_layer {
+                    let layer = sym
+                        .timeline
+                        .layers
+                        .get_mut(li)
+                        .ok_or_else(|| err_layer.clone())?;
+                    let layer_id = layer.id.clone();
+                    layer
+                        .keyframes
+                        .retain(|k| k.frame == 0 || k.frame < start_f || k.frame >= end_f);
+                    layer.normalize_motion_keys();
+                    let clear_script_from = start_f.max(1);
+                    sym.timeline.scripts.retain(|s| {
+                        !(s.layer.as_ref() == Some(&layer_id)
+                            && s.frame >= clear_script_from
+                            && s.frame < end_f)
+                    });
+                }
+                sym.timeline.pin_displaced_frame_script_layers(&before_tl);
+                self.project.upgrade_format_for_features();
                 Ok(JsflValue::Undefined)
             }
             "createMotionTween" => {
                 self.record_mutation(span)?;
-                let start_f = args
+                let explicit_sel = self.has_explicit_layer_selection();
+                let default_start = args
                     .first()
                     .and_then(JsflValue::as_number)
                     .map(|n| n.max(0.0) as u32)
                     .unwrap_or(self.state.current_frame);
-                let end_f = args
+                let default_end = args
                     .get(1)
                     .and_then(JsflValue::as_number)
-                    .map(|n| n.max((start_f + 1) as f64) as u32)
-                    .unwrap_or(start_f + 1);
+                    .map(|n| n.max((default_start + 1) as f64) as u32)
+                    .unwrap_or(default_start + 1);
                 let cur_layer = self.state.current_layer;
                 let err_layer = self.err(span, "Current layer out of bounds.");
-                let sym = self.symbol_mut(&tl.symbol_id, span)?;
-                let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
-                let target_start = layer.key_at(start_f).map(|k| k.frame).unwrap_or(0);
-                for kf in &mut layer.keyframes {
-                    if kf.frame >= target_start && kf.frame < end_f {
-                        kf.tween = Some(Easing::Linear);
-                        kf.tween_kind = TweenKind::Classic;
+                let per_layer: Vec<(usize, u32, u32)> = {
+                    let sym_ref = self.symbol_ref(&tl.symbol_id, span)?;
+                    if cur_layer >= sym_ref.timeline.layers.len() {
+                        return Err(err_layer.clone());
                     }
+                    if args.is_empty() && explicit_sel && !self.state.selected_frames.is_empty() {
+                        self.state
+                            .selected_frames
+                            .iter()
+                            .filter(|(li, _, _)| {
+                                sym_ref
+                                    .timeline
+                                    .layers
+                                    .get(*li)
+                                    .is_some_and(|l| l.properties.role != LayerRole::Folder)
+                            })
+                            .map(|&(li, sf, ef)| (li, sf, ef.max(sf + 1)))
+                            .collect()
+                    } else {
+                        self.target_timeline_layer_indices(sym_ref, cur_layer)
+                            .into_iter()
+                            .map(|li| (li, default_start, default_end))
+                            .collect()
+                    }
+                };
+                let sym = self.symbol_mut(&tl.symbol_id, span)?;
+                for (li, start_f, end_f) in per_layer {
+                    let layer = sym
+                        .timeline
+                        .layers
+                        .get_mut(li)
+                        .ok_or_else(|| err_layer.clone())?;
+                    let target_start = layer.key_at(start_f).map(|k| k.frame).unwrap_or(0);
+                    for kf in &mut layer.keyframes {
+                        if kf.frame >= target_start && kf.frame < end_f {
+                            kf.tween = Some(Easing::Linear);
+                            kf.tween_kind = TweenKind::Classic;
+                        }
+                    }
+                    layer.normalize_motion_keys();
                 }
-                layer.normalize_motion_keys();
                 Ok(JsflValue::Undefined)
             }
             "reverseFrames" => {
                 self.record_mutation(span)?;
+                let explicit_sel = self.has_explicit_layer_selection();
+                let cur_layer = self.state.current_layer;
+                let sym_fc = self.symbol_ref(&tl.symbol_id, span)?.timeline.frame_count;
+                if args.is_empty() && explicit_sel && !self.state.selected_frames.is_empty() {
+                    let spans = self.state.selected_frames.clone();
+                    let mut grouped: Vec<(u32, u32, Vec<Id>)> = Vec::new();
+                    {
+                        let sym = self.symbol_ref(&tl.symbol_id, span)?;
+                        for (li, sf, ef) in spans {
+                            let ef = ef.min(sym_fc);
+                            if ef <= sf + 1 {
+                                continue;
+                            }
+                            let Some(layer) = sym.timeline.layers.get(li) else {
+                                continue;
+                            };
+                            if layer.properties.role == LayerRole::Folder {
+                                continue;
+                            }
+                            if let Some((_, _, ids)) = grouped
+                                .iter_mut()
+                                .find(|(gs, ge, _)| *gs == sf && *ge == ef)
+                            {
+                                if !ids.contains(&layer.id) {
+                                    ids.push(layer.id.clone());
+                                }
+                            } else {
+                                grouped.push((sf, ef, vec![layer.id.clone()]));
+                            }
+                        }
+                    }
+                    for (sf, ef, layer_ids) in grouped {
+                        self.apply_jsfl_timeline_edit(
+                            &tl.symbol_id,
+                            crate::TimelineEdit::Reverse {
+                                range: crate::FrameRange {
+                                    layers: layer_ids,
+                                    start: sf,
+                                    end: ef - 1,
+                                },
+                            },
+                            span,
+                        )?;
+                    }
+                    return Ok(JsflValue::Undefined);
+                }
                 let start_f = args
                     .first()
                     .and_then(JsflValue::as_number)
                     .map(|n| n.max(0.0) as u32)
                     .unwrap_or(0);
-                let sym_fc = self.symbol_ref(&tl.symbol_id, span)?.timeline.frame_count;
                 let end_f = args
                     .get(1)
                     .and_then(JsflValue::as_number)
                     .map(|n| n.max((start_f + 1) as f64) as u32)
-                    .unwrap_or(sym_fc);
+                    .unwrap_or(sym_fc)
+                    .min(sym_fc);
                 if end_f <= start_f + 1 {
                     return Ok(JsflValue::Undefined);
                 }
-                let last_inclusive = end_f - 1;
-                let cur_layer = self.state.current_layer;
-                let err_layer = self.err(span, "Current layer out of bounds.");
-                let sym = self.symbol_mut(&tl.symbol_id, span)?;
-                let layer = sym.timeline.layers.get_mut(cur_layer).ok_or(err_layer)?;
-                for kf in &mut layer.keyframes {
-                    if kf.frame >= start_f && kf.frame <= last_inclusive {
-                        kf.frame = start_f + (last_inclusive - kf.frame);
+                let layer_ids: Vec<Id> = {
+                    let err_layer = self.err(span, "Current layer out of bounds.");
+                    let sym = self.symbol_ref(&tl.symbol_id, span)?;
+                    if cur_layer >= sym.timeline.layers.len() {
+                        return Err(err_layer);
                     }
+                    self.target_timeline_layer_indices(sym, cur_layer)
+                        .into_iter()
+                        .filter_map(|li| sym.timeline.layers.get(li))
+                        .filter(|l| l.properties.role != LayerRole::Folder)
+                        .map(|l| l.id.clone())
+                        .collect()
+                };
+                if !layer_ids.is_empty() {
+                    self.apply_jsfl_timeline_edit(
+                        &tl.symbol_id,
+                        crate::TimelineEdit::Reverse {
+                            range: crate::FrameRange {
+                                layers: layer_ids,
+                                start: start_f,
+                                end: end_f - 1,
+                            },
+                        },
+                        span,
+                    )?;
                 }
-                layer.keyframes.sort_by_key(|k| k.frame);
-                if let Some(first) = layer.keyframes.first_mut()
-                    && first.frame != 0
-                {
-                    first.frame = 0;
-                }
-                layer.normalize_motion_keys();
                 Ok(JsflValue::Undefined)
             }
             _ => Err(self.err(

@@ -536,7 +536,7 @@ impl Editor {
 
     pub(crate) fn current_filter_stack(&self) -> Option<Vec<FilterSpec>> {
         if self.selection.len() == 1 {
-            return Some(self.selected_sampled()?.filters.clone());
+            return Some(self.selected_authored_pose()?.filters);
         }
         if self.timeline_filter_target_editable() {
             return Some(match self.filter_target_scope() {
@@ -1784,11 +1784,14 @@ impl Editor {
                                             .unwrap_or(0)
                                             .min(stops.len().saturating_sub(1));
                                         let bar_w = ui.available_width().max(120.0);
-                                        let bar_resp = ui.add(c::GradientBar {
-                                            stops: &mut stops,
-                                            selected: &mut selected_stop,
-                                            width: bar_w,
-                                        });
+                                        let bar_resp =
+                                            crate::paint_controls::show_stable_gradient_bar(
+                                                ui,
+                                                &mut stops,
+                                                &mut selected_stop,
+                                                bar_w,
+                                                Some(16),
+                                            );
                                         if bar_resp.changed() {
                                             if stops.len() > 16 {
                                                 stops.truncate(16);

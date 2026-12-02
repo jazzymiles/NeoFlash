@@ -97,6 +97,28 @@ pub(super) fn apply_pdf_predictor(
                     row[i + 1] = lo;
                 }
             }
+        } else if matches!(bpc, 1 | 2 | 4) {
+            let total_samples = columns * colors;
+            let samples_per_byte = 8 / bpc;
+            let mask = (1u8 << bpc) - 1;
+            let mut samples = vec![0u8; total_samples];
+            for row in out.chunks_mut(row_bytes) {
+                let avail_samples = (row.len() * samples_per_byte).min(total_samples);
+                for (s, slot) in samples[..avail_samples].iter_mut().enumerate() {
+                    let byte_idx = (s * bpc) / 8;
+                    let shift = 8 - bpc - ((s * bpc) % 8);
+                    *slot = (row[byte_idx] >> shift) & mask;
+                }
+                for s in colors..avail_samples {
+                    samples[s] = samples[s].wrapping_add(samples[s - colors]) & mask;
+                }
+                row.fill(0);
+                for (s, &val) in samples[..avail_samples].iter().enumerate() {
+                    let byte_idx = (s * bpc) / 8;
+                    let shift = 8 - bpc - ((s * bpc) % 8);
+                    row[byte_idx] |= (val & mask) << shift;
+                }
+            }
         } else {
             for row in out.chunks_mut(row_bytes) {
                 for i in bpp..row.len() {

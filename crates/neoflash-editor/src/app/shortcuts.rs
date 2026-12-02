@@ -350,7 +350,6 @@ impl Editor {
     /// never runs F5 and ⌥⇧R never selects the Rectangle tool. Shortcuts of unavailable menu items are
     /// consumed at the end if unbound to an active command.
     fn menu_shortcuts(&mut self, ctx: &egui::Context) {
-        use crate::authoring_modify::Arrange;
         use crate::commands::{CommandId as C, has_override, modifiers_match};
         use crate::timeline_edit::FrameCommand as F;
         // Text creation and text-object editing deliberately focus the Properties text field.
@@ -514,135 +513,6 @@ impl Editor {
         {
             self.add_motion_guide();
         }
-        for (cmd, kind) in [
-            (C::InsertClassicTween, neoflash_core::TweenKind::Classic),
-            (C::InsertShapeTween, neoflash_core::TweenKind::Shape),
-            (C::InsertMotionTween, neoflash_core::TweenKind::Motion),
-        ] {
-            if self.take_command_shortcut(ctx, cmd)
-                && self.can_create_tween()
-                && self.current_tween() != Some(kind)
-            {
-                self.create_tween(kind);
-            }
-        }
-        if self.take_command_shortcut(ctx, C::InsertScene) {
-            self.new_scene();
-        }
-
-        // Modify.
-        if self.take_command_shortcut(ctx, C::ModifyDocument) {
-            self.open_document_settings();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyDistributeToLayers)
-            && self.can_distribute_to_layers()
-        {
-            self.distribute_to_layers();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTraceBitmap) && self.can_trace_bitmap() {
-            self.open_trace_bitmap(ctx);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineLayerProperties) {
-            self.open_layer_properties(ctx, self.layer);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineClearKeyframe) {
-            self.clear_keyframe();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineConvertToKeyframes)
-            && self.layer_editable()
-        {
-            self.convert_to_keyframes(false);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineConvertToBlankKeyframes)
-            && self.layer_editable()
-        {
-            self.convert_to_keyframes(true);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineSplitClip) && self.layer_editable() {
-            self.split_clip_at_playhead();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineLinkTracks) && self.can_link_av_layers()
-        {
-            self.link_selected_or_adjacent_av_layers();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyTimelineUnlinkTracks)
-            && self.can_unlink_av_layers()
-        {
-            self.unlink_active_layers();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyFreeTransform) && !self.selection.is_empty() {
-            self.set_free_transform_mode(crate::authoring_tools::FreeTransformMode::FreeTransform);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyDistort)
-            && self.can_distort_or_envelope_selection()
-        {
-            self.set_free_transform_mode(crate::authoring_tools::FreeTransformMode::Distort);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyEnvelope)
-            && self.can_distort_or_envelope_selection()
-        {
-            self.set_free_transform_mode(crate::authoring_tools::FreeTransformMode::Envelope);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyScale) && !self.selection.is_empty() {
-            self.set_free_transform_mode(crate::authoring_tools::FreeTransformMode::Scale);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyRotateAndSkew) && !self.selection.is_empty() {
-            self.set_free_transform_mode(crate::authoring_tools::FreeTransformMode::RotateAndSkew);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyScaleAndRotate) && !self.selection.is_empty() {
-            self.open_scale_and_rotate_dialog();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyRotate90Cw) && !self.selection.is_empty() {
-            self.rotate_90_cw_selection(ctx);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyRotate90Ccw) && !self.selection.is_empty() {
-            self.rotate_90_ccw_selection(ctx);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyFlipVertical) && !self.selection.is_empty() {
-            self.flip_vertical_selection(ctx);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyFlipHorizontal) && !self.selection.is_empty() {
-            self.flip_horizontal_selection(ctx);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyRemoveTransform) && !self.selection.is_empty() {
-            self.reset_selection_transform(ctx);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyDeleteEnvelope)
-            && self.can_delete_envelope_selection()
-        {
-            self.delete_envelope_selection();
-        }
-        for (cmd, dir) in [
-            (C::ModifyArrangeFront, Arrange::Front),
-            (C::ModifyArrangeForward, Arrange::Forward),
-            (C::ModifyArrangeBackward, Arrange::Backward),
-            (C::ModifyArrangeBack, Arrange::Back),
-        ] {
-            if self.take_command_shortcut(ctx, cmd) && !self.selection.is_empty() {
-                self.arrange_selection(dir);
-            }
-        }
-        // Control.
-        let last = self.symbol().timeline.frame_count.saturating_sub(1);
-        if self.take_command_shortcut(ctx, C::ControlRewind) {
-            self.seek_frame(0);
-        }
-        if self.take_command_shortcut(ctx, C::ControlGoToEnd) {
-            self.seek_frame(last);
-        }
-        if self.take_command_shortcut(ctx, C::ControlLoopPlayback) {
-            self.workspace.timeline.loop_playback = !self.workspace.timeline.loop_playback;
-        }
-        if self.take_command_shortcut(ctx, C::ControlPlayAllScenes) {
-            self.timeline_edit.play_all_scenes = !self.timeline_edit.play_all_scenes;
-        }
-        if self.take_command_shortcut(ctx, C::ControlMuteSounds) {
-            self.toggle_mute_sounds();
-        }
-        if self.take_command_shortcut(ctx, C::ControlEnableSimpleButtons) {
-            self.set_enable_simple_buttons(!self.enable_simple_buttons);
-        }
-
         // Window.
         for panel in PanelId::DETACHABLE {
             if panel == PanelId::Actions {
@@ -656,75 +526,62 @@ impl Editor {
         if self.take_command_shortcut(ctx, C::WindowHidePanels) {
             self.toggle_hide_panels();
         }
-        if self.take_command_shortcut(ctx, C::WindowInspectorPriority) {
-            self.give_dock_priority(PanelId::Properties);
-        }
-        if self.take_command_shortcut(ctx, C::WindowLibraryPriority) {
-            self.give_dock_priority(PanelId::Library);
-        }
 
-        if self.take_command_shortcut(ctx, C::ViewShowShapeHints) {
-            self.toggle_shape_hints();
-        }
-        if self.take_command_shortcut(ctx, C::CaptureStageA) {
-            let label = format!("A (F{})", self.frame + 1);
-            let _ = self.capture_stage_snapshot_a(label);
-        }
-        if self.take_command_shortcut(ctx, C::CaptureStageB) {
-            let label = format!("B (F{})", self.frame + 1);
-            let _ = self.capture_stage_snapshot_b(label);
-        }
-        if self.take_command_shortcut(ctx, C::ToggleStageAbSplit) {
-            let _ = self.toggle_stage_ab_split();
-        }
-        if self.take_command_shortcut(ctx, C::ApplyMotionWiggler) {
-            let cfg = self.timeline_motion.wiggler.clone();
-            let _ = self.apply_motion_wiggler(cfg, None);
-        }
-        if self.take_command_shortcut(ctx, C::ToggleMotionSketch) {
-            self.set_motion_sketch_armed(!self.is_motion_sketch_armed());
-        }
-        if self.take_command_shortcut(ctx, C::ExpandShapeAppearance) {
-            let _ = self.expand_selected_shape_appearance();
-        }
-        if self.take_command_shortcut(ctx, C::SetWorkAreaIn) {
-            let _ = self.set_work_area_in_at_playhead();
-        }
-        if self.take_command_shortcut(ctx, C::SetWorkAreaOut) {
-            let _ = self.set_work_area_out_at_playhead();
-        }
-        if self.take_command_shortcut(ctx, C::ClearWorkArea) {
-            let _ = self.clear_timeline_work_area();
-        }
-        if self.take_command_shortcut(ctx, C::AddTimelineMarker) {
-            let f = self.frame;
-            let count = self.active_timeline_markers().len() + 1;
-            let _ = self.upsert_timeline_marker(neoflash_core::TimelineMarker {
-                id: format!("marker-{f}-{count}"),
-                frame: f,
-                duration_frames: 1,
-                name: format!("Marker {count}"),
-                comment: String::new(),
-                color_tag: Some("#4296FA".into()),
-                cue_point_parameters: std::collections::BTreeMap::new(),
-            });
-        }
-        if self.take_command_shortcut(ctx, C::NextTimelineMarker) {
-            let _ = self.navigate_timeline_marker(true);
-        }
-        if self.take_command_shortcut(ctx, C::PreviousTimelineMarker) {
-            let _ = self.navigate_timeline_marker(false);
-        }
-        if self.take_command_shortcut(ctx, C::ModifyAddShapeHint) {
-            self.add_shape_hint();
-        }
-        if self.take_command_shortcut(ctx, C::ModifyRemoveAllShapeHints)
-            && self.can_remove_shape_hints()
-        {
-            self.remove_all_shape_hints();
-        }
-
+        // Shared menu/shortcut commands routed through execute_menu_command.
         for cmd in [
+            C::InsertClassicTween,
+            C::InsertShapeTween,
+            C::InsertMotionTween,
+            C::InsertScene,
+            C::ModifyDocument,
+            C::ModifyDistributeToLayers,
+            C::ModifyTraceBitmap,
+            C::ModifyTimelineLayerProperties,
+            C::ModifyTimelineClearKeyframe,
+            C::ModifyTimelineConvertToKeyframes,
+            C::ModifyTimelineConvertToBlankKeyframes,
+            C::ModifyTimelineSplitClip,
+            C::ModifyTimelineLinkTracks,
+            C::ModifyTimelineUnlinkTracks,
+            C::ModifyFreeTransform,
+            C::ModifyDistort,
+            C::ModifyEnvelope,
+            C::ModifyScale,
+            C::ModifyRotateAndSkew,
+            C::ModifyScaleAndRotate,
+            C::ModifyRotate90Cw,
+            C::ModifyRotate90Ccw,
+            C::ModifyFlipVertical,
+            C::ModifyFlipHorizontal,
+            C::ModifyRemoveTransform,
+            C::ModifyDeleteEnvelope,
+            C::ModifyArrangeFront,
+            C::ModifyArrangeForward,
+            C::ModifyArrangeBackward,
+            C::ModifyArrangeBack,
+            C::ControlRewind,
+            C::ControlGoToEnd,
+            C::ControlLoopPlayback,
+            C::ControlPlayAllScenes,
+            C::ControlMuteSounds,
+            C::ControlEnableSimpleButtons,
+            C::WindowInspectorPriority,
+            C::WindowLibraryPriority,
+            C::ViewShowShapeHints,
+            C::CaptureStageA,
+            C::CaptureStageB,
+            C::ToggleStageAbSplit,
+            C::ApplyMotionWiggler,
+            C::ToggleMotionSketch,
+            C::ExpandShapeAppearance,
+            C::SetWorkAreaIn,
+            C::SetWorkAreaOut,
+            C::ClearWorkArea,
+            C::AddTimelineMarker,
+            C::NextTimelineMarker,
+            C::PreviousTimelineMarker,
+            C::ModifyAddShapeHint,
+            C::ModifyRemoveAllShapeHints,
             C::FileExportSwfFp8,
             C::FileExportSwfFp9,
             C::FileExportSwfFp10,

@@ -909,14 +909,40 @@ impl Editor {
         Some(skin)
     }
 
-    /// Bake the active layer's IK armature span from `start_frame` to `end_frame` into keyframes in one Undo step (`T-186`).
+    /// Bake the active layer's IK armature span from `start_frame` to `end_frame` into keyframes in one Undo step (`T-186`, `ED-120`).
     pub fn stage_bake_ik_to_keyframes(&mut self, start_frame: u32, end_frame: u32) -> usize {
+        const MAX_BAKED_RECORDS: usize = 250_000;
         if !self.layer_editable() || end_frame < start_frame {
             return 0;
         }
         self.finish_edits();
         let sym_id = self.symbol_id().to_owned();
         let layer_idx = self.layer;
+        let span_frames = usize::try_from(end_frame - start_frame)
+            .ok()
+            .and_then(|d| d.checked_add(1))
+            .unwrap_or(usize::MAX);
+        let base_elem_count = self
+            .symbol()
+            .timeline
+            .layers
+            .get(layer_idx)
+            .and_then(|layer| {
+                layer
+                    .keyframes
+                    .iter()
+                    .rfind(|k| k.frame <= start_frame && !k.ik_armatures.is_empty())
+                    .or_else(|| layer.keyframes.iter().find(|k| !k.ik_armatures.is_empty()))
+            })
+            .map_or(0, |kf| kf.elements.len().max(1));
+        if span_frames > MAX_BAKED_RECORDS
+            || span_frames.saturating_mul(base_elem_count) > MAX_BAKED_RECORDS
+        {
+            self.message(format!(
+                "Convert IK to Keyframes exceeds the {MAX_BAKED_RECORDS}-record budget; bake a shorter frame range."
+            ));
+            return 0;
+        }
         let joint_specs = self
             .symbol()
             .timeline
@@ -946,11 +972,19 @@ impl Editor {
         if baked == 0 {
             return 0;
         }
+        let mut total_baked_records = 0usize;
         for kf in layer
             .keyframes
             .iter_mut()
             .filter(|k| k.frame >= start_frame && k.frame <= end_frame)
         {
+            total_baked_records = total_baked_records.saturating_add(kf.elements.len().max(1));
+            if total_baked_records > MAX_BAKED_RECORDS {
+                self.message(format!(
+                    "Convert IK to Keyframes exceeds the {MAX_BAKED_RECORDS}-record budget; bake a shorter frame range."
+                ));
+                return 0;
+            }
             if !joint_specs.is_empty() && kf.ik_joint_specs.is_empty() {
                 kf.ik_joint_specs = joint_specs.clone();
             }
@@ -972,7 +1006,8 @@ impl Editor {
             }
         }
         candidate.upgrade_format_for_features();
-        if candidate.validate().is_err() {
+        if let Err(err) = candidate.validate() {
+            self.message(format!("Convert IK to Keyframes failed validation: {err}"));
             return 0;
         }
         self.transact_named("Convert IK to keyframes", |editor| {

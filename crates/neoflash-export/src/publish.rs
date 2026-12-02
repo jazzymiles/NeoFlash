@@ -475,11 +475,34 @@ impl HtmlExportOptions {
 }
 
 impl HtmlPublishConfig {
+    /// Default configuration inheriting `render_mode` and responsive `breakpoints` from `project`.
+    pub fn for_project(project: &Project) -> Self {
+        let render_mode = project.html_render_mode();
+        let breakpoints = if render_mode == neoflash_core::HtmlRenderMode::Dom {
+            project.publish_settings().breakpoints
+        } else {
+            Vec::new()
+        };
+        Self {
+            render_mode,
+            breakpoints,
+            ..Self::default()
+        }
+    }
+
     /// Clean configuration used when publishing an HTML5 package (`Publish`).
     pub fn clean_publish_default() -> Self {
         Self {
             chrome: PlayerChromeConfig::clean_publish(),
             ..Self::default()
+        }
+    }
+
+    /// Clean configuration inheriting `render_mode` and responsive `breakpoints` from `project`.
+    pub fn clean_publish_for_project(project: &Project) -> Self {
+        Self {
+            chrome: PlayerChromeConfig::clean_publish(),
+            ..Self::for_project(project)
         }
     }
 

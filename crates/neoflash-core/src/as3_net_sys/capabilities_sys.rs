@@ -1485,12 +1485,156 @@ impl CollatorState {
         Ok(())
     }
 
+    fn is_distinct_primary_letter(&self, ch: char) -> bool {
+        match self.lang.as_str() {
+            "sv" | "fi" => matches!(
+                ch,
+                'å' | 'Å' | 'ä' | 'Ä' | 'æ' | 'Æ' | 'ö' | 'Ö' | 'ø' | 'Ø'
+            ),
+            "da" | "no" | "nb" | "nn" => matches!(
+                ch,
+                'æ' | 'Æ' | 'ä' | 'Ä' | 'ø' | 'Ø' | 'ö' | 'Ö' | 'å' | 'Å'
+            ),
+            "is" => matches!(
+                ch,
+                'á' | 'Á'
+                    | 'ð'
+                    | 'Ð'
+                    | 'é'
+                    | 'É'
+                    | 'í'
+                    | 'Í'
+                    | 'ó'
+                    | 'Ó'
+                    | 'ú'
+                    | 'Ú'
+                    | 'ý'
+                    | 'Ý'
+                    | 'þ'
+                    | 'Þ'
+                    | 'æ'
+                    | 'Æ'
+                    | 'ö'
+                    | 'Ö'
+            ),
+            _ => false,
+        }
+    }
+
+    fn precompose_locale_nfd(&self, s: &str) -> String {
+        if !matches!(
+            self.lang.as_str(),
+            "sv" | "fi" | "da" | "no" | "nb" | "nn" | "is"
+        ) {
+            return s.to_owned();
+        }
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0usize;
+        while i < chars.len() {
+            if i + 1 < chars.len() {
+                let composed = match (chars[i], chars[i + 1]) {
+                    ('a', '\u{030A}') => Some('å'),
+                    ('A', '\u{030A}') => Some('Å'),
+                    ('a', '\u{0308}') => Some('ä'),
+                    ('A', '\u{0308}') => Some('Ä'),
+                    ('o', '\u{0308}') => Some('ö'),
+                    ('O', '\u{0308}') => Some('Ö'),
+                    ('o', '\u{0338}') | ('o', '\u{0337}') => Some('ø'),
+                    ('O', '\u{0338}') | ('O', '\u{0337}') => Some('Ø'),
+                    ('a', '\u{0301}') if self.lang == "is" => Some('á'),
+                    ('A', '\u{0301}') if self.lang == "is" => Some('Á'),
+                    ('e', '\u{0301}') if self.lang == "is" => Some('é'),
+                    ('E', '\u{0301}') if self.lang == "is" => Some('É'),
+                    ('i', '\u{0301}') if self.lang == "is" => Some('í'),
+                    ('I', '\u{0301}') if self.lang == "is" => Some('Í'),
+                    ('o', '\u{0301}') if self.lang == "is" => Some('ó'),
+                    ('O', '\u{0301}') if self.lang == "is" => Some('Ó'),
+                    ('u', '\u{0301}') if self.lang == "is" => Some('ú'),
+                    ('U', '\u{0301}') if self.lang == "is" => Some('Ú'),
+                    ('y', '\u{0301}') if self.lang == "is" => Some('ý'),
+                    ('Y', '\u{0301}') if self.lang == "is" => Some('Ý'),
+                    _ => None,
+                };
+                if let Some(c) = composed {
+                    out.push(c);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn char_collation_weight(&self, ch: char, primary_only: bool) -> u32 {
+        let base = (ch as u32).saturating_mul(32);
+        match self.lang.as_str() {
+            "sv" | "fi" => match ch {
+                'å' | 'Å' => ('z' as u32) * 32 + 2,
+                'ä' | 'Ä' => ('z' as u32) * 32 + 4,
+                'æ' | 'Æ' => {
+                    if primary_only {
+                        ('z' as u32) * 32 + 4
+                    } else {
+                        ('z' as u32) * 32 + 5
+                    }
+                }
+                'ö' | 'Ö' => ('z' as u32) * 32 + 6,
+                'ø' | 'Ø' => {
+                    if primary_only {
+                        ('z' as u32) * 32 + 6
+                    } else {
+                        ('z' as u32) * 32 + 7
+                    }
+                }
+                _ => base,
+            },
+            "da" | "no" | "nb" | "nn" => match ch {
+                'æ' | 'Æ' => ('z' as u32) * 32 + 2,
+                'ä' | 'Ä' => {
+                    if primary_only {
+                        ('z' as u32) * 32 + 2
+                    } else {
+                        ('z' as u32) * 32 + 3
+                    }
+                }
+                'ø' | 'Ø' => ('z' as u32) * 32 + 4,
+                'ö' | 'Ö' => {
+                    if primary_only {
+                        ('z' as u32) * 32 + 4
+                    } else {
+                        ('z' as u32) * 32 + 5
+                    }
+                }
+                'å' | 'Å' => ('z' as u32) * 32 + 6,
+                _ => base,
+            },
+            "is" => match ch {
+                'á' | 'Á' => ('a' as u32) * 32 + 2,
+                'ð' | 'Ð' => ('d' as u32) * 32 + 2,
+                'é' | 'É' => ('e' as u32) * 32 + 2,
+                'í' | 'Í' => ('i' as u32) * 32 + 2,
+                'ó' | 'Ó' => ('o' as u32) * 32 + 2,
+                'ú' | 'Ú' => ('u' as u32) * 32 + 2,
+                'ý' | 'Ý' => ('y' as u32) * 32 + 2,
+                'þ' | 'Þ' => ('z' as u32) * 32 + 2,
+                'æ' | 'Æ' => ('z' as u32) * 32 + 4,
+                'ö' | 'Ö' => ('z' as u32) * 32 + 6,
+                _ => base,
+            },
+            _ => base,
+        }
+    }
+
     fn normalize(&self, s: &str, fold_case_always: bool, strip_diacritics_always: bool) -> String {
-        let step1 = if self.ignore_character_width {
+        let step0 = if self.ignore_character_width {
             fold_halfwidth_fullwidth(s)
         } else {
             s.to_owned()
         };
+        let step1 = self.precompose_locale_nfd(&step0);
         let mut step2 = String::with_capacity(step1.len());
         for mut ch in step1.chars() {
             if (self.ignore_diacritics || strip_diacritics_always) && is_combining_diacritic(ch) {
@@ -1499,7 +1643,9 @@ impl CollatorState {
             if self.ignore_kana_type {
                 ch = fold_katakana_to_hiragana(ch);
             }
-            if self.ignore_diacritics || strip_diacritics_always {
+            if (self.ignore_diacritics || strip_diacritics_always)
+                && !self.is_distinct_primary_letter(ch)
+            {
                 ch = strip_precomposed_diacritic(ch);
             }
             if self.ignore_symbols && !ch.is_alphanumeric() && !is_combining_diacritic(ch) {
@@ -1519,9 +1665,26 @@ impl CollatorState {
         }
     }
 
-    fn compare_tokens(&self, a: &str, b: &str) -> Ordering {
+    fn compare_tokens(&self, a: &str, b: &str, primary_only: bool) -> Ordering {
         if !self.numeric_comparison {
-            return a.cmp(b);
+            let mut ia = a.chars();
+            let mut ib = b.chars();
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some(ca), Some(cb)) => {
+                        match self
+                            .char_collation_weight(ca, primary_only)
+                            .cmp(&self.char_collation_weight(cb, primary_only))
+                        {
+                            Ordering::Equal => {}
+                            non_eq => return non_eq,
+                        }
+                    }
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (None, None) => return Ordering::Equal,
+                }
+            }
         }
         let ac: Vec<char> = a.chars().collect();
         let bc: Vec<char> = b.chars().collect();
@@ -1565,7 +1728,10 @@ impl CollatorState {
                 }
                 continue;
             }
-            match ac[ia].cmp(&bc[ib]) {
+            match self
+                .char_collation_weight(ac[ia], primary_only)
+                .cmp(&self.char_collation_weight(bc[ib], primary_only))
+            {
                 Ordering::Equal => {
                     ia += 1;
                     ib += 1;
@@ -1578,10 +1744,10 @@ impl CollatorState {
 
     pub fn compare(&mut self, a: &str, b: &str) -> i32 {
         self.last_operation_status = "noError".into();
-        // Level 1: Primary letters (base letters, case-folded & diacritic-folded)
+        // Level 1: Primary letters (base letters, case-folded & diacritic-folded except locale-distinct letters)
         let prim_a = self.normalize(a, true, true);
         let prim_b = self.normalize(b, true, true);
-        match self.compare_tokens(&prim_a, &prim_b) {
+        match self.compare_tokens(&prim_a, &prim_b, true) {
             Ordering::Less => return -1,
             Ordering::Greater => return 1,
             Ordering::Equal => {}
@@ -1590,7 +1756,7 @@ impl CollatorState {
         if !self.ignore_diacritics {
             let sec_a = self.normalize(a, true, false);
             let sec_b = self.normalize(b, true, false);
-            match self.compare_tokens(&sec_a, &sec_b) {
+            match self.compare_tokens(&sec_a, &sec_b, false) {
                 Ordering::Less => return -1,
                 Ordering::Greater => return 1,
                 Ordering::Equal => {}
@@ -1603,16 +1769,34 @@ impl CollatorState {
             // UCA lowercase-before-uppercase tie-breaking on identical base/diacritics.
             for (ca, cb) in tert_a.chars().zip(tert_b.chars()) {
                 if ca != cb {
+                    if self.numeric_comparison
+                        && (national_digit_value(ca).is_some()
+                            || national_digit_value(cb).is_some())
+                    {
+                        break;
+                    }
                     let la = ca.is_lowercase();
                     let lb = cb.is_lowercase();
                     if la != lb && ca.to_lowercase().eq(cb.to_lowercase()) {
                         return if la { -1 } else { 1 };
                     }
+                    let wa = self.char_collation_weight(ca, false);
+                    let wb = self.char_collation_weight(cb, false);
+                    if wa != wb {
+                        return if wa < wb { -1 } else { 1 };
+                    }
                     return if ca < cb { -1 } else { 1 };
                 }
             }
+            if !self.numeric_comparison {
+                return match tert_a.chars().count().cmp(&tert_b.chars().count()) {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
+            }
         }
-        match self.compare_tokens(&tert_a, &tert_b) {
+        match self.compare_tokens(&tert_a, &tert_b, false) {
             Ordering::Less => -1,
             Ordering::Equal => 0,
             Ordering::Greater => 1,

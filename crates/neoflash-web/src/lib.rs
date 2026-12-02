@@ -101,14 +101,17 @@ pub fn amf_encode(format: u8, graph_json: &str) -> Result<Vec<u8>, JsValue> {
     let graph: neoflash_core::AmfGraph = serde_json::from_str(graph_json).map_err(display_error)?;
     neoflash_core::amf_encode(format, &graph).map_err(display_error)
 }
-fn call_js_ext_reader(
+fn call_js_ext_offset_reader(
     func: &js_sys::Function,
     class_name: &str,
-    rem: &[u8],
+    offset: usize,
 ) -> Result<(usize, Option<usize>), String> {
-    let slice = js_sys::Uint8Array::from(rem);
     let out = func
-        .call2(&JsValue::NULL, &JsValue::from_str(class_name), &slice)
+        .call2(
+            &JsValue::NULL,
+            &JsValue::from_str(class_name),
+            &JsValue::from_f64(offset as f64),
+        )
         .map_err(|err| {
             err.as_string()
                 .unwrap_or_else(|| "externalizable readExternal failed".into())
@@ -138,8 +141,8 @@ pub fn amf_decode_ext(
     ext_reader: Option<js_sys::Function>,
 ) -> Result<String, JsValue> {
     let decoded = if let Some(func) = ext_reader {
-        let mut cb = |cls: &str, rem: &[u8]| call_js_ext_reader(&func, cls, rem);
-        neoflash_core::AmfDecoded::decode_with_ext(format, bytes, Some(&mut cb))
+        let mut cb = |cls: &str, offset: usize| call_js_ext_offset_reader(&func, cls, offset);
+        neoflash_core::AmfDecoded::decode_with_ext_offset(format, bytes, Some(&mut cb))
             .map_err(display_error)?
     } else {
         neoflash_core::amf_decode(format, bytes).map_err(display_error)?
@@ -171,8 +174,8 @@ pub fn sol_decode_ext(
     ext_reader: Option<js_sys::Function>,
 ) -> Result<String, JsValue> {
     let (name, format, decoded) = if let Some(func) = ext_reader {
-        let mut cb = |cls: &str, rem: &[u8]| call_js_ext_reader(&func, cls, rem);
-        neoflash_core::AmfDecoded::decode_sol_with_ext(bytes, Some(&mut cb))
+        let mut cb = |cls: &str, offset: usize| call_js_ext_offset_reader(&func, cls, offset);
+        neoflash_core::AmfDecoded::decode_sol_with_ext_offset(bytes, Some(&mut cb))
             .map_err(display_error)?
     } else {
         neoflash_core::AmfDecoded::decode_sol(bytes).map_err(display_error)?
@@ -236,6 +239,11 @@ pub fn text_to_outlines_json(field_json: &str) -> Result<String, JsValue> {
 pub struct WebPlayer {
     project: Project,
     player: Player,
+    authored_symbol_count: usize,
+    authored_resource_count: usize,
+    authored_format_version: u32,
+    authored_nfpub_symbols: Vec<(usize, neoflash_core::Symbol)>,
+    authored_nfpub_resources: Vec<(usize, neoflash_core::ResourceUnit)>,
     avi_streams: std::collections::HashMap<u32, (Vec<u8>, neoflash_core::AviIndexedContainer)>,
     next_avi_stream: u32,
 }
@@ -443,9 +451,31 @@ impl WebPlayer {
         player
             .set_scenes(&project, ranges)
             .map_err(|error| JsValue::from_str(&error))?;
+        let authored_symbol_count = project.symbols.len();
+        let authored_resource_count = project.resources.len();
+        let authored_format_version = project.format_version;
+        let authored_nfpub_symbols = project
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.id.starts_with("__nfpub_"))
+            .map(|(i, s)| (i, s.clone()))
+            .collect();
+        let authored_nfpub_resources = project
+            .resources
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.id.starts_with("__nfpub_"))
+            .map(|(i, r)| (i, r.clone()))
+            .collect();
         Ok(Self {
             project,
             player,
+            authored_symbol_count,
+            authored_resource_count,
+            authored_format_version,
+            authored_nfpub_symbols,
+            authored_nfpub_resources,
             avi_streams: std::collections::HashMap::new(),
             next_avi_stream: 1,
         })
@@ -556,11 +586,31 @@ impl WebPlayer {
     pub fn tick(&mut self) {
         self.player.tick(&self.project);
     }
+    fn restore_authored_nfpub_entries(&mut self) {
+        for (idx, sym) in &self.authored_nfpub_symbols {
+            if self.project.symbols.get(*idx).map(|s| &s.id) != Some(&sym.id) {
+                let pos = (*idx).min(self.project.symbols.len());
+                if !self.project.symbols.iter().any(|s| s.id == sym.id) {
+                    self.project.symbols.insert(pos, sym.clone());
+                }
+            }
+        }
+        for (idx, res) in &self.authored_nfpub_resources {
+            if self.project.resources.get(*idx).map(|r| &r.id) != Some(&res.id) {
+                let pos = (*idx).min(self.project.resources.len());
+                if !self.project.resources.iter().any(|r| r.id == res.id) {
+                    self.project.resources.insert(pos, res.clone());
+                }
+            }
+        }
+    }
     pub fn reset(&mut self) -> Result<(), JsValue> {
-        self.project.symbols.retain(|s| !s.id.starts_with("__pub"));
+        self.restore_authored_nfpub_entries();
+        self.project.symbols.truncate(self.authored_symbol_count);
         self.project
             .resources
-            .retain(|r| !r.id.starts_with("__pub"));
+            .truncate(self.authored_resource_count);
+        self.project.format_version = self.authored_format_version;
         self.avi_streams.clear();
         self.player.reset(&self.project);
         if let Some(error) = self.player.bitmap_error() {
@@ -804,6 +854,11 @@ impl WebPlayer {
             .object_stop_all_movie_clips(&self.project, &object_ref(target)?)
             .map_err(display_error)
     }
+    pub fn discard_provisional_display(&mut self, target: &str) -> Result<bool, JsValue> {
+        Ok(self
+            .player
+            .discard_provisional_display(&object_ref(target)?))
+    }
     pub fn create_linked(&mut self, linkage_id: &str) -> Result<String, JsValue> {
         serde_json::to_string(
             &self
@@ -983,6 +1038,7 @@ impl WebPlayer {
                 as2_replace,
             )
             .map_err(display_error)?;
+        self.restore_authored_nfpub_entries();
         serde_json::to_string(&mounted).map_err(display_error)
     }
     pub fn hydrate_mounted_resource_rgba(
@@ -997,12 +1053,11 @@ impl WebPlayer {
             .map_err(display_error)
     }
     pub fn drain_retired_published_prefixes(&mut self) -> Result<String, JsValue> {
-        serde_json::to_string(
-            &self
-                .player
-                .drain_retired_published_prefixes(&mut self.project),
-        )
-        .map_err(display_error)
+        let prefixes = self
+            .player
+            .drain_retired_published_prefixes(&mut self.project);
+        self.restore_authored_nfpub_entries();
+        serde_json::to_string(&prefixes).map_err(display_error)
     }
     pub fn loader_unload_published(
         &mut self,
@@ -1019,6 +1074,7 @@ impl WebPlayer {
                 stop_detached,
             )
             .map_err(display_error)?;
+        self.restore_authored_nfpub_entries();
         serde_json::to_string(&mutation).map_err(display_error)
     }
     pub fn avi_open_stream(&mut self, bytes: &[u8]) -> Result<String, JsValue> {

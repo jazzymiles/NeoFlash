@@ -347,23 +347,58 @@
         }
       }
     }
-    function checkCuePoints(r,prevTime,curTime){
-      if(r.timelineOwned||disposed||r.generation!==generation)return;
+    function checkCuePoints(r,prevTime,curTime,isLoopWrap=false){
+      if((r.timelineOwned&&!r.timelineEventMode)||disposed||r.generation!==generation)return;
       const list=r.cuePoints;
       if(!Array.isArray(list)||list.length===0)return;
       if(!r.firedCues)r.firedCues=new Set();
-      const lo=Math.min(prevTime,curTime)-1e-4,hi=Math.max(prevTime,curTime)+1e-4;
-      for(let i=0;i<list.length;i++){
-        if(r.firedCues.has(i))continue;
-        const cue=list[i],ct=Number(cue?.time);
-        if(Number.isFinite(ct)&&ct>=lo&&ct<=hi){
-          r.firedCues.add(i);
+      const dur=Number(r.duration)>0?Number(r.duration):0;
+      const wrapped=Boolean(isLoopWrap||(r.timelineLoop&&dur>0&&curTime+1e-4<prevTime&&prevTime>=dur*0.5&&curTime<=dur*0.5));
+      const emitInRange=(loBound,hiBound)=>{
+        const candidates=[];
+        for(let i=0;i<list.length;i++){
+          if(r.firedCues.has(i))continue;
+          const cue=list[i],ct=Number(cue?.time);
+          if(Number.isFinite(ct)&&ct>=loBound&&ct<=hiBound)candidates.push([ct,i,cue]);
+        }
+        candidates.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+        for(const [ct,idx,cue] of candidates){
+          if(r.firedCues.has(idx))continue;
+          r.firedCues.add(idx);
           const cuePayload={name:String(cue.name||''),time:ct,type:String(cue.type||'navigation'),parameters:cue.parameters&&typeof cue.parameters==='object'?{...cue.parameters}:{}};
           recordDataBytes(r,cuePayload);
-          invokeStreamCallback(r,'onCuePoint',cuePayload);
-          if(disposed||r.generation!==generation)return;
+          if(r.timelineOwned){
+            observeController(r,'cuePoint',cuePayload);
+            let targetProxy=null;
+            for(const ctl of timelineControllers.values()){
+              if(ctl.record===r&&ctl.targetKey&&typeof proxyForRef==='function'){
+                try{targetProxy=proxyForRef(JSON.parse(ctl.targetKey));}catch(_){targetProxy=null;}
+                break;
+              }
+            }
+            options.onCuePoint?.(cuePayload,targetProxy);
+          }else{
+            invokeStreamCallback(r,'onCuePoint',cuePayload);
+          }
+          if(disposed||r.generation!==generation)return false;
         }
+        return true;
+      };
+      if(wrapped){
+        if(dur>0&&!emitInRange(prevTime-1e-4,dur+1e-4))return;
+        r.firedCues.clear();
+        emitInRange(-1e-4,curTime+1e-4);
+        return;
       }
+      if(curTime+1e-4<prevTime){
+        for(const idx of [...r.firedCues]){
+          const ct=Number(list[idx]?.time);
+          if(Number.isFinite(ct)&&ct>=curTime-1e-4)r.firedCues.delete(idx);
+        }
+        emitInRange(curTime-1e-4,curTime+1e-4);
+        return;
+      }
+      emitInRange(prevTime-1e-4,curTime+1e-4);
     }
     function later(r,fn){const epoch=generation,sequence=r.sequence;schedule(()=>{if(disposed||epoch!==generation||r.generation!==generation||r.sequence!==sequence)return;try{fn();}catch(error){if(!disposed&&epoch===generation)report(error);}});}
     function noBase(Type,predicate){Object.defineProperties(Type,{__nfIs:{value:predicate},[Symbol.hasInstance]:{value:predicate},__nfInitialize:{configurable:true,value:()=>unsupported(`${Type.name} native subclassing`)}});}
@@ -825,9 +860,11 @@
         if(allowFrame)recordFrameTick(r,nowTick);
         let next=r.time+stepSec;
         const stopAt=r.clipEndSec!==null&&r.duration>0?Math.min(r.duration,r.clipEndSec):r.duration;
+        let wrappedAvi=false;
         if(stopAt>0&&next>=stopAt){
-          if(r.timelineLoop&&r.clipEndSec===null){next=next%r.duration;if(r.aviAudio){try{r.aviAudio.currentTime=next;}catch(_){}}}
+          if(r.timelineLoop&&r.clipEndSec===null){next=next%r.duration;wrappedAvi=true;if(r.aviAudio){try{r.aviAudio.currentTime=next;}catch(_){}}}
           else{
+            checkCuePoints(r,r.time,stopAt,false);
             r.time=stopAt;if(r.receiveState?.video!==false&&r.targetVideoFps!==0)renderAviAt(r,r.time);
             clearInterval(r.aviTimer);r.aviTimer=null;
             if(r.aviAudio){try{r.aviAudio.pause();}catch(_){}}
@@ -836,7 +873,7 @@
             return;
           }
         }
-        checkCuePoints(r,r.time,next);
+        checkCuePoints(r,r.time,next,wrappedAvi);
         r.time=next;if(allowFrame)renderAviAt(r,r.time);observeController(r,'time');
       },Math.max(16,Math.round(1000/fps)));
     }
@@ -1794,14 +1831,30 @@
       return {mode:'embedded',url_or_path:timelinePath(command.resource),mime_type:'video/mp4'};
     }
     function retireTimeline(channel,retain=true){const ctl=timelineControllers.get(channel);if(!ctl)return;timelineControllers.delete(channel);const b=bindings.get(ctl.targetKey);if(b?.stream===ctl.record){b.frozen=retain?freeze(ctl.record):null;b.stream=null;b.revision=++serial;}stopMedia(ctl.record,retain);streamRecords.delete(ctl.record);collectFrames();}
-    function timelineRecord(command){
-      if(streamRecords.size>=64)throw new RangeError('Video is limited to 64 NetStream instances per publication session.');
+    function timelineRecord(command,existingCtl=null){
+      const replacingCount=existingCtl&&streamRecords.has(existingCtl.record)?1:0;
+      if(streamRecords.size-replacingCount>=64)throw new RangeError('Video is limited to 64 NetStream instances per publication session.');
       const target=timelineTarget(command.target_path),targetKey=referenceOf(target)?.key;if(!targetKey)throw new Error('Authored timeline Video placement has no stable display reference.');
       const sourceSpec=resolveTimelineSource(command);
       const connection={generation,sequence:0,local:true,legacy:false};
       const record={receiver:null,generation,connection,peerID:'timeline',sequence:0,legacy:false,timelineOwned:true,resourceId:command.resource,deploymentMode:sourceSpec.mode,sourceSpec,timelineMuted:Boolean(command.muted),timelineLoop:Boolean(command.loop_video),client:null,media:null,objectURL:null,listeners:[],frameCallback:null,frozen:null,serial:++serial,metadata:false,wanted:false,playing:false,started:false,pauseRequested:false,pendingSeek:null,width:0,height:0,duration:0,time:0,lastTime:null,volume:1,soundTransform:defaultTransformWire(1),queue:[],frameTimes:[],cuePoints:[],firedCues:null,containerFps:null,encodedBytes:0,totalBytes:0,isEmbeddedBytes:false,probeAbort:null,streamAbort:null,observedBytes:0,observedSrttMs:0,byteSamples:[],maxBytesPerSec:0,dataByteCount:0,dataSamples:[],isLiveStream:false,aggregateMessages:false};
-      streamRecords.add(record);attachRecord(target,record);load(record,sourceSpec.url_or_path,sourceSpec);record.timelineMuted=Boolean(command.muted);record.timelineLoop=Boolean(command.loop_video);if(record.media)record.media.loop=Boolean(command.loop_video);audio(record);
-      const ctl={record,targetKey,resource:command.resource,mode:sourceSpec.mode,sourceKey:`${sourceSpec.mode}:${sourceSpec.url_or_path}`};timelineControllers.set(command.channel,ctl);return ctl;
+      streamRecords.add(record);
+      try{
+        load(record,sourceSpec.url_or_path,sourceSpec);
+      }catch(err){
+        try{stopMedia(record,false);}catch(_){}
+        record.receivePolicy?.free?.();
+        record.receivePolicy=null;
+        streamRecords.delete(record);
+        collectFrames();
+        throw err;
+      }
+      if(existingCtl&&timelineControllers.get(command.channel)===existingCtl){
+        retireTimeline(command.channel,false);
+      }
+      attachRecord(target,record);
+      record.timelineMuted=Boolean(command.muted);record.timelineLoop=Boolean(command.loop_video);if(record.media)record.media.loop=Boolean(command.loop_video);audio(record);
+      const ctl={record,targetKey,layerId:command.layer_id||null,resource:command.resource,mode:sourceSpec.mode,sourceKey:`${sourceSpec.mode}:${sourceSpec.url_or_path}`};timelineControllers.set(command.channel,ctl);return ctl;
     }
     function timelineSeek(record,milliseconds,loop,force=false){let seconds=Math.max(0,Number(milliseconds)||0)/1000;record.timelineLoop=Boolean(loop);if(record.aviAudio)record.aviAudio.loop=Boolean(loop);if(record.metadata&&record.duration>0)seconds=loop?seconds%record.duration:Math.min(seconds,record.duration);if(hasAvi(record)){const close=record.playing&&Math.abs(record.time-seconds)<=0.08;if(!close||force){record.time=seconds;if(record.aviAudio&&Math.abs((Number(record.aviAudio.currentTime)||0)-seconds)>0.12){try{record.aviAudio.currentTime=seconds;}catch(_){}}renderAviAt(record,seconds);}return;}if(!record.media){record.pendingSeek=seconds;record.time=seconds;return;}const current=Number(record.media.currentTime)||0,close=record.playing&&Math.abs(current-seconds)<=0.08;if(record.metadata&&(!close||force))seek(record,seconds);else if(!record.metadata)record.pendingSeek=seconds;record.time=close&&!force?current:seconds;}
     function timeline(commands){
@@ -1811,7 +1864,8 @@
         if(command.op==='seek_and_present'||command.op==='start_event'){
           let ctl=timelineControllers.get(command.channel);const target=timelineTarget(command.target_path),targetKey=referenceOf(target)?.key;
           const nextSpec=command.source&&typeof command.source==='object'?`${command.source.mode}:${command.source.url_or_path}`:null;
-          if(!ctl||ctl.resource!==command.resource||ctl.targetKey!==targetKey||(nextSpec&&ctl.sourceKey&&ctl.sourceKey!==nextSpec)){if(ctl)retireTimeline(command.channel,false);ctl=timelineRecord(command);}
+          if(!ctl||ctl.resource!==command.resource||ctl.targetKey!==targetKey||(nextSpec&&ctl.sourceKey&&ctl.sourceKey!==nextSpec)){ctl=timelineRecord(command,ctl);}
+          ctl.layerId=command.layer_id||ctl.layerId||null;
           const r=ctl.record;r.timelineEventMode=command.op==='start_event';r.timelineMuted=Boolean(command.muted);r.timelineLoop=Boolean(command.loop_video);if(r.media)r.media.loop=Boolean(command.loop_video);audio(r);
           timelineSeek(r,command.op==='start_event'?command.start_offset_ms:command.target_time_ms,command.loop_video,command.op==='start_event'||!command.playing);
           if(command.op==='start_event'||command.playing){r.wanted=true;playNative(r);}else pause(r);
@@ -1819,7 +1873,40 @@
         else if(command.op==='stop'){for(const[channel,ctl]of [...timelineControllers])if(ctl.resource===command.resource)retireTimeline(channel,true);}
         else if(command.op==='pause_streams'){for(const ctl of timelineControllers.values())if(ctl.record.wanted||ctl.record.playing)pause(ctl.record);}
         else if(command.op==='stop_all'){for(const channel of [...timelineControllers.keys()])retireTimeline(channel,false);}
-        else if(command.op!=='cue_point_triggered')throw new TypeError(`Unknown timeline video command '${command.op}'.`);
+        else if(command.op==='cue_point_triggered'){
+          const rawCue=command.cue_point||{};
+          const paramsObj={};
+          if(Array.isArray(rawCue.parameters)){
+            for(const pair of rawCue.parameters){if(Array.isArray(pair)&&pair.length>=2)paramsObj[String(pair[0])]=pair[1];}
+          }else if(rawCue.parameters&&typeof rawCue.parameters==='object'){
+            Object.assign(paramsObj,rawCue.parameters);
+          }
+          const rawKind=String(rawCue.kind||rawCue.type||'event');
+          const cueType=rawKind==='action_script'?'actionscript':rawKind;
+          const cueTime=rawCue.time!==undefined?Number(rawCue.time):(Number(rawCue.time_ms)||0)/1000;
+          const cuePayload={
+            name:String(rawCue.name||''),
+            time:cueTime,
+            type:cueType,
+            parameters:paramsObj,
+            frame:Number(command.frame)||0,
+            layerId:String(command.layer_id||''),
+            resource:String(command.resource||''),
+          };
+          let matchedAny=false;
+          for(const ctl of timelineControllers.values()){
+            if((command.layer_id&&ctl.layerId&&ctl.layerId!==command.layer_id)||(command.resource&&ctl.resource!==command.resource))continue;
+            matchedAny=true;
+            observeController(ctl.record,'cuePoint',cuePayload);
+            let targetProxy=null;
+            if(ctl.targetKey&&typeof proxyForRef==='function'){
+              try{targetProxy=proxyForRef(JSON.parse(ctl.targetKey));}catch(_){targetProxy=null;}
+            }
+            options.onCuePoint?.(cuePayload,targetProxy);
+          }
+          if(!matchedAny)options.onCuePoint?.(cuePayload,null);
+          after(generation);
+        }else throw new TypeError(`Unknown timeline video command '${command.op}'.`);
       }
       changed();
     }

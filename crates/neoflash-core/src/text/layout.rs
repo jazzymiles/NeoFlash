@@ -447,7 +447,7 @@ fn line_advance_for(max_size: f64, leading: f64, leading_mode: &str) -> f64 {
     }
 }
 
-fn effective_run_format(base: &TextFormat, field: &TextFieldState) -> TextFormat {
+pub(super) fn effective_run_format(base: &TextFormat, field: &TextFieldState) -> TextFormat {
     let mut fmt = base.clone();
     if field.superscript || field.subscript {
         fmt.size = (fmt.size * 0.65).max(1.0);

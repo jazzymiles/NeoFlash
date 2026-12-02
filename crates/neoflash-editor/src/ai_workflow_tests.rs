@@ -962,18 +962,20 @@ fn t305_preferences_ai_crud_default_selection_and_ready_command_gating() {
     let first_id = modal.profile_id.clone();
     editor.ai_connection_modal = None;
     editor.save_ai_connection_modal(modal);
-    assert_eq!(
-        editor.ai_manager.profile_status(
-            editor
-                .preferences
-                .as_ref()
-                .unwrap()
-                .ai
-                .profile(&first_id)
-                .unwrap()
-        ),
-        AiConnectionStatus::Ready
-    );
+    {
+        let draft = editor.preferences.as_ref().unwrap();
+        let saved_p1 = draft.ai.profile(&first_id).unwrap();
+        // ED-46: Live ai_manager remains untouched until outer Preferences Save, while
+        // PreferencesDraft stages the secret and Ready test state.
+        assert_eq!(
+            editor.ai_manager.profile_status(saved_p1),
+            AiConnectionStatus::NoKey
+        );
+        assert_eq!(
+            draft.profile_status(&editor.ai_manager, saved_p1),
+            AiConnectionStatus::Ready
+        );
+    }
 
     // Add a second profile (Anthropic): verify NoKey -> NotTested -> Ready transitions.
     let draft_ai_2 = editor.preferences.as_ref().unwrap().ai.clone();
@@ -984,7 +986,11 @@ fn t305_preferences_ai_crud_default_selection_and_ready_command_gating() {
     let second_id = modal2.profile_id.clone();
     let profile_no_key = modal2.build_profile();
     assert_eq!(
-        editor.ai_manager.profile_status(&profile_no_key),
+        editor
+            .preferences
+            .as_ref()
+            .unwrap()
+            .profile_status(&editor.ai_manager, &profile_no_key),
         AiConnectionStatus::NoKey
     );
 
@@ -999,20 +1005,35 @@ fn t305_preferences_ai_crud_default_selection_and_ready_command_gating() {
         .unwrap()
         .clone();
     assert_eq!(
-        editor.ai_manager.profile_status(&saved_p2),
+        editor
+            .preferences
+            .as_ref()
+            .unwrap()
+            .profile_status(&editor.ai_manager, &saved_p2),
         AiConnectionStatus::NotTested
     );
 
     // Edit modal never exposes stored key in `api_key_input`, and blank input preserves the key.
+    let has_staged_p2_secret = editor
+        .preferences
+        .as_ref()
+        .unwrap()
+        .has_secret_for_profile(&editor.ai_manager, &saved_p2);
+    let staged_p2_secret = editor
+        .preferences
+        .as_ref()
+        .unwrap()
+        .staged_secret_for_profile(&saved_p2)
+        .map(str::to_owned);
     let mut edit_modal = AiConnectionModal::new_edit(
         &saved_p2,
-        editor.ai_manager.has_secret(&second_id),
+        has_staged_p2_secret,
         AiConnectionModalTarget::Preferences,
     );
     assert!(edit_modal.api_key_input.is_empty());
     assert!(edit_modal.has_stored_key);
     with_test_loopback_http_override(&conn_server.origin, || {
-        edit_modal.run_test(&editor.ai_manager);
+        edit_modal.run_test_with_staged_secret(&editor.ai_manager, staged_p2_secret.as_deref());
     });
     assert_eq!(
         edit_modal.test_outcome,
@@ -1884,4 +1905,155 @@ fn t311_ai_proposal_language_resolution_secret_error_surfacing_and_custom_redact
         .get(crate::workspace::PREFS_KEY)
         .expect("workspace prefs saved");
     assert!(saved_json.contains("Local Ollama"));
+}
+
+#[test]
+fn t511_ed116_ed117_ed118_secret_cache_bounded_context_and_cross_chunk_redaction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpySecretStore {
+        gets: Arc<AtomicUsize>,
+        inner: crate::ai_connections::MemorySecretStore,
+    }
+    impl crate::ai_connections::SecretStore for SpySecretStore {
+        fn get_secret(
+            &self,
+            profile_id: &str,
+        ) -> Result<Option<String>, crate::ai_connections::AiConnectionError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_secret(profile_id)
+        }
+        fn set_secret(
+            &self,
+            profile_id: &str,
+            secret: &str,
+        ) -> Result<(), crate::ai_connections::AiConnectionError> {
+            self.inner.set_secret(profile_id, secret)
+        }
+        fn delete_secret(
+            &self,
+            profile_id: &str,
+        ) -> Result<(), crate::ai_connections::AiConnectionError> {
+            self.inner.delete_secret(profile_id)
+        }
+    }
+
+    // ED-116: Repeated 60 Hz Preferences / AI Connections status checks hit SecretStore once per profile, not every repaint!
+    let gets = Arc::new(AtomicUsize::new(0));
+    let spy = Arc::new(SpySecretStore {
+        gets: Arc::clone(&gets),
+        inner: crate::ai_connections::MemorySecretStore::new(),
+    });
+    let mut mgr = crate::ai_connections::AiConnectionManager::new(spy);
+    let prof = AiProviderProfile::new(
+        "oa-cached",
+        "OpenAI",
+        AiProviderKind::OpenAi,
+        "https://api.openai.com",
+        "gpt-4o",
+    );
+    mgr.set_secret_for_profile(&prof, "sk-cachedSecretValue987654321")
+        .unwrap();
+    gets.store(0, Ordering::SeqCst);
+    for _ in 0..60 {
+        assert!(mgr.has_secret_for_profile(&prof));
+        let _ = mgr.profile_status(&prof);
+    }
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        1,
+        "ED-116: 60 repaints must only query SecretStore once when cached"
+    );
+    mgr.clear_secret_presence_cache();
+    assert!(mgr.has_secret_for_profile(&prof));
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        2,
+        "reopening Preferences invalidates secret presence cache cleanly"
+    );
+
+    // ED-117: 200 selected elements cap serialized summaries at MAX_SUMMARY_SELECTED_ELEMENTS (128) + total count, using byte_len().
+    let mut proj = Project::blank();
+    proj.resources.push(
+        ResourceUnit::from_bytes(
+            "bmp-ref",
+            "hero.png",
+            "image/png",
+            &[0x89, b'P', b'N', b'G'],
+        )
+        .unwrap(),
+    );
+    let mut sel_ids = Vec::with_capacity(200);
+    for idx in 0..200 {
+        let eid = format!("sel-el-{idx}");
+        sel_ids.push(eid.clone());
+        let kind = if idx == 199 {
+            ElementKind::Bitmap {
+                resource_id: "bmp-ref".into(),
+                width: 10,
+                height: 10,
+                smoothing: false,
+            }
+        } else {
+            ElementKind::Rectangle {
+                width: 8.0,
+                height: 8.0,
+                fill: [0, 0, 0, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            }
+        };
+        proj.symbols[0].timeline.layers[0].keyframes[0]
+            .elements
+            .push(Element {
+                id: eid,
+                kind,
+                ..Default::default()
+            });
+    }
+    let root_id = proj.root.clone();
+    let pack = crate::ai_connections::AiContextPack::from_editor_selection(
+        &proj, &root_id, 0, &sel_ids, None,
+    );
+    assert_eq!(
+        pack.selected_elements.len(),
+        crate::ai_connections::MAX_SUMMARY_SELECTED_ELEMENTS
+    );
+    assert_eq!(pack.selected_element_total, 200);
+    assert_eq!(pack.selected_assets.len(), 1);
+    assert_eq!(pack.selected_assets[0].byte_len, 4);
+    assert!(
+        pack.omitted_items_note()
+            .as_deref()
+            .is_some_and(|n| n.contains("72 additional selected elements"))
+    );
+
+    // ED-118: Keychain interactive stdin line contains hex-encoded secret (never raw -w argv), plus cross-chunk SSE & non-streaming redaction!
+    let line = crate::ai_connections::build_security_interactive_add_line(
+        "com.neoflash.test",
+        "prof-1",
+        "sk-superSecret'Quote\"Space",
+    )
+    .unwrap();
+    assert!(line.starts_with("add-generic-password -U -s \"com.neoflash.test\" -a \"prof-1\" -X "));
+    assert!(!line.contains("sk-superSecret"));
+    assert!(
+        crate::ai_connections::build_security_interactive_add_line(
+            "com.neoflash.test",
+            "bad\naccount",
+            "sk-12345"
+        )
+        .is_err()
+    );
+
+    let mut redactor = crate::ai_connections::StreamingSecretRedactor::default();
+    let d1 = redactor.push_chunk("Token is sk-proj-split");
+    let d2 = redactor.push_chunk("Secret999888777 and Bearer ");
+    let d3 = redactor.push_chunk("bearerSplitTok444 done.");
+    let d4 = redactor.finish();
+    let combined = format!("{d1}{d2}{d3}{d4}");
+    assert!(!combined.contains("sk-proj-split"));
+    assert!(!combined.contains("Secret999888777"));
+    assert!(!combined.contains("bearerSplitTok444"));
+    assert!(combined.contains("[REDACTED_SECRET]"));
 }

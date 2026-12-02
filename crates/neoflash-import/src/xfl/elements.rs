@@ -14,7 +14,6 @@ impl Parser<'_> {
         if tag == "DOMShape" {
             return self.shape(node, base_id, file).unwrap_or_default();
         }
-        let location = self.location(node, file);
         if tag == "DOMGroup" {
             self.audit(
                 node,
@@ -26,7 +25,7 @@ impl Parser<'_> {
             if depth >= 32 {
                 self.report.error(
                     "xfl_group_depth",
-                    &location,
+                    self.location(node, file),
                     "Nested DOMGroup depth exceeds 32 levels.",
                 );
                 return vec![];
@@ -86,6 +85,11 @@ impl Parser<'_> {
         let mut accessibility = None;
         let mut filters = Vec::new();
         let mut instance_behavior = None;
+        let location = if matches!(tag, "DOMRectangleObject" | "DOMOvalObject") {
+            String::new()
+        } else {
+            self.location(node, file)
+        };
         let kind = match tag {
             "DOMSymbolInstance" => {
                 self.audit(
@@ -447,7 +451,8 @@ impl Parser<'_> {
                     self.number(node, "centerPoint3DY", 0., file);
                 }
                 if let Some(filters_node) = child(node, "filters") {
-                    self.audit_filters(filters_node, file, &location);
+                    let loc = self.location(node, file);
+                    self.audit_filters(filters_node, file, &loc);
                 }
                 if let Some(pd_node) = child(node, "persistentData") {
                     self.audit_persistent_data(pd_node, file);
@@ -532,7 +537,8 @@ impl Parser<'_> {
                     &["matrix", "transformationPoint", "color", "filters"],
                 );
                 if let Some(filters_node) = child(node, "filters") {
-                    self.audit_filters(filters_node, file, &location);
+                    let loc = self.location(node, file);
+                    self.audit_filters(filters_node, file, &loc);
                 }
                 let target = node.attribute("libraryItemName").unwrap_or("");
                 let asset = self.videos.get(target).cloned();
@@ -587,7 +593,8 @@ impl Parser<'_> {
                     &["matrix", "transformationPoint", "color", "filters"],
                 );
                 if let Some(filters_node) = child(node, "filters") {
-                    self.audit_filters(filters_node, file, &location);
+                    let loc = self.location(node, file);
+                    self.audit_filters(filters_node, file, &loc);
                 }
                 if node.attribute("centerPoint3DX").is_some()
                     || node.attribute("centerPoint3DY").is_some()
@@ -676,7 +683,8 @@ impl Parser<'_> {
                     ],
                 );
                 if let Some(filters_node) = child(node, "filters") {
-                    self.audit_filters(filters_node, file, &location);
+                    let loc = self.location(node, file);
+                    self.audit_filters(filters_node, file, &loc);
                 }
                 if let Some(pd_node) = child(node, "persistentData") {
                     self.audit_persistent_data(pd_node, file);
@@ -1235,7 +1243,8 @@ impl Parser<'_> {
                     ],
                 );
                 if let Some(filters_node) = child(node, "filters") {
-                    self.audit_filters(filters_node, file, &location);
+                    let loc = self.location(node, file);
+                    self.audit_filters(filters_node, file, &loc);
                 }
                 if let Some(tlf_fonts) = child(node, "tlfFonts") {
                     self.audit(tlf_fonts, file, &[], &["TLFFont"]);
@@ -1355,7 +1364,8 @@ impl Parser<'_> {
                     ],
                 );
                 if let Some(filters_node) = child(node, "filters") {
-                    self.audit_filters(filters_node, file, &location);
+                    let loc = self.location(node, file);
+                    self.audit_filters(filters_node, file, &loc);
                 }
                 let fill = if let Some(fill_wrapper) = child(node, "fill") {
                     self.audit(
@@ -1372,10 +1382,11 @@ impl Parser<'_> {
                     if let Some(solid) = child(fill_wrapper, "SolidColor") {
                         self.audit(solid, file, &["color", "alpha"], &[]);
                         let alpha = self.number(solid, "alpha", 1., file);
-                        self.color(
+                        self.color_on_node(
+                            node,
+                            file,
                             solid.attribute("color").unwrap_or("#000000"),
                             alpha,
-                            &location,
                         )
                     } else if let Some(grad) = child(fill_wrapper, "LinearGradient")
                         .or_else(|| child(fill_wrapper, "RadialGradient"))
@@ -1383,17 +1394,18 @@ impl Parser<'_> {
                         self.audit_unmodeled_xfl_subtree(grad, file);
                         self.report.warning(
                             "xfl_primitive_approximated",
-                            &location,
+                            self.location(node, file),
                             "Gradient fill on primitive object is approximated using its first stop color.",
                         );
                         if let Some(entry) =
                             elements(grad).find(|n| n.has_tag_name("GradientEntry"))
                         {
                             let alpha = self.number(entry, "alpha", 1.0, file);
-                            self.color(
+                            self.color_on_node(
+                                node,
+                                file,
                                 entry.attribute("color").unwrap_or("#000000"),
                                 alpha,
-                                &location,
                             )
                         } else {
                             [0, 0, 0, 255]
@@ -1402,7 +1414,7 @@ impl Parser<'_> {
                         self.audit_unmodeled_xfl_subtree(bf, file);
                         self.report.warning(
                             "xfl_primitive_approximated",
-                            &location,
+                            self.location(node, file),
                             "BitmapFill on primitive object is approximated as solid gray.",
                         );
                         [128, 128, 128, 255]
@@ -1431,7 +1443,7 @@ impl Parser<'_> {
                         if stroke_node.tag_name().name() != "SolidStroke" {
                             self.report.warning(
                                 "primitive_stroke",
-                                &location,
+                                self.location(node, file),
                                 "Patterned stroke on primitive object is approximated as a solid stroke.",
                             );
                         }
@@ -1442,10 +1454,11 @@ impl Parser<'_> {
                             && let Some(solid) = child(sfill, "SolidColor")
                         {
                             let alpha = self.number(solid, "alpha", 1.0, file);
-                            self.color(
+                            self.color_on_node(
+                                node,
+                                file,
                                 solid.attribute("color").unwrap_or("#000000"),
                                 alpha,
-                                &location,
                             )
                         } else {
                             [0, 0, 0, 255]
@@ -1475,7 +1488,7 @@ impl Parser<'_> {
                     if raw_radii.iter().any(|&r| r < 0.0) {
                         self.report.warning(
                             "xfl_primitive_approximated",
-                            &location,
+                            self.location(node, file),
                             "Negative (inverted) rectangle corner radii are clamped to 0.",
                         );
                     }

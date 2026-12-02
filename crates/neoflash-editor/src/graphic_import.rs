@@ -3784,34 +3784,22 @@ pub(crate) fn merge_graphic_resources(
     Ok(())
 }
 
-fn remap_timeline_bitmap_resources(
-    timeline: &mut Timeline,
+fn validate_timeline_bitmap_resources(
+    timeline: &Timeline,
     ids: &HashMap<String, String>,
 ) -> Result<(), String> {
-    for layer in &mut timeline.layers {
-        for key in &mut layer.keyframes {
-            if let Some(sound) = &mut key.sound
-                && let Some(next_id) = ids.get(&sound.resource)
-            {
-                sound.resource = next_id.clone();
+    for layer in &timeline.layers {
+        for key in &layer.keyframes {
+            for fill in &key.bitmap_fills {
+                if !ids.contains_key(&fill.resource_id) {
+                    return Err("Missing imported image bytes.".into());
+                }
             }
-            if let Some(video) = &mut key.video
-                && let Some(next_id) = ids.get(&video.resource)
-            {
-                video.resource = next_id.clone();
-            }
-            for fill in &mut key.bitmap_fills {
-                fill.resource_id = ids
-                    .get(&fill.resource_id)
-                    .ok_or("Missing imported image bytes.")?
-                    .clone();
-            }
-            for element in &mut key.elements {
-                if let ElementKind::Bitmap { resource_id, .. } = &mut element.kind {
-                    *resource_id = ids
-                        .get(resource_id)
-                        .ok_or("Missing imported image bytes.")?
-                        .clone();
+            for element in &key.elements {
+                if let ElementKind::Bitmap { resource_id, .. } = &element.kind
+                    && !ids.contains_key(resource_id)
+                {
+                    return Err("Missing imported image bytes.".into());
                 }
             }
         }
@@ -3864,11 +3852,11 @@ fn merge_import_graphic_resources(
         }
     }
     if let Some(timeline) = &mut item.timeline_override {
-        remap_timeline_bitmap_resources(timeline, &ids)?;
+        validate_timeline_bitmap_resources(timeline, &ids)?;
         timeline.remap_resource_ids(&ids);
     }
     for helper in &mut item.helper_symbols {
-        remap_timeline_bitmap_resources(&mut helper.timeline, &ids)?;
+        validate_timeline_bitmap_resources(&helper.timeline, &ids)?;
         helper.timeline.remap_resource_ids(&ids);
     }
     Ok(())
@@ -4175,9 +4163,7 @@ fn prepare_swf_graphic(
         ));
     }
     *remaining = remaining.saturating_sub(len);
-    let report =
-        neoflash_import::inspect(path).map_err(|e| format!("{display} [swf-inspect]: {e}"))?;
-    let mut imported = neoflash_import::import_project(path)
+    let (mut imported, report) = neoflash_import::import_project_with_report(path)
         .map_err(|e| format!("{display} [swf-import]: {e}"))?;
     freshen_imported_project_ids(&mut imported, "swf");
     let root_id = imported.root.clone();

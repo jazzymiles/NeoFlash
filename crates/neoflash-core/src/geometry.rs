@@ -468,31 +468,44 @@ pub fn hit_test_path(
         ));
     }
     let contours = flatten_path(commands, options)?;
-    let mut winding = 0i64;
-    let mut crossings = 0u64;
     let stroke_distance = (stroke_width * 0.5).powi(2);
-    for contour in &contours {
-        if contour.points.len() < 2 {
-            continue;
-        }
-        for edge in contour.points.windows(2) {
-            if stroke_width > 0.
-                && distance_to_segment_squared(point, edge[0], edge[1]) <= stroke_distance
+    if stroke_width > 0. {
+        for contour in &contours {
+            if contour.points.len() < 2 {
+                continue;
+            }
+            for edge in contour.points.windows(2) {
+                if distance_to_segment_squared(point, edge[0], edge[1]) <= stroke_distance {
+                    return Ok(true);
+                }
+            }
+            if contour.closed
+                && distance_to_segment_squared(
+                    point,
+                    *contour.points.last().unwrap(),
+                    contour.points[0],
+                ) <= stroke_distance
             {
                 return Ok(true);
             }
         }
-        if contour.closed
-            && stroke_width > 0.
-            && distance_to_segment_squared(
-                point,
-                *contour.points.last().unwrap(),
-                contour.points[0],
-            ) <= stroke_distance
-        {
-            return Ok(true);
-        }
-        if !fill_enabled {
+    }
+    Ok(fill_enabled && hit_test_flattened_fill(&contours, rule, point))
+}
+
+/// Zero-allocation fill winding/parity hit-test over already-flattened contours (`RT-78`).
+pub(crate) fn hit_test_flattened_fill(
+    contours: &[FlattenedContour],
+    rule: FillRule,
+    point: Point,
+) -> bool {
+    if !point[0].is_finite() || !point[1].is_finite() {
+        return false;
+    }
+    let mut winding = 0i64;
+    let mut crossings = 0u64;
+    for contour in contours {
+        if contour.points.len() < 2 {
             continue;
         }
         for i in 0..contour.points.len() {
@@ -503,7 +516,7 @@ pub fn hit_test_path(
                 && distance_squared(a, b) > 0.
                 && distance_to_segment_squared(point, a, b) <= 1e-20
             {
-                return Ok(true);
+                return true;
             }
             if (a[1] > point[1]) != (b[1] > point[1]) {
                 let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
@@ -514,11 +527,10 @@ pub fn hit_test_path(
             }
         }
     }
-    Ok(fill_enabled
-        && match rule {
-            FillRule::NonZero => winding != 0,
-            FillRule::EvenOdd => crossings % 2 == 1,
-        })
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => crossings % 2 == 1,
+    }
 }
 
 /// Only equal command variants/counts have a defined point-to-point morph.
@@ -1246,12 +1258,55 @@ pub fn deform_point_with_pins(p: [f64; 2], pins: &[crate::WarpPin]) -> [f64; 2] 
     }
 }
 
-fn subdivide_commands_uniform(commands: &[PathCommand], subdivisions: u8) -> Vec<PathCommand> {
-    let subs = subdivisions.clamp(1, 16) as usize;
+fn projected_subdivided_command_len(commands: &[PathCommand], subs: usize) -> Option<usize> {
     if subs <= 1 {
-        return commands.to_vec();
+        return Some(commands.len());
     }
-    let mut out = Vec::with_capacity(commands.len() * subs);
+    let mut projected = 0usize;
+    let mut subpath_start = [0.0, 0.0];
+    let mut cursor = [0.0, 0.0];
+    for cmd in commands {
+        match *cmd {
+            PathCommand::MoveTo { x, y } => {
+                subpath_start = [x, y];
+                cursor = [x, y];
+                projected = projected.checked_add(1)?;
+            }
+            PathCommand::LineTo { x, y } => {
+                cursor = [x, y];
+                projected = projected.checked_add(subs)?;
+            }
+            PathCommand::QuadraticTo { x, y, .. } | PathCommand::CubicTo { x, y, .. } => {
+                cursor = [x, y];
+                projected = projected.checked_add(1)?;
+            }
+            PathCommand::Close => {
+                let extra =
+                    if (cursor[0] - subpath_start[0]).hypot(cursor[1] - subpath_start[1]) > 1e-6 {
+                        subs
+                    } else {
+                        1
+                    };
+                cursor = subpath_start;
+                projected = projected.checked_add(extra)?;
+            }
+        }
+    }
+    Some(projected)
+}
+
+fn subdivide_commands_uniform_checked(
+    commands: &[PathCommand],
+    subdivisions: u8,
+) -> Result<Vec<PathCommand>, GeometryError> {
+    let subs = subdivisions.clamp(1, 16) as usize;
+    let projected = projected_subdivided_command_len(commands, subs)
+        .filter(|&len| len <= MAX_PATH_COMMANDS)
+        .ok_or(GeometryError::ComplexityLimit)?;
+    if subs <= 1 {
+        return Ok(commands.to_vec());
+    }
+    let mut out = Vec::with_capacity(projected);
     let mut subpath_start = [0.0, 0.0];
     let mut cursor = [0.0, 0.0];
     for cmd in commands {
@@ -1304,10 +1359,152 @@ fn subdivide_commands_uniform(commands: &[PathCommand], subdivisions: u8) -> Vec
             }
         }
     }
+    Ok(out)
+}
+
+fn deform_commands_with_rig(
+    base_commands: &[PathCommand],
+    subdivisions: u8,
+    pins: &[crate::WarpPin],
+) -> Result<Vec<PathCommand>, GeometryError> {
+    let subdivided = subdivide_commands_uniform_checked(base_commands, subdivisions)?;
+    let deformed: Vec<PathCommand> = subdivided
+        .into_iter()
+        .map(|cmd| match cmd {
+            PathCommand::MoveTo { x, y } => {
+                let [nx, ny] = deform_point_with_pins([x, y], pins);
+                PathCommand::MoveTo { x: nx, y: ny }
+            }
+            PathCommand::LineTo { x, y } => {
+                let [nx, ny] = deform_point_with_pins([x, y], pins);
+                PathCommand::LineTo { x: nx, y: ny }
+            }
+            PathCommand::QuadraticTo { cx, cy, x, y } => {
+                let [ncx, ncy] = deform_point_with_pins([cx, cy], pins);
+                let [nx, ny] = deform_point_with_pins([x, y], pins);
+                PathCommand::QuadraticTo {
+                    cx: ncx,
+                    cy: ncy,
+                    x: nx,
+                    y: ny,
+                }
+            }
+            PathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } => {
+                let [ncx1, ncy1] = deform_point_with_pins([cx1, cy1], pins);
+                let [ncx2, ncy2] = deform_point_with_pins([cx2, cy2], pins);
+                let [nx, ny] = deform_point_with_pins([x, y], pins);
+                PathCommand::CubicTo {
+                    cx1: ncx1,
+                    cy1: ncy1,
+                    cx2: ncx2,
+                    cy2: ncy2,
+                    x: nx,
+                    y: ny,
+                }
+            }
+            PathCommand::Close => PathCommand::Close,
+        })
+        .collect();
+    validate_path_commands(&deformed)?;
+    Ok(deformed)
+}
+
+fn write_deformed_element_commands(
+    element: &crate::Element,
+    deformed: Vec<PathCommand>,
+    fill_rule: FillRule,
+) -> crate::Element {
+    let mut out = element.clone();
+    out.transform.primitive = None;
+    match &element.kind {
+        crate::ElementKind::Rectangle {
+            fill,
+            stroke,
+            stroke_width,
+            ..
+        }
+        | crate::ElementKind::Ellipse {
+            fill,
+            stroke,
+            stroke_width,
+            ..
+        }
+        | crate::ElementKind::Path {
+            fill,
+            stroke,
+            stroke_width,
+            ..
+        } => {
+            out.kind = crate::ElementKind::Path {
+                commands: deformed,
+                fill_rule,
+                fill: *fill,
+                stroke: *stroke,
+                stroke_width: *stroke_width,
+            };
+        }
+        crate::ElementKind::PaintedPath {
+            fill,
+            stroke,
+            fill_gradient,
+            stroke_gradient,
+            stroke_width,
+            ..
+        } => {
+            out.kind = crate::ElementKind::PaintedPath {
+                commands: deformed,
+                fill_rule,
+                fill: *fill,
+                stroke: *stroke,
+                fill_gradient: fill_gradient.clone(),
+                stroke_gradient: stroke_gradient.clone(),
+                stroke_width: *stroke_width,
+            };
+        }
+        _ => {}
+    }
     out
 }
 
-/// Apply an `AssetWarpRig` to an `Element`, deforming vector contours (or fitting a raster/instance transform) (T-112).
+/// Fallible Asset Warp application that enforces [`MAX_PATH_COMMANDS`] before allocating (`ED-30`).
+///
+/// Used by bake commands so an over-budget subdivision rejects the bake cleanly instead of
+/// producing an invalid [`crate::Element`] or dropping the authored [`crate::AssetWarpRig`].
+pub fn try_apply_asset_warp_to_element(
+    element: &crate::Element,
+    rig: &crate::AssetWarpRig,
+) -> Result<crate::Element, GeometryError> {
+    if rig.pins.is_empty() {
+        return Ok(element.clone());
+    }
+    let is_identity = rig.pins.iter().all(|pin| {
+        pin.kind == crate::WarpPinKind::Fixed
+            || ((pin.pos[0] - pin.rest_pos[0]).hypot(pin.pos[1] - pin.rest_pos[1]) <= 1e-9
+                && pin.rotation.abs() <= 1e-9)
+    });
+    if is_identity {
+        return Ok(element.clone());
+    }
+    if let Some((base_commands, fill_rule)) = element.to_path_commands() {
+        let deformed =
+            deform_commands_with_rig(&base_commands, rig.envelop_subdivisions, &rig.pins)?;
+        return Ok(write_deformed_element_commands(
+            element, deformed, fill_rule,
+        ));
+    }
+    Ok(apply_non_path_asset_warp(element, rig))
+}
+
+/// Apply an `AssetWarpRig` to an `Element` for pure preview/evaluation, automatically coarsening
+/// `envelop_subdivisions` down to fit [`MAX_PATH_COMMANDS`] (or falling back to `element.clone()`
+/// if unsubdivided geometry already exceeds budget) (`T-112`, `ED-30`).
 pub fn apply_asset_warp_to_element(
     element: &crate::Element,
     rig: &crate::AssetWarpRig,
@@ -1323,103 +1520,27 @@ pub fn apply_asset_warp_to_element(
     if is_identity {
         return element.clone();
     }
-    let mut out = element.clone();
     if let Some((base_commands, fill_rule)) = element.to_path_commands() {
-        let subdivided = subdivide_commands_uniform(&base_commands, rig.envelop_subdivisions);
-        let deformed: Vec<PathCommand> = subdivided
-            .into_iter()
-            .map(|cmd| match cmd {
-                PathCommand::MoveTo { x, y } => {
-                    let [nx, ny] = deform_point_with_pins([x, y], &rig.pins);
-                    PathCommand::MoveTo { x: nx, y: ny }
-                }
-                PathCommand::LineTo { x, y } => {
-                    let [nx, ny] = deform_point_with_pins([x, y], &rig.pins);
-                    PathCommand::LineTo { x: nx, y: ny }
-                }
-                PathCommand::QuadraticTo { cx, cy, x, y } => {
-                    let [ncx, ncy] = deform_point_with_pins([cx, cy], &rig.pins);
-                    let [nx, ny] = deform_point_with_pins([x, y], &rig.pins);
-                    PathCommand::QuadraticTo {
-                        cx: ncx,
-                        cy: ncy,
-                        x: nx,
-                        y: ny,
-                    }
-                }
-                PathCommand::CubicTo {
-                    cx1,
-                    cy1,
-                    cx2,
-                    cy2,
-                    x,
-                    y,
-                } => {
-                    let [ncx1, ncy1] = deform_point_with_pins([cx1, cy1], &rig.pins);
-                    let [ncx2, ncy2] = deform_point_with_pins([cx2, cy2], &rig.pins);
-                    let [nx, ny] = deform_point_with_pins([x, y], &rig.pins);
-                    PathCommand::CubicTo {
-                        cx1: ncx1,
-                        cy1: ncy1,
-                        cx2: ncx2,
-                        cy2: ncy2,
-                        x: nx,
-                        y: ny,
-                    }
-                }
-                PathCommand::Close => PathCommand::Close,
-            })
-            .collect();
-        out.transform.primitive = None;
-        match &element.kind {
-            crate::ElementKind::Rectangle {
-                fill,
-                stroke,
-                stroke_width,
-                ..
-            }
-            | crate::ElementKind::Ellipse {
-                fill,
-                stroke,
-                stroke_width,
-                ..
-            }
-            | crate::ElementKind::Path {
-                fill,
-                stroke,
-                stroke_width,
-                ..
-            } => {
-                out.kind = crate::ElementKind::Path {
-                    commands: deformed,
-                    fill_rule,
-                    fill: *fill,
-                    stroke: *stroke,
-                    stroke_width: *stroke_width,
-                };
-            }
-            crate::ElementKind::PaintedPath {
-                fill,
-                stroke,
-                fill_gradient,
-                stroke_gradient,
-                stroke_width,
-                ..
-            } => {
-                out.kind = crate::ElementKind::PaintedPath {
-                    commands: deformed,
-                    fill_rule,
-                    fill: *fill,
-                    stroke: *stroke,
-                    fill_gradient: fill_gradient.clone(),
-                    stroke_gradient: stroke_gradient.clone(),
-                    stroke_width: *stroke_width,
-                };
-            }
-            _ => {}
+        let max_subs = rig.envelop_subdivisions.clamp(1, 16);
+        let chosen_subs = (1..=max_subs).rev().find(|&s| {
+            projected_subdivided_command_len(&base_commands, s as usize)
+                .is_some_and(|len| len <= MAX_PATH_COMMANDS)
+        });
+        if let Some(subs) = chosen_subs
+            && let Ok(deformed) = deform_commands_with_rig(&base_commands, subs, &rig.pins)
+        {
+            return write_deformed_element_commands(element, deformed, fill_rule);
         }
-        return out;
+        return element.clone();
     }
+    apply_non_path_asset_warp(element, rig)
+}
+
+fn apply_non_path_asset_warp(
+    element: &crate::Element,
+    rig: &crate::AssetWarpRig,
+) -> crate::Element {
+    let mut out = element.clone();
     // For Bitmap or Instance elements, apply average pin translation and rotation to the element transform.
     let n = rig.pins.len() as f64;
     let mut dx = 0.0;
@@ -1640,6 +1761,19 @@ fn apply_vector_modifier_checked(
                 }
                 let n = pts.len();
                 if n < 3 {
+                    if n == 2 {
+                        out.push(PathCommand::MoveTo {
+                            x: pts[0][0],
+                            y: pts[0][1],
+                        });
+                        out.push(PathCommand::LineTo {
+                            x: pts[1][0],
+                            y: pts[1][1],
+                        });
+                        if contour.closed {
+                            out.push(PathCommand::Close);
+                        }
+                    }
                     continue;
                 }
                 for i in 0..n {
@@ -1865,15 +1999,17 @@ pub(crate) fn validate_element_appearance_complexity(
     apply_appearance_modifiers_checked(commands, &appearance.modifiers).map(|_| ())
 }
 
-/// Expand a `PatternBrushKind` stroke along `commands` into concrete path geometry (T-114).
-pub fn expand_pattern_brush_stroke(
+/// Fallible pattern-brush stroke expansion bounded by [`MAX_PATH_COMMANDS`] across all contours
+/// and preserving closed-contour closing segments (`ED-29`, `ED-31`).
+pub fn try_expand_pattern_brush_stroke(
     commands: &[PathCommand],
     width: f64,
     brush: &crate::PatternBrushKind,
-) -> Vec<PathCommand> {
-    let Ok(contours) = flatten_path(commands, FlattenOptions::default()) else {
-        return commands.to_vec();
-    };
+) -> Option<Vec<PathCommand>> {
+    if commands.len() > MAX_PATH_COMMANDS {
+        return None;
+    }
+    let contours = flatten_path(commands, FlattenOptions::default()).ok()?;
     let mut out = Vec::new();
     let hw = (width * 0.5).max(0.5);
     for contour in contours {
@@ -1881,7 +2017,7 @@ pub fn expand_pattern_brush_stroke(
             continue;
         }
         let path = crate::evaluate::motion_path_polyline(&{
-            let mut cmds = Vec::with_capacity(contour.points.len());
+            let mut cmds = Vec::with_capacity(contour.points.len() + usize::from(contour.closed));
             for (i, &[x, y]) in contour.points.iter().enumerate() {
                 if i == 0 {
                     cmds.push(PathCommand::MoveTo { x, y });
@@ -1889,21 +2025,49 @@ pub fn expand_pattern_brush_stroke(
                     cmds.push(PathCommand::LineTo { x, y });
                 }
             }
+            if contour.closed
+                && let Some(&first) = contour.points.first()
+                && contour.points.last() != Some(&first)
+            {
+                cmds.push(PathCommand::LineTo {
+                    x: first[0],
+                    y: first[1],
+                });
+            }
             cmds
         });
         let Some(guide) = path else {
             continue;
         };
         let total = guide.length();
-        if total <= 1e-6 {
+        if !total.is_finite() || total <= 1e-6 {
             continue;
         }
         match brush {
             crate::PatternBrushKind::DashPattern { dash, gap } => {
                 let d = dash.max(1.0);
                 let g = gap.max(0.5);
+                let period = d + g;
+                if !period.is_finite() || period <= 0.0 {
+                    return None;
+                }
+                let est_dashes = (total / period).floor();
+                if !est_dashes.is_finite() || est_dashes > (MAX_PATH_COMMANDS as f64) {
+                    return None;
+                }
+                let est_cmds = (est_dashes as usize).saturating_add(1).checked_mul(5)?;
+                if out
+                    .len()
+                    .checked_add(est_cmds)
+                    .is_none_or(|n| n > MAX_PATH_COMMANDS)
+                {
+                    return None;
+                }
                 let mut s = 0.0;
                 while s < total {
+                    if out.len() + 5 > MAX_PATH_COMMANDS {
+                        return None;
+                    }
                     let s_end = (s + d).min(total);
                     let p0 = guide.point_at(s);
                     let p1 = guide.point_at(s_end);
@@ -1928,13 +2092,20 @@ pub fn expand_pattern_brush_stroke(
                         y: p0[1] - ny,
                     });
                     out.push(PathCommand::Close);
-                    s += d + g;
+                    s += period;
                 }
             }
             crate::PatternBrushKind::ArtStretch {
                 stamp_commands,
                 nominal_length,
             } => {
+                if out
+                    .len()
+                    .checked_add(stamp_commands.len())
+                    .is_none_or(|n| n > MAX_PATH_COMMANDS)
+                {
+                    return None;
+                }
                 let nom = nominal_length.max(1.0);
                 let map_pt = |x: f64, y: f64| -> [f64; 2] {
                     let s = (x / nom).clamp(0.0, 1.0) * total;
@@ -1995,6 +2166,13 @@ pub fn expand_pattern_brush_stroke(
                 let mut s = 0.0;
                 let mut count = 0usize;
                 while s < total && count < 256 {
+                    if out
+                        .len()
+                        .checked_add(tile_commands.len())
+                        .is_none_or(|n| n > MAX_PATH_COMMANDS)
+                    {
+                        return None;
+                    }
                     let base = guide.point_at(s);
                     let ang = guide.tangent_at(s).to_radians();
                     let (sin, cos) = ang.sin_cos();
@@ -2064,6 +2242,14 @@ pub fn expand_pattern_brush_stroke(
                 };
                 let step = (wl * 0.25).max(1.5);
                 let steps = ((total / step).ceil() as usize).clamp(2, 512);
+                let add_cmds = (steps + 1) * 2 + 1;
+                if out
+                    .len()
+                    .checked_add(add_cmds)
+                    .is_none_or(|n| n > MAX_PATH_COMMANDS)
+                {
+                    return None;
+                }
                 let mut left_side = Vec::with_capacity(steps + 1);
                 let mut right_side = Vec::with_capacity(steps + 1);
                 for idx in 0..=steps {
@@ -2071,7 +2257,6 @@ pub fn expand_pattern_brush_stroke(
                     let base = guide.point_at(s);
                     let ang = guide.tangent_at(s).to_radians();
                     let (sin, cos) = ang.sin_cos();
-                    // Deterministic dual-harmonic organic edge jitter + width modulation
                     let phase = (s / wl) * std::f64::consts::TAU;
                     let jitter = amp * (0.65 * phase.sin() + 0.35 * (phase * 2.3 + 1.1).cos());
                     let half_w = (hw + 0.35 * amp * (phase * 1.7).sin()).max(0.35);
@@ -2114,10 +2299,12 @@ pub fn expand_pattern_brush_stroke(
                 let mut s = 0.0;
                 let mut idx = 0u32;
                 while s <= total && idx < 512 {
+                    if out.len() + 6 > MAX_PATH_COMMANDS {
+                        return None;
+                    }
                     let base = guide.point_at(s);
                     let ang = guide.tangent_at(s).to_radians();
                     let (sin, cos) = ang.sin_cos();
-                    // Deterministic Halton-like scatter across stroke half-width
                     let hash = idx.wrapping_mul(2_654_435_761);
                     let u_off = ((hash & 0xFFFF) as f64 / 65535.0) * 2.0 - 1.0;
                     let scale_r = 0.65 + 0.55 * (((hash >> 16) & 0xFF) as f64 / 255.0);
@@ -2179,6 +2366,9 @@ pub fn expand_pattern_brush_stroke(
                 let mut s = 0.0;
                 let mut count = 0usize;
                 while s <= total && count < 512 {
+                    if out.len() + 5 > MAX_PATH_COMMANDS {
+                        return None;
+                    }
                     let base = guide.point_at(s);
                     let ang = guide.tangent_at(s).to_radians() + rel_rad;
                     let (sin, cos) = ang.sin_cos();
@@ -2209,7 +2399,17 @@ pub fn expand_pattern_brush_stroke(
             }
         }
     }
-    out
+    (out.len() <= MAX_PATH_COMMANDS).then_some(out)
+}
+
+/// Expand a `PatternBrushKind` stroke along `commands` into concrete path geometry (T-114).
+/// Falls back cleanly to `commands` when expansion would exceed [`MAX_PATH_COMMANDS`] (`ED-31`).
+pub fn expand_pattern_brush_stroke(
+    commands: &[PathCommand],
+    width: f64,
+    brush: &crate::PatternBrushKind,
+) -> Vec<PathCommand> {
+    try_expand_pattern_brush_stroke(commands, width, brush).unwrap_or_else(|| commands.to_vec())
 }
 
 /// Evaluate an `ElementAppearance` (modifiers, multiple fills/strokes, pattern brushes, or text bindings) into concrete `Element`s (T-114).
@@ -2437,17 +2637,20 @@ pub fn evaluate_element_appearance(
             } => {
                 item.transform.alpha = (item.transform.alpha * opacity).clamp(0.0, 1.0);
                 let stroke_cmds = if offset_distance.abs() > 1e-6 {
-                    apply_vector_modifier(
+                    apply_vector_modifier_checked(
                         &commands,
                         &crate::VectorModifier::OffsetContour {
                             delta: *offset_distance,
                         },
                     )
+                    .unwrap_or_else(|| commands.clone())
                 } else {
                     commands.clone()
                 };
-                if let Some(brush) = pattern_brush {
-                    let expanded = expand_pattern_brush_stroke(&stroke_cmds, *width, brush);
+                if let Some(brush) = pattern_brush
+                    && let Some(expanded) =
+                        try_expand_pattern_brush_stroke(&stroke_cmds, *width, brush)
+                {
                     item.kind = crate::ElementKind::Path {
                         commands: expanded,
                         fill_rule: crate::FillRule::NonZero,

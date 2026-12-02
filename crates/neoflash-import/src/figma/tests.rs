@@ -4940,3 +4940,130 @@ fn t414_p1_11_p2_13_p3_15_clipped_frame_border_above_children_corrupt_chunk1_and
         "corrupt fig-kiwi chunk 1 must return Err, never silent empty success"
     );
 }
+
+#[test]
+fn figma_rest_nodes_selection_and_duplicate_page_ids_roundtrip_consistently() {
+    let nodes_json = r#"{
+      "name": "NodesSelectionKit",
+      "nodes": {
+        "1:10": {
+          "document": {
+            "id": "1:10",
+            "name": "DesktopHero",
+            "type": "FRAME",
+            "absoluteBoundingBox": { "x": 0, "y": 0, "width": 800, "height": 600 },
+            "children": [
+              {
+                "id": "1:11",
+                "name": "RectA",
+                "type": "RECTANGLE",
+                "absoluteBoundingBox": { "x": 10, "y": 10, "width": 100, "height": 80 },
+                "fills": [{ "type": "SOLID", "color": { "r": 1.0, "g": 0.2, "b": 0.2, "a": 1.0 } }]
+              }
+            ]
+          }
+        },
+        "1:99": null,
+        "2:20": {
+          "document": {
+            "id": "2:20",
+            "name": "MobileCard",
+            "type": "FRAME",
+            "absoluteBoundingBox": { "x": 0, "y": 0, "width": 360, "height": 640 },
+            "children": [
+              {
+                "id": "2:21",
+                "name": "RectB",
+                "type": "RECTANGLE",
+                "absoluteBoundingBox": { "x": 20, "y": 20, "width": 80, "height": 60 },
+                "fills": [{ "type": "SOLID", "color": { "r": 0.2, "g": 0.6, "b": 1.0, "a": 1.0 } }]
+              }
+            ]
+          }
+        }
+      }
+    }"#;
+
+    let summary = inspect_figma_bytes(nodes_json.as_bytes(), "NodesSelectionKit").unwrap();
+    assert_eq!(summary.pages.len(), 2);
+    assert_eq!(summary.pages[0].id, "canvas-0");
+    assert_eq!(summary.pages[1].id, "canvas-1");
+
+    // Selecting only the second offered page succeeds and uses its exact dimensions
+    let (proj_second, rep_second) = import_figma_bytes(
+        nodes_json.as_bytes(),
+        "NodesSelectionKit",
+        &FigmaImportOptions {
+            selected_page_ids: Some(vec!["canvas-1".into()]),
+            ..FigmaImportOptions::default()
+        },
+    )
+    .expect("selecting canvas-1 from /nodes JSON must succeed");
+    assert!(rep_second.can_import);
+    proj_second.validate().unwrap();
+    assert_eq!((proj_second.width, proj_second.height), (360, 640));
+
+    // Selecting both in reversed order preserves user order and distinct page layouts
+    let (proj_both, _) = import_figma_bytes(
+        nodes_json.as_bytes(),
+        "NodesSelectionKit",
+        &FigmaImportOptions {
+            selected_page_ids: Some(vec!["canvas-1".into(), "canvas-0".into()]),
+            page_mapping: FigmaPageMapping::Scenes,
+            ..FigmaImportOptions::default()
+        },
+    )
+    .expect("selecting both /nodes pages in reverse order must succeed");
+    proj_both.validate().unwrap();
+    assert_eq!(proj_both.scenes.len(), 2);
+    assert_eq!(
+        proj_both.symbol(&proj_both.scenes[0]).unwrap().name,
+        "Page 2"
+    );
+    assert_eq!(
+        proj_both.symbol(&proj_both.scenes[1]).unwrap().name,
+        "Page 1"
+    );
+
+    // Duplicate/missing "0:0" CANVAS IDs get deterministic distinct IDs across inspect & import
+    let dup_pages_json = r#"{
+      "name": "DupIds",
+      "document": {
+        "type": "DOCUMENT",
+        "children": [
+          {
+            "name": "FirstNoId",
+            "type": "CANVAS",
+            "children": [{
+              "id": "10:1", "name": "Art1", "type": "FRAME",
+              "absoluteBoundingBox": { "x": 0, "y": 0, "width": 500, "height": 400 },
+              "children": []
+            }]
+          },
+          {
+            "name": "SecondNoId",
+            "type": "CANVAS",
+            "children": [{
+              "id": "20:1", "name": "Art2", "type": "FRAME",
+              "absoluteBoundingBox": { "x": 0, "y": 0, "width": 300, "height": 200 },
+              "children": []
+            }]
+          }
+        ]
+      }
+    }"#;
+    let dup_summary = inspect_figma_bytes(dup_pages_json.as_bytes(), "DupIds").unwrap();
+    assert_eq!(dup_summary.pages.len(), 2);
+    assert_ne!(dup_summary.pages[0].id, dup_summary.pages[1].id);
+    let (dup_proj, _) = import_figma_bytes(
+        dup_pages_json.as_bytes(),
+        "DupIds",
+        &FigmaImportOptions {
+            selected_page_ids: Some(vec![dup_summary.pages[1].id.clone()]),
+            ..FigmaImportOptions::default()
+        },
+    )
+    .expect("selecting deduplicated second page ID must succeed");
+    dup_proj.validate().unwrap();
+    assert_eq!((dup_proj.width, dup_proj.height), (300, 200));
+}

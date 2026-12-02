@@ -211,6 +211,7 @@ pub struct Editor {
     pub(crate) deferred_stage_script_drops: Vec<PathBuf>,
     pub(crate) symbol_conversion: Option<crate::symbol_dialog::SymbolConversion>,
     pub(crate) document_settings: Option<crate::panels::document_settings::DocumentSettingsDraft>,
+    pub(crate) document_settings_bg_rgba: Option<[u8; 4]>,
     pub(crate) export_lottie: Option<crate::panels::export_lottie::ExportLottieDraft>,
     pub(crate) last_lottie_report: Option<neoflash_export::LottieExportReport>,
     pub(crate) export_video: Option<crate::panels::export_video::ExportVideoDraft>,
@@ -284,8 +285,9 @@ pub struct Editor {
     pub(crate) standalone_hydration_disk_runs: std::cell::Cell<usize>,
     dirty_ui_pass: u64,
     next_dirty_ui_pass: u64,
-    last_workspace_snapshot: Option<Box<WorkspacePrefs>>,
+    pub(crate) last_workspace_snapshot: Option<Box<WorkspacePrefs>>,
     last_viewport_title: Option<String>,
+    pub(crate) aep_exports: Vec<crate::app::export::ActiveAepExport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,8 +371,12 @@ impl Editor {
             let rec_dir = crate::recovery::RecoveryManager::default_recovery_dir();
             s.propagate_recovery_dir(rec_dir);
             s.check_recovery_on_launch();
+            if let Some(msg) = s.updater.consume_persisted_relaunch_failure() {
+                s.notify_with_output(neoflash_ui::components::ToastType::Error, msg);
+            }
         }
         s.apply_screenshot_boot(&cc.egui_ctx, is_screenshot);
+        let _ = crate::updater::signal_startup_readiness_from_env();
         s
     }
     pub(crate) fn from_project(ctx: &egui::Context, project: Project) -> Self {
@@ -441,6 +447,7 @@ impl Editor {
             library_selected: None,
             symbol_conversion: None,
             document_settings: None,
+            document_settings_bg_rgba: None,
             export_lottie: None,
             last_lottie_report: None,
             export_video: None,
@@ -514,6 +521,7 @@ impl Editor {
             next_dirty_ui_pass: 1,
             last_workspace_snapshot: None,
             last_viewport_title: None,
+            aep_exports: Vec::new(),
         };
         crate::panels::publish_settings::sync_document_publish_preferences(
             &mut s.workspace.publish,
@@ -540,7 +548,8 @@ impl Editor {
     /// Non-blocking poll for GitHub Releases update checks and verified downloads (`T-298`).
     pub(crate) fn poll_updater(&mut self, ctx: &egui::Context, allow_auto_check: bool) {
         let screenshot_mode = std::env::var_os("NEOFLASH_SCREENSHOT").is_some();
-        let (update_check_done, _) = self.updater.poll(ctx, !cfg!(test) && !screenshot_mode);
+        let (update_check_done, _, stage_ready) =
+            self.updater.poll(ctx, !cfg!(test) && !screenshot_mode);
         for item in self.updater.drain_output_events() {
             let loc = item
                 .path
@@ -560,6 +569,10 @@ impl Editor {
             if let Some(draft) = &mut self.preferences {
                 draft.updates.last_check_unix = Some(now);
             }
+        }
+        if stage_ready {
+            self.close_preferences_without_saving(ctx);
+            self.begin_staged_self_update_quit(ctx);
         }
         self.reconcile_staged_self_update();
         if allow_auto_check && !cfg!(test) && !screenshot_mode {
@@ -1264,27 +1277,38 @@ impl Editor {
         self.enter_symbol_isolated(id);
     }
     pub fn load_project_fonts(&mut self, ctx: &egui::Context) {
-        let families: Vec<(String, bool, bool)> = self
+        self.fonts.sync_project_embedded_fonts(&self.project);
+        let mut families: Vec<(String, bool, bool)> = Vec::new();
+        for e in self
             .project
             .symbols
             .iter()
             .flat_map(|s| &s.timeline.layers)
             .flat_map(|l| &l.keyframes)
             .flat_map(|k| &k.elements)
-            .filter_map(|e| match &e.kind {
-                ElementKind::Text { font_family, .. } => Some((font_family.clone(), false, false)),
-                ElementKind::TextBox { format, .. } => {
-                    Some((format.font.clone(), format.bold, format.italic))
+        {
+            match &e.kind {
+                ElementKind::Text { font_family, .. } => {
+                    families.push((font_family.clone(), false, false));
                 }
-                _ => None,
-            })
-            .collect();
+                ElementKind::TextBox { format, .. } => {
+                    families.push((format.font.clone(), format.bold, format.italic));
+                    if let Some(opts) = format.field_options() {
+                        for run in opts.format_runs {
+                            families.push((run.format.font, run.format.bold, run.format.italic));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for (family, bold, italic) in families {
-            if !seen.insert((family.clone(), bold, italic)) {
+            let trimmed = family.trim();
+            if trimmed.is_empty() || !seen.insert((trimmed.to_owned(), bold, italic)) {
                 continue;
             }
-            if let Err(e) = self.fonts.load_style(ctx, &family, bold, italic)
+            if let Err(e) = self.fonts.load_style(ctx, trimmed, bold, italic)
                 && self.workspace.text_prefs.substitution_warning
             {
                 self.status = e.clone();
@@ -1902,9 +1926,6 @@ impl Editor {
                 || !current_path
                     .as_deref()
                     .is_some_and(Self::is_actionscript_source_path);
-            if !needs_save_as && !self.guard_save_on_external_conflict(current_path.as_deref()) {
-                return false;
-            }
             let path = if needs_save_as {
                 let (default_dir, default_name) = self.default_standalone_script_save_target();
                 let mut dialog = rfd::FileDialog::new()
@@ -1927,9 +1948,6 @@ impl Editor {
             || !current_path
                 .as_deref()
                 .is_some_and(Self::is_native_nflash_path);
-        if !needs_save_as && !self.guard_save_on_external_conflict(current_path.as_deref()) {
-            return false;
-        }
         if needs_save_as {
             let (default_dir, default_name) = self.default_save_dialog_target();
             let project_lang = self
@@ -2545,6 +2563,7 @@ impl eframe::App for Editor {
         self.set_playing(false);
         self.timeline_audio.stop_all();
         self.timeline_video.follow_preview(None);
+        self.aep_exports.clear();
         crate::preview::shutdown_shared_preview_server();
         if self.allow_close {
             self.clear_all_session_recovery();
@@ -2576,6 +2595,7 @@ impl eframe::App for Editor {
         self.poll_preview_output(ctx);
         self.poll_debugger(ctx);
         self.poll_updater(ctx, true);
+        self.poll_aep_exports(Some(ctx));
         self.poll_beta_feedback(ctx);
         let native_quit = crate::native_quit::take_requested();
         let close_requested = ctx.input(|i| i.viewport().close_requested());

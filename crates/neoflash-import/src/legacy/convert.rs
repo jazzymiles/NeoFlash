@@ -157,6 +157,9 @@ fn decode_ansi_with_charset(raw: &[u8], char_set: Option<u8>) -> String {
 fn sid(index: usize) -> String {
     format!("fla-symbol-{index}")
 }
+pub(in crate::legacy) fn inline_bitmap_resource_id(stream_index: usize, object_id: u32) -> String {
+    format!("legacy-inline-bitmap-{stream_index}-{object_id}")
+}
 fn lid(index: usize, id: u32) -> String {
     format!("fla-layer-{index}-{id}")
 }
@@ -605,23 +608,40 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
             "Several publish profiles exist; the first profile supplies language and hidden-layer settings.",
         );
     }
-    let mut scene_indices = Vec::new();
+    struct SceneTarget {
+        object_id: u32,
+        stream_index: Option<usize>,
+        sym_id: String,
+    }
+    let mut scene_targets = Vec::new();
     for id in &c.scenes {
         let descriptor = c
             .descriptors
             .iter()
             .find(|d| d.object_id == *id)
             .ok_or("Missing scene descriptor")?;
-        scene_indices.push(descriptor.stream_index.ok_or("Missing scene stream")?);
+        let sym_id = match descriptor.stream_index {
+            Some(idx) => sid(idx),
+            None => format!("fla-scene-missing-{}", descriptor.object_id),
+        };
+        scene_targets.push(SceneTarget {
+            object_id: descriptor.object_id,
+            stream_index: descriptor.stream_index,
+            sym_id,
+        });
     }
-    let root_index = *scene_indices.first().ok_or("The document has no scene")?;
-    let has_any_scene_root = scene_indices.iter().any(|&idx| {
-        document
-            .streams
-            .iter()
-            .find(|s| s.index == idx)
-            .and_then(|s| s.root.and_then(|r| object(s, r).ok()))
-            .is_some()
+    let first_scene = scene_targets.first().ok_or("The document has no scene")?;
+    let root_object_id = first_scene.object_id;
+    let root_sym_id = first_scene.sym_id.clone();
+    let has_any_scene_root = scene_targets.iter().any(|sc| {
+        sc.stream_index.is_some_and(|idx| {
+            document
+                .streams
+                .iter()
+                .find(|s| s.index == idx)
+                .and_then(|s| s.root.and_then(|r| object(s, r).ok()))
+                .is_some()
+        })
     });
     if !has_any_scene_root {
         return Err("Missing root timeline object".into());
@@ -694,8 +714,8 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         "fla-provenance".to_owned(),
         PLACEHOLDER.to_owned(),
     ]);
-    for &sidx in &scene_indices {
-        reserved_ids.insert(sid(sidx));
+    for sc in &scene_targets {
+        reserved_ids.insert(sc.sym_id.clone());
     }
     for d in &c.descriptors {
         if d.class != ContentsDescriptorClass::DocumentPage || c.scenes.contains(&d.object_id) {
@@ -726,8 +746,12 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         compiled_clips,
         skipped_bitmaps,
     } = assets::resources(document, &folder_paths, &reserved_ids, language, report)?;
-    let scene_stream_indices: std::collections::BTreeSet<usize> =
-        scene_indices.iter().copied().collect();
+    let scene_object_ids: std::collections::BTreeSet<u32> =
+        scene_targets.iter().map(|s| s.object_id).collect();
+    let scene_stream_indices: std::collections::BTreeSet<usize> = scene_targets
+        .iter()
+        .filter_map(|s| s.stream_index)
+        .collect();
     let mut implemented_symbols = std::collections::BTreeSet::new();
     for d in &c.descriptors {
         if d.class != ContentsDescriptorClass::DocumentPage || c.scenes.contains(&d.object_id) {
@@ -804,6 +828,8 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         .collect();
     let (view_angle_3d, vanishing_point_3d) = parse_contents_3d_perspective(c);
     let stage_size_px = [size[0] as f64 / 20.0, size[1] as f64 / 20.0];
+    let base_resource_count = resources.len();
+    let base_resource_bytes: usize = resources.iter().map(ResourceUnit::byte_len).sum();
     let mut context = Context {
         report,
         library,
@@ -822,7 +848,11 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         contents_revision: c.revision,
         motion_3d: (stage_size_px, view_angle_3d, vanishing_point_3d),
         generated: vec![],
+        base_resource_count,
+        base_resource_bytes,
+        inline_resource_bytes: 0,
         inline_resources: vec![],
+        inline_bitmap_cache: BTreeMap::new(),
         compiled_clip_sources: vec![],
         provenance: vec![],
         missing_bitmaps: BTreeMap::new(),
@@ -835,7 +865,7 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
             continue;
         }
         let name = read_string(&c.original_bytes, &d.name)?;
-        let is_scene = d.stream_index.is_some_and(|i| scene_indices.contains(&i));
+        let is_scene = scene_object_ids.contains(&d.object_id);
         let kind = if is_scene {
             SymbolKind::MovieClip
         } else {
@@ -858,7 +888,7 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
             .as_ref()
             .and_then(|m| m.parent)
             .filter(|id| *id != [0, 0]);
-        let folder = if d.stream_index == Some(root_index) {
+        let folder = if is_scene {
             String::new()
         } else {
             match parent.map(|id| folder_paths.get(&id)) {
@@ -889,7 +919,7 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         .map(|s| (!s.is_empty()).then_some(s))?;
         if let Some(lid_val) = &linkage_id {
             let valid_export_target = !is_scene
-                && d.stream_index != Some(root_index)
+                && d.object_id != root_object_id
                 && matches!(kind, SymbolKind::MovieClip | SymbolKind::Button)
                 && lid_val.len() <= 512
                 && !lid_val.chars().any(char::is_control)
@@ -904,7 +934,8 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
             }
         }
         if let Some(cls) = &class_name {
-            let valid_cls = is_valid_qualified_class_name(cls)
+            let valid_cls = (!is_scene || d.object_id == root_object_id)
+                && is_valid_qualified_class_name(cls)
                 && (linkage_id.is_none() || seen_export_classes.insert(cls.clone()));
             if !valid_cls {
                 context.report.warning(
@@ -935,7 +966,18 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
                 };
                 (sym_id.clone(), empty_timeline(&format!("{sym_id}-layer")))
             }
-            None => return Err("Missing scene timeline stream".into()),
+            None => {
+                context.report.warning(
+                    "fla_timeline_empty",
+                    &name,
+                    "Scene has no resolved timeline stream in the archive; imported as an empty 1-frame scene.",
+                );
+                let sym_id = match d.stream_index {
+                    Some(index) => sid(index),
+                    None => format!("fla-scene-missing-{}", d.object_id),
+                };
+                (sym_id.clone(), empty_timeline(&format!("{sym_id}-layer")))
+            }
         };
         symbols.push(Symbol {
             id: sym_id,
@@ -948,16 +990,7 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         });
     }
     symbols.append(&mut context.generated);
-    for inline_res in context.inline_resources.drain(..) {
-        let used_total: usize = resources.iter().map(ResourceUnit::byte_len).sum();
-        if resources.len() < MAX_RESOURCES - 2
-            && used_total
-                .checked_add(inline_res.byte_len())
-                .is_some_and(|n| n <= MAX_RESOURCE_TOTAL_BYTES - 512 * 1024)
-        {
-            resources.push(inline_res);
-        }
-    }
+    resources.append(&mut context.inline_resources);
     normalize_playback(&mut symbols, context.report);
     attach_companion_includes(&context.report.source, &symbols, &mut resources);
     if !document.inspection.container_tolerances.is_empty() {
@@ -1023,7 +1056,7 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         .or_else(|| c.publish_property(0, "DocumentClass"))
         .map(|s| s.trim().to_owned())
         .filter(|name| is_valid_qualified_class_name(name));
-    if let Some(root_sym) = symbols.iter_mut().find(|s| s.id == sid(root_index))
+    if let Some(root_sym) = symbols.iter_mut().find(|s| s.id == root_sym_id)
         && root_sym.class_name.is_some()
         && document_class.is_some()
         && root_sym.class_name != document_class
@@ -1057,14 +1090,14 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
         height: raw_height.clamp(1, 65_535) as u32,
         fps: raw_fps.clamp(1, 1_000) as u32,
         background: shape::color(settings.background_rgba_word),
-        root: sid(root_index),
+        root: root_sym_id,
         symbols,
         library_folders: folders,
         sources: imported_sources,
         resources,
         document_class,
-        scenes: if scene_indices.len() > 1 {
-            scene_indices.iter().map(|i| sid(*i)).collect()
+        scenes: if scene_targets.len() > 1 {
+            scene_targets.iter().map(|sc| sc.sym_id.clone()).collect()
         } else {
             vec![]
         },
@@ -1403,6 +1436,21 @@ fn build(document: &BinaryTimelineDocument, report: &mut ImportReport) -> Result
 
 const PLACEHOLDER: &str = "fla-unsupported-object";
 
+#[derive(Clone)]
+pub(super) enum CachedInlineBitmap {
+    Imported {
+        resource_id: String,
+        orig_w: u32,
+        orig_h: u32,
+        width: u32,
+        height: u32,
+        bounds_words: [i32; 4],
+    },
+    Skipped {
+        placeholder_symbol_id: String,
+    },
+}
+
 pub(super) struct Context<'a> {
     report: &'a mut ImportReport,
     library: BTreeMap<u32, String>,
@@ -1421,7 +1469,11 @@ pub(super) struct Context<'a> {
     contents_revision: Option<u8>,
     motion_3d: ([f64; 2], Option<f64>, Option<[f64; 2]>),
     generated: Vec<Symbol>,
+    base_resource_count: usize,
+    base_resource_bytes: usize,
+    inline_resource_bytes: usize,
     inline_resources: Vec<ResourceUnit>,
+    inline_bitmap_cache: BTreeMap<(usize, u32), CachedInlineBitmap>,
     compiled_clip_sources: Vec<SourceUnit>,
     provenance: Vec<serde_json::Value>,
     missing_bitmaps: BTreeMap<u16, String>,

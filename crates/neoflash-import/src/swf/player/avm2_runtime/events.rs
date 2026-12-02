@@ -69,6 +69,7 @@ impl SwfBytecodePlayer {
                     && old_t != "_root"
                 {
                     let _ = self.remove_display_child_with_tombstone(&old_t, true);
+                    self.clear_avm2_subtree_display_target(*oid);
                 }
                 let (name, x, y, sx, sy, alpha, visible, rotation, char_id, gfx_opt) = self
                     .avm1_objects
@@ -165,6 +166,7 @@ impl SwfBytecodePlayer {
                             Avm1Value::MovieClipIdentity(new_id.clone()),
                         );
                     }
+                    self.materialize_avm2_detached_children(new_id, *oid, &mut BTreeSet::new());
                     let parent_oid = if parent_target == "_root" || parent_target.is_empty() {
                         self.avm2_root_oid
                     } else {
@@ -195,6 +197,8 @@ impl SwfBytecodePlayer {
                                 0,
                             );
                         }
+                    } else {
+                        self.set_avm2_subtree_on_stage(*oid, true);
                     }
                 }
                 child_arg.clone()
@@ -234,10 +238,8 @@ impl SwfBytecodePlayer {
                 self.detach_avm2_child_oid(c_oid);
             }
             let _ = self.remove_display_child_with_tombstone(&resolved, true);
-            if let Some(c_oid) = target_oid
-                && let Some(obj) = self.avm1_objects.get_mut(c_oid)
-            {
-                obj.props.remove("__display_target__");
+            if let Some(c_oid) = target_oid {
+                self.clear_avm2_subtree_display_target(c_oid);
             }
             return child_arg.clone();
         }
@@ -291,6 +293,247 @@ impl SwfBytecodePlayer {
                 for &child_oid in meta.children_oids.iter().rev() {
                     stack.push(child_oid);
                 }
+            }
+        }
+    }
+
+    pub(in crate::swf::player) fn clear_avm2_subtree_display_target(&mut self, root_oid: usize) {
+        let mut stack = vec![root_oid];
+        let mut visited = BTreeSet::new();
+        while let Some(oid) = stack.pop() {
+            if !visited.insert(oid) {
+                continue;
+            }
+            if let Some(obj) = self.avm1_objects.get_mut(oid) {
+                obj.props.remove("__display_target__");
+                if let Some(meta) = obj.avm2_display.as_ref() {
+                    for &child_oid in meta.children_oids.iter().rev() {
+                        stack.push(child_oid);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::swf::player) fn materialize_avm2_detached_children(
+        &mut self,
+        parent_target: &str,
+        parent_oid: usize,
+        visited: &mut BTreeSet<usize>,
+    ) {
+        if !visited.insert(parent_oid) {
+            return;
+        }
+        let children_oids: Vec<usize> = self
+            .avm1_objects
+            .get(parent_oid)
+            .and_then(|o| o.avm2_display.as_ref())
+            .map_or_else(Vec::new, |m| m.children_oids.clone());
+
+        for c_oid in children_oids {
+            if visited.contains(&c_oid) {
+                continue;
+            }
+            let Some((
+                name,
+                x_opt,
+                y_opt,
+                sx_opt,
+                sy_opt,
+                alpha_opt,
+                vis_opt,
+                rot_opt,
+                char_id,
+                gfx_opt,
+                cur_frame,
+                playing,
+            )) = self.avm1_objects.get(c_oid).map(|o| {
+                let nm = o
+                    .props
+                    .get("name")
+                    .map(|v| avm2_convert_string(v, &self.avm1_objects))
+                    .unwrap_or_default();
+                let px = o.props.get("x").map(avm2_to_number);
+                let py = o.props.get("y").map(avm2_to_number);
+                let psx = o.props.get("scaleX").map(|v| avm2_to_number(v) * 100.0);
+                let psy = o.props.get("scaleY").map(|v| avm2_to_number(v) * 100.0);
+                let pa = o.props.get("alpha").map(|v| avm2_to_number(v) * 100.0);
+                let pv = o.props.get("visible").map(|v| v.to_bool(9));
+                let pr = o.props.get("rotation").map(avm2_to_number);
+                let cid = o
+                    .avm2_class
+                    .map_or(0, |(ca, cc)| self.resolve_avm2_symbol_character_id(ca, cc));
+                let (cf, pl) = o
+                    .avm2_display
+                    .as_ref()
+                    .map_or((0, true), |m| (m.current_frame, m.playing));
+                (
+                    nm,
+                    px,
+                    py,
+                    psx,
+                    psy,
+                    pa,
+                    pv,
+                    pr,
+                    cid,
+                    o.graphics.clone(),
+                    cf,
+                    pl,
+                )
+            })
+            else {
+                continue;
+            };
+
+            let matched_timeline_depth = if char_id != 0 && parent_target != "_root" {
+                self.target_slot(parent_target).and_then(|pslot| {
+                    pslot
+                        .children
+                        .iter()
+                        .find(|(d, s)| {
+                            **d < 16384
+                                && s.avm2_object_id.is_none()
+                                && s.character_id == char_id
+                                && s.name == name
+                        })
+                        .map(|(&d, _)| d)
+                })
+            } else {
+                None
+            };
+
+            if let Some(tl_depth) = matched_timeline_depth {
+                let mut child_target_opt = None;
+                if let Some(pslot) = self.target_slot_mut(parent_target)
+                    && let Some(s) = pslot.children.get_mut(&tl_depth)
+                {
+                    s.avm2_object_id = Some(c_oid);
+                    s.playing = playing;
+                    if let Some(x) = x_opt.filter(|v| v.is_finite()) {
+                        s.x = x;
+                    }
+                    if let Some(y) = y_opt.filter(|v| v.is_finite()) {
+                        s.y = y;
+                    }
+                    if let Some(sx) = sx_opt.filter(|v| v.is_finite()) {
+                        s.scale_x = sx;
+                    }
+                    if let Some(sy) = sy_opt.filter(|v| v.is_finite()) {
+                        s.scale_y = sy;
+                    }
+                    if let Some(a) = alpha_opt.filter(|v| v.is_finite()) {
+                        s.alpha = a;
+                    }
+                    if let Some(v) = vis_opt {
+                        s.visible = v;
+                    }
+                    if let Some(r) = rot_opt.filter(|v| v.is_finite()) {
+                        s.rotation = r;
+                    }
+                    if let Some(gfx) = gfx_opt {
+                        s.graphics = gfx;
+                    }
+                    s.sync_matrix_from_props();
+                    child_target_opt = Some(join_target_path(
+                        parent_target,
+                        &live_slot_segment(tl_depth, s),
+                    ));
+                }
+                if let Some(child_target) = child_target_opt {
+                    if let Some(co) = self.avm1_objects.get_mut(c_oid) {
+                        co.props.insert(
+                            "__display_target__".to_owned(),
+                            Avm1Value::MovieClipIdentity(child_target.clone()),
+                        );
+                    }
+                    self.materialize_avm2_detached_children(&child_target, c_oid, visited);
+                }
+                continue;
+            }
+
+            let next_script_depth = if parent_target == "_root" || parent_target.is_empty() {
+                self.display_list
+                    .keys()
+                    .copied()
+                    .filter(|&d| d >= 16384)
+                    .max()
+                    .map_or(0, |max_d| i32::from(max_d) - 16384 + 1)
+            } else if let Some(pslot) = self.target_slot(parent_target) {
+                pslot
+                    .children
+                    .keys()
+                    .copied()
+                    .filter(|&d| d >= 16384)
+                    .max()
+                    .map_or(0, |max_d| i32::from(max_d) - 16384 + 1)
+            } else {
+                continue;
+            };
+
+            let created =
+                self.create_empty_movie_clip_in_target(parent_target, &name, next_script_depth);
+            if let Avm1Value::MovieClipIdentity(ref child_new_id) = created {
+                let sprite_total = if char_id != 0 {
+                    self.sprites
+                        .get(&char_id)
+                        .map_or(1, |s| s.total_frames.max(1))
+                } else {
+                    1
+                };
+                if let Some(slot) = self.target_slot_mut(child_new_id) {
+                    slot.character_id = char_id;
+                    slot.total_frames = sprite_total;
+                    slot.current_frame = cur_frame.min(sprite_total.saturating_sub(1));
+                    slot.playing = playing;
+                    slot.avm2_object_id = Some(c_oid);
+                    if char_id != 0 {
+                        slot.last_applied_frame = None;
+                    }
+                    slot.x = x_opt.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    slot.y = y_opt.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    slot.scale_x = sx_opt.filter(|v| v.is_finite()).unwrap_or(100.0);
+                    slot.scale_y = sy_opt.filter(|v| v.is_finite()).unwrap_or(100.0);
+                    slot.alpha = alpha_opt.filter(|v| v.is_finite()).unwrap_or(100.0);
+                    slot.visible = vis_opt.unwrap_or(true);
+                    slot.rotation = rot_opt.filter(|v| v.is_finite()).unwrap_or(0.0);
+                    if let Some(gfx) = gfx_opt {
+                        slot.graphics = gfx;
+                    }
+                    slot.sync_matrix_from_props();
+                }
+                if char_id != 0 {
+                    let mut pending = Vec::new();
+                    let mut diags = Vec::new();
+                    let sprites = self.sprites.clone();
+                    let swf_ver = self.swf_version;
+                    let mut next_id = self.next_slot_instance_id;
+                    if let Some(slot) = self.target_slot_mut(child_new_id) {
+                        Self::sync_sprite_slot_recursive(
+                            slot,
+                            &sprites,
+                            swf_ver,
+                            false,
+                            0,
+                            child_new_id,
+                            &mut pending,
+                            &mut diags,
+                            &mut next_id,
+                        );
+                    }
+                    self.next_slot_instance_id = next_id;
+                    for d in diags {
+                        self.record_unsupported_diagnostic(d);
+                    }
+                    self.execute_avm1_work_list(pending);
+                }
+                if let Some(co) = self.avm1_objects.get_mut(c_oid) {
+                    co.props.insert(
+                        "__display_target__".to_owned(),
+                        Avm1Value::MovieClipIdentity(child_new_id.clone()),
+                    );
+                }
+                self.materialize_avm2_detached_children(child_new_id, c_oid, visited);
             }
         }
     }

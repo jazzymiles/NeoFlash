@@ -28,7 +28,7 @@ impl Value {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
     method: bool,
     declared: Option<String>,
@@ -409,29 +409,40 @@ pub(crate) fn analyze(context: &HintContext<'_>, source: &str) -> SemanticAnalys
         return output;
     }
     let mut repaired = false;
-    let parsed = parse(&script, context).or_else(|| {
+    let parsed = if let Some(fixed) = hint_source(&script) {
         repaired = true;
-        parse(&hint_source(&script)?, context)
-    });
+        parse(&fixed, context).or_else(|| {
+            repaired = false;
+            parse(&script, context)
+        })
+    } else {
+        parse(&script, context)
+    };
     let Some((body, tokens)) = parsed else {
         return output;
     };
-    let class_source = !context.analyze(source).classes().is_empty();
+    let decl_analysis = context.analyze(source);
+    let class_source = !decl_analysis.classes().is_empty();
+    let token_pairs = build_token_pairs(&tokens);
     let mut engine = Engine {
         context,
         script: &script,
         tokens: &tokens,
+        token_pairs: &token_pairs,
         output: &mut output,
         diagnose: !repaired,
         snapshots: true,
         fact_budget: 4_194_304,
         inference_depth: 0,
         token_cursor: 0,
-        imports: context.analyze(source).imports(),
-        package: context.analyze(source).package_name(),
+        imports: decl_analysis.imports(),
+        package: decl_analysis.package_name(),
         class_source,
         class_fields: BTreeMap::new(),
+        this_member_values: BTreeMap::new(),
+        type_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
     };
+    engine.populate_this_member_values();
     if class_source {
         engine.collect_class_fields(&body);
     }
@@ -453,10 +464,28 @@ pub(crate) fn analyze(context: &HintContext<'_>, source: &str) -> SemanticAnalys
     output
 }
 
+fn build_token_pairs(tokens: &[Token]) -> Vec<Option<usize>> {
+    let mut pairs = vec![None; tokens.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            Kind::Punct("{" | "(" | "[") => stack.push(i),
+            Kind::Punct("}" | ")" | "]") => {
+                if let Some(open) = stack.pop() {
+                    pairs[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
 struct Engine<'a, 'b> {
     context: &'a HintContext<'a>,
     script: &'a Script,
     tokens: &'a [Token],
+    token_pairs: &'a [Option<usize>],
     output: &'b mut SemanticAnalysis,
     diagnose: bool,
     snapshots: bool,
@@ -467,6 +496,8 @@ struct Engine<'a, 'b> {
     package: String,
     class_source: bool,
     class_fields: BTreeMap<String, String>,
+    this_member_values: BTreeMap<String, Value>,
+    type_cache: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -477,8 +508,22 @@ enum MemberUse<'a> {
 }
 
 impl Engine<'_, '_> {
+    fn populate_this_member_values(&mut self) {
+        let members = self.context.members(&self.context.this_class, false);
+        for member in members {
+            let val = self.member_value(&member);
+            self.this_member_values.entry(member.name).or_insert(val);
+        }
+    }
     fn ty(&self, ty: &str) -> Option<String> {
-        resolve_type(self.context, ty, &self.imports, &self.package, false)
+        if let Some(cached) = self.type_cache.borrow().get(ty) {
+            return cached.clone();
+        }
+        let resolved = resolve_type(self.context, ty, &self.imports, &self.package, false);
+        self.type_cache
+            .borrow_mut()
+            .insert(ty.to_owned(), resolved.clone());
+        resolved
     }
     fn signature_type(&self, member: &Member, ty: &str) -> Option<String> {
         member_type(self.context, member, ty)
@@ -569,6 +614,22 @@ impl Engine<'_, '_> {
         if !self.snapshots || self.output.scopes[id].saturated {
             return;
         }
+        let offset = offset.min(self.script.source.len());
+        let insert = self.output.scopes[id]
+            .points
+            .partition_point(|(at, _)| *at < offset);
+        let exact = self.output.scopes[id]
+            .points
+            .get(insert)
+            .is_some_and(|(at, _)| *at == offset);
+        let unchanged = if exact {
+            self.output.scopes[id].points[insert].1.as_ref() == Some(state)
+        } else {
+            insert > 0 && self.output.scopes[id].points[insert - 1].1.as_ref() == Some(state)
+        };
+        if unchanged {
+            return;
+        }
         let bytes = state.iter().fold(0usize, |bytes, (name, binding)| {
             let value = match &binding.value {
                 Value::Type(ty) | Value::Class(ty) => ty.len(),
@@ -595,9 +656,7 @@ impl Engine<'_, '_> {
             Some(state.clone())
         };
         let points = &mut self.output.scopes[id].points;
-        let offset = offset.min(self.script.source.len());
-        let insert = points.partition_point(|(at, _)| *at < offset);
-        if points.get(insert).is_some_and(|(at, _)| *at == offset) {
+        if exact {
             points[insert] = (offset, state);
         } else {
             points.insert(insert, (offset, state));
@@ -730,31 +789,44 @@ impl Engine<'_, '_> {
                 .map_or_else(|| self.end(yes), |no| self.end(no));
         }
         let offset = located(stmt);
-        let Some(start) = self.tokens.iter().position(|t| t.offset == offset) else {
+        let start = self.tokens.partition_point(|t| t.offset < offset);
+        if self.tokens.get(start).is_none_or(|t| t.offset != offset) {
             return offset;
-        };
-        let mut depth = 0usize;
-        for (relative, token) in self.tokens[start..].iter().enumerate() {
+        }
+        let mut idx = start;
+        while idx < self.tokens.len() {
+            let token = &self.tokens[idx];
             match token.kind {
-                Kind::Punct("{" | "(" | "[") => depth += 1,
-                Kind::Punct("}" | ")" | "]") => {
-                    if depth == 0 {
-                        return token.offset;
-                    }
-                    depth -= 1;
-                    if depth == 0 && matches!(token.kind, Kind::Punct("}")) {
-                        let continuation = self.tokens.get(start+relative+1).is_some_and(|next| {
-                            matches!((&next.kind,stmt.unlocated()),(Kind::Ident(word),Stmt::Try(..)) if matches!(word.as_str(),"catch"|"finally"))
-                                || matches!((&next.kind,stmt.unlocated()),(Kind::Ident(word),Stmt::DoWhile(..)) if word=="while")
+                Kind::Punct("{" | "(" | "[") => {
+                    let Some(close_idx) = self.token_pairs[idx] else {
+                        return self
+                            .tokens
+                            .last()
+                            .filter(|t| matches!(t.kind, Kind::End))
+                            .map_or(self.script.source.len(), |t| t.offset);
+                    };
+                    let close_token = &self.tokens[close_idx];
+                    if matches!(close_token.kind, Kind::Punct("}")) {
+                        let continuation = self.tokens.get(close_idx + 1).is_some_and(|next| {
+                            matches!(
+                                (&next.kind, stmt.unlocated()),
+                                (Kind::Ident(word), Stmt::Try(..))
+                                    if matches!(word.as_str(), "catch" | "finally")
+                            ) || matches!(
+                                (&next.kind, stmt.unlocated()),
+                                (Kind::Ident(word), Stmt::DoWhile(..)) if word == "while"
+                            )
                         });
                         if !continuation {
-                            return token.end;
+                            return close_token.end;
                         }
                     }
+                    idx = close_idx + 1;
                 }
-                Kind::Punct(";") if depth == 0 => return token.end,
+                Kind::Punct("}" | ")" | "]") => return token.offset,
+                Kind::Punct(";") => return token.end,
                 Kind::End => return token.offset,
-                _ => {}
+                _ => idx += 1,
             }
         }
         self.script.source.len()
@@ -1048,13 +1120,8 @@ impl Engine<'_, '_> {
                         .get(1)
                         .cloned()
                         .map_or(Value::Unknown, Value::Type)
-                } else if let Some(member) = self
-                    .context
-                    .members(&self.context.this_class, false)
-                    .into_iter()
-                    .find(|m| &m.name == name)
-                {
-                    self.member_value(&member)
+                } else if let Some(val) = self.this_member_values.get(name) {
+                    val.clone()
                 } else {
                     self.ty(name).map_or(Value::Unknown, Value::Class)
                 }
@@ -2553,9 +2620,21 @@ mod tests {
             "builtin signatures cannot resolve to demo.Point"
         );
         let name = "long".repeat(5_000);
-        let large = format!(
+        let unchanged = format!(
             "var {name}:flash.geom.Point=new flash.geom.Point();{} {name}.",
             ";".repeat(400)
+        );
+        assert_eq!(
+            context
+                .semantic_analysis(&unchanged)
+                .type_at(&name, unchanged.chars().count())
+                .as_deref(),
+            Some("flash.geom.Point"),
+            "unchanged state across sequential statements should not exhaust snapshot budget"
+        );
+        let large = format!(
+            "var {name}:flash.geom.Point=new flash.geom.Point();var flip:*=1;{} {name}.",
+            "flip=\"a\";flip=1;".repeat(150)
         );
         let flow = context.semantic_analysis(&large);
         let at = large.chars().count();

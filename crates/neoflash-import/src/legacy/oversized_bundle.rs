@@ -443,7 +443,7 @@ fn collect_oversized_media(
             let Ok(decoded) = decode_binary_bitmap(raw, 0) else {
                 continue;
             };
-            let res_id = format!("fla-inline-bitmap-{}-{}", tl_stream.index, obj.object_id);
+            let res_id = super::convert::inline_bitmap_resource_id(tl_stream.index, obj.object_id);
             let (orig_w, orig_h) = (decoded.width, decoded.height);
             let inline_dims = inline_by_id
                 .get(res_id.as_str())

@@ -679,6 +679,17 @@ impl Writer<'_> {
 pub type ExternalizableReader<'a> =
     &'a mut dyn FnMut(&str, &[u8]) -> Result<(usize, Option<usize>), String>;
 
+/// Zero-copy `IExternalizable` stream callback (`RT-14`) receiving `(class_name, byte_offset)`
+/// relative to the start of the `bytes` buffer passed to [`AmfDecoded::decode_with_ext_offset`]
+/// or [`AmfDecoded::decode_sol_with_ext_offset`].
+pub type ExternalizableOffsetReader<'a> =
+    &'a mut dyn FnMut(&str, usize) -> Result<(usize, Option<usize>), String>;
+
+enum ExtReaderCallback<'b> {
+    Slice(ExternalizableReader<'b>),
+    Offset(ExternalizableOffsetReader<'b>),
+}
+
 #[derive(Clone)]
 struct Trait {
     class_name: Option<String>,
@@ -696,7 +707,7 @@ struct Reader<'a, 'b> {
     strings: Vec<String>,
     traits: Vec<Trait>,
     budget: Budget,
-    ext_reader: Option<ExternalizableReader<'b>>,
+    ext_reader: Option<ExtReaderCallback<'b>>,
 }
 pub fn amf_decode(format: u8, bytes: &[u8]) -> Result<AmfDecoded, AmfError> {
     AmfDecoded::decode_with_ext(format, bytes, None)
@@ -706,6 +717,23 @@ impl AmfDecoded {
         format: u8,
         bytes: &[u8],
         ext_reader: Option<ExternalizableReader<'_>>,
+    ) -> Result<AmfDecoded, AmfError> {
+        Self::decode_inner(format, bytes, ext_reader.map(ExtReaderCallback::Slice))
+    }
+
+    /// Decode an AMF0/AMF3 stream using a zero-copy `(class_name, byte_offset)` callback (`RT-14`).
+    pub fn decode_with_ext_offset(
+        format: u8,
+        bytes: &[u8],
+        ext_reader: Option<ExternalizableOffsetReader<'_>>,
+    ) -> Result<AmfDecoded, AmfError> {
+        Self::decode_inner(format, bytes, ext_reader.map(ExtReaderCallback::Offset))
+    }
+
+    fn decode_inner(
+        format: u8,
+        bytes: &[u8],
+        ext_reader: Option<ExtReaderCallback<'_>>,
     ) -> Result<AmfDecoded, AmfError> {
         if !matches!(format, 0 | 3) {
             return Err(fail("objectEncoding must be 0 or 3"));
@@ -1194,22 +1222,28 @@ impl Reader<'_, '_> {
             base64: String::new(),
             ext_token: None,
         };
-        let remaining = self
-            .data
-            .get(self.pos..)
-            .ok_or_else(|| fail("truncated AMF value"))?;
+        if self.pos > self.data.len() {
+            return Err(fail("truncated AMF value"));
+        }
+        let avail = self.data.len() - self.pos;
+        let offset = self.pos;
+        let data = self.data;
         let reader = self
             .ext_reader
-            .as_deref_mut()
+            .as_mut()
             .ok_or_else(|| fail("externalizable objects require an externalizable class reader"))?;
-        let (consumed, ext_token) = reader(&class_name, remaining).map_err(|msg| {
+        let cb_res = match reader {
+            ExtReaderCallback::Slice(cb) => cb(&class_name, &data[offset..]),
+            ExtReaderCallback::Offset(cb) => cb(&class_name, offset),
+        };
+        let (consumed, ext_token) = cb_res.map_err(|msg| {
             fail(if msg.is_empty() {
                 "externalizable readExternal failed"
             } else {
                 &msg
             })
         })?;
-        if consumed > remaining.len() {
+        if consumed > avail {
             return Err(fail("externalizable reader consumed past remaining stream"));
         }
         self.budget.bytes(consumed)?;
@@ -1395,6 +1429,22 @@ impl AmfDecoded {
     pub fn decode_sol_with_ext(
         bytes: &[u8],
         ext_reader: Option<ExternalizableReader<'_>>,
+    ) -> Result<(String, u8, AmfDecoded), AmfError> {
+        Self::decode_sol_inner(bytes, ext_reader.map(ExtReaderCallback::Slice))
+    }
+
+    /// Decode a Flash Local Shared Object (`.sol` / `TCSO`) container using a zero-copy
+    /// `(class_name, byte_offset)` callback (`RT-14`).
+    pub fn decode_sol_with_ext_offset(
+        bytes: &[u8],
+        ext_reader: Option<ExternalizableOffsetReader<'_>>,
+    ) -> Result<(String, u8, AmfDecoded), AmfError> {
+        Self::decode_sol_inner(bytes, ext_reader.map(ExtReaderCallback::Offset))
+    }
+
+    fn decode_sol_inner(
+        bytes: &[u8],
+        ext_reader: Option<ExtReaderCallback<'_>>,
     ) -> Result<(String, u8, AmfDecoded), AmfError> {
         if bytes.len() > MAX_AMF_BYTES {
             return Err(fail("SOL container exceeds 16 MiB including its header"));
@@ -1676,6 +1726,40 @@ mod tests {
             assert_eq!(sol_fmt, format);
             assert_eq!(sol_dec.consumed, sol.len());
             assert_eq!(sol_calls, 2);
+
+            let mut off_calls = Vec::new();
+            let mut off_reader =
+                |cls: &str, offset: usize| -> Result<(usize, Option<usize>), String> {
+                    assert_eq!(cls, "com.example.Packet");
+                    let rem = &encoded[offset..];
+                    let len = if rem.starts_with(&ext_bytes) { 4 } else { 2 };
+                    let tok = off_calls.len();
+                    off_calls.push((offset, rem[..len].to_vec()));
+                    Ok((len, Some(tok)))
+                };
+            let decoded_off =
+                AmfDecoded::decode_with_ext_offset(format, &encoded, Some(&mut off_reader))
+                    .unwrap();
+            assert_eq!(decoded_off, decoded);
+            assert_eq!(off_calls.len(), 2);
+
+            let mut sol_off_calls = Vec::new();
+            let mut sol_off_reader =
+                |cls: &str, offset: usize| -> Result<(usize, Option<usize>), String> {
+                    assert_eq!(cls, "com.example.Packet");
+                    let rem = &sol[offset..];
+                    let len = if rem.starts_with(&ext_bytes) { 4 } else { 2 };
+                    let tok = sol_off_calls.len();
+                    sol_off_calls.push(offset);
+                    Ok((len, Some(tok)))
+                };
+            let (sol_off_name, sol_off_fmt, sol_off_dec) =
+                AmfDecoded::decode_sol_with_ext_offset(&sol, Some(&mut sol_off_reader)).unwrap();
+            assert_eq!(sol_off_name, sol_name);
+            assert_eq!(sol_off_fmt, sol_fmt);
+            assert_eq!(sol_off_dec, sol_dec);
+            assert_eq!(sol_off_calls.len(), 2);
+            assert!(sol_off_calls[0] >= 18 && sol_off_calls[1] > sol_off_calls[0]);
         }
     }
 }

@@ -808,15 +808,21 @@ impl Editor {
         if !meta.is_file() {
             return Err(format!("{} is not a regular file.", path.display()));
         }
-        if meta.len() > MAX_EXTERNAL_LIBRARY_BYTES {
+        let is_bundle = std::fs::File::open(path)
+            .and_then(|mut f| {
+                use std::io::Read as _;
+                let mut magic = [0u8; 8];
+                let n = f.read(&mut magic)?;
+                Ok(&magic[..n] == neoflash_core::NFLASH_BUNDLE_MAGIC)
+            })
+            .unwrap_or(false);
+        if !is_bundle && meta.len() > MAX_EXTERNAL_LIBRARY_BYTES {
             return Err(format!(
                 "External library {} exceeds the 64 MiB limit.",
                 path.display()
             ));
         }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Could not read external library {}: {e}", path.display()))?;
-        let project = neoflash_core::Project::from_json(&raw)
+        let project = crate::app::read_nflash_project_file(path)
             .map_err(|e| format!("Invalid external library {}: {e}", path.display()))?;
         let label = path
             .file_name()
@@ -837,11 +843,46 @@ impl Editor {
                 .iter()
                 .any(|entry| entry.import_for_runtime && entry.always_update)
         {
-            let _ = self.sync_shared_libraries_from_open_documents();
+            let synced = self.sync_mounted_external_library_auto_updates();
+            if synced == 0 {
+                self.message(format!("Opened external library {label}."));
+            }
         } else {
             self.message(format!("Opened external library {label}."));
         }
         Ok(())
+    }
+
+    fn sync_mounted_external_library_auto_updates(&mut self) -> usize {
+        let Some((ext_label, ext_proj)) = self.library_panel.external_library.clone() else {
+            return 0;
+        };
+        let ext_path = self.library_panel.external_library_path.clone();
+        self.finish_edits();
+        let mut candidate = self.project.clone();
+        let total = Self::sync_candidate_with_donor(
+            self.path.as_deref(),
+            &mut candidate,
+            &ext_proj,
+            ext_path.as_deref(),
+            Some(ext_label.as_str()),
+            true,
+        );
+        if total == 0 {
+            return 0;
+        }
+        candidate.upgrade_format_for_features();
+        if candidate.validate().is_err() {
+            return 0;
+        }
+        self.transact_named("Sync shared library", |editor| {
+            editor.project = candidate;
+        });
+        self.message(format!(
+            "Synchronized {total} shared library symbol{}.",
+            if total == 1 { "" } else { "s" }
+        ));
+        total
     }
 
     /// Unmount any currently mounted external `.nflash` library (`T-231`).
@@ -1352,12 +1393,130 @@ impl Editor {
         self.import_symbol_from_donor_project(&donor, symbol_id)
     }
 
+    fn resolve_shared_library_entry_disk_path(
+        base_dir: Option<&std::path::Path>,
+        raw_url: &str,
+    ) -> Option<std::path::PathBuf> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || !trimmed.to_ascii_lowercase().ends_with(".nflash")
+        {
+            return None;
+        }
+        let url_path = std::path::Path::new(trimmed);
+        let resolved = if url_path.is_absolute() {
+            url_path.to_path_buf()
+        } else if let Some(base) = base_dir {
+            let candidate_rel = base.join(url_path);
+            if candidate_rel.exists() {
+                candidate_rel
+            } else {
+                url_path.to_path_buf()
+            }
+        } else {
+            url_path.to_path_buf()
+        };
+        Some(resolved)
+    }
+
+    fn shared_entry_matches_donor(
+        recipient_path: Option<&std::path::Path>,
+        entry: &neoflash_core::SharedLibraryLinkage,
+        donor_path: Option<&std::path::Path>,
+        donor_label: Option<&str>,
+        donor_proj: &neoflash_core::Project,
+    ) -> bool {
+        let norm_entry = neoflash_core::normalize_shared_library_url(&entry.url);
+        if norm_entry.is_empty() {
+            return false;
+        }
+        let base_dir = recipient_path.and_then(std::path::Path::parent);
+        if let Some(dpath) = donor_path {
+            let norm_donor_path = crate::recovery::canonical_or_normalized_path(dpath);
+            if let Some(entry_resolved) =
+                Self::resolve_shared_library_entry_disk_path(base_dir, &entry.url)
+                && crate::recovery::canonical_or_normalized_path(&entry_resolved) == norm_donor_path
+            {
+                return true;
+            }
+            let formatted = Self::format_shared_library_url_for_project(recipient_path, dpath);
+            if !formatted.is_empty()
+                && neoflash_core::normalize_shared_library_url(&formatted) == norm_entry
+            {
+                return true;
+            }
+            return neoflash_core::normalize_shared_library_url(&dpath.to_string_lossy())
+                == norm_entry;
+        }
+        if donor_label.is_some_and(|lbl| {
+            let norm_lbl = neoflash_core::normalize_shared_library_url(lbl);
+            !norm_lbl.is_empty()
+                && (norm_lbl == norm_entry
+                    || norm_entry
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|tail| tail == norm_lbl))
+        }) {
+            return true;
+        }
+        donor_proj.shared_libraries().iter().any(|de| {
+            de.export_for_runtime
+                && !de.url.trim().is_empty()
+                && neoflash_core::normalize_shared_library_url(&de.url) == norm_entry
+        })
+    }
+
+    fn sync_candidate_with_donor(
+        recipient_path: Option<&std::path::Path>,
+        candidate: &mut neoflash_core::Project,
+        donor_proj: &neoflash_core::Project,
+        donor_path: Option<&std::path::Path>,
+        donor_label: Option<&str>,
+        only_auto_update: bool,
+    ) -> usize {
+        if only_auto_update && donor_path.is_none() && donor_label.is_none() {
+            return candidate.sync_shared_library_for_open(donor_proj, None);
+        }
+        let mut norm_open_fmt = String::new();
+        let mut synced = 0usize;
+        if only_auto_update && let Some(dpath) = donor_path {
+            let formatted = Self::format_shared_library_url_for_project(recipient_path, dpath);
+            norm_open_fmt = neoflash_core::normalize_shared_library_url(&formatted);
+            if !norm_open_fmt.is_empty() {
+                synced += candidate.sync_shared_library_for_open(donor_proj, Some(&formatted));
+            }
+        }
+        synced
+            + candidate.resolve_shared_library_symbols_filtered(
+                donor_proj,
+                |entry| {
+                    if !norm_open_fmt.is_empty()
+                        && neoflash_core::normalize_shared_library_url(&entry.url) == norm_open_fmt
+                    {
+                        return false;
+                    }
+                    Self::shared_entry_matches_donor(
+                        recipient_path,
+                        entry,
+                        donor_path,
+                        donor_label,
+                        donor_proj,
+                    )
+                },
+                only_auto_update,
+            )
+    }
+
     fn collect_disk_shared_donor_projects(
         &self,
         candidate: &neoflash_core::Project,
         only_auto_update: bool,
-    ) -> Vec<neoflash_core::Project> {
-        const MAX_DONOR_BYTES: u64 = 64 * 1024 * 1024;
+    ) -> (
+        Vec<(std::path::PathBuf, neoflash_core::Project)>,
+        Vec<String>,
+    ) {
         let mut seen_paths = HashSet::new();
         if let Some(ext_path) = &self.library_panel.external_library_path {
             seen_paths.insert(crate::recovery::canonical_or_normalized_path(ext_path));
@@ -1372,84 +1531,111 @@ impl Editor {
         }
         let base_dir = self.path.as_deref().and_then(std::path::Path::parent);
         let mut donors = Vec::new();
+        let mut diagnostics = Vec::new();
         for entry in candidate.shared_libraries() {
             if !entry.import_for_runtime || (only_auto_update && !entry.always_update) {
                 continue;
             }
-            let raw_url = entry.url.trim();
-            if raw_url.is_empty()
-                || raw_url.starts_with("http://")
-                || raw_url.starts_with("https://")
-                || !raw_url.to_ascii_lowercase().ends_with(".nflash")
-            {
+            let Some(resolved) = Self::resolve_shared_library_entry_disk_path(base_dir, &entry.url)
+            else {
                 continue;
-            }
-            let url_path = std::path::Path::new(raw_url);
-            let resolved = if url_path.is_absolute() {
-                url_path.to_path_buf()
-            } else if let Some(base) = base_dir {
-                let candidate_rel = base.join(url_path);
-                if candidate_rel.exists() {
-                    candidate_rel
-                } else {
-                    url_path.to_path_buf()
-                }
-            } else {
-                url_path.to_path_buf()
             };
-            if !resolved.is_file() {
-                continue;
-            }
             let norm = crate::recovery::canonical_or_normalized_path(&resolved);
             if !seen_paths.insert(norm) {
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&resolved) else {
-                continue;
-            };
-            if meta.len() > MAX_DONOR_BYTES {
+            if !resolved.exists() {
+                diagnostics.push(format!(
+                    "Shared library '{}' was not found on disk.",
+                    resolved.display()
+                ));
                 continue;
             }
-            if let Ok(raw) = std::fs::read_to_string(&resolved)
-                && let Ok(donor_proj) = neoflash_core::Project::from_json(&raw)
-            {
-                donors.push(donor_proj);
+            if !resolved.is_file() {
+                diagnostics.push(format!(
+                    "Shared library '{}' is not a regular file.",
+                    resolved.display()
+                ));
+                continue;
+            }
+            match crate::app::read_nflash_project_file(&resolved) {
+                Ok(donor_proj) => donors.push((resolved, donor_proj)),
+                Err(err) => diagnostics.push(format!(
+                    "Shared library '{}' could not be loaded: {err}",
+                    resolved.display()
+                )),
             }
         }
-        donors
+        (donors, diagnostics)
     }
 
     fn apply_shared_library_sync_to_candidate(
         &self,
         candidate: &mut neoflash_core::Project,
         only_auto_update: bool,
-    ) -> usize {
+    ) -> (usize, Vec<String>) {
+        let recipient_path = self.path.as_deref();
         let mut total = 0usize;
-        if let Some((_, ext_proj)) = &self.library_panel.external_library {
-            total += candidate.resolve_shared_library_symbols(ext_proj);
+        if let Some((ext_label, ext_proj)) = &self.library_panel.external_library {
+            let ext_path = self.library_panel.external_library_path.as_deref();
+            total += Self::sync_candidate_with_donor(
+                recipient_path,
+                candidate,
+                ext_proj,
+                ext_path,
+                Some(ext_label.as_str()),
+                only_auto_update,
+            );
         }
         for (idx, slot) in self.sessions.iter().enumerate() {
             if idx == self.active_session {
                 continue;
             }
             if let Some(sess) = slot {
-                total += candidate.resolve_shared_library_symbols(&sess.project);
+                total += Self::sync_candidate_with_donor(
+                    recipient_path,
+                    candidate,
+                    &sess.project,
+                    sess.path.as_deref(),
+                    None,
+                    only_auto_update,
+                );
             }
         }
-        for disk_donor in self.collect_disk_shared_donor_projects(candidate, only_auto_update) {
-            total += candidate.resolve_shared_library_symbols(&disk_donor);
+        let (disk_donors, diagnostics) =
+            self.collect_disk_shared_donor_projects(candidate, only_auto_update);
+        for (disk_path, disk_donor) in disk_donors {
+            total += Self::sync_candidate_with_donor(
+                recipient_path,
+                candidate,
+                &disk_donor,
+                Some(disk_path.as_path()),
+                None,
+                only_auto_update,
+            );
         }
-        total
+        (total, diagnostics)
     }
 
     /// Synchronize all `import_for_runtime` Shared Library symbols in the active project against
     /// any mounted external library, other open document sessions, and linked `.nflash` URLs on
-    /// disk in one Undo step (`T-166`, `T-231`).
+    /// disk in one Undo step (`T-166`, `T-231`, `ED-45`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_shared_libraries_from_open_documents(&mut self) -> usize {
+        self.sync_shared_libraries_from_open_documents_with_mode(false)
+    }
+
+    fn sync_shared_libraries_from_open_documents_with_mode(
+        &mut self,
+        only_auto_update: bool,
+    ) -> usize {
         self.finish_edits();
         let mut candidate = self.project.clone();
-        let total = self.apply_shared_library_sync_to_candidate(&mut candidate, false);
+        let (total, diagnostics) =
+            self.apply_shared_library_sync_to_candidate(&mut candidate, only_auto_update);
+        for diag in &diagnostics {
+            self.message(diag.clone());
+        }
         if total == 0 {
             return 0;
         }
@@ -2433,9 +2619,11 @@ impl Editor {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = space::s1();
-                let search = ui.add(
-                    nf::Search::new(&mut self.library_panel.search, "Search library")
-                        .width(search_width),
+                let search = super::dialog_helpers::show_search_field(
+                    ui,
+                    &mut self.library_panel.search,
+                    "Search library",
+                    Some(search_width),
                 );
                 nf::tooltip(
                     search,
@@ -3240,8 +3428,11 @@ impl Editor {
                                 && edit.shared_import
                                 && edit.shared_always_update
                             {
-                                let _ =
+                                let (_, diagnostics) =
                                     self.apply_shared_library_sync_to_candidate(&mut candidate, true);
+                                for diag in diagnostics {
+                                    self.message(diag);
+                                }
                             }
                             candidate.upgrade_format_for_features();
                             Ok(())

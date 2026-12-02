@@ -710,7 +710,12 @@ impl Editor {
                                     let (mut response, _) = nf::Select::new("font_family", &current)
                                         .width(font_w)
                                         .show(ui, |ui| {
-                                            ui.add(nf::Search::new(&mut self.font_filter, "Find font").width(220.));
+                                            super::dialog_helpers::show_search_field(
+                                                ui,
+                                                &mut self.font_filter,
+                                                "Find font",
+                                                Some(220.0),
+                                            );
                                             for family in &self.fonts.families {
                                                 if (self.font_filter.is_empty()
                                                     || family.to_lowercase().contains(&self.font_filter.to_lowercase()))
@@ -1015,7 +1020,26 @@ impl Editor {
                 }
                 if edit_symbol { self.enter_selected_symbol_in_place(); }
             } else {
-                let mut document = self.project.clone();
+                #[derive(Clone, Debug, PartialEq)]
+                struct KeyframeMetaDraft {
+                    label: String,
+                    label_type: FrameLabelType,
+                    tween: Option<Easing>,
+                    tween_kind: TweenKind,
+                    tween_scale: bool,
+                    classic_rotate_dir: ClassicRotateDirection,
+                    classic_rotate_turns: u32,
+                    orient_to_path: bool,
+                    sync_symbols: bool,
+                    snap_to_guide: bool,
+                }
+
+                let mut doc_name = self.project.name.clone();
+                let mut doc_width = self.project.width;
+                let mut doc_height = self.project.height;
+                let mut doc_background = self.project.background;
+                let mut fps = self.project.fps;
+                let mut frame_count = self.symbol().timeline.frame_count;
                 let symbol_id = self.symbol_id().to_owned();
                 let layer_id = self.symbol().timeline.layers[self.layer].id.clone();
                 let layer = self.layer;
@@ -1023,16 +1047,28 @@ impl Editor {
                 let frame_context = self.selected_frame_range().is_some();
                 let explicit_frame_range = self.frame_range().is_some();
                 let span_key_frame = active_span_key_frame(&self.symbol().timeline, layer, frame);
-                let original_tween = frame_context.then(|| {
-                    span_key_frame.and_then(|kf| {
-                        self.symbol()
-                            .timeline
-                            .layers
-                            .get(layer)
-                            .and_then(|target| target.keyframes.iter().find(|k| k.frame == kf))
-                            .map(|key| key.tween)
-                    })
+                let orig_key_draft = span_key_frame.and_then(|kf| {
+                    self.symbol()
+                        .timeline
+                        .layers
+                        .get(layer)
+                        .and_then(|target| target.keyframes.iter().find(|k| k.frame == kf))
+                        .map(|key| KeyframeMetaDraft {
+                            label: key.label.clone(),
+                            label_type: key.label_type,
+                            tween: key.tween,
+                            tween_kind: key.tween_kind,
+                            tween_scale: key.tween_scale,
+                            classic_rotate_dir: key.classic_rotate_dir,
+                            classic_rotate_turns: key.classic_rotate_turns,
+                            orient_to_path: key.orient_to_path,
+                            sync_symbols: key.sync_symbols,
+                            snap_to_guide: key.snap_to_guide,
+                        })
                 });
+                let mut key_draft = orig_key_draft.clone();
+                let original_tween =
+                    frame_context.then(|| orig_key_draft.as_ref().map(|key| key.tween));
                 let active_layer_editable = self.layer_editable();
                 let has_range_ease_targets = self.has_selected_tween_ease_targets();
                 let can_edit_selected_tween =
@@ -1041,8 +1077,8 @@ impl Editor {
                 if !frame_context {
                 let link_id = egui::Id::new("properties-stage-size-linked");
                 inspector_section_with_trailing(ui, "Stage", true, section_action_side(), |ui| {
-                changes.note(text_row(ui, "Name", &mut document.name));
-                let (mut width, mut height) = (document.width as f64, document.height as f64);
+                changes.note(text_row(ui, "Name", &mut doc_name));
+                let (mut width, mut height) = (doc_width as f64, doc_height as f64);
                 let (old_width, old_height) = (width, height);
                 let linked = ui.data(|d| d.get_temp::<bool>(link_id).unwrap_or(false));
                 for response in numeric_pair(ui, ["W", "H"], [&mut width, &mut height], 1. ..=8192., 1.) {
@@ -1052,16 +1088,14 @@ impl Editor {
                     if width != old_width { height = (width * old_height / old_width).round().clamp(1., 8192.); }
                     else if height != old_height { width = (height * old_width / old_height).round().clamp(1., 8192.); }
                 }
-                document.width = width.round() as u32; document.height = height.round() as u32;
-                let bg_resp = color_row(ui, "background", "", "Background", &mut document.background);
+                doc_width = width.round() as u32; doc_height = height.round() as u32;
+                let bg_resp = color_row(ui, "background", "", "Background", &mut doc_background);
                 if !bg_resp.changed() {
                     super::dialog_helpers::track_rgba_popup(ui.ctx(), bg_resp.id);
                 }
                 changes.note(bg_resp);
                 }, |ui| section_link_toggle(ui, link_id, "Constrain stage proportions"));
                 }
-                let mut fps = document.fps;
-                let timeline = &mut document.symbol_mut(&symbol_id).unwrap().timeline;
                 if frame_context {
                     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
                     enum FrameTweenChoice {
@@ -1126,12 +1160,7 @@ impl Editor {
                                 (FrameLabelType::Comment, "Comment"),
                                 (FrameLabelType::Anchor, "Anchor"),
                             ];
-                            if let Some(key) = span_key_frame.and_then(|kf| {
-                                timeline.layers[layer]
-                                    .keyframes
-                                    .iter_mut()
-                                    .find(|k| k.frame == kf)
-                            }) {
+                            if let Some(key) = key_draft.as_mut() {
                                 let w = ui.available_width();
                                 let mut lbl_resp = ui.add(
                                     nf::TextField::new(&mut key.label, "<Frame Label>")
@@ -1208,8 +1237,7 @@ impl Editor {
 
                     let cur_tween_choice = if motion.is_some() {
                         FrameTweenChoice::Motion
-                    } else if let Some(k) = span_key_frame
-                        .and_then(|kf| timeline.layers[layer].keyframes.iter().find(|k| k.frame == kf))
+                    } else if let Some(k) = key_draft.as_ref()
                         && k.tween.is_some()
                     {
                         match k.tween_kind {
@@ -1314,13 +1342,14 @@ impl Editor {
                             });
                             let motion_has_scale_keys = cur_tween_choice == FrameTweenChoice::Motion
                                 && span_key_frame.is_some_and(|kf| {
-                                    let next_ord = timeline.layers[layer]
+                                    let live_layer = &self.symbol().timeline.layers[layer];
+                                    let next_ord = live_layer
                                         .keyframes
                                         .iter()
                                         .filter(|k| k.frame > kf && k.keyed_properties.is_none())
                                         .map(|k| k.frame)
                                         .min();
-                                    timeline.layers[layer].keyframes.iter().any(|k| {
+                                    live_layer.keyframes.iter().any(|k| {
                                         k.frame > kf
                                             && next_ord.is_none_or(|end| k.frame < end)
                                             && k.keyed_properties.as_ref().is_some_and(|props| {
@@ -1331,12 +1360,7 @@ impl Editor {
                                 });
                             ui.add_enabled_ui_semantic(can_edit_span_props, |ui| {
                                 if can_edit_span_props
-                                    && let Some(key) = span_key_frame.and_then(|kf| {
-                                        timeline.layers[layer]
-                                            .keyframes
-                                            .iter_mut()
-                                            .find(|k| k.frame == kf)
-                                    })
+                                    && let Some(key) = key_draft.as_mut()
                                 {
                                     if cur_tween_choice == FrameTweenChoice::Motion {
                                         let mut scale_val = motion_has_scale_keys || key.tween_scale;
@@ -1354,14 +1378,8 @@ impl Editor {
                                         )));
                                     }
                                 } else {
-                                    let mut scale_placeholder = span_key_frame
-                                        .and_then(|kf| {
-                                            timeline.layers[layer]
-                                                .keyframes
-                                                .iter()
-                                                .find(|k| k.frame == kf)
-                                        })
-                                        .is_none_or(|k| k.tween_scale);
+                                    let mut scale_placeholder =
+                                        key_draft.as_ref().is_none_or(|k| k.tween_scale);
                                     ui.add(nf::Checkbox::new(&mut scale_placeholder, "Scale"));
                                 }
                             });
@@ -1371,16 +1389,7 @@ impl Editor {
                         let active_easing = motion
                             .as_ref()
                             .map(|sp| sp.easing)
-                            .or_else(|| {
-                                span_key_frame
-                                    .and_then(|kf| {
-                                        timeline.layers[layer]
-                                            .keyframes
-                                            .iter()
-                                            .find(|k| k.frame == kf)
-                                    })
-                                    .and_then(|k| k.tween)
-                            })
+                            .or_else(|| key_draft.as_ref().and_then(|k| k.tween))
                             .or(range_first_easing);
                         let can_edit_ease = can_edit_selected_tween
                             && (cur_tween_choice != FrameTweenChoice::None
@@ -1503,34 +1512,34 @@ impl Editor {
                         let motion_el_id = motion_rot_span
                             .as_ref()
                             .and_then(|sp| sp.motion_element.as_deref());
-                        let span_key_snapshot = span_key_frame
-                            .and_then(|kf| {
-                                timeline.layers[layer]
-                                    .keyframes
-                                    .iter()
-                                    .find(|k| k.frame == kf)
-                            })
-                            .map(|k| {
-                                let (orient, sync, snap) = if cur_tween_choice
-                                    == FrameTweenChoice::Motion
-                                    && let Some(el_id) = motion_el_id
-                                {
-                                    (
-                                        k.motion_orient_to_path_for(el_id),
-                                        k.motion_sync_symbols_for(el_id),
-                                        k.motion_snap_to_guide_for(el_id),
-                                    )
-                                } else {
-                                    (k.orient_to_path, k.sync_symbols, k.snap_to_guide)
-                                };
+                        let span_key_snapshot = key_draft.as_ref().map(|k| {
+                            let (orient, sync, snap) = if cur_tween_choice
+                                == FrameTweenChoice::Motion
+                                && let Some(el_id) = motion_el_id
+                                && let Some(live_key) = span_key_frame.and_then(|kf| {
+                                    self.symbol()
+                                        .timeline
+                                        .layers
+                                        .get(layer)
+                                        .and_then(|l| l.keyframes.iter().find(|lk| lk.frame == kf))
+                                })
+                            {
                                 (
-                                    k.classic_rotate_dir,
-                                    k.classic_rotate_turns,
-                                    orient,
-                                    sync,
-                                    snap,
+                                    live_key.motion_orient_to_path_for(el_id),
+                                    live_key.motion_sync_symbols_for(el_id),
+                                    live_key.motion_snap_to_guide_for(el_id),
                                 )
-                            });
+                            } else {
+                                (k.orient_to_path, k.sync_symbols, k.snap_to_guide)
+                            };
+                            (
+                                k.classic_rotate_dir,
+                                k.classic_rotate_turns,
+                                orient,
+                                sync,
+                                snap,
+                            )
+                        });
                         let (old_direction, old_turns_u32) = match cur_tween_choice {
                             FrameTweenChoice::Motion => {
                                 if let Some((m_turns, m_cw)) = motion_rot_info
@@ -1637,12 +1646,7 @@ impl Editor {
                                             None,
                                         ));
                                     } else if m_span_is_single_frame(&motion_rot_span)
-                                        && let Some(key) = span_key_frame.and_then(|kf| {
-                                            timeline.layers[layer]
-                                                .keyframes
-                                                .iter_mut()
-                                                .find(|k| k.frame == kf)
-                                        })
+                                        && let Some(key) = key_draft.as_mut()
                                     {
                                         key.classic_rotate_dir = direction;
                                         r_dir.mark_changed();
@@ -1658,22 +1662,12 @@ impl Editor {
                                             next_turns,
                                             Some(r_turns.id),
                                         ));
-                                    } else if let Some(key) = span_key_frame.and_then(|kf| {
-                                        timeline.layers[layer]
-                                            .keyframes
-                                            .iter_mut()
-                                            .find(|k| k.frame == kf)
-                                    }) {
+                                    } else if let Some(key) = key_draft.as_mut() {
                                         key.classic_rotate_turns = next_turns;
                                         changes.note(r_turns);
                                     }
                                 }
-                            } else if let Some(key) = span_key_frame.and_then(|kf| {
-                                timeline.layers[layer]
-                                    .keyframes
-                                    .iter_mut()
-                                    .find(|k| k.frame == kf)
-                            }) {
+                            } else if let Some(key) = key_draft.as_mut() {
                                 if can_edit_turns && r_turns.changed() {
                                     key.classic_rotate_turns = next_turns;
                                 }
@@ -1721,12 +1715,7 @@ impl Editor {
                                             Some(PendingMotionFlag::Snap(m_span.clone(), snap_v));
                                     }
                                 } else if can_edit_span_props
-                                    && let Some(key) = span_key_frame.and_then(|kf| {
-                                        timeline.layers[layer]
-                                            .keyframes
-                                            .iter_mut()
-                                            .find(|k| k.frame == kf)
-                                    })
+                                    && let Some(key) = key_draft.as_mut()
                                 {
                                     changes.note(ui.add(nf::Checkbox::new(
                                         &mut key.orient_to_path,
@@ -1823,7 +1812,16 @@ impl Editor {
                     self.frame_sound_section(ui);
                     self.frame_video_section(ui);
                 } else {
-                    let min = timeline.layers.iter().flat_map(|l| &l.keyframes).map(|k| k.frame+1).chain(timeline.scripts.iter().map(|s|s.frame+1)).chain(timeline.layers.iter().filter_map(|l|l.properties.end_frame)).max().unwrap_or(1);
+                    let live_tl = &self.symbol().timeline;
+                    let min = live_tl
+                        .layers
+                        .iter()
+                        .flat_map(|l| &l.keyframes)
+                        .map(|k| k.frame + 1)
+                        .chain(live_tl.scripts.iter().map(|s| s.frame + 1))
+                        .chain(live_tl.layers.iter().filter_map(|l| l.properties.end_frame))
+                        .max()
+                        .unwrap_or(1);
                     inspector_section(ui, "Playback", |ui| {
                         let (fps_response, frames_response) = two_column_row(
                             ui,
@@ -1838,9 +1836,9 @@ impl Editor {
                             },
                             |ui, width| {
                                 ui.add(
-                                    nf::DragField::new(&mut timeline.frame_count, "Frames")
+                                    nf::DragField::new(&mut frame_count, "Frames")
                                         .prefix("Frames")
-                                        .range(min..=10000)
+                                        .range(min..=1_000_000.max(min))
                                         .speed(0.25)
                                         .width(width),
                                 )
@@ -1869,8 +1867,6 @@ impl Editor {
                         .changed()
                         {
                             self.set_project_script_language(current_lang);
-                            document.script_language = self.project.script_language;
-                            document.format_version = self.project.format_version;
                         }
                         let effective_lang = self.project.effective_script_language();
                         // The option starts at the left edge (v3 form grid): indented by the label
@@ -1882,9 +1878,6 @@ impl Editor {
                                 let label = format!("Also compile {}", compat.display_label());
                                 if ui.add(nf::Checkbox::new(&mut also, &label)).changed() {
                                     self.set_also_compile_compatible_scripts(also);
-                                    document.also_compile_compatible_scripts =
-                                        self.project.also_compile_compatible_scripts;
-                                    document.format_version = self.project.format_version;
                                 }
                             } else {
                                 let mut unchecked = false;
@@ -1927,16 +1920,7 @@ impl Editor {
                     // Open by default (v3 `Properties — Document`): one row per colour keeps it short.
                     self.used_colours_section_ui(ui, true);
                 }
-                document.fps = fps;
-                let edited_tween = frame_context.then(|| {
-                    span_key_frame.and_then(|kf| {
-                        document
-                            .symbol(&symbol_id)
-                            .and_then(|symbol| symbol.timeline.layers.get(layer))
-                            .and_then(|target| target.keyframes.iter().find(|k| k.frame == kf))
-                            .map(|key| key.tween)
-                    })
-                });
+                let edited_tween = frame_context.then(|| key_draft.as_ref().map(|key| key.tween));
                 let mut handled_range_easing = false;
                 if original_tween != edited_tween
                     && (explicit_frame_range
@@ -1953,26 +1937,59 @@ impl Editor {
                     }
                     handled_range_easing = true;
                 }
-                if !handled_range_easing && (document != self.project || clear_motion_scale) && let Some(control) = changes.control {
+                let draft_changed = doc_name != self.project.name
+                    || doc_width != self.project.width
+                    || doc_height != self.project.height
+                    || fps != self.project.fps
+                    || doc_background != self.project.background
+                    || frame_count != self.symbol().timeline.frame_count
+                    || key_draft != orig_key_draft;
+                if !handled_range_easing
+                    && (draft_changed || clear_motion_scale)
+                    && let Some(control) = changes.control
+                {
                     self.begin_property_edit(scope, control);
-                    // Copy only changed authoring fields, never the cloned document.
-                    self.project.name=document.name.clone(); self.project.width=document.width; self.project.height=document.height;
-                    self.project.fps=document.fps; self.project.background=document.background;
-                    let draft=&document.symbol(&symbol_id).unwrap().timeline;
-                    let project_snapshot = self.project.clone();
-                    if let Some(symbol)=self.project.symbol_mut(&symbol_id) {
-                        let timeline=&mut symbol.timeline;
-                        let min=timeline.layers.iter().flat_map(|l|&l.keyframes).map(|k|k.frame+1).chain(timeline.scripts.iter().map(|s|s.frame+1)).chain(timeline.layers.iter().filter_map(|l|l.properties.end_frame)).max().unwrap_or(1);
-                        timeline.frame_count=draft.frame_count.max(min);
-                        if let Some(target)=timeline.layers.iter_mut().find(|l|l.id==layer_id) {
+                    self.project.name = doc_name;
+                    self.project.width = doc_width;
+                    self.project.height = doc_height;
+                    self.project.fps = fps;
+                    self.project.background = doc_background;
+                    let sync_will_turn_on = span_key_frame.is_some_and(|kf| {
+                        key_draft.as_ref().is_some_and(|changed| {
+                            changed.sync_symbols
+                                && self
+                                    .project
+                                    .symbol(&symbol_id)
+                                    .and_then(|s| s.timeline.layers.iter().find(|l| l.id == layer_id))
+                                    .filter(|l| l.visible && !l.locked)
+                                    .and_then(|l| l.keyframes.iter().find(|k| k.frame == kf))
+                                    .is_some_and(|k| !k.sync_symbols)
+                        })
+                    });
+                    let project_snapshot = sync_will_turn_on.then(|| self.project.clone());
+                    if let Some(symbol) = self.project.symbol_mut(&symbol_id) {
+                        let timeline = &mut symbol.timeline;
+                        let min = timeline
+                            .layers
+                            .iter()
+                            .flat_map(|l| &l.keyframes)
+                            .map(|k| k.frame + 1)
+                            .chain(timeline.scripts.iter().map(|s| s.frame + 1))
+                            .chain(
+                                timeline
+                                    .layers
+                                    .iter()
+                                    .filter_map(|l| l.properties.end_frame),
+                            )
+                            .max()
+                            .unwrap_or(1);
+                        timeline.frame_count = frame_count.max(min);
+                        if let Some(target) = timeline.layers.iter_mut().find(|l| l.id == layer_id)
+                        {
                             if target.visible
                                 && !target.locked
                                 && let Some(kf) = span_key_frame
-                                && let Some(changed) = draft.layers[layer]
-                                    .keyframes
-                                    .iter()
-                                    .find(|k| k.frame == kf)
-                                    .cloned()
+                                && let Some(changed) = key_draft.as_ref()
                             {
                                 let mut sync_turned_on = false;
                                 if let Some(key) =
@@ -2030,11 +2047,13 @@ impl Editor {
                                     key.classic_rotate_dir = changed.classic_rotate_dir;
                                     key.tween_scale = changed.tween_scale;
                                 }
-                                if sync_turned_on {
+                                if sync_turned_on
+                                    && let Some(ref snapshot) = project_snapshot
+                                {
                                     let end_frame = next_ord_frame
                                         .unwrap_or_else(|| timeline.frame_count.saturating_sub(1));
                                     neoflash_core::sync_layer_symbols(
-                                        &project_snapshot,
+                                        snapshot,
                                         target,
                                         kf,
                                         end_frame,
@@ -2042,11 +2061,7 @@ impl Editor {
                                 }
                             }
                             if matches!(
-                                span_key_frame
-                                    .and_then(|kf| {
-                                        draft.layers[layer].keyframes.iter().find(|k| k.frame == kf)
-                                    })
-                                    .and_then(|k| k.tween),
+                                key_draft.as_ref().and_then(|k| k.tween),
                                 Some(Easing::Flash { .. })
                             ) {
                                 self.project.format_version = self.project.format_version.max(5);

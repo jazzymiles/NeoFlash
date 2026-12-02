@@ -2686,6 +2686,14 @@ public final class NFAS2Color {
         self.target = target
     }
 
+    public convenience init(_ value: NFValue) {
+        self.init(value.asDisplayObject)
+    }
+
+    public func setRGB(_ offset: NFValue) {
+        setRGB(offset.asInt)
+    }
+
     public func setRGB(_ offset: Int) {
         guard let t = target else { return }
         let r = Double((offset >> 16) & 0xFF)

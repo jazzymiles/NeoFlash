@@ -1712,3 +1712,33 @@ fn pinch_vertex_and_kissing_hole_never_drop_hole_or_flood_fill() {
         "assembled compound path must retain outer shell and both interior holes"
     );
 }
+
+#[test]
+fn prepared_rings_dyadic_segment_tree_bounds_memory_on_full_height_row() {
+    let mut rings = Vec::with_capacity(2_500);
+    for i in 0..2_500 {
+        let x0 = (i * 4) as f64;
+        let x1 = x0 + 2.0;
+        rings.push(vec![[x0, 0.0], [x1, 0.0], [x1, 1000.0], [x0, 1000.0]]);
+    }
+    let prep = PreparedRings::new(&rings, FillRule::NonZero);
+    assert_eq!(prep.edges.len(), 5_000, "horizontal edges must be skipped");
+    let total_refs: usize = prep.tree.iter().map(Vec::len).sum();
+    assert!(
+        total_refs <= 10_000,
+        "full-height edges should occupy <= 2 top-level dyadic nodes each, got {total_refs}"
+    );
+    assert!(prep.contains([1.0, 500.0]));
+    assert!(!prep.contains([3.0, 500.0]));
+    assert!(prep.contains([9997.0, 500.0]));
+    assert!(!prep.contains([9999.0, 500.0]));
+
+    // Overlapping duplicate ring under EvenOdd cancels out inside the inner box.
+    let even_odd_rings = vec![
+        vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]],
+        vec![[25.0, 25.0], [75.0, 25.0], [75.0, 75.0], [25.0, 75.0]],
+    ];
+    let eo = PreparedRings::new(&even_odd_rings, FillRule::EvenOdd);
+    assert!(eo.contains([10.0, 50.0]));
+    assert!(!eo.contains([50.0, 50.0]));
+}

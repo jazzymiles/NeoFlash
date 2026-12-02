@@ -33,10 +33,10 @@ pub(crate) fn decompile_actions(
     legacy_cp_warned: &mut bool,
 ) -> (String, usize, Vec<(usize, u8)>) {
     let mut ctx = Avm1Context {
-        swf_version,
         constants: Vec::new(),
         reg_names: HashMap::new(),
         used_synth_regs: BTreeSet::new(),
+        ord_temps: HashMap::new(),
         loop_bounds: Vec::new(),
         enclosing_finally_lines: Vec::new(),
         unrecognized: 0,
@@ -1143,10 +1143,10 @@ fn parse_push_items(payload: &[u8], swf_version: u8, legacy_cp_warned: &mut bool
 }
 
 struct Avm1Context<'a> {
-    swf_version: u8,
     constants: Vec<String>,
     reg_names: HashMap<u8, String>,
     used_synth_regs: BTreeSet<u8>,
+    ord_temps: HashMap<String, Expr>,
     loop_bounds: Vec<(usize, usize)>,
     enclosing_finally_lines: Vec<Vec<String>>,
     unrecognized: usize,
@@ -1237,6 +1237,7 @@ struct Expr {
     code: String,
     raw_string: Option<String>,
     int_val: Option<i64>,
+    is_numeric: bool,
     negated_of: Option<String>,
     bin_op: Option<&'static str>,
 }
@@ -1247,6 +1248,18 @@ impl Expr {
             code: code.into(),
             raw_string: None,
             int_val: None,
+            is_numeric: false,
+            negated_of: None,
+            bin_op: None,
+        }
+    }
+
+    fn num_atom(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            raw_string: None,
+            int_val: None,
+            is_numeric: true,
             negated_of: None,
             bin_op: None,
         }
@@ -1257,6 +1270,7 @@ impl Expr {
             code: quote_as_string(&s),
             raw_string: Some(s),
             int_val: None,
+            is_numeric: false,
             negated_of: None,
             bin_op: None,
         }
@@ -1267,12 +1281,25 @@ impl Expr {
             code: v.to_string(),
             raw_string: None,
             int_val: Some(v),
+            is_numeric: true,
             negated_of: None,
             bin_op: None,
         }
     }
 
+    fn into_numeric(self) -> Self {
+        if self.is_numeric {
+            self
+        } else {
+            Self::num_atom(format!("Number({})", self.code))
+        }
+    }
+
     fn binary(op: &'static str, lhs: Expr, rhs: Expr) -> Self {
+        let is_numeric = matches!(
+            op,
+            "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>"
+        ) || (op == "+" && lhs.is_numeric && rhs.is_numeric);
         let lhs_str = if lhs.bin_op == Some(op)
             && matches!(op, "+" | "-" | "*" | "&&" | "||" | "|" | "&" | "^")
             && lhs.code.starts_with('(')
@@ -1295,6 +1322,7 @@ impl Expr {
             code: format!("({lhs_str} {op} {rhs_str})"),
             raw_string: None,
             int_val: None,
+            is_numeric,
             negated_of: None,
             bin_op: Some(op),
         }
@@ -1694,12 +1722,12 @@ fn step_single_insn(
             for item in items {
                 let expr = match item {
                     PushItem::String(s) => Expr::string_lit(s.clone()),
-                    PushItem::Float(f) => Expr::atom(format_number(f64::from(*f))),
+                    PushItem::Float(f) => Expr::num_atom(format_number(f64::from(*f))),
                     PushItem::Null => Expr::atom("null"),
                     PushItem::Undefined => Expr::atom("undefined"),
                     PushItem::Register(r) => Expr::atom(ctx.reg_expr(*r)),
                     PushItem::Bool(b) => Expr::atom(if *b { "true" } else { "false" }),
-                    PushItem::Double(d) => Expr::atom(format_number(*d)),
+                    PushItem::Double(d) => Expr::num_atom(format_number(*d)),
                     PushItem::Int(i) => Expr::int_lit(i64::from(*i)),
                     PushItem::Const(idx) => {
                         if let Some(s) = ctx.constants.get(usize::from(*idx)) {
@@ -1817,6 +1845,7 @@ fn step_single_insn(
         } => {
             let saved_regs = ctx.reg_names.clone();
             let saved_used_regs = std::mem::take(&mut ctx.used_synth_regs);
+            let saved_ord_temps = std::mem::take(&mut ctx.ord_temps);
             ctx.reg_names.clear();
             for (reg, ident) in preload_regs {
                 ctx.reg_names.insert(*reg, ident.clone());
@@ -1844,6 +1873,7 @@ fn step_single_insn(
             ctx.enclosing_finally_lines = saved_fins;
             ctx.reg_names = saved_regs;
             ctx.used_synth_regs = saved_used_regs;
+            ctx.ord_temps = saved_ord_temps;
             let params_joined = param_list.join(", ");
             if name.is_empty() {
                 let mut expr_str = format!("function({params_joined}) {{");
@@ -1922,7 +1952,7 @@ fn step_single_insn(
             lines.push("}".into());
         }
         Avm1Op::Simple(code) => {
-            step_simple_op(*code, ctx.swf_version, stack, lines);
+            step_simple_op(*code, ctx, stack, lines);
         }
         Avm1Op::Unknown { code, len } => {
             lines.push(format!(
@@ -1938,7 +1968,12 @@ fn step_single_insn(
     1
 }
 
-fn step_simple_op(code: u8, _swf_version: u8, stack: &mut Vec<Expr>, lines: &mut Vec<String>) {
+fn step_simple_op(
+    code: u8,
+    ctx: &mut Avm1Context<'_>,
+    stack: &mut Vec<Expr>,
+    lines: &mut Vec<String>,
+) {
     match code {
         0x04 => lines.push("nextFrame();".into()),
         0x05 => lines.push("prevFrame();".into()),
@@ -1946,7 +1981,12 @@ fn step_simple_op(code: u8, _swf_version: u8, stack: &mut Vec<Expr>, lines: &mut
         0x07 => lines.push("stop();".into()),
         0x08 => lines.push("toggleHighQuality();".into()),
         0x09 => lines.push("stopAllSounds();".into()),
-        0x0A | 0x47 => binary_op(stack, "+"),
+        0x0A => {
+            let rhs = pop_expr(stack).into_numeric();
+            let lhs = pop_expr(stack).into_numeric();
+            stack.push(Expr::binary("+", lhs, rhs));
+        }
+        0x47 => binary_op(stack, "+"),
         0x0B => binary_op(stack, "-"),
         0x0C => binary_op(stack, "*"),
         0x0D => binary_op(stack, "/"),
@@ -1982,11 +2022,18 @@ fn step_simple_op(code: u8, _swf_version: u8, stack: &mut Vec<Expr>, lines: &mut
         }
         0x18 => {
             let a = pop_expr(stack);
-            stack.push(Expr::atom(format!("int({})", a.code)));
+            stack.push(Expr::num_atom(format!("int({})", a.code)));
         }
         0x1C => {
             let name = pop_expr(stack);
-            stack.push(Expr::atom(format_variable_ref(&name)));
+            if let Some(raw) = name.raw_string.as_deref()
+                && raw.starts_with("__avm1_ord_")
+                && let Some(saved) = ctx.ord_temps.get(raw).cloned()
+            {
+                stack.push(saved);
+            } else {
+                stack.push(Expr::atom(format_variable_ref(&name)));
+            }
         }
         0x1D => {
             let val = pop_expr(stack);
@@ -2101,11 +2148,33 @@ fn step_simple_op(code: u8, _swf_version: u8, stack: &mut Vec<Expr>, lines: &mut
         0x3C => {
             let val = pop_expr(stack);
             let name = pop_expr(stack);
-            lines.push(format!(
-                "var {} = {};",
-                format_variable_lhs(&name),
-                val.code
-            ));
+            if let Some(raw) = name.raw_string.as_deref()
+                && raw.starts_with("__avm1_ord_")
+            {
+                ctx.ord_temps.insert(raw.to_owned(), val);
+            } else if name.raw_string.as_deref().is_some_and(|raw| {
+                is_valid_as_ident(raw)
+                    && !raw.starts_with("__nf")
+                    && !matches!(
+                        raw,
+                        "this"
+                            | "super"
+                            | "true"
+                            | "false"
+                            | "null"
+                            | "undefined"
+                            | "NaN"
+                            | "Infinity"
+                    )
+            }) {
+                lines.push(format!(
+                    "var {} = {};",
+                    name.raw_string.as_deref().unwrap_or_default(),
+                    val.code
+                ));
+            } else {
+                lines.push(format!("{} = {};", format_variable_lhs(&name), val.code));
+            }
         }
         0x3D => {
             let fn_name = pop_expr(stack);
@@ -2133,7 +2202,16 @@ fn step_simple_op(code: u8, _swf_version: u8, stack: &mut Vec<Expr>, lines: &mut
         }
         0x41 => {
             let name = pop_expr(stack);
-            lines.push(format!("var {};", format_variable_lhs(&name)));
+            if let Some(raw) = name.raw_string.as_deref()
+                && is_valid_as_ident(raw)
+                && !raw.starts_with("__nf")
+                && !matches!(
+                    raw,
+                    "this" | "super" | "true" | "false" | "null" | "undefined" | "NaN" | "Infinity"
+                )
+            {
+                lines.push(format!("var {raw};"));
+            }
         }
         0x42 => {
             let elems = pop_call_args(stack);
@@ -2169,7 +2247,7 @@ fn step_simple_op(code: u8, _swf_version: u8, stack: &mut Vec<Expr>, lines: &mut
         }
         0x4A => {
             let v = pop_expr(stack);
-            stack.push(Expr::atom(format!("Number({})", v.code)));
+            stack.push(Expr::num_atom(format!("Number({})", v.code)));
         }
         0x4B => {
             let v = pop_expr(stack);

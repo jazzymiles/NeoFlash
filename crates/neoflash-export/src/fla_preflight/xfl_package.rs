@@ -1,5 +1,24 @@
 use super::*;
 
+/// Hidden ownership and file-inventory manifest written into uncompressed XFL directories (`IO-10`).
+pub const XFL_EXPORT_MANIFEST_FILENAME: &str = ".neoflash-xfl.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct XflExportManifest {
+    pub(super) generator: String,
+    pub(super) format_version: u32,
+    pub(super) files: Vec<String>,
+}
+
+pub(super) fn is_safe_xfl_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 pub(super) struct XflPackage {
     pub(super) text_files: BTreeMap<String, String>,
     pub(super) binary_files: BTreeMap<String, Vec<u8>>,
@@ -8,13 +27,7 @@ pub(super) struct XflPackage {
 pub(super) fn validate_xfl_package_paths(pkg: &XflPackage) -> Result<(), ExportError> {
     let mut seen_lower: BTreeSet<String> = BTreeSet::new();
     for path in pkg.text_files.keys().chain(pkg.binary_files.keys()) {
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.contains('\\')
-            || path
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
+        if !is_safe_xfl_relative_path(path) {
             return Err(ExportError::InvalidProject(format!(
                 "Invalid XFL archive entry path {path:?}."
             )));
@@ -52,6 +65,21 @@ pub(super) fn write_uncompressed_xfl_dir(
         }
         fs::write(full, bytes)?;
     }
+    let files: Vec<String> = pkg
+        .text_files
+        .keys()
+        .chain(pkg.binary_files.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let manifest = XflExportManifest {
+        generator: "NeoFlash".to_owned(),
+        format_version: 1,
+        files,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    fs::write(dir.join(XFL_EXPORT_MANIFEST_FILENAME), manifest_bytes)?;
     Ok(())
 }
 

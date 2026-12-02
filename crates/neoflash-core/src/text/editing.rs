@@ -971,6 +971,7 @@ impl TextFieldState {
 
         // Normalize \r\n / \r to \n while remapping inserted_runs offsets if \r\n was present.
         let (normalized_source, mapped_runs) = normalize_text_and_runs(inserted, inserted_runs);
+        let canonical_runs = canonicalize_format_runs(&mapped_runs);
         let compiled_rule = if let Some(pattern) = &self.restrict {
             Some(Restriction::compile(pattern)?)
         } else {
@@ -992,6 +993,7 @@ impl TextFieldState {
         let mut normalized = String::new();
         let mut filtered_runs: Vec<TextFormatRun> = Vec::new();
         let mut kept_units = 0u32;
+        let mut run_cursor = 0usize;
         for (c_start, _c_end, cluster) in grapheme_clusters_utf16(&normalized_source) {
             let effective_cluster: &str = if !self.multiline && cluster == "\n" {
                 " "
@@ -1011,11 +1013,17 @@ impl TextFieldState {
             {
                 break;
             }
-            let mut cluster_fmt = mapped_runs
-                .iter()
-                .find(|r| r.start <= c_start && c_start < r.end)
-                .map(|r| r.format.clone())
-                .unwrap_or_else(|| base_insert_fmt.clone());
+            while run_cursor < canonical_runs.len() && canonical_runs[run_cursor].end <= c_start {
+                run_cursor += 1;
+            }
+            let mut cluster_fmt = if let Some(run) = canonical_runs.get(run_cursor)
+                && run.start <= c_start
+                && c_start < run.end
+            {
+                run.format.clone()
+            } else {
+                base_insert_fmt.clone()
+            };
             cluster_fmt.set_field_options(None);
 
             let r_start = kept_units;
@@ -1250,4 +1258,82 @@ pub struct TextReplacement {
     pub begin: u32,
     pub end: u32,
     pub text: String,
+}
+
+/// Canonicalize arbitrary (potentially unsorted or overlapping) [`TextFormatRun`] intervals into
+/// strictly sorted, non-overlapping runs in `O(R log R)` time, preserving **first-match priority**
+/// (`runs.iter().find(|r| r.start <= pos && pos < r.end)`) and coalescing adjacent equal formats.
+pub fn canonicalize_format_runs(runs: &[TextFormatRun]) -> Vec<TextFormatRun> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let valid: Vec<&TextFormatRun> = runs.iter().filter(|r| r.start < r.end).collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    if valid.len() == 1 {
+        return vec![valid[0].clone()];
+    }
+
+    let mut coords: Vec<u32> = Vec::with_capacity(valid.len() * 2);
+    for r in &valid {
+        coords.push(r.start);
+        coords.push(r.end);
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    if coords.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut starts_by_order: Vec<(u32, usize)> = valid
+        .iter()
+        .enumerate()
+        .map(|(prio, r)| (r.start, prio))
+        .collect();
+    starts_by_order.sort_unstable_by_key(|&(s, prio)| (s, prio));
+
+    let mut active: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+    let mut start_cursor = 0usize;
+    let mut out: Vec<TextFormatRun> = Vec::new();
+
+    for window in coords.windows(2) {
+        let seg_start = window[0];
+        let seg_end = window[1];
+        if seg_start >= seg_end {
+            continue;
+        }
+        while start_cursor < starts_by_order.len() && starts_by_order[start_cursor].0 <= seg_start {
+            let (_, prio) = starts_by_order[start_cursor];
+            let r = valid[prio];
+            if r.end > seg_start {
+                active.push(Reverse((prio, r.end)));
+            }
+            start_cursor += 1;
+        }
+        while let Some(&Reverse((_, r_end))) = active.peek() {
+            if r_end <= seg_start {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&Reverse((winner_prio, _))) = active.peek() {
+            let fmt = &valid[winner_prio].format;
+            if let Some(last) = out.last_mut()
+                && last.end == seg_start
+                && &last.format == fmt
+            {
+                last.end = seg_end;
+            } else {
+                out.push(TextFormatRun {
+                    start: seg_start,
+                    end: seg_end,
+                    format: fmt.clone(),
+                });
+            }
+        }
+    }
+
+    out
 }

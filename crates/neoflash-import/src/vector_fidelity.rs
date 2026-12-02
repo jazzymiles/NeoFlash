@@ -15,6 +15,7 @@ mod pdf_interp;
 mod pdf_text_font;
 mod pdf_xref;
 mod stylesheet;
+mod svg_support;
 use pdf_interp::{ctm_stroke_scale, dash_subdivide_path, invert_affine_2x2_with_origin};
 pub use pdf_interp::{import_eps_clipboard, import_pdf_clipboard};
 use stylesheet::SvgStyles;
@@ -325,6 +326,8 @@ fn tokenize_svg_path_bounded(d: &str, max_commands: usize) -> Vec<String> {
     let max_tokens = max_commands.saturating_mul(8);
     let mut tokens = Vec::new();
     let mut chars = d.chars().peekable();
+    let mut in_arc = false;
+    let mut arc_slot = 0u8;
     while let Some(&ch) = chars.peek() {
         if tokens.len() >= max_tokens {
             break;
@@ -334,7 +337,15 @@ fn tokenize_svg_path_bounded(d: &str, max_commands: usize) -> Vec<String> {
             continue;
         }
         if ch.is_ascii_alphabetic() {
+            let cmd = chars.next().unwrap();
+            in_arc = matches!(cmd, 'A' | 'a');
+            arc_slot = 0;
+            tokens.push(cmd.to_string());
+            continue;
+        }
+        if in_arc && matches!(arc_slot, 3 | 4) && matches!(ch, '0' | '1') {
             tokens.push(chars.next().unwrap().to_string());
+            arc_slot = (arc_slot + 1) % 7;
             continue;
         }
         let mut num = String::new();
@@ -342,6 +353,7 @@ fn tokenize_svg_path_bounded(d: &str, max_commands: usize) -> Vec<String> {
             num.push(chars.next().unwrap());
         }
         let mut seen_dot = false;
+        let mut seen_exp = false;
         while let Some(&c) = chars.peek() {
             if num.len() >= 128 {
                 break;
@@ -351,7 +363,10 @@ fn tokenize_svg_path_bounded(d: &str, max_commands: usize) -> Vec<String> {
             } else if c == '.' && !seen_dot {
                 seen_dot = true;
                 num.push(chars.next().unwrap());
-            } else if (c == 'e' || c == 'E') && !num.is_empty() {
+            } else if (c == 'e' || c == 'E') && !seen_exp && num.chars().any(|d| d.is_ascii_digit())
+            {
+                seen_exp = true;
+                seen_dot = true;
                 num.push(chars.next().unwrap());
                 if let Some(&sign) = chars.peek()
                     && (sign == '+' || sign == '-')
@@ -364,6 +379,9 @@ fn tokenize_svg_path_bounded(d: &str, max_commands: usize) -> Vec<String> {
         }
         if !num.is_empty() {
             tokens.push(num);
+            if in_arc {
+                arc_slot = (arc_slot + 1) % 7;
+            }
         } else {
             chars.next();
         }
@@ -575,15 +593,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 cy = ny;
             }
             'A' | 'a' => {
-                let (
-                    Some(_rx),
-                    Some(_ry),
-                    Some(_rot),
-                    Some(_large),
-                    Some(_sweep),
-                    Some(x),
-                    Some(y),
-                ) = (
+                let (Some(rx), Some(ry), Some(rot), Some(large), Some(sweep), Some(x), Some(y)) = (
                     next_f64(&tokens, &mut idx),
                     next_f64(&tokens, &mut idx),
                     next_f64(&tokens, &mut idx),
@@ -591,8 +601,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                     next_f64(&tokens, &mut idx),
                     next_f64(&tokens, &mut idx),
                     next_f64(&tokens, &mut idx),
-                )
-                else {
+                ) else {
                     break;
                 };
                 let (nx, ny) = if cur_cmd == 'a' {
@@ -600,7 +609,19 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 } else {
                     (x, y)
                 };
-                commands.push(PathCommand::LineTo { x: nx, y: ny });
+                svg_support::svg_arc_to_cubics(
+                    &mut commands,
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    rot,
+                    large != 0.0,
+                    sweep != 0.0,
+                    nx,
+                    ny,
+                    max_commands,
+                );
                 last_ctrl_x = nx;
                 last_ctrl_y = ny;
                 cx = nx;
@@ -758,42 +779,6 @@ fn shape_node_to_commands(node: Node<'_, '_>) -> Option<Vec<PathCommand>> {
         }
         _ => None,
     }
-}
-
-fn text_to_outline_commands(text: &str, x: f64, y: f64, font_size: f64) -> Vec<PathCommand> {
-    let cw = (font_size * 0.55).max(4.0);
-    let ch_h = (font_size * 0.78).max(6.0);
-    let mut cmds = Vec::new();
-    let mut cur_x = x;
-    let top_y = y - ch_h;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            cur_x += cw * 0.5;
-            continue;
-        }
-        cmds.push(PathCommand::MoveTo { x: cur_x, y: top_y });
-        cmds.push(PathCommand::LineTo {
-            x: cur_x + cw * 0.8,
-            y: top_y,
-        });
-        cmds.push(PathCommand::LineTo {
-            x: cur_x + cw * 0.8,
-            y,
-        });
-        cmds.push(PathCommand::LineTo { x: cur_x, y });
-        cmds.push(PathCommand::Close);
-        cur_x += cw;
-    }
-    if cmds.is_empty() {
-        cmds.push(PathCommand::MoveTo { x, y: top_y });
-        cmds.push(PathCommand::LineTo {
-            x: x + cw,
-            y: top_y,
-        });
-        cmds.push(PathCommand::LineTo { x: x + cw, y });
-        cmds.push(PathCommand::Close);
-    }
-    cmds
 }
 
 fn axial_gradient_matrix(x1: f64, y1: f64, x2: f64, y2: f64) -> [f64; 6] {
@@ -1240,12 +1225,97 @@ fn parse_svg_meshgradient<'a>(node: Node<'a, 'a>, styles: &SvgStyles<'a>) -> Opt
     })
 }
 
+#[derive(Clone, Debug)]
+struct SvgClipDef {
+    commands: Vec<PathCommand>,
+    fill_rule: FillRule,
+    object_bounds: bool,
+}
+
 type SvgDefinitions = (
     BTreeMap<String, SvgGradient>,
-    BTreeMap<String, Vec<PathCommand>>,
-    BTreeMap<String, Vec<PathCommand>>,
+    BTreeMap<String, SvgClipDef>,
+    BTreeMap<String, SvgClipDef>,
     BTreeMap<String, String>,
 );
+
+fn collect_svg_clip_def<'a>(
+    node: Node<'a, 'a>,
+    styles: &SvgStyles<'a>,
+    is_mask: bool,
+) -> Option<SvgClipDef> {
+    let root_tf = node
+        .attribute("transform")
+        .map(parse_svg_transform)
+        .unwrap_or_else(identity_matrix);
+    let mut shapes: Vec<(Vec<PathCommand>, FillRule)> = Vec::new();
+    let mut stack = Vec::new();
+    for ch in node
+        .children()
+        .filter(|c| c.is_element())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        stack.push((ch, root_tf));
+    }
+    while let Some((cur, parent_m)) = stack.pop() {
+        let local_m = cur
+            .attribute("transform")
+            .map(parse_svg_transform)
+            .unwrap_or_else(identity_matrix);
+        let m = affine_multiply(parent_m, local_m);
+        if matches!(cur.tag_name().name(), "g" | "a") {
+            for ch in cur
+                .children()
+                .filter(|c| c.is_element())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                stack.push((ch, m));
+            }
+            continue;
+        }
+        if let Some(raw_cmds) = shape_node_to_commands(cur) {
+            let rule_attr = styles
+                .value(cur, "clip-rule")
+                .or_else(|| styles.value(cur, "fill-rule"));
+            let rule = match rule_attr.as_deref() {
+                Some("evenodd") => FillRule::EvenOdd,
+                _ => FillRule::NonZero,
+            };
+            shapes.push((bake_matrix_into_commands(&raw_cmds, m), rule));
+        }
+    }
+    if shapes.is_empty() {
+        return None;
+    }
+    let (mut acc_cmds, mut acc_rule) = shapes.remove(0);
+    for (next_cmds, next_rule) in shapes {
+        let closed_a = svg_support::ensure_closed_subpaths(&acc_cmds);
+        let closed_b = svg_support::ensure_closed_subpaths(&next_cmds);
+        let unioned = neoflash_core::boolean_paths(
+            &closed_a,
+            acc_rule,
+            &closed_b,
+            next_rule,
+            neoflash_core::BooleanOp::Union,
+        );
+        acc_cmds = unioned.into_iter().flatten().collect();
+        acc_rule = FillRule::NonZero;
+    }
+    let object_bounds = if is_mask {
+        node.attribute("maskContentUnits") == Some("objectBoundingBox")
+    } else {
+        node.attribute("clipPathUnits") == Some("objectBoundingBox")
+    };
+    Some(SvgClipDef {
+        commands: acc_cmds,
+        fill_rule: acc_rule,
+        object_bounds,
+    })
+}
 
 fn parse_svg_defs<'a>(root: Node<'a, 'a>, styles: &SvgStyles<'a>) -> SvgDefinitions {
     let mut gradients = BTreeMap::new();
@@ -1360,25 +1430,13 @@ fn parse_svg_defs<'a>(root: Node<'a, 'a>, styles: &SvgStyles<'a>) -> SvgDefiniti
                 }
             }
             "clipPath" => {
-                let mut cmds = Vec::new();
-                for child in node.descendants().filter(|c| c.is_element()) {
-                    if let Some(mut c) = shape_node_to_commands(child) {
-                        cmds.append(&mut c);
-                    }
-                }
-                if !cmds.is_empty() {
-                    clip_paths.insert(id.to_owned(), cmds);
+                if let Some(def) = collect_svg_clip_def(node, styles, false) {
+                    clip_paths.insert(id.to_owned(), def);
                 }
             }
             "mask" => {
-                let mut cmds = Vec::new();
-                for child in node.descendants().filter(|c| c.is_element()) {
-                    if let Some(mut c) = shape_node_to_commands(child) {
-                        cmds.append(&mut c);
-                    }
-                }
-                if !cmds.is_empty() {
-                    masks.insert(id.to_owned(), cmds);
+                if let Some(def) = collect_svg_clip_def(node, styles, true) {
+                    masks.insert(id.to_owned(), def);
                 }
             }
             "filter" => {
@@ -1395,6 +1453,76 @@ fn parse_svg_defs<'a>(root: Node<'a, 'a>, styles: &SvgStyles<'a>) -> SvgDefiniti
     (gradients, clip_paths, masks, filters)
 }
 
+fn wrap_masked_bucket_as_graphic_instance(
+    project: &mut Project,
+    b: VectorGroupBucket,
+    report: &mut ImportReport,
+) -> Element {
+    let sym_id = new_id("symbol");
+    let mid = new_id("layer");
+    let mask_layer = Layer {
+        id: mid.clone(),
+        name: format!("{} Mask", b.name),
+        visible: true,
+        locked: false,
+        keyframes: vec![Keyframe {
+            frame: 0,
+            elements: b.mask_elements,
+            ..Keyframe::default()
+        }],
+        properties: LayerProperties {
+            role: LayerRole::Mask,
+            mask_mode: b.mask_mode,
+            ..LayerProperties::default()
+        },
+    };
+    let content_layer = Layer {
+        id: new_id("layer"),
+        name: b.name.clone(),
+        visible: true,
+        locked: false,
+        keyframes: vec![Keyframe {
+            frame: 0,
+            elements: b.elements,
+            vector_effects: b.vector_effects,
+            ..Keyframe::default()
+        }],
+        properties: LayerProperties {
+            mask: Some(mid),
+            ..LayerProperties::default()
+        },
+    };
+    let sym = Symbol {
+        id: sym_id.clone(),
+        name: format!("{} Clipped", b.name),
+        folder: String::new(),
+        kind: SymbolKind::Graphic,
+        timeline: Timeline {
+            frame_count: 1,
+            layers: vec![mask_layer, content_layer],
+            scripts: Vec::new(),
+            guides: Vec::new(),
+        },
+        class_name: None,
+        linkage_id: None,
+    };
+    project.symbols.push(sym);
+    report.statistics.symbols += 1;
+    report.statistics.layers += 2;
+    report.statistics.keyframes += 2;
+    report.statistics.elements += 1;
+    Element {
+        id: new_id("element"),
+        name: b.name,
+        transform: Transform::default(),
+        kind: ElementKind::Instance {
+            symbol_id: sym_id,
+            playback: InstancePlayback::SingleFrame(0),
+        },
+        ..Element::default()
+    }
+}
+
 fn assemble_vector_buckets(
     project: &mut Project,
     buckets: Vec<VectorGroupBucket>,
@@ -1405,60 +1533,79 @@ fn assemble_vector_buckets(
     let root_id = project.root.clone();
     match options.layer_mapping {
         VectorLayerMapping::FlattenToSingleLayer => {
-            let mut all_elements = Vec::new();
-            let mut all_vector_effects = Vec::new();
-            let mut all_masks = Vec::new();
-            let mut mask_mode = MaskMode::Geometry;
-            for mut b in buckets {
-                all_elements.append(&mut b.elements);
-                all_vector_effects.append(&mut b.vector_effects);
-                if !b.mask_elements.is_empty() {
-                    mask_mode = b.mask_mode;
-                    all_masks.append(&mut b.mask_elements);
-                }
-            }
             let mut layers = Vec::new();
-            let mut mask_layer_id = None;
-            if !all_masks.is_empty() && options.mask_handling == VectorMaskHandling::MaskLayers {
+            let single_uniform_masked = buckets.len() == 1
+                && !buckets[0].mask_elements.is_empty()
+                && options.mask_handling == VectorMaskHandling::MaskLayers;
+            if single_uniform_masked {
+                let b = buckets.into_iter().next().unwrap();
                 let mid = new_id("layer");
-                mask_layer_id = Some(mid.clone());
                 layers.push(Layer {
-                    id: mid,
+                    id: mid.clone(),
                     name: format!("{source_name} Mask"),
                     visible: true,
                     locked: false,
                     keyframes: vec![Keyframe {
                         frame: 0,
-                        elements: all_masks,
+                        elements: b.mask_elements,
                         ..Keyframe::default()
                     }],
                     properties: LayerProperties {
                         role: LayerRole::Mask,
-                        mask_mode,
+                        mask_mode: b.mask_mode,
                         ..LayerProperties::default()
                     },
                 });
                 report.statistics.layers += 1;
                 report.statistics.keyframes += 1;
+                layers.push(Layer {
+                    id: new_id("layer"),
+                    name: source_name.to_owned(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: b.elements,
+                        vector_effects: b.vector_effects,
+                        ..Keyframe::default()
+                    }],
+                    properties: LayerProperties {
+                        mask: Some(mid),
+                        ..LayerProperties::default()
+                    },
+                });
+                report.statistics.layers += 1;
+                report.statistics.keyframes += 1;
+            } else {
+                let mut all_elements = Vec::new();
+                let mut all_vector_effects = Vec::new();
+                for mut b in buckets {
+                    if !b.mask_elements.is_empty()
+                        && options.mask_handling == VectorMaskHandling::MaskLayers
+                    {
+                        all_elements
+                            .push(wrap_masked_bucket_as_graphic_instance(project, b, report));
+                    } else {
+                        all_elements.append(&mut b.elements);
+                        all_vector_effects.append(&mut b.vector_effects);
+                    }
+                }
+                layers.push(Layer {
+                    id: new_id("layer"),
+                    name: source_name.to_owned(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: all_elements,
+                        vector_effects: all_vector_effects,
+                        ..Keyframe::default()
+                    }],
+                    properties: LayerProperties::default(),
+                });
+                report.statistics.layers += 1;
+                report.statistics.keyframes += 1;
             }
-            layers.push(Layer {
-                id: new_id("layer"),
-                name: source_name.to_owned(),
-                visible: true,
-                locked: false,
-                keyframes: vec![Keyframe {
-                    frame: 0,
-                    elements: all_elements,
-                    vector_effects: all_vector_effects,
-                    ..Keyframe::default()
-                }],
-                properties: LayerProperties {
-                    mask: mask_layer_id,
-                    ..LayerProperties::default()
-                },
-            });
-            report.statistics.layers += 1;
-            report.statistics.keyframes += 1;
             if let Some(root) = project.symbol_mut(&root_id) {
                 root.timeline.layers = layers;
             }
@@ -1466,11 +1613,22 @@ fn assemble_vector_buckets(
         VectorLayerMapping::KeyframesPerTopGroup => {
             let mut keyframes = Vec::with_capacity(buckets.len());
             for (idx, b) in buckets.into_iter().enumerate() {
+                let label = b.name.clone();
+                let (elements, vector_effects) = if !b.mask_elements.is_empty()
+                    && options.mask_handling == VectorMaskHandling::MaskLayers
+                {
+                    (
+                        vec![wrap_masked_bucket_as_graphic_instance(project, b, report)],
+                        Vec::new(),
+                    )
+                } else {
+                    (b.elements, b.vector_effects)
+                };
                 keyframes.push(Keyframe {
                     frame: idx as u32,
-                    label: b.name,
-                    elements: b.elements,
-                    vector_effects: b.vector_effects,
+                    label,
+                    elements,
+                    vector_effects,
                     ..Keyframe::default()
                 });
                 report.statistics.keyframes += 1;
@@ -1651,26 +1809,19 @@ pub fn import_svg_into_project(
         swc: None,
     };
 
+    let svg_w = root
+        .attribute("width")
+        .and_then(svg_support::parse_svg_length_px);
+    let svg_h = root
+        .attribute("height")
+        .and_then(svg_support::parse_svg_length_px);
+    let viewbox = root
+        .attribute("viewBox")
+        .and_then(svg_support::parse_svg_viewbox_attr);
+
     if options.resize_stage_to_viewbox {
-        let mut w = root
-            .attribute("width")
-            .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok());
-        let mut h = root
-            .attribute("height")
-            .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok());
-        if (w.is_none() || h.is_none())
-            && let Some(vb) = root.attribute("viewBox")
-        {
-            let nums: Vec<f64> = vb
-                .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<f64>().ok())
-                .collect();
-            if nums.len() == 4 {
-                w = w.or(Some(nums[2]));
-                h = h.or(Some(nums[3]));
-            }
-        }
+        let w = svg_w.or_else(|| viewbox.map(|vb| vb[2]));
+        let h = svg_h.or_else(|| viewbox.map(|vb| vb[3]));
         if let (Some(width), Some(height)) = (w, h)
             && width > 0.0
             && height > 0.0
@@ -1680,37 +1831,170 @@ pub fn import_svg_into_project(
         }
     }
 
+    let vp_w = svg_w.unwrap_or_else(|| {
+        if options.resize_stage_to_viewbox {
+            viewbox.map_or(f64::from(project.width), |vb| vb[2])
+        } else {
+            f64::from(project.width)
+        }
+    });
+    let vp_h = svg_h.unwrap_or_else(|| {
+        if options.resize_stage_to_viewbox {
+            viewbox.map_or(f64::from(project.height), |vb| vb[3])
+        } else {
+            f64::from(project.height)
+        }
+    });
+    let viewbox_matrix = viewbox.map_or_else(identity_matrix, |vb| {
+        svg_support::compute_svg_viewbox_matrix(
+            vb,
+            vp_w,
+            vp_h,
+            root.attribute("preserveAspectRatio"),
+        )
+    });
+
     let styles = SvgStyles::new(root);
+    let embedded_font_faces = svg_support::parse_svg_embedded_font_faces(root);
     let (gradients, clip_paths, masks, filters) = parse_svg_defs(root, &styles);
 
-    let mut buckets: Vec<VectorGroupBucket> = Vec::new();
-    let new_loose_bucket = || VectorGroupBucket {
-        name: format!("{source_name} Artwork"),
-        elements: Vec::new(),
-        vector_effects: Vec::new(),
-        mask_elements: Vec::new(),
-        mask_mode: MaskMode::Geometry,
-    };
+    #[derive(Clone)]
+    struct SvgActiveClip {
+        key: String,
+        commands: Vec<PathCommand>,
+        fill_rule: FillRule,
+        mode: MaskMode,
+    }
 
-    let mut loose_bucket = new_loose_bucket();
+    let mut buckets: Vec<VectorGroupBucket> = Vec::new();
+    let mut loose_sub_buckets: Vec<(Option<String>, VectorGroupBucket)> = Vec::new();
+    let mut next_clip_serial = 0u64;
+
+    fn target_sub_bucket<'b>(
+        sub_buckets: &'b mut Vec<(Option<String>, VectorGroupBucket)>,
+        base_name: &str,
+        active_clip: Option<&SvgActiveClip>,
+        mask_handling: VectorMaskHandling,
+    ) -> &'b mut VectorGroupBucket {
+        let want_key = if mask_handling == VectorMaskHandling::MaskLayers {
+            active_clip.map(|c| c.key.as_str())
+        } else {
+            None
+        };
+        let can_reuse = sub_buckets
+            .last()
+            .is_some_and(|(k, _)| k.as_deref() == want_key);
+        if !can_reuse {
+            let (key_owned, mask_elements, mask_mode) = match (mask_handling, active_clip) {
+                (VectorMaskHandling::MaskLayers, Some(clip)) => {
+                    let elems = if clip.commands.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Element {
+                            id: new_id("element"),
+                            name: format!("{base_name} Mask"),
+                            transform: Transform::default(),
+                            kind: ElementKind::Path {
+                                commands: clip.commands.clone(),
+                                fill_rule: clip.fill_rule,
+                                fill: [255, 255, 255, 255],
+                                stroke: [0, 0, 0, 0],
+                                stroke_width: 0.0,
+                            },
+                            ..Element::default()
+                        }]
+                    };
+                    (Some(clip.key.clone()), elems, clip.mode)
+                }
+                _ => (None, Vec::new(), MaskMode::Geometry),
+            };
+            sub_buckets.push((
+                key_owned,
+                VectorGroupBucket {
+                    name: base_name.to_owned(),
+                    elements: Vec::new(),
+                    vector_effects: Vec::new(),
+                    mask_elements,
+                    mask_mode,
+                },
+            ));
+        }
+        &mut sub_buckets.last_mut().unwrap().1
+    }
+
+    fn flush_group_sub_buckets(
+        project: &mut Project,
+        sub_buckets: Vec<(Option<String>, VectorGroupBucket)>,
+        base_name: &str,
+        options: &VectorImportOptions,
+        report: &mut ImportReport,
+        out_buckets: &mut Vec<VectorGroupBucket>,
+    ) {
+        let non_empty: Vec<VectorGroupBucket> = sub_buckets
+            .into_iter()
+            .map(|(_, b)| b)
+            .filter(|b| !b.elements.is_empty() || !b.mask_elements.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return;
+        }
+        match options.layer_mapping {
+            VectorLayerMapping::PreserveGroupsAsLayers
+            | VectorLayerMapping::FlattenToSingleLayer => {
+                out_buckets.extend(non_empty);
+            }
+            VectorLayerMapping::KeyframesPerTopGroup
+            | VectorLayerMapping::ConvertGroupsToSymbols => {
+                if non_empty.len() == 1 {
+                    out_buckets.extend(non_empty);
+                } else {
+                    let mut combined = VectorGroupBucket {
+                        name: base_name.to_owned(),
+                        elements: Vec::new(),
+                        vector_effects: Vec::new(),
+                        mask_elements: Vec::new(),
+                        mask_mode: MaskMode::Geometry,
+                    };
+                    for mut sub in non_empty {
+                        if !sub.mask_elements.is_empty()
+                            && options.mask_handling == VectorMaskHandling::MaskLayers
+                        {
+                            combined
+                                .elements
+                                .push(wrap_masked_bucket_as_graphic_instance(project, sub, report));
+                        } else {
+                            combined.elements.append(&mut sub.elements);
+                            combined.vector_effects.append(&mut sub.vector_effects);
+                        }
+                    }
+                    out_buckets.push(combined);
+                }
+            }
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn collect_svg_subtree<'a>(
+        project: &mut Project,
         start_node: Node<'a, 'a>,
         start_depth: usize,
         styles: &SvgStyles<'a>,
+        embedded_font_faces: &BTreeMap<String, Vec<u8>>,
         start_parent_matrix: [f64; 6],
-        bucket: &mut VectorGroupBucket,
+        start_clip: Option<SvgActiveClip>,
+        base_group_name: &str,
+        sub_buckets: &mut Vec<(Option<String>, VectorGroupBucket)>,
+        next_clip_serial: &mut u64,
         options: &VectorImportOptions,
         gradients: &BTreeMap<String, SvgGradient>,
-        clip_paths: &BTreeMap<String, Vec<PathCommand>>,
-        masks: &BTreeMap<String, Vec<PathCommand>>,
+        clip_paths: &BTreeMap<String, SvgClipDef>,
+        masks: &BTreeMap<String, SvgClipDef>,
         filters: &BTreeMap<String, String>,
         source_name: &str,
         report: &mut ImportReport,
     ) {
-        let mut worklist = vec![(start_node, start_depth, start_parent_matrix)];
-        while let Some((node, depth, parent_matrix)) = worklist.pop() {
+        let mut worklist = vec![(start_node, start_depth, start_parent_matrix, start_clip)];
+        while let Some((node, depth, parent_matrix, parent_clip)) = worklist.pop() {
             let tag = node.tag_name().name();
             if depth > MAX_SVG_SUBTREE_DEPTH {
                 report.warning(
@@ -1767,32 +2051,61 @@ pub fn import_svg_into_project(
                 );
             }
 
-            // Check clip-path or mask reference
+            // Check clip-path or mask reference scoped strictly to this node/subtree
+            let mut active_clip = parent_clip;
             for (attr_name, def_map, mode) in [
                 ("clip-path", clip_paths, MaskMode::Geometry),
                 ("mask", masks, MaskMode::Luminance),
             ] {
                 if let Some(attr_val) = styles.value(node, attr_name)
                     && let Some(cid) = extract_url_id(&attr_val)
-                    && let Some(clip_cmds) = def_map.get(&cid)
+                    && let Some(clip_def) = def_map.get(&cid)
                 {
-                    let baked_clip = bake_matrix_into_commands(clip_cmds, cumulative_matrix);
+                    let clip_matrix = if clip_def.object_bounds
+                        && let Some(local_shape) = shape_node_to_commands(node)
+                        && let Ok(Some(b)) = neoflash_core::path_bounds(&local_shape)
+                    {
+                        affine_multiply(
+                            cumulative_matrix,
+                            [
+                                b.x_max - b.x_min,
+                                0.0,
+                                0.0,
+                                b.y_max - b.y_min,
+                                b.x_min,
+                                b.y_min,
+                            ],
+                        )
+                    } else {
+                        cumulative_matrix
+                    };
+                    let baked_clip = bake_matrix_into_commands(&clip_def.commands, clip_matrix);
+                    let (combined_cmds, combined_rule, combined_mode) =
+                        if let Some(prev) = active_clip.take() {
+                            let (inter_cmds, inter_rule) = svg_support::intersect_clip_paths(
+                                &prev.commands,
+                                prev.fill_rule,
+                                &baked_clip,
+                                clip_def.fill_rule,
+                            );
+                            let m = if mode == MaskMode::Luminance {
+                                MaskMode::Luminance
+                            } else {
+                                prev.mode
+                            };
+                            (inter_cmds, inter_rule, m)
+                        } else {
+                            (baked_clip, clip_def.fill_rule, mode)
+                        };
+                    *next_clip_serial += 1;
+                    active_clip = Some(SvgActiveClip {
+                        key: format!("{attr_name}:#{cid}#{}", *next_clip_serial),
+                        commands: combined_cmds,
+                        fill_rule: combined_rule,
+                        mode: combined_mode,
+                    });
                     match options.mask_handling {
                         VectorMaskHandling::MaskLayers => {
-                            bucket.mask_mode = mode;
-                            bucket.mask_elements.push(Element {
-                                id: new_id("element"),
-                                name: format!("Mask #{cid}"),
-                                transform: Transform::default(),
-                                kind: ElementKind::Path {
-                                    commands: baked_clip,
-                                    fill_rule: FillRule::NonZero,
-                                    fill: [255, 255, 255, 255],
-                                    stroke: [0, 0, 0, 0],
-                                    stroke_width: 0.0,
-                                },
-                                ..Element::default()
-                            });
                             report.diagnostics.push(Diagnostic {
                                 severity: Severity::Info,
                                 code: "svg-mask-layer-created".to_owned(),
@@ -1818,7 +2131,7 @@ pub fn import_svg_into_project(
             if tag == "g" || tag == "svg" || tag == "a" {
                 let children: Vec<_> = node.children().filter(|c| c.is_element()).collect();
                 for child in children.into_iter().rev() {
-                    worklist.push((child, depth + 1, cumulative_matrix));
+                    worklist.push((child, depth + 1, cumulative_matrix, active_clip.clone()));
                 }
                 continue;
             }
@@ -1844,12 +2157,22 @@ pub fn import_svg_into_project(
                     .unwrap_or(20.0);
                 let font_size = styles
                     .value(node, "font-size")
-                    .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
+                    .and_then(|v| svg_support::parse_svg_length_px(&v))
                     .unwrap_or(20.0)
                     .max(1.0);
                 let font_family = styles
                     .value(node, "font-family")
                     .unwrap_or_else(|| "sans-serif".to_owned());
+                let bold = styles.value(node, "font-weight").is_some_and(|w| {
+                    let wt = w.trim();
+                    wt.eq_ignore_ascii_case("bold")
+                        || wt.eq_ignore_ascii_case("bolder")
+                        || wt.parse::<u32>().is_ok_and(|n| n >= 600)
+                });
+                let italic = styles.value(node, "font-style").is_some_and(|s| {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "italic" | "oblique")
+                });
+                let text_anchor = styles.value(node, "text-anchor").unwrap_or_default();
                 let opacity = styles
                     .value(node, "opacity")
                     .and_then(|v| v.parse::<f64>().ok())
@@ -1859,59 +2182,158 @@ pub fn import_svg_into_project(
                     .and_then(|c| parse_svg_color(&c, opacity))
                     .unwrap_or([0, 0, 0, 255]);
 
-                match options.text_handling {
-                    VectorTextHandling::EditableText => {
-                        let (tx, ty) = transform_point(cumulative_matrix, x, y);
-                        bucket.elements.push(Element {
-                            id: new_id("element"),
-                            name: node_id.to_owned(),
-                            transform: Transform {
-                                x: tx,
-                                y: ty,
-                                ..Transform::default()
-                            },
-                            kind: ElementKind::Text {
-                                text: trimmed_text.to_owned(),
-                                font_family,
-                                font_size,
-                                color: fill_color,
-                            },
-                            ..Element::default()
-                        });
-                        report.statistics.elements += 1;
-                    }
-                    VectorTextHandling::ConvertToPaths => {
+                let outlined_opt = if options.text_handling == VectorTextHandling::ConvertToPaths {
+                    let res = svg_support::try_svg_text_to_outline_commands(
+                        project,
+                        embedded_font_faces,
+                        trimmed_text,
+                        x,
+                        y,
+                        &font_family,
+                        font_size,
+                        bold,
+                        italic,
+                        &text_anchor,
+                    );
+                    if res.is_none() {
                         report.warning(
-                            "svg-text-converted-to-paths",
-                            loc,
+                            "svg-text-outline-font-unavailable",
+                            loc.clone(),
                             format!(
-                                "Converted SVG <text> '{trimmed_text}' into editable vector paths."
+                                "No font with vector glyph outlines matched '{font_family}' for SVG <text> '{trimmed_text}'; preserved editable text."
                             ),
                         );
-                        let raw_cmds = text_to_outline_commands(trimmed_text, x, y, font_size);
-                        let (final_cmds, elem_transform) = match options.transform_handling {
+                    }
+                    res
+                } else {
+                    None
+                };
+
+                if let Some(raw_cmds) = outlined_opt {
+                    report.warning(
+                        "svg-text-converted-to-paths",
+                        loc,
+                        format!(
+                            "Converted SVG <text> '{trimmed_text}' into editable vector paths."
+                        ),
+                    );
+                    let mut final_fill_rule = FillRule::NonZero;
+                    let (final_cmds, elem_transform) = if options.mask_handling
+                        == VectorMaskHandling::FlattenClip
+                        && let Some(ref clip) = active_clip
+                    {
+                        let stage_cmds = bake_matrix_into_commands(&raw_cmds, cumulative_matrix);
+                        let (clipped, rule) = svg_support::clip_fill_commands(
+                            &stage_cmds,
+                            FillRule::NonZero,
+                            &clip.commands,
+                            clip.fill_rule,
+                        );
+                        final_fill_rule = rule;
+                        (clipped, Transform::default())
+                    } else {
+                        match options.transform_handling {
                             VectorTransformHandling::BakeTransformsIntoPaths => (
                                 bake_matrix_into_commands(&raw_cmds, cumulative_matrix),
                                 Transform::default(),
                             ),
-                            VectorTransformHandling::KeepElementTransforms => (
-                                raw_cmds,
-                                Transform::from_matrix(cumulative_matrix).unwrap_or_default(),
-                            ),
-                        };
+                            VectorTransformHandling::KeepElementTransforms => {
+                                if let Some(tf) = Transform::from_matrix(cumulative_matrix) {
+                                    (raw_cmds, tf)
+                                } else {
+                                    (
+                                        bake_matrix_into_commands(&raw_cmds, cumulative_matrix),
+                                        Transform::default(),
+                                    )
+                                }
+                            }
+                        }
+                    };
+                    if !final_cmds.is_empty() && validate_path_commands(&final_cmds).is_ok() {
+                        let bucket = target_sub_bucket(
+                            sub_buckets,
+                            base_group_name,
+                            active_clip.as_ref(),
+                            options.mask_handling,
+                        );
                         bucket.elements.push(Element {
                             id: new_id("element"),
                             name: node_id.to_owned(),
                             transform: elem_transform,
                             kind: ElementKind::Path {
                                 commands: final_cmds,
-                                fill_rule: FillRule::NonZero,
+                                fill_rule: final_fill_rule,
                                 fill: fill_color,
                                 stroke: [0, 0, 0, 0],
                                 stroke_width: 0.0,
                             },
                             ..Element::default()
                         });
+                        report.statistics.elements += 1;
+                    }
+                } else {
+                    let (tx, ty) = transform_point(cumulative_matrix, x, y);
+                    let scaled_font_size =
+                        (font_size * ctm_stroke_scale(cumulative_matrix)).max(1.0);
+                    let text_elem = Element {
+                        id: new_id("element"),
+                        name: node_id.to_owned(),
+                        transform: Transform {
+                            x: tx,
+                            y: ty,
+                            ..Transform::default()
+                        },
+                        kind: ElementKind::Text {
+                            text: trimmed_text.to_owned(),
+                            font_family,
+                            font_size: scaled_font_size,
+                            color: fill_color,
+                        },
+                        ..Element::default()
+                    };
+                    if options.mask_handling == VectorMaskHandling::FlattenClip
+                        && let Some(ref clip) = active_clip
+                    {
+                        if !clip.commands.is_empty() {
+                            let wrapped = wrap_masked_bucket_as_graphic_instance(
+                                project,
+                                VectorGroupBucket {
+                                    name: node_id.to_owned(),
+                                    elements: vec![text_elem],
+                                    vector_effects: Vec::new(),
+                                    mask_elements: vec![Element {
+                                        id: new_id("element"),
+                                        name: format!("{node_id} Mask"),
+                                        transform: Transform::default(),
+                                        kind: ElementKind::Path {
+                                            commands: clip.commands.clone(),
+                                            fill_rule: clip.fill_rule,
+                                            fill: [255, 255, 255, 255],
+                                            stroke: [0, 0, 0, 0],
+                                            stroke_width: 0.0,
+                                        },
+                                        ..Element::default()
+                                    }],
+                                    mask_mode: clip.mode,
+                                },
+                                report,
+                            );
+                            let bucket = target_sub_bucket(
+                                sub_buckets,
+                                base_group_name,
+                                None,
+                                options.mask_handling,
+                            );
+                            bucket.elements.push(wrapped);
+                        }
+                    } else {
+                        let bucket = target_sub_bucket(
+                            sub_buckets,
+                            base_group_name,
+                            active_clip.as_ref(),
+                            options.mask_handling,
+                        );
+                        bucket.elements.push(text_elem);
                         report.statistics.elements += 1;
                     }
                 }
@@ -1934,9 +2356,14 @@ pub fn import_svg_into_project(
                     .unwrap_or(1.0)
                     * opacity;
 
-                let grad_outer = if options.transform_handling
-                    == VectorTransformHandling::BakeTransformsIntoPaths
-                {
+                let flatten_clip_active = options.mask_handling == VectorMaskHandling::FlattenClip
+                    && active_clip.is_some();
+                let bake_into_stage = flatten_clip_active
+                    || options.transform_handling
+                        == VectorTransformHandling::BakeTransformsIntoPaths
+                    || Transform::from_matrix(cumulative_matrix).is_none();
+
+                let grad_outer = if bake_into_stage {
                     cumulative_matrix
                 } else {
                     identity_matrix()
@@ -2018,28 +2445,157 @@ pub fn import_svg_into_project(
                     }
                     _ => [0, 0, 0, 0],
                 };
-                let stroke_width = styles
+                let base_stroke_width = styles
                     .value(node, "stroke-width")
-                    .and_then(|v| v.trim_end_matches("px").parse::<f64>().ok())
+                    .and_then(|v| svg_support::parse_svg_length_px(&v))
                     .unwrap_or(if stroke_color[3] > 0 || stroke_grad.is_some() {
                         1.0
                     } else {
                         0.0
                     });
+                let stroke_width = if bake_into_stage {
+                    base_stroke_width * ctm_stroke_scale(cumulative_matrix)
+                } else {
+                    base_stroke_width
+                };
                 let fill_rule = match styles.value(node, "fill-rule").as_deref() {
                     Some("evenodd") => FillRule::EvenOdd,
                     _ => FillRule::NonZero,
                 };
 
-                let (final_cmds, elem_transform) = match options.transform_handling {
-                    VectorTransformHandling::BakeTransformsIntoPaths => (
+                let mut filters_vec = Vec::new();
+                if let Some(filter_attr) = styles.value(node, "filter")
+                    && extract_url_id(&filter_attr).is_some()
+                {
+                    filters_vec.push(FilterSpec::Blur {
+                        blur_x: 4.0,
+                        blur_y: 4.0,
+                        quality: 1,
+                    });
+                }
+
+                if flatten_clip_active && let Some(ref clip) = active_clip {
+                    let stage_cmds = bake_matrix_into_commands(&raw_cmds, cumulative_matrix);
+                    let has_fill = fill_color[3] > 0 || fill_grad.is_some() || fill_mesh.is_some();
+                    let has_stroke =
+                        (stroke_color[3] > 0 || stroke_grad.is_some()) && stroke_width > 0.0;
+                    if has_fill {
+                        let (clipped_fill, clipped_rule) = svg_support::clip_fill_commands(
+                            &stage_cmds,
+                            fill_rule,
+                            &clip.commands,
+                            clip.fill_rule,
+                        );
+                        if !clipped_fill.is_empty() && validate_path_commands(&clipped_fill).is_ok()
+                        {
+                            let kind = if fill_grad.is_some() {
+                                ElementKind::PaintedPath {
+                                    commands: clipped_fill,
+                                    fill_rule: clipped_rule,
+                                    fill: [0, 0, 0, 0],
+                                    stroke: [0, 0, 0, 0],
+                                    fill_gradient: fill_grad.clone(),
+                                    stroke_gradient: None,
+                                    stroke_width: 0.0,
+                                }
+                            } else {
+                                ElementKind::Path {
+                                    commands: clipped_fill,
+                                    fill_rule: clipped_rule,
+                                    fill: fill_color,
+                                    stroke: [0, 0, 0, 0],
+                                    stroke_width: 0.0,
+                                }
+                            };
+                            let el_id = new_id("element");
+                            let bucket = target_sub_bucket(
+                                sub_buckets,
+                                base_group_name,
+                                None,
+                                options.mask_handling,
+                            );
+                            if let Some(mesh) = fill_mesh {
+                                bucket
+                                    .vector_effects
+                                    .push(neoflash_core::ElementVectorEffects {
+                                        element_id: el_id.clone(),
+                                        vector_mesh: Some(mesh),
+                                        ..Default::default()
+                                    });
+                            }
+                            bucket.elements.push(Element {
+                                id: el_id,
+                                name: node_id.to_owned(),
+                                transform: Transform::default(),
+                                kind,
+                                filters: filters_vec.clone(),
+                                ..Element::default()
+                            });
+                            report.statistics.elements += 1;
+                        }
+                    }
+                    if has_stroke {
+                        let clipped_stroke = svg_support::clip_stroke_commands(
+                            &stage_cmds,
+                            &clip.commands,
+                            clip.fill_rule,
+                        );
+                        if !clipped_stroke.is_empty()
+                            && validate_path_commands(&clipped_stroke).is_ok()
+                        {
+                            let kind = if stroke_grad.is_some() {
+                                ElementKind::PaintedPath {
+                                    commands: clipped_stroke,
+                                    fill_rule: FillRule::NonZero,
+                                    fill: [0, 0, 0, 0],
+                                    stroke: [0, 0, 0, 0],
+                                    fill_gradient: None,
+                                    stroke_gradient: stroke_grad,
+                                    stroke_width,
+                                }
+                            } else {
+                                ElementKind::Path {
+                                    commands: clipped_stroke,
+                                    fill_rule: FillRule::NonZero,
+                                    fill: [0, 0, 0, 0],
+                                    stroke: stroke_color,
+                                    stroke_width,
+                                }
+                            };
+                            let bucket = target_sub_bucket(
+                                sub_buckets,
+                                base_group_name,
+                                None,
+                                options.mask_handling,
+                            );
+                            bucket.elements.push(Element {
+                                id: new_id("element"),
+                                name: if has_fill {
+                                    format!("{node_id} Stroke")
+                                } else {
+                                    node_id.to_owned()
+                                },
+                                transform: Transform::default(),
+                                kind,
+                                filters: filters_vec,
+                                ..Element::default()
+                            });
+                            report.statistics.elements += 1;
+                        }
+                    }
+                    continue;
+                }
+
+                let (final_cmds, elem_transform) = if bake_into_stage {
+                    (
                         bake_matrix_into_commands(&raw_cmds, cumulative_matrix),
                         Transform::default(),
-                    ),
-                    VectorTransformHandling::KeepElementTransforms => (
+                    )
+                } else {
+                    (
                         raw_cmds,
                         Transform::from_matrix(cumulative_matrix).unwrap_or_default(),
-                    ),
+                    )
                 };
 
                 if validate_path_commands(&final_cmds).is_ok() {
@@ -2070,17 +2626,13 @@ pub fn import_svg_into_project(
                             stroke_width,
                         }
                     };
-                    let mut filters_vec = Vec::new();
-                    if let Some(filter_attr) = styles.value(node, "filter")
-                        && extract_url_id(&filter_attr).is_some()
-                    {
-                        filters_vec.push(FilterSpec::Blur {
-                            blur_x: 4.0,
-                            blur_y: 4.0,
-                            quality: 1,
-                        });
-                    }
                     let el_id = new_id("element");
+                    let bucket = target_sub_bucket(
+                        sub_buckets,
+                        base_group_name,
+                        active_clip.as_ref(),
+                        options.mask_handling,
+                    );
                     if let Some(mesh) = fill_mesh {
                         bucket
                             .vector_effects
@@ -2112,11 +2664,72 @@ pub fn import_svg_into_project(
         }
     }
 
-    let root_matrix = root
+    let root_transform_matrix = root
         .attribute("transform")
         .map(parse_svg_transform)
         .unwrap_or_else(identity_matrix);
+    let root_matrix = affine_multiply(root_transform_matrix, viewbox_matrix);
 
+    let mut root_clip: Option<SvgActiveClip> = None;
+    for (attr_name, def_map, mode) in [
+        ("clip-path", &clip_paths, MaskMode::Geometry),
+        ("mask", &masks, MaskMode::Luminance),
+    ] {
+        if let Some(attr_val) = styles.value(root, attr_name)
+            && let Some(cid) = extract_url_id(&attr_val)
+            && let Some(clip_def) = def_map.get(&cid)
+        {
+            let baked_clip = bake_matrix_into_commands(&clip_def.commands, root_matrix);
+            let (combined_cmds, combined_rule, combined_mode) = if let Some(prev) = root_clip.take()
+            {
+                let (inter_cmds, inter_rule) = svg_support::intersect_clip_paths(
+                    &prev.commands,
+                    prev.fill_rule,
+                    &baked_clip,
+                    clip_def.fill_rule,
+                );
+                (
+                    inter_cmds,
+                    inter_rule,
+                    if mode == MaskMode::Luminance {
+                        MaskMode::Luminance
+                    } else {
+                        prev.mode
+                    },
+                )
+            } else {
+                (baked_clip, clip_def.fill_rule, mode)
+            };
+            next_clip_serial += 1;
+            root_clip = Some(SvgActiveClip {
+                key: format!("{attr_name}:#{cid}#{next_clip_serial}"),
+                commands: combined_cmds,
+                fill_rule: combined_rule,
+                mode: combined_mode,
+            });
+            match options.mask_handling {
+                VectorMaskHandling::MaskLayers => {
+                    report.diagnostics.push(Diagnostic {
+                        severity: Severity::Info,
+                        code: "svg-mask-layer-created".to_owned(),
+                        location: format!("{source_name}::svg"),
+                        message: format!(
+                            "Created Timeline Mask layer from SVG {attr_name} '#{cid}'."
+                        ),
+                    });
+                }
+                VectorMaskHandling::FlattenClip => {
+                    report.warning(
+                        "svg-clip-flattened",
+                        format!("{source_name}::svg"),
+                        format!("SVG {attr_name} '#{cid}' was flattened into the target layer."),
+                    );
+                }
+            }
+        }
+    }
+
+    let loose_base_name = format!("{source_name} Artwork");
     for child in root.children().filter(|c| c.is_element()) {
         let tag = child.tag_name().name();
         if matches!(
@@ -2131,12 +2744,21 @@ pub fn import_svg_into_project(
                 | "filter"
                 | "linearGradient"
                 | "radialGradient"
+                | "meshgradient"
+                | "meshGradient"
         ) {
             continue;
         }
         if tag == "g" {
-            if !loose_bucket.elements.is_empty() || !loose_bucket.mask_elements.is_empty() {
-                buckets.push(std::mem::replace(&mut loose_bucket, new_loose_bucket()));
+            if !loose_sub_buckets.is_empty() {
+                flush_group_sub_buckets(
+                    project,
+                    std::mem::take(&mut loose_sub_buckets),
+                    &loose_base_name,
+                    options,
+                    &mut report,
+                    &mut buckets,
+                );
             }
             let group_name = child
                 .attribute("id")
@@ -2145,19 +2767,18 @@ pub fn import_svg_into_project(
                 })
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("Group {}", buckets.len() + 1));
-            let mut group_bucket = VectorGroupBucket {
-                name: group_name,
-                elements: Vec::new(),
-                vector_effects: Vec::new(),
-                mask_elements: Vec::new(),
-                mask_mode: MaskMode::Geometry,
-            };
+            let mut group_sub_buckets = Vec::new();
             collect_svg_subtree(
+                project,
                 child,
                 0,
                 &styles,
+                &embedded_font_faces,
                 root_matrix,
-                &mut group_bucket,
+                root_clip.clone(),
+                &group_name,
+                &mut group_sub_buckets,
+                &mut next_clip_serial,
                 options,
                 &gradients,
                 &clip_paths,
@@ -2166,16 +2787,26 @@ pub fn import_svg_into_project(
                 source_name,
                 &mut report,
             );
-            if !group_bucket.elements.is_empty() || !group_bucket.mask_elements.is_empty() {
-                buckets.push(group_bucket);
-            }
+            flush_group_sub_buckets(
+                project,
+                group_sub_buckets,
+                &group_name,
+                options,
+                &mut report,
+                &mut buckets,
+            );
         } else {
             collect_svg_subtree(
+                project,
                 child,
                 0,
                 &styles,
+                &embedded_font_faces,
                 root_matrix,
-                &mut loose_bucket,
+                root_clip.clone(),
+                &loose_base_name,
+                &mut loose_sub_buckets,
+                &mut next_clip_serial,
                 options,
                 &gradients,
                 &clip_paths,
@@ -2187,8 +2818,15 @@ pub fn import_svg_into_project(
         }
     }
 
-    if !loose_bucket.elements.is_empty() || !loose_bucket.mask_elements.is_empty() {
-        buckets.push(loose_bucket);
+    if !loose_sub_buckets.is_empty() {
+        flush_group_sub_buckets(
+            project,
+            loose_sub_buckets,
+            &loose_base_name,
+            options,
+            &mut report,
+            &mut buckets,
+        );
     }
 
     assemble_vector_buckets(project, buckets, source_name, options, &mut report);
@@ -2232,11 +2870,11 @@ fn extract_pdf_streams(bytes: &[u8]) -> Vec<String> {
         };
         let raw_stream = &bytes[data_start..data_start + end_rel];
         // Called only for the bounded uncompressed legacy snippet form.
-        streams.push(String::from_utf8_lossy(raw_stream).into_owned());
+        streams.push(pdf::pdf_bytes_to_latin1_string(raw_stream));
         pos = data_start + end_rel + 9;
     }
     if streams.is_empty() {
-        streams.push(String::from_utf8_lossy(bytes).into_owned());
+        streams.push(pdf::pdf_bytes_to_latin1_string(bytes));
     }
     streams
 }

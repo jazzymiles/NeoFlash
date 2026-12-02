@@ -91,6 +91,7 @@ impl Editor {
         let w = self.project.width.max(1) as f64;
         let h = self.project.height.max(1) as f64;
         let [r, g, b, a] = self.project.background;
+        self.document_settings_bg_rgba = Some(self.project.background);
         self.document_settings = Some(DocumentSettingsDraft {
             width: w,
             height: h,
@@ -150,7 +151,15 @@ impl Editor {
         let new_w = (draft.width.round() as u32).clamp(1, 65535);
         let new_h = (draft.height.round() as u32).clamp(1, 65535);
         let new_fps = (draft.fps.round() as u32).clamp(1, 120);
-        let new_bg = draft.background.to_srgba_unmultiplied();
+        let new_bg = match self.document_settings_bg_rgba.take() {
+            Some(rgba)
+                if draft.background
+                    == Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]) =>
+            {
+                rgba
+            }
+            _ => draft.background.to_srgba_unmultiplied(),
+        };
         self.stage_view.prefs.units = draft.units;
 
         let old_w = self.project.width.max(1) as f64;
@@ -361,17 +370,30 @@ impl Editor {
                     });
 
                     form_row(ui, "Background", |ui| {
-                        let cf = c::ColorField::new(&mut draft.background, "Background")
-                            .width(metrics::field_l())
-                            .show(ui);
+                        let [r, g, b, a] = self
+                            .document_settings_bg_rgba
+                            .unwrap_or_else(|| draft.background.to_srgba_unmultiplied());
+                        let mut picker_color = Color32::from_rgba_unmultiplied(r, g, b, a);
+                        let before_picker = picker_color;
+                        let cf = crate::paint_controls::show_safe_color_field(
+                            ui,
+                            &mut picker_color,
+                            "Background",
+                            Some(metrics::field_l()),
+                        );
                         super::dialog_helpers::track_rgba_popup(ui.ctx(), cf.response.id);
                         crate::paint_controls::show_color32_field_popup(
                             ui,
                             &cf.response,
                             cf.swatch_clicked,
                             "Background",
-                            &mut draft.background,
+                            &mut picker_color,
                         );
+                        if cf.response.changed() || picker_color != before_picker {
+                            draft.background = picker_color;
+                            self.document_settings_bg_rgba =
+                                Some(picker_color.to_srgba_unmultiplied());
+                        }
                     });
 
                     form_row(ui, "Frame rate", |ui| {
@@ -487,11 +509,20 @@ impl Editor {
         }
 
         if make_default {
+            let resolved_bg = match self.document_settings_bg_rgba {
+                Some(rgba)
+                    if draft.background
+                        == Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]) =>
+                {
+                    rgba
+                }
+                _ => draft.background.to_srgba_unmultiplied(),
+            };
             let mut defaults = DocumentDefaults {
                 width: (draft.width.round() as u32).clamp(1, 65535),
                 height: (draft.height.round() as u32).clamp(1, 65535),
                 fps: (draft.fps.round() as u32).clamp(1, 120),
-                background: draft.background.to_srgba_unmultiplied(),
+                background: resolved_bg,
                 units: draft.units,
                 script_language: draft.script_language,
                 also_compile_compatible_scripts: draft.also_compile_compatible_scripts,
@@ -511,11 +542,54 @@ impl Editor {
 
         if close_cancel {
             self.document_settings = None;
+            self.document_settings_bg_rgba = None;
         } else if close_ok {
             self.document_settings = None;
             self.commit_document_settings(draft);
         } else {
             self.document_settings = Some(draft);
         }
+    }
+}
+
+#[cfg(test)]
+mod ed128_tests {
+    use super::*;
+
+    #[test]
+    fn t511_ed128_transparent_stage_background_rgb_preserved_across_document_settings() {
+        let ctx = egui::Context::default();
+        let mut project = Project::blank();
+        project.background = [17, 57, 161, 0];
+        project.script_language = Some(ScriptLanguage::ActionScript3);
+        let mut editor = Editor::from_project(&ctx, project);
+
+        // Opening Document Settings, painting a frame without touching the color picker, and confirming OK
+        // must preserve `[17, 57, 161, 0]` with ZERO spurious history commits!
+        editor.open_document_settings();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| editor.document_settings_dialog(ctx),
+        );
+        let untouched_draft = editor.document_settings.take().expect("dialog still open");
+        assert_eq!(editor.document_settings_bg_rgba, Some([17, 57, 161, 0]));
+        editor.commit_document_settings(untouched_draft);
+        assert_eq!(editor.project.background, [17, 57, 161, 0]);
+        assert_eq!(editor.history.undo_len(), 0);
+
+        // Changing FPS while leaving background untouched must STILL preserve `[17, 57, 161, 0]`!
+        editor.open_document_settings();
+        let mut fps_draft = editor.document_settings.take().unwrap();
+        fps_draft.fps = 60.0;
+        editor.commit_document_settings(fps_draft);
+        assert_eq!(editor.project.fps, 60);
+        assert_eq!(editor.project.background, [17, 57, 161, 0]);
+        assert_eq!(editor.history.undo_len(), 1);
     }
 }

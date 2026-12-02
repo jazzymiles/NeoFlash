@@ -86,6 +86,26 @@ struct PendingButton {
     handlers: Vec<DecompiledObjectHandler>,
 }
 
+struct PendingSprite {
+    sprite_id: u16,
+    sym_uid: String,
+    snaps: Vec<FrameSnapshot>,
+}
+
+enum PendingComposite {
+    Button(PendingButton),
+    Sprite(PendingSprite),
+}
+
+impl PendingComposite {
+    fn character_id(&self) -> u16 {
+        match self {
+            Self::Button(b) => b.button_id,
+            Self::Sprite(s) => s.sprite_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveSlot {
     span_id: u32,
@@ -147,9 +167,10 @@ struct SwfBuilder<'a> {
     sounds: HashMap<u16, SwfSoundAsset>,
     fonts: HashMap<u16, SwfFontDef>,
     characters: HashMap<u16, SwfCharacter>,
-    pending_buttons: HashMap<u16, PendingButton>,
+    pending_composites: Vec<PendingComposite>,
     button_cxforms: HashMap<u16, Vec<(ColorTransform, f64)>>,
     button_sounds: HashMap<u16, Vec<(u32, FrameSound)>>,
+    missing_char_warned: HashSet<(String, u16, u16)>,
     init_actions: HashMap<u16, Vec<String>>,
     exports: Vec<(u16, String)>,
     symbol_classes: Vec<(u16, String)>,
@@ -258,9 +279,10 @@ pub(crate) fn build_project_from_swf(
         sounds: HashMap::new(),
         fonts: HashMap::new(),
         characters: HashMap::new(),
-        pending_buttons: HashMap::new(),
+        pending_composites: Vec::new(),
         button_cxforms: HashMap::new(),
         button_sounds: HashMap::new(),
+        missing_char_warned: HashSet::new(),
         init_actions: HashMap::new(),
         exports: Vec::new(),
         character_by_class: symbol_classes
@@ -290,7 +312,7 @@ pub(crate) fn build_project_from_swf(
 
     let root_snapshots =
         builder.process_timeline_tags(tag_bytes, tags_offset, "root", (stage_dx, stage_dy));
-    builder.finalize_pending_buttons();
+    builder.finalize_pending_composites();
     builder.apply_scaling_grids();
 
     // Reconstruct AVM1 `DoInitAction` AS2 classes into `SourceUnit`s when valid, and attach any
@@ -1026,22 +1048,14 @@ impl SwfBuilder<'_> {
                     } else {
                         child_snaps
                     };
-                    let (timeline, is_pure_vector) =
-                        self.build_timeline_from_snapshots(&sym_uid, &snaps, false);
-                    let sym_id = self.register_character_symbol(
-                        sprite_id,
-                        format!("Sprite {sprite_id}"),
-                        "Sprites",
-                        SymbolKind::MovieClip,
-                        timeline,
-                    );
-                    self.characters.insert(
-                        sprite_id,
-                        SwfCharacter::Sprite {
-                            symbol_id: sym_id,
-                            is_pure_vector,
-                        },
-                    );
+                    self.pending_composites
+                        .retain(|c| c.character_id() != sprite_id);
+                    self.pending_composites
+                        .push(PendingComposite::Sprite(PendingSprite {
+                            sprite_id,
+                            sym_uid,
+                            snaps,
+                        }));
                 }
                 // PlaceObject, PlaceObject2, PlaceObject3
                 4 | 26 | 70 => {
@@ -1677,16 +1691,16 @@ impl SwfBuilder<'_> {
             }
         };
 
-        self.pending_buttons.insert(
-            button_id,
-            PendingButton {
+        self.pending_composites
+            .retain(|c| c.character_id() != button_id);
+        self.pending_composites
+            .push(PendingComposite::Button(PendingButton {
                 button_id,
                 tag_code,
                 tag_offset,
                 records,
                 handlers,
-            },
-        );
+            }));
     }
 
     fn decode_button_cxform(&mut self, payload: &[u8]) {
@@ -1740,73 +1754,92 @@ impl SwfBuilder<'_> {
         }
     }
 
-    fn finalize_pending_buttons(&mut self) {
-        let mut buttons: Vec<PendingButton> =
-            self.pending_buttons.drain().map(|(_, v)| v).collect();
-        buttons.sort_by_key(|b| b.button_id);
-
-        for mut btn in buttons {
-            if let Some(cx_list) = self.button_cxforms.get(&btn.button_id) {
-                for (rec, &(ct, alpha)) in btn.records.iter_mut().zip(cx_list.iter()) {
-                    rec.color_transform = ct;
-                    rec.alpha = alpha;
-                }
-            }
-            let sym_uid = format!("swf-sym-{}", btn.button_id);
-            let mut snaps = vec![FrameSnapshot::default(); 4];
-            let mut next_span = 1u32;
-            for rec in &btn.records {
-                for (state_idx, snap) in snaps.iter_mut().enumerate().take(4) {
-                    if (rec.states & (1 << state_idx)) != 0 {
-                        let span_id = next_span;
-                        next_span += 1;
-                        snap.slots.insert(
-                            rec.place_depth,
-                            ActiveSlot {
-                                span_id,
-                                character_id: rec.character_id,
-                                matrix: rec.matrix,
-                                color_transform: rec.color_transform,
-                                alpha: rec.alpha,
-                                ratio: None,
-                                name: String::new(),
-                                clip_depth: None,
-                                visible: true,
-                                cache_as_bitmap: false,
-                                blend_mode: rec.blend_mode,
-                                filters: rec.filters.clone(),
-                                handlers: Vec::new(),
-                            },
-                        );
+    fn finalize_pending_composites(&mut self) {
+        let pending = std::mem::take(&mut self.pending_composites);
+        for item in pending {
+            match item {
+                PendingComposite::Button(mut btn) => {
+                    if let Some(cx_list) = self.button_cxforms.get(&btn.button_id) {
+                        for (rec, &(ct, alpha)) in btn.records.iter_mut().zip(cx_list.iter()) {
+                            rec.color_transform = ct;
+                            rec.alpha = alpha;
+                        }
                     }
-                }
-            }
-            if let Some(bsounds) = self.button_sounds.get(&btn.button_id) {
-                for (f, fs) in bsounds {
-                    if let Some(snap) = snaps.get_mut(*f as usize) {
-                        snap.sounds.push(fs.clone());
+                    let sym_uid = format!("swf-sym-{}", btn.button_id);
+                    let mut snaps = vec![FrameSnapshot::default(); 4];
+                    let mut next_span = 1u32;
+                    for rec in &btn.records {
+                        for (state_idx, snap) in snaps.iter_mut().enumerate().take(4) {
+                            if (rec.states & (1 << state_idx)) != 0 {
+                                let span_id = next_span;
+                                next_span += 1;
+                                snap.slots.insert(
+                                    rec.place_depth,
+                                    ActiveSlot {
+                                        span_id,
+                                        character_id: rec.character_id,
+                                        matrix: rec.matrix,
+                                        color_transform: rec.color_transform,
+                                        alpha: rec.alpha,
+                                        ratio: None,
+                                        name: String::new(),
+                                        clip_depth: None,
+                                        visible: true,
+                                        cache_as_bitmap: false,
+                                        blend_mode: rec.blend_mode,
+                                        filters: rec.filters.clone(),
+                                        handlers: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
                     }
+                    if let Some(bsounds) = self.button_sounds.get(&btn.button_id) {
+                        for (f, fs) in bsounds {
+                            if let Some(snap) = snaps.get_mut(*f as usize) {
+                                snap.sounds.push(fs.clone());
+                            }
+                        }
+                    }
+                    let (timeline, is_pure_vector) =
+                        self.build_timeline_from_snapshots(&sym_uid, &snaps, true);
+                    let sym_id = self.register_character_symbol(
+                        btn.button_id,
+                        format!("Button {}", btn.button_id),
+                        "Buttons",
+                        SymbolKind::Button,
+                        timeline,
+                    );
+                    self.characters.insert(
+                        btn.button_id,
+                        SwfCharacter::Button {
+                            symbol_id: sym_id,
+                            tag_code: btn.tag_code,
+                            tag_offset: btn.tag_offset,
+                            instance_scripts: btn.handlers,
+                            is_pure_vector,
+                        },
+                    );
+                }
+                PendingComposite::Sprite(spr) => {
+                    let (timeline, is_pure_vector) =
+                        self.build_timeline_from_snapshots(&spr.sym_uid, &spr.snaps, false);
+                    let sym_id = self.register_character_symbol(
+                        spr.sprite_id,
+                        format!("Sprite {}", spr.sprite_id),
+                        "Sprites",
+                        SymbolKind::MovieClip,
+                        timeline,
+                    );
+                    self.characters.insert(
+                        spr.sprite_id,
+                        SwfCharacter::Sprite {
+                            symbol_id: sym_id,
+                            is_pure_vector,
+                        },
+                    );
                 }
             }
-            let (timeline, is_pure_vector) =
-                self.build_timeline_from_snapshots(&sym_uid, &snaps, true);
-            let sym_id = self.register_character_symbol(
-                btn.button_id,
-                format!("Button {}", btn.button_id),
-                "Buttons",
-                SymbolKind::Button,
-                timeline,
-            );
-            self.characters.insert(
-                btn.button_id,
-                SwfCharacter::Button {
-                    symbol_id: sym_id,
-                    tag_code: btn.tag_code,
-                    tag_offset: btn.tag_offset,
-                    instance_scripts: btn.handlers,
-                    is_pure_vector,
-                },
-            );
         }
     }
 
@@ -2498,6 +2531,23 @@ impl SwfBuilder<'_> {
         let filters = slot.filters.clone();
         let blend_mode = slot.blend_mode;
         let cache_as_bitmap = slot.cache_as_bitmap;
+
+        if !self.characters.contains_key(&slot.character_id) {
+            if self
+                .missing_char_warned
+                .insert((sym_uid.to_owned(), depth, slot.character_id))
+            {
+                self.report.warning(
+                    "swf_missing_character",
+                    format!("{}#{sym_uid}:depth-{depth}", self.location),
+                    format!(
+                        "SWF display placement at depth {depth} references undefined character ID {} and was skipped.",
+                        slot.character_id
+                    ),
+                );
+            }
+            return None;
+        }
 
         match self.characters.get(&slot.character_id)? {
             SwfCharacter::InlineText {
@@ -4830,5 +4880,173 @@ mod tests {
         assert_eq!(frame.bitmap_fills, [brush]);
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code, "swf_inline_single_use_shapes");
+    }
+
+    #[test]
+    fn io27_nested_button_in_sprite_and_sprite_in_button_materialize_and_missing_char_warns() {
+        fn push_swf_tag(out: &mut Vec<u8>, code: u16, payload: &[u8]) {
+            if payload.len() < 63 {
+                let hdr = (code << 6) | (payload.len() as u16);
+                out.extend_from_slice(&hdr.to_le_bytes());
+            } else {
+                let hdr = (code << 6) | 0x3F;
+                out.extend_from_slice(&hdr.to_le_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            }
+            out.extend_from_slice(payload);
+        }
+
+        // Minimal DefineShape (tag 2) id=1: empty bounds (0x00) + 1 solid red fill + 4-edge box?
+        // Even simpler: DefineEditText (tag 37) id=1 so character #1 is registered with a trivial byte header!
+        // DefineEditText(id=1, bounds=0x00 (1 byte: nbits=0 => 5 bits 0 padded = 1 byte), flags=0x0000):
+        let edit_text_1 = [1u8, 0, 0, 0, 0];
+
+        // DefineButton (tag 7) id=2:
+        //   button_id=2,
+        //   record: flags=0x0F (Up|Over|Down|Hit), char_id=1, depth=1, identity matrix (0x00),
+        //   end_records=0x00,
+        //   AVM1 actions: ActionPush string "btn2_click", ActionTrace (0x26), End (0x00)
+        let mut btn2 = Vec::new();
+        btn2.extend_from_slice(&2u16.to_le_bytes());
+        btn2.push(0x0F);
+        btn2.extend_from_slice(&1u16.to_le_bytes());
+        btn2.extend_from_slice(&1u16.to_le_bytes());
+        btn2.push(0x00); // identity matrix
+        btn2.push(0x00); // end button records
+        let msg = b"btn2_click\0";
+        btn2.push(0x96); // ActionPush
+        btn2.extend_from_slice(&((1 + msg.len()) as u16).to_le_bytes());
+        btn2.push(0x00); // type 0 = string
+        btn2.extend_from_slice(msg);
+        btn2.push(0x26); // ActionTrace
+        btn2.push(0x00); // End actions
+
+        // DefineSprite (tag 39) id=3:
+        //   places Button #2 at depth 1 AND dangling undefined character #999 at depth 2, ShowFrame, End.
+        let mut spr3_tags = Vec::new();
+        // PlaceObject2 (tag 26): flags=0x06 (HasMatrix | HasCharacter), depth=1, char_id=2, matrix=0x00
+        let mut po_btn = Vec::new();
+        po_btn.push(0x06);
+        po_btn.extend_from_slice(&1u16.to_le_bytes());
+        po_btn.extend_from_slice(&2u16.to_le_bytes());
+        po_btn.push(0x00);
+        push_swf_tag(&mut spr3_tags, 26, &po_btn);
+
+        let mut po_dangling = Vec::new();
+        po_dangling.push(0x06);
+        po_dangling.extend_from_slice(&2u16.to_le_bytes());
+        po_dangling.extend_from_slice(&999u16.to_le_bytes());
+        po_dangling.push(0x00);
+        push_swf_tag(&mut spr3_tags, 26, &po_dangling);
+
+        push_swf_tag(&mut spr3_tags, 1, &[]); // ShowFrame
+        push_swf_tag(&mut spr3_tags, 0, &[]); // End
+
+        let mut spr3 = Vec::new();
+        spr3.extend_from_slice(&3u16.to_le_bytes());
+        spr3.extend_from_slice(&1u16.to_le_bytes()); // frame_count = 1
+        spr3.extend_from_slice(&spr3_tags);
+
+        // DefineButton (tag 7) id=4 placing Sprite #3 (Sprite-in-Button):
+        let mut btn4 = Vec::new();
+        btn4.extend_from_slice(&4u16.to_le_bytes());
+        btn4.push(0x0F);
+        btn4.extend_from_slice(&3u16.to_le_bytes()); // char_id = 3 (Sprite 3)
+        btn4.extend_from_slice(&1u16.to_le_bytes());
+        btn4.push(0x00);
+        btn4.push(0x00);
+        btn4.push(0x00);
+
+        // Root tags: DefineEditText(1), DefineButton(2), DefineSprite(3), DefineButton(4), PlaceObject2(3 at d1), PlaceObject2(4 at d2), ShowFrame, End
+        let mut root_tags = Vec::new();
+        push_swf_tag(&mut root_tags, 37, &edit_text_1);
+        push_swf_tag(&mut root_tags, 7, &btn2);
+        push_swf_tag(&mut root_tags, 39, &spr3);
+        push_swf_tag(&mut root_tags, 7, &btn4);
+        let mut po_spr3 = vec![0x06];
+        po_spr3.extend_from_slice(&1u16.to_le_bytes());
+        po_spr3.extend_from_slice(&3u16.to_le_bytes());
+        po_spr3.push(0x00);
+        push_swf_tag(&mut root_tags, 26, &po_spr3);
+        let mut po_btn4 = vec![0x06];
+        po_btn4.extend_from_slice(&2u16.to_le_bytes());
+        po_btn4.extend_from_slice(&4u16.to_le_bytes());
+        po_btn4.push(0x00);
+        push_swf_tag(&mut root_tags, 26, &po_btn4);
+        push_swf_tag(&mut root_tags, 1, &[]);
+        push_swf_tag(&mut root_tags, 0, &[]);
+
+        // SWF8 FWS header: "FWS", version=8, file_length, RECT(nbits=0 => 0x00), fps=24.0 (0x00, 24), frame_count=1
+        let mut swf = Vec::new();
+        swf.extend_from_slice(b"FWS\x08");
+        swf.extend_from_slice(&0u32.to_le_bytes()); // patched below
+        swf.push(0x00); // empty stage RECT (5 zero bits padded to 1 byte)
+        swf.extend_from_slice(&[0x00, 24]); // 24.0 fps
+        swf.extend_from_slice(&1u16.to_le_bytes()); // 1 frame
+        swf.extend_from_slice(&root_tags);
+        let len = swf.len() as u32;
+        swf[4..8].copy_from_slice(&len.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!("neoflash-io27-{}.swf", std::process::id()));
+        std::fs::write(&tmp, &swf).unwrap();
+        let (project, report) = crate::import_project_with_report(&tmp).expect("import io27 SWF");
+        let _ = std::fs::remove_file(&tmp);
+        project.validate().expect("imported project validates");
+
+        let btn2_sym = project
+            .symbols
+            .iter()
+            .find(|s| s.name == "Button 2")
+            .expect("Button 2 symbol exists");
+        let spr3_sym = project
+            .symbols
+            .iter()
+            .find(|s| s.name == "Sprite 3")
+            .expect("Sprite 3 symbol exists");
+        let btn4_sym = project
+            .symbols
+            .iter()
+            .find(|s| s.name == "Button 4")
+            .expect("Button 4 symbol exists");
+
+        // Sprite 3 must contain the nested Button 2 placement AND its Click handler script!
+        let placed_btn2 = spr3_sym
+            .timeline
+            .layers
+            .iter()
+            .flat_map(|l| &l.keyframes)
+            .flat_map(|k| &k.elements)
+            .find(|el| matches!(&el.kind, ElementKind::Instance { symbol_id, .. } if symbol_id == &btn2_sym.id))
+            .expect("Button 2 must be materialized inside Sprite 3");
+        assert!(
+            placed_btn2
+                .scripts
+                .iter()
+                .any(|s| s.script.source.contains("btn2_click")),
+            "Button 2 instance scripts must attach inside Sprite 3: {:?}",
+            placed_btn2.scripts
+        );
+
+        // Button 4 must contain the nested Sprite 3 placement!
+        let has_spr3_in_btn4 = btn4_sym
+            .timeline
+            .layers
+            .iter()
+            .flat_map(|l| &l.keyframes)
+            .flat_map(|k| &k.elements)
+            .any(|el| matches!(&el.kind, ElementKind::Instance { symbol_id, .. } if symbol_id == &spr3_sym.id));
+        assert!(
+            has_spr3_in_btn4,
+            "Sprite 3 must be materialized inside Button 4"
+        );
+
+        // Dangling character #999 at Sprite 3 depth 2 must emit a located `swf_missing_character` warning!
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.code == "swf_missing_character" && d.location.contains("swf-sym-3:depth-2")
+            }),
+            "expected located swf_missing_character diagnostic, got {:?}",
+            report.diagnostics
+        );
     }
 }

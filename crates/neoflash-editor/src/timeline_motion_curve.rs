@@ -522,9 +522,11 @@ fn reanchor_changed_reference(
     let a = motion_path_waypoints(&sampling, frame, &reference.id);
     let b = motion_path_waypoints(&sampling, frame, &next_id);
     let delta = [b[0].1[0] - a[0].1[0], b[0].1[1] - a[0].1[1]];
-    if a.iter().zip(&b).all(|((_, a), (_, b))| {
-        (b[0] - a[0] - delta[0]).abs() < 1e-6 && (b[1] - a[1] - delta[1]).abs() < 1e-6
-    }) {
+    if a.len() == b.len()
+        && a.iter().zip(&b).all(|((_, a), (_, b))| {
+            (b[0] - a[0] - delta[0]).abs() < 1e-6 && (b[1] - a[1] - delta[1]).abs() < 1e-6
+        })
+    {
         for command in &mut path {
             match command {
                 PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => {
@@ -552,17 +554,73 @@ fn reanchor_changed_reference(
         layer.keyframes[start_index].motion_path = Some(path);
         return;
     }
+    let order_pos: std::collections::HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
     let replacement: Vec<_> = (frame..end)
         .map(|at| {
             let mut elements = sample_layer_at_fps(&sampling, at, fps);
-            elements.retain(|element| order.contains(&element.id));
-            elements.sort_by_key(|element| order.iter().position(|id| id == &element.id));
+            elements.retain(|element| order_pos.contains_key(element.id.as_str()));
+            elements.sort_by_key(|element| {
+                order_pos
+                    .get(element.id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+            let present: std::collections::HashSet<&str> =
+                elements.iter().map(|e| e.id.as_str()).collect();
             let metadata = layer.keyframes.iter().find(|key| key.frame == at);
+            let ordinary_meta = metadata.filter(|key| key.keyed_properties.is_none());
+            let span_source = before
+                .keyframes
+                .iter()
+                .rfind(|key| key.frame <= at && key.keyed_properties.is_none());
+            let bitmap_fills = span_source.map_or_else(Vec::new, |span| {
+                span.bitmap_fills
+                    .iter()
+                    .filter(|bf| present.contains(bf.element_id.as_str()))
+                    .cloned()
+                    .collect()
+            });
+            let instance_overrides = span_source.map_or_else(Vec::new, |span| {
+                span.instance_overrides
+                    .iter()
+                    .filter(|ov| present.contains(ov.instance_id.as_str()))
+                    .cloned()
+                    .collect()
+            });
+            let controller_elements = span_source.map_or_else(Vec::new, |span| {
+                span.controller_elements
+                    .iter()
+                    .filter(|id| present.contains(id.as_str()))
+                    .cloned()
+                    .collect()
+            });
+            let extended_accessibility = span_source.map_or_else(Vec::new, |span| {
+                span.extended_accessibility
+                    .iter()
+                    .filter(|acc| present.contains(acc.element_id.as_str()))
+                    .cloned()
+                    .collect()
+            });
+            drop(present);
             Keyframe {
                 frame: at,
                 elements,
                 label: metadata.map_or_else(String::new, |key| key.label.clone()),
-                sound: metadata.and_then(|key| key.sound.clone()),
+                label_type: metadata.map_or(FrameLabelType::default(), |key| key.label_type),
+                sound: ordinary_meta.and_then(|key| key.sound.clone()),
+                video: ordinary_meta.and_then(|key| key.video.clone()),
+                markers: metadata.map_or_else(Vec::new, |key| key.markers.clone()),
+                work_area: metadata.and_then(|key| key.work_area),
+                perspective_grid: metadata.and_then(|key| key.perspective_grid),
+                camera: metadata.and_then(|key| key.camera),
+                bitmap_fills,
+                instance_overrides,
+                controller_elements,
+                extended_accessibility,
                 ..Default::default()
             }
         })
@@ -1031,5 +1089,121 @@ impl Editor {
             .input(|i| i.pointer.hover_pos())
             .filter(|p| canvas.contains(*p))
             .and_then(hit);
+    }
+}
+
+#[cfg(test)]
+mod ed62_tests {
+    use super::*;
+
+    #[test]
+    fn t511_ed62_reanchor_changed_reference_preserves_keyframe_metadata_and_bitmap_fills() {
+        let ref_el = Element {
+            id: "ref".into(),
+            transform: Transform {
+                x: 0.0,
+                y: 0.0,
+                ..Default::default()
+            },
+            kind: ElementKind::Rectangle {
+                width: 10.0,
+                height: 10.0,
+                fill: [255, 0, 0, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            },
+            ..Default::default()
+        };
+        let survivor_f0 = Element {
+            id: "surv".into(),
+            transform: Transform {
+                x: 20.0,
+                y: 10.0,
+                ..Default::default()
+            },
+            ..ref_el.clone()
+        };
+        let mut survivor_f1 = survivor_f0.clone();
+        survivor_f1.transform.x = 80.0;
+        survivor_f1.transform.y = 55.0;
+
+        let path = vec![
+            PathCommand::MoveTo { x: 0.0, y: 0.0 },
+            PathCommand::LineTo { x: 30.0, y: 0.0 },
+        ];
+        let bmp = AuthoredBitmapFill {
+            element_id: "surv".into(),
+            resource_id: "res-bmp".into(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            repeat: true,
+            smoothing: false,
+        };
+        let cam = CameraPose {
+            x: 12.0,
+            y: -8.0,
+            zoom: 1.5,
+            rotation: 0.0,
+            ..CameraPose::default()
+        };
+        let work_area = PreviewWorkArea {
+            enabled: true,
+            in_frame: 0,
+            out_frame: 2,
+            skip_nth_frame: 0,
+        };
+        let mut before = Layer {
+            id: "l1".into(),
+            name: "Motion".into(),
+            visible: true,
+            locked: false,
+            properties: LayerProperties::default(),
+            keyframes: vec![
+                Keyframe {
+                    frame: 0,
+                    elements: vec![ref_el.clone(), survivor_f0.clone()],
+                    tween: Some(Easing::Linear),
+                    tween_kind: TweenKind::Motion,
+                    motion_path: Some(path.clone()),
+                    label: "intro".into(),
+                    label_type: FrameLabelType::Comment,
+                    bitmap_fills: vec![bmp.clone()],
+                    camera: Some(cam),
+                    work_area: Some(work_area),
+                    ..Default::default()
+                },
+                Keyframe {
+                    frame: 1,
+                    elements: vec![ref_el.clone(), survivor_f1.clone()],
+                    tween: Some(Easing::Linear),
+                    tween_kind: TweenKind::Motion,
+                    keyed_properties: Some(vec![TweenProperty::X, TweenProperty::Y]),
+                    motion_keys: Some(vec![MotionPropertyKey {
+                        element_id: "surv".into(),
+                        properties: vec![TweenProperty::X, TweenProperty::Y],
+                        roving: false,
+                    }]),
+                    ..Default::default()
+                },
+                Keyframe {
+                    frame: 2,
+                    elements: vec![ref_el.clone(), survivor_f1.clone()],
+                    ..Default::default()
+                },
+            ],
+        };
+        before.normalize_motion_keys();
+
+        let mut edited = before.clone();
+        edited.keyframes[0].elements.remove(0);
+        edited.keyframes[1].elements.remove(0);
+
+        reanchor_changed_reference(&before, &mut edited, 0, &ref_el, path, 24.0);
+        assert_eq!(edited.keyframes.len(), 3);
+        assert_eq!(edited.keyframes[0].label, "intro");
+        assert_eq!(edited.keyframes[0].label_type, FrameLabelType::Comment);
+        assert_eq!(edited.keyframes[0].camera, Some(cam));
+        assert_eq!(edited.keyframes[0].work_area, Some(work_area));
+        assert_eq!(edited.keyframes[0].bitmap_fills, vec![bmp.clone()]);
+        assert_eq!(edited.keyframes[1].bitmap_fills, vec![bmp]);
     }
 }

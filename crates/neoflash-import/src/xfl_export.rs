@@ -12,11 +12,11 @@ use crate::{
 };
 use neoflash_core::{
     AuthoredBitmapFill, AuthoredTextFieldOptions, Color, ColorTransform, Easing, Element,
-    ElementKind, FilterSpec, FrameLabelType, FrameSound, GradientKind, GradientPaint, GradientStop,
-    Id, InstancePlayback, Keyframe, Layer, LayerProperties, LayerRole, ObjectEvent, ObjectScript,
-    PathCommand, Project, ResourceUnit, Script, ScriptLanguage, SoundEffect, SoundSync, Symbol,
-    SymbolKind, TextAlign, TextFieldType, TextFormat, TextFormatRun, Timeline, Transform,
-    TweenKind, sample_layer_in_at_fps, transform_matrix, valid_library_folder,
+    ElementKind, FillRule, FilterSpec, FrameLabelType, FrameSound, GradientKind, GradientPaint,
+    GradientStop, Id, InstancePlayback, Keyframe, Layer, LayerProperties, LayerRole, ObjectEvent,
+    ObjectScript, PathCommand, Project, ResourceUnit, Script, ScriptLanguage, SoundEffect,
+    SoundSync, Symbol, SymbolKind, TextAlign, TextFieldType, TextFormat, TextFormatRun, Timeline,
+    Transform, TweenKind, sample_layer_in_at_fps, transform_matrix, valid_library_folder,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -52,14 +52,14 @@ pub fn export_fla_bytes(project: &Project) -> Result<Vec<u8>, ImportError> {
     let ctx = ExportContext::build(project)?;
 
     let publish_xml = render_publish_settings(project, &ctx);
-    let dom_document_xml = render_dom_document(project, &ctx);
+    let dom_document_xml = render_dom_document(project, &ctx)?;
 
     let mut symbol_xmls: Vec<(String, String)> = Vec::with_capacity(ctx.symbol_order.len());
     for sym_id in &ctx.symbol_order {
         if let Some(symbol) = project.symbol(sym_id)
             && let Some(info) = ctx.symbols.get(sym_id)
         {
-            let xml = render_symbol_item(symbol, info, &ctx);
+            let xml = render_symbol_item(symbol, info, &ctx)?;
             symbol_xmls.push((format!("LIBRARY/{}", info.xml_href), xml));
         }
     }
@@ -1146,9 +1146,9 @@ fn collect_actionscript_sources(
 fn sanitize_as_source_path(raw_path: &str) -> String {
     let normalized = raw_path.replace('\\', "/");
     let without_ext = if normalized.len() > 3
-        && (normalized[normalized.len() - 3..].eq_ignore_ascii_case(".as")
-            || normalized[normalized.len() - 3..].eq_ignore_ascii_case(".js")
-            || normalized[normalized.len() - 3..].eq_ignore_ascii_case(".ts"))
+        && (normalized.as_bytes()[normalized.len() - 3..].eq_ignore_ascii_case(b".as")
+            || normalized.as_bytes()[normalized.len() - 3..].eq_ignore_ascii_case(b".js")
+            || normalized.as_bytes()[normalized.len() - 3..].eq_ignore_ascii_case(b".ts"))
     {
         &normalized[..normalized.len() - 3]
     } else {
@@ -1211,7 +1211,7 @@ fn render_publish_settings(project: &Project, ctx: &ExportContext) -> String {
     xml
 }
 
-fn render_dom_document(project: &Project, ctx: &ExportContext) -> String {
+fn render_dom_document(project: &Project, ctx: &ExportContext) -> Result<String, ImportError> {
     let mut xml = String::with_capacity(2048);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let bg = fmt_hex_rgb([
@@ -1354,7 +1354,7 @@ fn render_dom_document(project: &Project, ctx: &ExportContext) -> String {
             } else {
                 scene_sym.name.as_str()
             };
-            render_dom_timeline(&mut xml, "    ", scene_name, &scene_sym.timeline, ctx);
+            render_dom_timeline(&mut xml, "    ", scene_name, &scene_sym.timeline, ctx)?;
             rendered_any_scene = true;
         }
     }
@@ -1365,14 +1365,18 @@ fn render_dom_document(project: &Project, ctx: &ExportContext) -> String {
             scripts: vec![],
             guides: vec![],
         };
-        render_dom_timeline(&mut xml, "    ", "Scene 1", &empty, ctx);
+        render_dom_timeline(&mut xml, "    ", "Scene 1", &empty, ctx)?;
     }
     xml.push_str("  </timelines>\n");
     xml.push_str("</DOMDocument>\n");
-    xml
+    Ok(xml)
 }
 
-fn render_symbol_item(symbol: &Symbol, info: &SymbolExport, ctx: &ExportContext) -> String {
+fn render_symbol_item(
+    symbol: &Symbol,
+    info: &SymbolExport,
+    ctx: &ExportContext,
+) -> Result<String, ImportError> {
     let mut xml = String::with_capacity(1024);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let sym_type = match symbol.kind {
@@ -1413,9 +1417,9 @@ fn render_symbol_item(symbol: &Symbol, info: &SymbolExport, ctx: &ExportContext)
         .item_name
         .rsplit_once('/')
         .map_or(info.item_name.as_str(), |(_, b)| b);
-    render_dom_timeline(&mut xml, "    ", timeline_name, &symbol.timeline, ctx);
+    render_dom_timeline(&mut xml, "    ", timeline_name, &symbol.timeline, ctx)?;
     xml.push_str("  </timeline>\n</DOMSymbolItem>\n");
-    xml
+    Ok(xml)
 }
 
 mod elements_text;

@@ -120,7 +120,30 @@ impl Shortcut {
     }
 
     pub const fn cmd(key: Key) -> Self {
-        Self::new(Modifiers::COMMAND, key)
+        Self::new(
+            Modifiers {
+                alt: false,
+                ctrl: false,
+                shift: false,
+                mac_cmd: false,
+                command: true,
+            },
+            key,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub const fn ctrl_cmd(key: Key) -> Self {
+        Self::new(
+            Modifiers {
+                alt: false,
+                ctrl: true,
+                shift: false,
+                mac_cmd: true,
+                command: true,
+            },
+            key,
+        )
     }
 
     pub const fn shift(key: Key) -> Self {
@@ -188,7 +211,11 @@ impl Shortcut {
     }
 
     pub const fn norm_ctrl(&self) -> bool {
-        self.modifiers.ctrl && !self.norm_cmd()
+        if cfg!(target_os = "macos") || self.modifiers.mac_cmd {
+            self.modifiers.ctrl
+        } else {
+            self.modifiers.ctrl && !self.modifiers.command
+        }
     }
 
     fn canonical_tuple(&self) -> (bool, bool, bool, bool, Key) {
@@ -198,6 +225,20 @@ impl Shortcut {
             self.modifiers.shift,
             self.norm_cmd(),
             canonical_key(self.key),
+        )
+    }
+
+    fn dispatch_conflict_key(&self) -> (bool, bool, bool, bool, Key) {
+        let base_key = match canonical_key(self.key) {
+            Key::Delete => Key::Backspace,
+            other => other,
+        };
+        (
+            self.norm_ctrl(),
+            self.modifiers.alt,
+            self.modifiers.shift,
+            self.norm_cmd(),
+            base_key,
         )
     }
 
@@ -299,21 +340,20 @@ impl Shortcut {
             alt,
             ctrl,
             shift,
-            mac_cmd: false,
+            mac_cmd: ctrl && cmd,
             command: cmd,
         };
         Some(Self {
             modifiers,
             key: canonical_key_with_shift(key, shift),
-            shift_before_alt: shift_before_alt && shift && alt && !cmd,
+            shift_before_alt: shift_before_alt && shift && alt && !cmd && !ctrl,
         })
     }
 
     /// Construct a [`Shortcut`] from a recorded `Event::Key` press, preferring the physical base
     /// key when Option/Shift remaps punctuation on macOS (`⇧;` -> `;`, `⌥R` -> `R`).
     pub fn from_key_event(modifiers: Modifiers, key: Key, physical_key: Option<Key>) -> Self {
-        let cmd = modifiers.command || modifiers.mac_cmd;
-        let ctrl = modifiers.ctrl && !cmd;
+        let (ctrl, cmd) = event_norm_ctrl_cmd(modifiers);
         let base_key = physical_key.unwrap_or(key);
         let clean_key = canonical_key_with_shift(base_key, modifiers.shift);
         Self {
@@ -321,7 +361,7 @@ impl Shortcut {
                 alt: modifiers.alt,
                 ctrl,
                 shift: modifiers.shift,
-                mac_cmd: false,
+                mac_cmd: ctrl && cmd,
                 command: cmd,
             },
             key: clean_key,
@@ -350,15 +390,21 @@ impl Shortcut {
     }
 }
 
+fn event_norm_ctrl_cmd(modifiers: Modifiers) -> (bool, bool) {
+    if cfg!(target_os = "macos") || modifiers.mac_cmd {
+        (modifiers.ctrl, modifiers.command || modifiers.mac_cmd)
+    } else {
+        (modifiers.ctrl && !modifiers.command, modifiers.command)
+    }
+}
+
 pub fn modifiers_is_none(actual: Modifiers) -> bool {
     !actual.alt && !actual.ctrl && !actual.shift && !actual.command && !actual.mac_cmd
 }
 
 pub fn modifiers_match(actual: Modifiers, expected: Modifiers) -> bool {
-    let actual_cmd = actual.command || actual.mac_cmd;
-    let expected_cmd = expected.command || expected.mac_cmd;
-    let actual_ctrl = actual.ctrl && !actual_cmd;
-    let expected_ctrl = expected.ctrl && !expected_cmd;
+    let (actual_ctrl, actual_cmd) = event_norm_ctrl_cmd(actual);
+    let (expected_ctrl, expected_cmd) = event_norm_ctrl_cmd(expected);
     actual.alt == expected.alt
         && actual.shift == expected.shift
         && actual_cmd == expected_cmd
@@ -407,6 +453,21 @@ fn is_function_key(key: Key) -> bool {
             | Key::F18
             | Key::F19
             | Key::F20
+            | Key::F21
+            | Key::F22
+            | Key::F23
+            | Key::F24
+            | Key::F25
+            | Key::F26
+            | Key::F27
+            | Key::F28
+            | Key::F29
+            | Key::F30
+            | Key::F31
+            | Key::F32
+            | Key::F33
+            | Key::F34
+            | Key::F35
     )
 }
 
@@ -627,7 +688,10 @@ fn parse_key(token: &str) -> Option<Key> {
         "openbracket" => Some(Key::OpenBracket),
         "closebracket" => Some(Key::CloseBracket),
         "backtick" => Some(Key::Backtick),
-        _ => None,
+        _ => Key::ALL
+            .iter()
+            .copied()
+            .find(|candidate| candidate.name().eq_ignore_ascii_case(token)),
     }
 }
 
@@ -2771,6 +2835,68 @@ impl CommandId {
         }
     }
 
+    pub const fn panel(self) -> Option<PanelId> {
+        match self {
+            Self::WindowTimeline => Some(PanelId::Timeline),
+            Self::WindowTools => Some(PanelId::Tools),
+            Self::WindowProperties => Some(PanelId::Properties),
+            Self::WindowLibrary => Some(PanelId::Library),
+            Self::WindowActions => Some(PanelId::Actions),
+            Self::WindowAlign => Some(PanelId::Align),
+            Self::WindowColor => Some(PanelId::Color),
+            Self::WindowSwatches => Some(PanelId::Swatches),
+            Self::WindowFilters => Some(PanelId::Filters),
+            Self::WindowTransform => Some(PanelId::Transform),
+            Self::WindowInfo => Some(PanelId::Info),
+            Self::WindowEase => Some(PanelId::Ease),
+            Self::WindowHistory => Some(PanelId::History),
+            Self::WindowScene => Some(PanelId::Scene),
+            Self::WindowCompilerErrors => Some(PanelId::CompilerErrors),
+            Self::WindowOutput => Some(PanelId::Output),
+            Self::WindowCodeSnippets => Some(PanelId::CodeSnippets),
+            Self::WindowMovieExplorer => Some(PanelId::MovieExplorer),
+            Self::WindowAccessibility => Some(PanelId::Accessibility),
+            Self::WindowMotionEditor => Some(PanelId::MotionEditor),
+            Self::WindowDebugger => Some(PanelId::Debugger),
+            Self::WindowProject => Some(PanelId::Project),
+            Self::WindowBrushes => Some(PanelId::Brushes),
+            _ => None,
+        }
+    }
+
+    pub const fn tool(self) -> Option<Tool> {
+        match self {
+            Self::ToolSelect => Some(Tool::Select),
+            Self::ToolSubselect => Some(Tool::Subselect),
+            Self::ToolTransform => Some(Tool::Transform),
+            Self::ToolGradient => Some(Tool::Gradient),
+            Self::ToolLasso => Some(Tool::Lasso),
+            Self::ToolPen => Some(Tool::Pen),
+            Self::ToolLine => Some(Tool::Line),
+            Self::ToolText => Some(Tool::Text),
+            Self::ToolRectangle => Some(Tool::Rectangle),
+            Self::ToolOval => Some(Tool::Ellipse),
+            Self::ToolPolyStar => Some(Tool::PolyStar),
+            Self::ToolPencil => Some(Tool::Pencil),
+            Self::ToolBrush => Some(Tool::Brush),
+            Self::ToolBucket => Some(Tool::Bucket),
+            Self::ToolInk => Some(Tool::Ink),
+            Self::ToolEyedropper => Some(Tool::Eyedropper),
+            Self::ToolEraser => Some(Tool::Eraser),
+            Self::ToolRazor => Some(Tool::Razor),
+            Self::ToolDeco => Some(Tool::Deco),
+            Self::ToolSprayBrush => Some(Tool::SprayBrush),
+            Self::ToolBone => Some(Tool::Bone),
+            Self::ToolBind => Some(Tool::Bind),
+            Self::ToolAssetWarp => Some(Tool::AssetWarp),
+            Self::ToolTranslate3D => Some(Tool::Translate3D),
+            Self::ToolRotate3D => Some(Tool::Rotate3D),
+            Self::ToolHand => Some(Tool::Hand),
+            Self::ToolZoom => Some(Tool::Zoom),
+            _ => None,
+        }
+    }
+
     pub const fn for_frame_command(command: FrameCommand) -> Self {
         match command {
             FrameCommand::Cut => Self::EditTimelineCutFrames,
@@ -2863,13 +2989,13 @@ pub fn transport_step_label(prefs: &ShortcutPrefs, cmd: CommandId) -> String {
     }
 }
 
-/// Maps every command that shares an effective chord with at least one other command to the first
-/// conflicting command in [`CommandId::ALL`] order.
+/// Maps every command that shares an effective dispatch chord with at least one other command to
+/// the first conflicting command in [`CommandId::ALL`] order.
 pub fn conflicts(prefs: &ShortcutPrefs) -> BTreeMap<CommandId, CommandId> {
-    let mut owners: BTreeMap<Shortcut, Vec<CommandId>> = BTreeMap::new();
+    let mut owners: BTreeMap<(bool, bool, bool, bool, Key), Vec<CommandId>> = BTreeMap::new();
     for &cmd in CommandId::ALL {
         for chord in effective_shortcuts(prefs, cmd) {
-            let list = owners.entry(chord).or_default();
+            let list = owners.entry(chord.dispatch_conflict_key()).or_default();
             if !list.contains(&cmd) {
                 list.push(cmd);
             }
@@ -2878,7 +3004,7 @@ pub fn conflicts(prefs: &ShortcutPrefs) -> BTreeMap<CommandId, CommandId> {
     let mut out = BTreeMap::new();
     for &cmd in CommandId::ALL {
         for chord in effective_shortcuts(prefs, cmd) {
-            if let Some(list) = owners.get(&chord)
+            if let Some(list) = owners.get(&chord.dispatch_conflict_key())
                 && let Some(&other) = list.iter().find(|&&other| other != cmd)
             {
                 out.entry(cmd).or_insert(other);
@@ -2890,16 +3016,19 @@ pub fn conflicts(prefs: &ShortcutPrefs) -> BTreeMap<CommandId, CommandId> {
 }
 
 /// First command other than `cmd` in [`CommandId::ALL`] order whose effective shortcuts in `prefs`
-/// include `chord`.
+/// conflict at dispatch with `chord`.
 pub fn first_conflict_for_chord(
     prefs: &ShortcutPrefs,
     cmd: CommandId,
     chord: Shortcut,
 ) -> Option<CommandId> {
-    CommandId::ALL
-        .iter()
-        .copied()
-        .find(|&other| other != cmd && effective_shortcuts(prefs, other).contains(&chord))
+    let target = chord.dispatch_conflict_key();
+    CommandId::ALL.iter().copied().find(|&other| {
+        other != cmd
+            && effective_shortcuts(prefs, other)
+                .into_iter()
+                .any(|existing| existing.dispatch_conflict_key() == target)
+    })
 }
 
 fn escape_html(raw: &str) -> String {
@@ -3105,68 +3234,6 @@ impl Editor {
                     .menu_target
                     .as_ref()
                     .is_some_and(|target| target.is_text())
-        };
-
-        let panel_for_window_cmd = |id: CommandId| -> Option<PanelId> {
-            match id {
-                CommandId::WindowTimeline => Some(PanelId::Timeline),
-                CommandId::WindowTools => Some(PanelId::Tools),
-                CommandId::WindowProperties => Some(PanelId::Properties),
-                CommandId::WindowLibrary => Some(PanelId::Library),
-                CommandId::WindowActions => Some(PanelId::Actions),
-                CommandId::WindowAlign => Some(PanelId::Align),
-                CommandId::WindowColor => Some(PanelId::Color),
-                CommandId::WindowSwatches => Some(PanelId::Swatches),
-                CommandId::WindowFilters => Some(PanelId::Filters),
-                CommandId::WindowTransform => Some(PanelId::Transform),
-                CommandId::WindowInfo => Some(PanelId::Info),
-                CommandId::WindowEase => Some(PanelId::Ease),
-                CommandId::WindowHistory => Some(PanelId::History),
-                CommandId::WindowScene => Some(PanelId::Scene),
-                CommandId::WindowCompilerErrors => Some(PanelId::CompilerErrors),
-                CommandId::WindowOutput => Some(PanelId::Output),
-                CommandId::WindowCodeSnippets => Some(PanelId::CodeSnippets),
-                CommandId::WindowMovieExplorer => Some(PanelId::MovieExplorer),
-                CommandId::WindowAccessibility => Some(PanelId::Accessibility),
-                CommandId::WindowMotionEditor => Some(PanelId::MotionEditor),
-                CommandId::WindowDebugger => Some(PanelId::Debugger),
-                CommandId::WindowProject => Some(PanelId::Project),
-                CommandId::WindowBrushes => Some(PanelId::Brushes),
-                _ => None,
-            }
-        };
-
-        let tool_for_cmd = |id: CommandId| -> Option<Tool> {
-            match id {
-                CommandId::ToolSelect => Some(Tool::Select),
-                CommandId::ToolSubselect => Some(Tool::Subselect),
-                CommandId::ToolTransform => Some(Tool::Transform),
-                CommandId::ToolGradient => Some(Tool::Gradient),
-                CommandId::ToolLasso => Some(Tool::Lasso),
-                CommandId::ToolPen => Some(Tool::Pen),
-                CommandId::ToolLine => Some(Tool::Line),
-                CommandId::ToolText => Some(Tool::Text),
-                CommandId::ToolRectangle => Some(Tool::Rectangle),
-                CommandId::ToolOval => Some(Tool::Ellipse),
-                CommandId::ToolPolyStar => Some(Tool::PolyStar),
-                CommandId::ToolPencil => Some(Tool::Pencil),
-                CommandId::ToolBrush => Some(Tool::Brush),
-                CommandId::ToolBucket => Some(Tool::Bucket),
-                CommandId::ToolInk => Some(Tool::Ink),
-                CommandId::ToolEyedropper => Some(Tool::Eyedropper),
-                CommandId::ToolEraser => Some(Tool::Eraser),
-                CommandId::ToolRazor => Some(Tool::Razor),
-                CommandId::ToolDeco => Some(Tool::Deco),
-                CommandId::ToolSprayBrush => Some(Tool::SprayBrush),
-                CommandId::ToolBone => Some(Tool::Bone),
-                CommandId::ToolBind => Some(Tool::Bind),
-                CommandId::ToolAssetWarp => Some(Tool::AssetWarp),
-                CommandId::ToolTranslate3D => Some(Tool::Translate3D),
-                CommandId::ToolRotate3D => Some(Tool::Rotate3D),
-                CommandId::ToolHand => Some(Tool::Hand),
-                CommandId::ToolZoom => Some(Tool::Zoom),
-                _ => None,
-            }
         };
 
         let enabled = match cmd {
@@ -3395,9 +3462,9 @@ impl Editor {
             }
         };
 
-        let checked = if let Some(panel) = panel_for_window_cmd(cmd) {
+        let checked = if let Some(panel) = cmd.panel() {
             !self.panels_hidden && self.workspace.is_panel_active(panel)
-        } else if let Some(tool) = tool_for_cmd(cmd) {
+        } else if let Some(tool) = cmd.tool() {
             has_doc && self.tool == tool
         } else {
             match cmd {
@@ -3638,17 +3705,7 @@ impl Editor {
             CommandId::InsertMotionTween => self.create_tween(TweenKind::Motion),
             CommandId::InsertScene => self.new_scene(),
             CommandId::AddTimelineMarker => {
-                let f = self.frame;
-                let count = self.active_timeline_markers().len() + 1;
-                let _ = self.upsert_timeline_marker(neoflash_core::TimelineMarker {
-                    id: format!("marker-{f}-{count}"),
-                    frame: f,
-                    duration_frames: 1,
-                    name: format!("Marker {count}"),
-                    comment: String::new(),
-                    color_tag: Some("#4296FA".into()),
-                    cue_point_parameters: std::collections::BTreeMap::new(),
-                });
+                let _ = self.add_timeline_marker_at_playhead();
             }
             CommandId::ModifyDocument => self.open_document_settings(),
             CommandId::ModifyConvertToSymbol => self.convert_to_symbol(),
@@ -3771,32 +3828,7 @@ impl Editor {
             | CommandId::WindowMotionEditor
             | CommandId::WindowDebugger
             | CommandId::WindowProject => {
-                let panel = match cmd {
-                    CommandId::WindowTimeline => PanelId::Timeline,
-                    CommandId::WindowTools => PanelId::Tools,
-                    CommandId::WindowProperties => PanelId::Properties,
-                    CommandId::WindowLibrary => PanelId::Library,
-                    CommandId::WindowActions => PanelId::Actions,
-                    CommandId::WindowAlign => PanelId::Align,
-                    CommandId::WindowColor => PanelId::Color,
-                    CommandId::WindowSwatches => PanelId::Swatches,
-                    CommandId::WindowFilters => PanelId::Filters,
-                    CommandId::WindowTransform => PanelId::Transform,
-                    CommandId::WindowInfo => PanelId::Info,
-                    CommandId::WindowEase => PanelId::Ease,
-                    CommandId::WindowHistory => PanelId::History,
-                    CommandId::WindowScene => PanelId::Scene,
-                    CommandId::WindowCompilerErrors => PanelId::CompilerErrors,
-                    CommandId::WindowOutput => PanelId::Output,
-                    CommandId::WindowCodeSnippets => PanelId::CodeSnippets,
-                    CommandId::WindowMovieExplorer => PanelId::MovieExplorer,
-                    CommandId::WindowAccessibility => PanelId::Accessibility,
-                    CommandId::WindowMotionEditor => PanelId::MotionEditor,
-                    CommandId::WindowDebugger => PanelId::Debugger,
-                    CommandId::WindowProject => PanelId::Project,
-                    CommandId::WindowBrushes => PanelId::Brushes,
-                    _ => unreachable!(),
-                };
+                let panel = cmd.panel().expect("window panel command");
                 let visible = !self.panels_hidden && self.workspace.is_panel_active(panel);
                 if panel == PanelId::Actions && !visible {
                     self.open_actions_for_current_context();
@@ -3834,36 +3866,7 @@ impl Editor {
             | CommandId::ToolRotate3D
             | CommandId::ToolHand
             | CommandId::ToolZoom => {
-                let tool = match cmd {
-                    CommandId::ToolSelect => Tool::Select,
-                    CommandId::ToolSubselect => Tool::Subselect,
-                    CommandId::ToolTransform => Tool::Transform,
-                    CommandId::ToolGradient => Tool::Gradient,
-                    CommandId::ToolLasso => Tool::Lasso,
-                    CommandId::ToolPen => Tool::Pen,
-                    CommandId::ToolLine => Tool::Line,
-                    CommandId::ToolText => Tool::Text,
-                    CommandId::ToolRectangle => Tool::Rectangle,
-                    CommandId::ToolOval => Tool::Ellipse,
-                    CommandId::ToolPolyStar => Tool::PolyStar,
-                    CommandId::ToolPencil => Tool::Pencil,
-                    CommandId::ToolBrush => Tool::Brush,
-                    CommandId::ToolBucket => Tool::Bucket,
-                    CommandId::ToolInk => Tool::Ink,
-                    CommandId::ToolEyedropper => Tool::Eyedropper,
-                    CommandId::ToolEraser => Tool::Eraser,
-                    CommandId::ToolRazor => Tool::Razor,
-                    CommandId::ToolDeco => Tool::Deco,
-                    CommandId::ToolSprayBrush => Tool::SprayBrush,
-                    CommandId::ToolBone => Tool::Bone,
-                    CommandId::ToolBind => Tool::Bind,
-                    CommandId::ToolAssetWarp => Tool::AssetWarp,
-                    CommandId::ToolTranslate3D => Tool::Translate3D,
-                    CommandId::ToolRotate3D => Tool::Rotate3D,
-                    CommandId::ToolHand => Tool::Hand,
-                    CommandId::ToolZoom => Tool::Zoom,
-                    _ => unreachable!(),
-                };
+                let tool = cmd.tool().expect("tool command");
                 self.finish_edits();
                 if matches!(
                     tool,
@@ -4069,5 +4072,112 @@ mod tests {
         assert!(html.contains("Studio &lt;A&amp;B&gt;"));
         assert!(html.contains("<td>Insert ▸ Keyframe</td><td class=\"sc\">⌥F6</td>"));
         assert!(html.contains("<h2>Tools</h2>"));
+    }
+
+    #[test]
+    fn ed89_all_egui_keys_roundtrip_ctrl_cmd_is_distinct_and_delete_conflicts_match_dispatch() {
+        for &key in Key::ALL {
+            let chord = Shortcut::from_key_event(Modifiers::ALT, key, None);
+            let formatted = chord.format();
+            let reparsed = Shortcut::parse(&formatted)
+                .unwrap_or_else(|| panic!("failed to reparse {formatted:?} for {key:?}"));
+            assert_eq!(chord, reparsed, "key round-trip mismatch for {key:?}");
+        }
+        let f21 = Shortcut::from_key_event(Modifiers::NONE, Key::F21, None);
+        assert_eq!(f21.format(), "F21");
+        assert_eq!(Shortcut::parse("F21"), Some(f21));
+        assert!(f21.is_safe_while_typing());
+
+        // Control+Command+S preserves ⌃⌘ canonical ordering and never matches plain ⌘S.
+        let ctrl_cmd_mods = Modifiers {
+            alt: false,
+            ctrl: true,
+            shift: false,
+            mac_cmd: true,
+            command: true,
+        };
+        let captured_ctrl_cmd = Shortcut::from_key_event(ctrl_cmd_mods, Key::S, None);
+        assert_eq!(captured_ctrl_cmd.format(), "⌃⌘S");
+        assert_eq!(Shortcut::parse("⌘⌃S"), Some(captured_ctrl_cmd));
+        assert_eq!(Shortcut::parse("Ctrl+Cmd+S"), Some(captured_ctrl_cmd));
+        assert_ne!(captured_ctrl_cmd, Shortcut::cmd(Key::S));
+        assert!(!Shortcut::cmd(Key::S).matches_key_event(ctrl_cmd_mods, Key::S, None));
+        assert!(captured_ctrl_cmd.matches_key_event(ctrl_cmd_mods, Key::S, None));
+
+        // Alt+Delete conflicts with Alt+Backspace (EditTimelineClearFrames), matching dispatch.
+        let prefs = ShortcutPrefs::default();
+        let alt_delete = Shortcut::alt(Key::Delete);
+        assert!(
+            Shortcut::alt(Key::Backspace).matches_key_event(Modifiers::ALT, Key::Delete, None,)
+        );
+        assert_eq!(
+            first_conflict_for_chord(&prefs, CommandId::AddTimelineMarker, alt_delete),
+            Some(CommandId::EditTimelineClearFrames)
+        );
+        let mut with_alt_del = ShortcutPrefs::default();
+        with_alt_del.set_shortcuts(CommandId::AddTimelineMarker, vec![alt_delete]);
+        let cmap = conflicts(&with_alt_del);
+        assert_eq!(
+            cmap.get(&CommandId::AddTimelineMarker),
+            Some(&CommandId::EditTimelineClearFrames)
+        );
+        assert_eq!(
+            cmap.get(&CommandId::EditTimelineClearFrames),
+            Some(&CommandId::AddTimelineMarker)
+        );
+    }
+
+    #[test]
+    fn ed90_marker_ids_never_collide_after_deletion_and_panel_tool_maps_biject() {
+        for &cmd in CommandId::ALL {
+            if let Some(panel) = cmd.panel() {
+                assert_eq!(CommandId::for_panel(panel), cmd);
+            }
+            if let Some(tool) = cmd.tool() {
+                assert_eq!(CommandId::for_tool(tool), cmd);
+            }
+        }
+        assert_eq!(
+            CommandId::ALL
+                .iter()
+                .filter(|c| c.panel().is_some())
+                .count(),
+            23
+        );
+        assert_eq!(
+            CommandId::ALL.iter().filter(|c| c.tool().is_some()).count(),
+            27
+        );
+
+        let ctx = egui::Context::default();
+        let mut editor = crate::app::Editor::from_project(&ctx, neoflash_core::Project::blank());
+        assert!(editor.add_timeline_marker_at_playhead());
+        let first_id = editor.active_timeline_markers()[0].id.clone();
+        // Customise the second marker on the same frame so overwriting would clobber its fields.
+        assert!(editor.add_timeline_marker_at_playhead());
+        let mut second = editor
+            .active_timeline_markers()
+            .into_iter()
+            .find(|m| m.id != first_id)
+            .expect("second marker");
+        second.name = "Surviving Cue".into();
+        second.comment = "Keep me".into();
+        second.duration_frames = 5;
+        assert!(editor.upsert_timeline_marker(second.clone()));
+
+        assert!(editor.remove_timeline_marker(&first_id));
+        assert_eq!(editor.active_timeline_markers().len(), 1);
+
+        // Adding a third marker on the same frame must NOT overwrite Surviving Cue.
+        assert!(editor.add_timeline_marker_at_playhead());
+        let markers = editor.active_timeline_markers();
+        assert_eq!(markers.len(), 2);
+        let preserved = markers
+            .iter()
+            .find(|m| m.id == second.id)
+            .expect("surviving marker");
+        assert_eq!(preserved.name, "Surviving Cue");
+        assert_eq!(preserved.comment, "Keep me");
+        assert_eq!(preserved.duration_frames, 5);
     }
 }

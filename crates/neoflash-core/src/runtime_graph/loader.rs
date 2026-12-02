@@ -1,6 +1,7 @@
 //! Image Loader ownership and bounded AS2 content replacement. Encoded bytes
 //! cross the host boundary once; decoding and premultiplied pixels stay in Rust.
 use super::*;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub(super) struct LoaderState {
@@ -82,8 +83,12 @@ impl RuntimeGraph {
         }
         Ok(())
     }
-    fn retire_objects(&mut self, retired: &BTreeSet<ObjectRef>) -> Vec<crate::SoundCommand> {
+    pub(super) fn retire_objects(
+        &mut self,
+        retired: &BTreeSet<ObjectRef>,
+    ) -> (Vec<crate::SoundCommand>, Vec<crate::VideoCommand>) {
         let mut sound_commands = vec![];
+        let mut video_commands = vec![];
         self.forget_hierarchy(retired);
         for reference in retired {
             if let Some(node) = self.dynamic.remove(reference) {
@@ -91,6 +96,7 @@ impl RuntimeGraph {
             }
             if let Some(mut namespace) = self.namespaces.remove(reference) {
                 sound_commands.extend(namespace.player.stop_and_drain_scoped_sounds(reference));
+                video_commands.extend(namespace.player.stop_and_drain_scoped_videos(reference));
                 if let Some(prefix) = namespace.mounted_prefix {
                     self.retired_published_prefixes.insert(prefix);
                 }
@@ -98,6 +104,7 @@ impl RuntimeGraph {
             self.prefix.remove(reference);
             self.suffix.remove(reference);
             self.loaders.remove(reference);
+            self.authored_leaf_kinds.remove(reference);
         }
         self.authored
             .retain(|_, node| !retired.contains(&node.reference));
@@ -118,20 +125,20 @@ impl RuntimeGraph {
         self.retire_clipping(retired);
         self.events
             .retain(|event| !retired.contains(&event.target_ref));
-        sound_commands
+        (sound_commands, video_commands)
     }
     pub(super) fn retire_loader_children(
         &mut self,
         retired: &BTreeSet<ObjectRef>,
-    ) -> Vec<crate::SoundCommand> {
+    ) -> (Vec<crate::SoundCommand>, Vec<crate::VideoCommand>) {
         let children: BTreeSet<_> = retired
             .iter()
             .filter_map(|id| self.loaders.get(id).and_then(|s| s.content.clone()))
             .flat_map(|id| self.subtree(&id))
             .collect();
-        let sound_commands = self.retire_objects(&children);
+        let commands = self.retire_objects(&children);
         self.loaders.retain(|id, _| !retired.contains(id));
-        sound_commands
+        commands
     }
 }
 impl Player {
@@ -288,7 +295,13 @@ impl Player {
                 .collect()
         };
         let descendants: Vec<_> = old.iter().flat_map(|id| self.graph.subtree(id)).collect();
-        let retired: BTreeSet<_> = if as2_replace {
+        let retire_mounted_child = !as2_replace
+            && self
+                .graph
+                .loaders
+                .get(target)
+                .is_some_and(|s| s.mounted_prefix.is_some());
+        let retired: BTreeSet<_> = if as2_replace || retire_mounted_child {
             descendants.iter().cloned().collect()
         } else {
             BTreeSet::new()
@@ -388,11 +401,15 @@ impl Player {
             self.object_control(project, target, PlaybackCommand::Stop);
         }
         if as2_replace {
-            let retired_sound_commands = self.graph.retire_objects(&retired);
+            let (retired_sound_commands, retired_video_commands) =
+                self.graph.retire_objects(&retired);
             self.sound.extend(retired_sound_commands);
+            self.video.extend(retired_video_commands);
             if let Some(mut namespace) = self.graph.namespaces.remove(target) {
                 self.sound
                     .extend(namespace.player.stop_and_drain_scoped_sounds(target));
+                self.video
+                    .extend(namespace.player.stop_and_drain_scoped_videos(target));
                 self.sync_linked(project);
             }
             if let Some(node) = self.graph.dynamic.get_mut(target) {
@@ -415,9 +432,16 @@ impl Player {
                 self.suppress_loaded_content(project, &path);
             }
         } else {
-            for child in &old {
-                if let Some(node) = self.graph.dynamic.get_mut(child) {
-                    node.parent = None;
+            if retire_mounted_child && !retired.is_empty() {
+                let (retired_sound_commands, retired_video_commands) =
+                    self.graph.retire_objects(&retired);
+                self.sound.extend(retired_sound_commands);
+                self.video.extend(retired_video_commands);
+            } else {
+                for child in &old {
+                    if let Some(node) = self.graph.dynamic.get_mut(child) {
+                        node.parent = None;
+                    }
                 }
             }
             self.graph.suffix.remove(target);
@@ -625,9 +649,10 @@ impl Player {
             && let Some(content_id) = old_state.as_ref().and_then(|s| s.content.as_ref())
         {
             let subtree: BTreeSet<_> = self.graph.subtree(content_id).into_iter().collect();
-            let stopped_sounds = self.graph.retire_objects(&subtree);
+            let (stopped_sounds, stopped_videos) = self.graph.retire_objects(&subtree);
             if stop_detached {
                 self.sound.extend(stopped_sounds);
+                self.video.extend(stopped_videos);
             }
         }
         let mutation = self.loader_replace_with_payload(project, target, None, as2_replace)?;
@@ -666,8 +691,9 @@ impl Player {
             .collect();
         for root_ref in orphan_roots {
             let subtree: BTreeSet<_> = self.graph.subtree(&root_ref).into_iter().collect();
-            let stopped_sounds = self.graph.retire_objects(&subtree);
+            let (stopped_sounds, stopped_videos) = self.graph.retire_objects(&subtree);
             self.sound.extend(stopped_sounds);
+            self.video.extend(stopped_videos);
         }
 
         let prefixes: Vec<String> = std::mem::take(&mut self.graph.retired_published_prefixes)
@@ -676,7 +702,7 @@ impl Player {
         let mut pruned = Vec::new();
         for prefix in prefixes {
             if self.prune_unused_published_prefix(project, &prefix)
-                || !project.symbols.iter().any(|s| s.id.starts_with(&prefix))
+                || !self.graph.mounted_publications.contains_key(&prefix)
             {
                 pruned.push(prefix);
             }
@@ -730,16 +756,16 @@ impl Player {
                 .values()
                 .any(|ns| ns.mounted_prefix.as_deref() == Some(prefix));
         if !still_mounted {
-            project.symbols.retain(|s| !s.id.starts_with(prefix));
-            project.resources.retain(|r| !r.id.starts_with(prefix));
-            let stale_res_ids: Vec<Id> = self
-                .graph
-                .resource_pixels
-                .keys()
-                .filter(|id| id.starts_with(prefix))
-                .cloned()
-                .collect();
-            for res_id in stale_res_ids {
+            let Some(owned) = self.graph.mounted_publications.remove(prefix) else {
+                return false;
+            };
+            project
+                .symbols
+                .retain(|s| !owned.symbol_ids.contains(&s.id));
+            project
+                .resources
+                .retain(|r| !owned.resource_ids.contains(&r.id));
+            for res_id in owned.resource_ids {
                 if let Some(pixel_ref) = self.graph.resource_pixels.remove(&res_id) {
                     let _ = self.graph.pixels.release(&pixel_ref);
                 }
@@ -776,17 +802,54 @@ impl Player {
             .map_err(|e| error(&format!("Invalid published NeoFlash bundle: {e}")))?;
         let (flat_child, _) = crate::scenes::flatten_scenes_with_ranges(&child_project);
 
-        let mount_seq = self.graph.next_id;
+        let mut mount_seq = self.graph.next_id;
         self.graph.next_id += 1;
-        let prefix = format!("__nfpub_{mount_seq}_");
+        let mut prefix = format!("__nfpub_{mount_seq}_");
+        while self.graph.mounted_publications.contains_key(&prefix) {
+            mount_seq = self.graph.next_id;
+            self.graph.next_id += 1;
+            prefix = format!("__nfpub_{mount_seq}_");
+        }
 
+        let mut occupied_sym_ids: HashSet<Id> =
+            project.symbols.iter().map(|s| s.id.clone()).collect();
+        let mut occupied_res_ids: HashSet<Id> =
+            project.resources.iter().map(|r| r.id.clone()).collect();
+        let mut occupied_res_paths: HashSet<String> =
+            project.resources.iter().map(|r| r.path.clone()).collect();
+        let mut occupied_linkage_ids: HashSet<String> = project
+            .symbols
+            .iter()
+            .filter_map(|s| s.linkage_id.clone())
+            .collect();
+
+        let alloc_unique = |base: String, occupied: &mut HashSet<String>| -> String {
+            if occupied.insert(base.clone()) {
+                return base;
+            }
+            let mut salt = 1usize;
+            loop {
+                let candidate = format!("{base}_{salt}");
+                if occupied.insert(candidate.clone()) {
+                    return candidate;
+                }
+                salt += 1;
+            }
+        };
+
+        let mut owned_symbol_ids = BTreeSet::new();
         let mut symbol_id_map = BTreeMap::new();
         for (i, sym) in flat_child.symbols.iter().enumerate() {
-            symbol_id_map.insert(sym.id.clone(), format!("{prefix}s{i}"));
+            let new_id = alloc_unique(format!("{prefix}s{i}"), &mut occupied_sym_ids);
+            owned_symbol_ids.insert(new_id.clone());
+            symbol_id_map.insert(sym.id.clone(), new_id);
         }
+        let mut owned_resource_ids = BTreeSet::new();
         let mut resource_id_map = BTreeMap::new();
         for (i, res) in flat_child.resources.iter().enumerate() {
-            resource_id_map.insert(res.id.clone(), format!("{prefix}r{i}"));
+            let new_id = alloc_unique(format!("{prefix}r{i}"), &mut occupied_res_ids);
+            owned_resource_ids.insert(new_id.clone());
+            resource_id_map.insert(res.id.clone(), new_id);
         }
 
         if project.resources.len() + flat_child.resources.len() > crate::MAX_RESOURCES {
@@ -805,8 +868,29 @@ impl Player {
         for mut res in flat_child.resources {
             let new_id = resource_id_map[&res.id].clone();
             let orig_path = res.path.clone();
-            let mounted_path = format!("__nfpub/{mount_seq}/{orig_path}");
+            let mounted_path = alloc_unique(
+                format!("__nfpub/{mount_seq}/{orig_path}"),
+                &mut occupied_res_paths,
+            );
             resource_path_map.insert(orig_path, mounted_path.clone());
+            if let Some(vs) = &mut res.video_source
+                && vs.deployment == crate::VideoDeploymentMode::External
+                && !vs.source_url_or_path.is_empty()
+            {
+                let orig_ext = vs.source_url_or_path.clone();
+                let mounted_ext = resource_path_map
+                    .get(&orig_ext)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let next = alloc_unique(
+                            format!("__nfpub/{mount_seq}/{orig_ext}"),
+                            &mut occupied_res_paths,
+                        );
+                        resource_path_map.insert(orig_ext, next.clone());
+                        next
+                    });
+                vs.source_url_or_path = mounted_ext;
+            }
             res.id = new_id;
             res.path = mounted_path;
             remapped_resources.push(res);
@@ -818,21 +902,28 @@ impl Player {
             sym.id = symbol_id_map[&sym.id].clone();
             if is_child_root {
                 sym.kind = SymbolKind::MovieClip;
-                sym.linkage_id = Some(format!("{prefix}root"));
+                sym.linkage_id = Some(alloc_unique(
+                    format!("{prefix}root"),
+                    &mut occupied_linkage_ids,
+                ));
                 sym.class_name = None;
             } else if let Some(lid) = &sym.linkage_id {
-                sym.linkage_id = Some(format!("{prefix}link_{lid}"));
+                sym.linkage_id = Some(alloc_unique(
+                    format!("{prefix}link_{lid}"),
+                    &mut occupied_linkage_ids,
+                ));
             }
 
             let mut lid_seq = 0usize;
             let mut eid_seq = 0usize;
             sym.timeline.remap_internal_ids(
-                |tag| {
-                    if tag == "lyr" {
+                |tag| match tag {
+                    "lyr" => {
                         let next = format!("{prefix}s{si}_l{lid_seq}");
                         lid_seq += 1;
                         next
-                    } else {
+                    }
+                    _ => {
                         let next = format!("{prefix}s{si}_e{eid_seq}");
                         eid_seq += 1;
                         next
@@ -843,6 +934,27 @@ impl Player {
             );
             for layer in &mut sym.timeline.layers {
                 layer.properties.groups.clear();
+                for kf in &mut layer.keyframes {
+                    if let Some(vid) = &mut kf.video
+                        && let Some(ext_path) = &mut vid.external_path
+                        && !ext_path.is_empty()
+                    {
+                        let orig_ext = ext_path.clone();
+                        let mounted_ext =
+                            resource_path_map
+                                .get(&orig_ext)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    let next = alloc_unique(
+                                        format!("__nfpub/{mount_seq}/{orig_ext}"),
+                                        &mut occupied_res_paths,
+                                    );
+                                    resource_path_map.insert(orig_ext, next.clone());
+                                    next
+                                });
+                        *ext_path = mounted_ext;
+                    }
+                }
             }
             remapped_symbols.push(sym);
         }
@@ -876,19 +988,30 @@ impl Player {
         let old_prefix = old_state_for_mount
             .as_ref()
             .and_then(|s| s.mounted_prefix.clone());
-        if !as2_replace
-            && let Some(old_s) = &old_state_for_mount
+        let released_ns_nodes: usize = if as2_replace {
+            let mut ids: BTreeSet<ObjectRef> = self
+                .graph
+                .children(target)
+                .into_iter()
+                .flat_map(|id| self.graph.subtree(&id))
+                .collect();
+            ids.insert(target.clone());
+            ids.iter()
+                .filter_map(|id| self.graph.namespaces.get(id).map(|ns| ns.nodes))
+                .sum()
+        } else if let Some(old_s) = &old_state_for_mount
             && old_s.mounted_prefix.is_some()
             && let Some(old_cid) = &old_s.content
-            && self
-                .graph
-                .dynamic
-                .get(old_cid)
-                .is_some_and(|n| n.parent.as_ref() == Some(target))
+            && self.graph.parent(old_cid).as_ref() == Some(target)
         {
-            let subtree: BTreeSet<_> = self.graph.subtree(old_cid).into_iter().collect();
-            let _ = self.graph.retire_objects(&subtree);
-        }
+            self.graph
+                .subtree(old_cid)
+                .iter()
+                .filter_map(|id| self.graph.namespaces.get(id).map(|ns| ns.nodes))
+                .sum()
+        } else {
+            0
+        };
 
         let prev_format_version = project.format_version;
         let prev_sym_len = project.symbols.len();
@@ -916,15 +1039,14 @@ impl Player {
                 return Err(err);
             }
         };
-        if nodes
-            + self
-                .graph
-                .namespaces
-                .values()
-                .map(|ns| ns.nodes)
-                .sum::<usize>()
-            > 100_000
-        {
+        let retained_ns_nodes = self
+            .graph
+            .namespaces
+            .values()
+            .map(|ns| ns.nodes)
+            .sum::<usize>()
+            .saturating_sub(released_ns_nodes);
+        if nodes.saturating_add(retained_ns_nodes) > 100_000 {
             for (res_id, pref) in imported_child_pixels {
                 self.graph.resource_pixels.remove(&res_id);
                 let _ = self.graph.pixels.release(&pref);
@@ -936,6 +1058,14 @@ impl Player {
                 "Mounted published timelines exceed 100000 reserved objects",
             ));
         }
+
+        self.graph.mounted_publications.insert(
+            prefix.clone(),
+            MountedPublicationIds {
+                symbol_ids: owned_symbol_ids,
+                resource_ids: owned_resource_ids,
+            },
+        );
 
         let mutation = match self.loader_replace_with_payload(
             project,
@@ -950,6 +1080,7 @@ impl Player {
         ) {
             Ok(m) => m,
             Err(err) => {
+                self.graph.mounted_publications.remove(&prefix);
                 for (res_id, pref) in imported_child_pixels {
                     self.graph.resource_pixels.remove(&res_id);
                     let _ = self.graph.pixels.release(&pref);

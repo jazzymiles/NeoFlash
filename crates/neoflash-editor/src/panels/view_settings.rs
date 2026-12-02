@@ -20,8 +20,9 @@ impl Editor {
             )
         });
         let mut state = self.stage_view.prefs.to_state(p);
-        let response = ViewSettings { state: &mut state }.popover(
+        let response = crate::paint_controls::show_safe_view_settings_popover(
             ctx,
+            ViewSettings { state: &mut state },
             egui::Id::new("nf2-view-settings"),
             button,
             ctx.content_rect(),

@@ -154,6 +154,9 @@ class MacosIntelVerifyScriptTests(unittest.TestCase):
         rpath: str | None = None,
         extra_dylib: str = "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
         rosetta_ok: bool = True,
+        minos: str | None = "12.0",
+        use_legacy_version_min: bool = False,
+        deployment_target: str | None = None,
     ) -> dict[str, str]:
         project = root / "project"
         (project / "crates/neoflash-editor/assets/app-icon").mkdir(parents=True)
@@ -252,18 +255,31 @@ esac
         rpath_block = ""
         if rpath is not None:
             rpath_block = f"Load command 9\n          cmd LC_RPATH\n      cmdsize 32\n         path {rpath} (offset 12)\n"
+        if minos is None:
+            ver_block = "Load command 0\n          cmd LC_UUID\n      cmdsize 24\n"
+        elif use_legacy_version_min:
+            ver_block = (
+                "Load command 0\n"
+                "      cmd LC_VERSION_MIN_MACOSX\n"
+                "  cmdsize 16\n"
+                f"  version {minos}\n"
+                "      sdk 14.0\n"
+            )
+        else:
+            ver_block = (
+                "Load command 0\n"
+                "      cmd LC_BUILD_VERSION\n"
+                "  cmdsize 32\n"
+                " platform 1\n"
+                f"    minos {minos}\n"
+                "      sdk 26.2\n"
+            )
         mock_otool = write_exec(
             tools / "otool",
             f"""#!/bin/sh
 if [ "$1" = "-l" ]; then
   cat <<'OUT'
-Load command 0
-      cmd LC_BUILD_VERSION
-  cmdsize 32
- platform 1
-    minos 15.0
-      sdk 26.2
-{rpath_block}OUT
+{ver_block}{rpath_block}OUT
 else
   cat <<'OUT'
 $2:
@@ -307,6 +323,8 @@ exec "$@"
                 "NEOFLASH_ARCH_BIN": str(mock_arch),
             }
         )
+        if deployment_target is not None:
+            env["NEOFLASH_INTEL_DEPLOYMENT_TARGET"] = deployment_target
         return env
 
     def test_hermetic_arch_rpath_dylib_rosetta_and_success_gates(self):
@@ -339,6 +357,27 @@ exec "$@"
                 [],
                 1,
                 "non-system dynamic libraries",
+            ),
+            (
+                "minos_exceeds_deployment_target_rejected",
+                {"minos": "15.0", "deployment_target": "12.0"},
+                [],
+                1,
+                "exceeds requested deployment target 12.0",
+            ),
+            (
+                "legacy_version_min_exceeds_deployment_target_rejected",
+                {"minos": "15.0", "use_legacy_version_min": True, "deployment_target": "12.0"},
+                [],
+                1,
+                "exceeds requested deployment target 12.0",
+            ),
+            (
+                "missing_minos_rejected",
+                {"minos": None},
+                [],
+                1,
+                "missing LC_BUILD_VERSION minos",
             ),
             (
                 "missing_rosetta_rejected_by_default",

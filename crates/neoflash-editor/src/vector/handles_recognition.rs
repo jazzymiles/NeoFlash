@@ -71,87 +71,107 @@ pub(crate) fn move_selected_anchors(
     anchor_indices: &[usize],
     delta: Vec2,
 ) {
+    if commands.is_empty() || anchor_indices.is_empty() {
+        return;
+    }
     let dx = delta.x as f64;
     let dy = delta.y as f64;
-    let all_handles = handles(commands);
-    let mut anchors: Vec<usize> = anchor_indices.to_vec();
+    let len = commands.len();
+    let mut selected_anchor = vec![false; len];
     for &cmd_idx in anchor_indices {
-        let Some(h) = all_handles
-            .iter()
-            .find(|h| h.command == cmd_idx && h.role == PointRole::Anchor)
-        else {
-            continue;
-        };
-        let start = (0..=cmd_idx)
-            .rev()
-            .find(|&i| matches!(commands.get(i), Some(PathCommand::MoveTo { .. })));
-        let close = (cmd_idx..commands.len())
-            .take_while(|&i| i == cmd_idx || !matches!(commands[i], PathCommand::MoveTo { .. }))
-            .find(|&i| matches!(commands[i], PathCommand::Close));
-        if let (Some(start), Some(close)) = (start, close)
-            && close > start + 1
+        if let Some(cmd) = commands.get(cmd_idx)
+            && anchor_endpoint(cmd).is_some()
         {
-            let last = close - 1;
-            if cmd_idx == start || cmd_idx == last {
-                let other = if cmd_idx == start { last } else { start };
-                if all_handles.iter().any(|oh| {
-                    oh.command == other
-                        && oh.role == PointRole::Anchor
-                        && oh.point.distance_sq(h.point) < 1e-8
-                }) {
-                    anchors.push(other);
-                }
-            }
+            selected_anchor[cmd_idx] = true;
         }
     }
-    let mut targets = Vec::new();
-    for index in anchors {
-        targets.push((index, PointRole::Anchor));
-        match commands.get(index) {
-            Some(PathCommand::QuadraticTo { .. }) => targets.push((index, PointRole::Control1)),
-            Some(PathCommand::CubicTo { .. }) => targets.push((index, PointRole::Control2)),
+    // O(M) closed-contour seam propagation: if start or closing-body anchor is selected and
+    // coincident, move its seam partner together.
+    let mut contour_start: Option<usize> = None;
+    for i in 0..len {
+        match commands[i] {
+            PathCommand::MoveTo { .. } => {
+                contour_start = Some(i);
+            }
+            PathCommand::Close => {
+                if let Some(start) = contour_start
+                    && i > start + 1
+                {
+                    let last = i - 1;
+                    if (selected_anchor[start] || selected_anchor[last])
+                        && let (Some(a), Some(b)) = (
+                            anchor_endpoint(&commands[start]),
+                            anchor_endpoint(&commands[last]),
+                        )
+                    {
+                        let dsq = ((a[0] - b[0]) as f32).powi(2) + ((a[1] - b[1]) as f32).powi(2);
+                        if dsq < 1e-8 {
+                            selected_anchor[start] = true;
+                            selected_anchor[last] = true;
+                        }
+                    }
+                }
+                contour_start = None;
+            }
             _ => {}
         }
-        if matches!(
-            commands.get(index + 1),
-            Some(PathCommand::QuadraticTo { .. } | PathCommand::CubicTo { .. })
-        ) {
-            targets.push((index + 1, PointRole::Control1));
-        }
     }
-    let mut applied = Vec::new();
-    for target in targets {
-        if applied.contains(&target) {
+
+    const ROLE_ANCHOR: u8 = 1;
+    const ROLE_CTRL1: u8 = 2;
+    const ROLE_CTRL2: u8 = 4;
+    let mut role_mask = vec![0u8; len];
+    for index in 0..len {
+        if !selected_anchor[index] {
             continue;
         }
-        applied.push(target);
-        let (index, role) = target;
-        match (commands.get_mut(index), role) {
-            (
-                Some(
-                    PathCommand::MoveTo { x, y }
-                    | PathCommand::LineTo { x, y }
-                    | PathCommand::QuadraticTo { x, y, .. }
-                    | PathCommand::CubicTo { x, y, .. },
-                ),
-                PointRole::Anchor,
-            ) => {
-                *x += dx;
-                *y += dy;
-            }
-            (Some(PathCommand::QuadraticTo { cx, cy, .. }), PointRole::Control1) => {
-                *cx += dx;
-                *cy += dy;
-            }
-            (Some(PathCommand::CubicTo { cx1, cy1, .. }), PointRole::Control1) => {
-                *cx1 += dx;
-                *cy1 += dy;
-            }
-            (Some(PathCommand::CubicTo { cx2, cy2, .. }), PointRole::Control2) => {
-                *cx2 += dx;
-                *cy2 += dy;
-            }
+        role_mask[index] |= ROLE_ANCHOR;
+        match commands[index] {
+            PathCommand::QuadraticTo { .. } => role_mask[index] |= ROLE_CTRL1,
+            PathCommand::CubicTo { .. } => role_mask[index] |= ROLE_CTRL2,
             _ => {}
+        }
+        if let Some(PathCommand::QuadraticTo { .. } | PathCommand::CubicTo { .. }) =
+            commands.get(index + 1)
+        {
+            role_mask[index + 1] |= ROLE_CTRL1;
+        }
+    }
+
+    for (cmd, mask) in commands.iter_mut().zip(role_mask) {
+        if mask == 0 {
+            continue;
+        }
+        if (mask & ROLE_ANCHOR) != 0 {
+            match cmd {
+                PathCommand::MoveTo { x, y }
+                | PathCommand::LineTo { x, y }
+                | PathCommand::QuadraticTo { x, y, .. }
+                | PathCommand::CubicTo { x, y, .. } => {
+                    *x += dx;
+                    *y += dy;
+                }
+                PathCommand::Close => {}
+            }
+        }
+        if (mask & ROLE_CTRL1) != 0 {
+            match cmd {
+                PathCommand::QuadraticTo { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+                PathCommand::CubicTo { cx1, cy1, .. } => {
+                    *cx1 += dx;
+                    *cy1 += dy;
+                }
+                _ => {}
+            }
+        }
+        if (mask & ROLE_CTRL2) != 0
+            && let PathCommand::CubicTo { cx2, cy2, .. } = cmd
+        {
+            *cx2 += dx;
+            *cy2 += dy;
         }
     }
 }

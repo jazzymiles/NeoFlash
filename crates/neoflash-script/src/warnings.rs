@@ -5,10 +5,10 @@ use crate::ts_check::suggest_identifier;
 use crate::{Diagnostic, byte_offset_to_line_col, line_col_to_byte_offset};
 use neoflash_core::{Project, Script, ScriptLanguage};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    BindingPatternKind, Declaration, Expression, FunctionBody, Statement, VariableDeclaration,
-};
+use oxc_ast::AstKind;
+use oxc_ast::ast::{BindingPatternKind, Expression, ModuleExportName, Statement};
 use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -427,618 +427,157 @@ fn check_js_ts_warnings(script: &Script, path: Option<&str>) -> Vec<CompilerWarn
         return warnings;
     }
 
-    let mut collector = JsTsWarningCollector {
-        source: &script.source,
-        language: script.language,
-        path: path.map(str::to_string),
-        declared_vars: Vec::new(),
-        function_depth: 0,
-        expr_depth: 0,
-        referenced_idents: BTreeSet::new(),
-        known_names: COMMON_BUILTINS.iter().map(|s| (*s).to_string()).collect(),
-        unresolved_refs: Vec::new(),
-        warnings: Vec::new(),
-    };
-    collector.collect_program(&parsed.program);
-    warnings.extend(collector.finish());
-    warnings
-}
+    let sem_ret = SemanticBuilder::new().build(&parsed.program);
+    let sem = &sem_ret.semantic;
+    let scoping = sem.scoping();
+    let path_str = path.map(str::to_string);
 
-struct DeclaredVar {
-    name: String,
-    local: bool,
-    ident_span: (usize, usize),
-    is_exported: bool,
-    has_type_annotation: bool,
-    inferred_type: Option<&'static str>,
-}
+    // 1. Collect unreachable-code warnings across the top-level program and all nested statement lists.
+    check_js_ts_statement_list_unreachable(
+        &script.source,
+        script.language,
+        &path_str,
+        &parsed.program.body,
+        &mut warnings,
+    );
+    let mut fn_body_spans: Vec<(u32, u32)> = Vec::new();
+    let mut all_binding_names: BTreeSet<String> =
+        COMMON_BUILTINS.iter().map(|s| (*s).to_string()).collect();
 
-struct JsTsWarningCollector<'a> {
-    function_depth: usize,
-    expr_depth: usize,
-    source: &'a str,
-    language: ScriptLanguage,
-    path: Option<String>,
-    declared_vars: Vec<DeclaredVar>,
-    referenced_idents: BTreeSet<String>,
-    known_names: BTreeSet<String>,
-    unresolved_refs: Vec<(String, usize, usize)>,
-    warnings: Vec<CompilerWarning>,
-}
-
-impl<'a> JsTsWarningCollector<'a> {
-    fn collect_program(&mut self, program: &oxc_ast::ast::Program<'a>) {
-        // First pass: collect top-level declarations into known_names
-        for stmt in &program.body {
-            self.precollect_stmt_names(stmt);
-        }
-        // Check top-level block for unreachable statements and walk AST
-        self.check_statement_list(&program.body);
-    }
-
-    fn precollect_stmt_names(&mut self, stmt: &Statement<'a>) {
-        match stmt {
-            Statement::VariableDeclaration(var_decl) => {
-                for d in &var_decl.declarations {
-                    if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
-                        self.known_names.insert(id.name.as_str().to_string());
-                    }
-                }
+    for node in sem.nodes().iter() {
+        match node.kind() {
+            AstKind::BlockStatement(block) => check_js_ts_statement_list_unreachable(
+                &script.source,
+                script.language,
+                &path_str,
+                &block.body,
+                &mut warnings,
+            ),
+            AstKind::FunctionBody(fb) => {
+                fn_body_spans.push((fb.span.start, fb.span.end));
+                check_js_ts_statement_list_unreachable(
+                    &script.source,
+                    script.language,
+                    &path_str,
+                    &fb.statements,
+                    &mut warnings,
+                );
             }
-            Statement::FunctionDeclaration(fn_decl) => {
-                if let Some(id) = &fn_decl.id {
-                    self.known_names.insert(id.name.as_str().to_string());
-                }
+            AstKind::SwitchCase(sc) => check_js_ts_statement_list_unreachable(
+                &script.source,
+                script.language,
+                &path_str,
+                &sc.consequent,
+                &mut warnings,
+            ),
+            AstKind::StaticBlock(sb) => {
+                fn_body_spans.push((sb.span.start, sb.span.end));
+                check_js_ts_statement_list_unreachable(
+                    &script.source,
+                    script.language,
+                    &path_str,
+                    &sb.body,
+                    &mut warnings,
+                );
             }
-            Statement::ClassDeclaration(cls_decl) => {
-                if let Some(id) = &cls_decl.id {
-                    self.known_names.insert(id.name.as_str().to_string());
-                }
-            }
-            Statement::ImportDeclaration(imp) => {
-                if let Some(specs) = &imp.specifiers {
-                    for s in specs {
-                        match s {
-                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(sp) => {
-                                self.known_names.insert(sp.local.name.as_str().to_string());
-                            }
-                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(
-                                sp,
-                            ) => {
-                                self.known_names.insert(sp.local.name.as_str().to_string());
-                            }
-                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
-                                sp,
-                            ) => {
-                                self.known_names.insert(sp.local.name.as_str().to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            Statement::ExportNamedDeclaration(exp) => {
-                if let Some(Declaration::FunctionDeclaration(f)) = &exp.declaration
-                    && let Some(id) = &f.id
-                {
-                    self.known_names.insert(id.name.as_str().to_string());
-                } else if let Some(Declaration::ClassDeclaration(c)) = &exp.declaration
-                    && let Some(id) = &c.id
-                {
-                    self.known_names.insert(id.name.as_str().to_string());
-                } else if let Some(Declaration::VariableDeclaration(v)) = &exp.declaration {
-                    for d in &v.declarations {
-                        if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
-                            self.known_names.insert(id.name.as_str().to_string());
-                        }
-                    }
-                }
+            AstKind::BindingIdentifier(ident) => {
+                all_binding_names.insert(ident.name.as_str().to_string());
             }
             _ => {}
         }
     }
 
-    fn check_statement_list(&mut self, stmts: &[Statement<'a>]) {
-        let mut terminated_by: Option<&'static str> = None;
-        let mut unreachable_reported = false;
-
-        for stmt in stmts {
-            if let Some(term_kw) = terminated_by
-                && !unreachable_reported
-                && !matches!(
-                    stmt,
-                    Statement::FunctionDeclaration(_)
-                        | Statement::EmptyStatement(_)
-                        | Statement::TSInterfaceDeclaration(_)
-                        | Statement::TSTypeAliasDeclaration(_)
-                )
-            {
-                unreachable_reported = true;
-                let start = stmt.span().start as usize;
-                let end = stmts
-                    .last()
-                    .map(|s| s.span().end as usize)
-                    .unwrap_or(stmt.span().end as usize);
-                let (line, column) = byte_offset_to_line_col(self.source, start);
-                self.warnings.push(CompilerWarning {
-                    code: "unreachable-code".to_string(),
-                    severity: DiagnosticSeverity::Warning,
-                    language: self.language,
-                    path: self.path.clone(),
-                    line,
-                    column,
-                    span: (start, end),
-                    message: format!("Unreachable code after '{term_kw}' statement."),
-                    quick_fixes: Vec::new(),
-                });
-            }
-
-            if terminated_by.is_none() {
-                terminated_by = match stmt {
-                    Statement::ReturnStatement(_) => Some("return"),
-                    Statement::ThrowStatement(_) => Some("throw"),
-                    Statement::BreakStatement(_) => Some("break"),
-                    Statement::ContinueStatement(_) => Some("continue"),
-                    _ => None,
+    // Track root-level bindings exported via `export { local as exported };`
+    let mut root_exported_symbols: BTreeSet<oxc_semantic::SymbolId> = BTreeSet::new();
+    let root_bindings = scoping.get_bindings(scoping.root_scope_id());
+    for stmt in &parsed.program.body {
+        if let Statement::ExportNamedDeclaration(exp) = stmt
+            && exp.source.is_none()
+        {
+            for spec in &exp.specifiers {
+                let local = match &spec.local {
+                    ModuleExportName::IdentifierName(id) => id.name.as_str(),
+                    ModuleExportName::IdentifierReference(id) => id.name.as_str(),
+                    ModuleExportName::StringLiteral(s) => s.value.as_str(),
                 };
-            }
-
-            self.visit_statement(stmt, false);
-        }
-    }
-
-    fn visit_statement(&mut self, stmt: &Statement<'a>, is_exported: bool) {
-        match stmt {
-            Statement::VariableDeclaration(var_decl) => {
-                self.visit_var_decl(var_decl, is_exported);
-            }
-            Statement::FunctionDeclaration(fn_decl) => {
-                if let Some(id) = &fn_decl.id {
-                    self.known_names.insert(id.name.as_str().to_string());
-                }
-                self.register_params(&fn_decl.params);
-                if let Some(body) = &fn_decl.body {
-                    self.visit_function_body(body);
-                }
-            }
-            Statement::ClassDeclaration(cls_decl) => {
-                if let Some(id) = &cls_decl.id {
-                    self.known_names.insert(id.name.as_str().to_string());
-                }
-                self.visit_class_body(&cls_decl.body);
-            }
-            Statement::BlockStatement(block) => {
-                self.check_statement_list(&block.body);
-            }
-            Statement::ExpressionStatement(expr_stmt) => {
-                self.visit_expression(&expr_stmt.expression);
-            }
-            Statement::ReturnStatement(ret) => {
-                if let Some(arg) = &ret.argument {
-                    self.visit_expression(arg);
-                }
-            }
-            Statement::ThrowStatement(thr) => {
-                self.visit_expression(&thr.argument);
-            }
-            Statement::IfStatement(if_stmt) => {
-                self.visit_expression(&if_stmt.test);
-                self.visit_statement(&if_stmt.consequent, false);
-                if let Some(alt) = &if_stmt.alternate {
-                    self.visit_statement(alt, false);
-                }
-            }
-            Statement::WhileStatement(w) => {
-                self.visit_expression(&w.test);
-                self.visit_statement(&w.body, false);
-            }
-            Statement::DoWhileStatement(dw) => {
-                self.visit_statement(&dw.body, false);
-                self.visit_expression(&dw.test);
-            }
-            Statement::ForStatement(f) => {
-                if let Some(init) = &f.init {
-                    match init {
-                        oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
-                            self.visit_var_decl(vd, true); // loop counters are often used or intentional
-                        }
-                        _ => {
-                            if let Some(expr) = init.as_expression() {
-                                self.visit_expression(expr);
-                            }
-                        }
-                    }
-                }
-                if let Some(test) = &f.test {
-                    self.visit_expression(test);
-                }
-                if let Some(update) = &f.update {
-                    self.visit_expression(update);
-                }
-                self.visit_statement(&f.body, false);
-            }
-            Statement::ForInStatement(fi) => {
-                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &fi.left {
-                    for decl in &vd.declarations {
-                        self.register_binding_pattern(&decl.id);
-                    }
-                }
-                self.visit_expression(&fi.right);
-                self.visit_statement(&fi.body, false);
-            }
-            Statement::ForOfStatement(fo) => {
-                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &fo.left {
-                    for decl in &vd.declarations {
-                        self.register_binding_pattern(&decl.id);
-                    }
-                }
-                self.visit_expression(&fo.right);
-                self.visit_statement(&fo.body, false);
-            }
-            Statement::SwitchStatement(sw) => {
-                self.visit_expression(&sw.discriminant);
-                for case in &sw.cases {
-                    if let Some(test) = &case.test {
-                        self.visit_expression(test);
-                    }
-                    self.check_statement_list(&case.consequent);
-                }
-            }
-            Statement::TryStatement(tr) => {
-                self.check_statement_list(&tr.block.body);
-                if let Some(handler) = &tr.handler {
-                    if let Some(param) = &handler.param {
-                        self.register_binding_pattern(&param.pattern);
-                    }
-                    self.check_statement_list(&handler.body.body);
-                }
-                if let Some(fin) = &tr.finalizer {
-                    self.check_statement_list(&fin.body);
-                }
-            }
-            Statement::ExportNamedDeclaration(exp) => {
-                if let Some(decl) = &exp.declaration {
-                    match decl {
-                        Declaration::VariableDeclaration(vd) => self.visit_var_decl(vd, true),
-                        Declaration::FunctionDeclaration(fd) => {
-                            if let Some(id) = &fd.id {
-                                self.known_names.insert(id.name.as_str().to_string());
-                            }
-                            self.register_params(&fd.params);
-                            if let Some(body) = &fd.body {
-                                self.visit_function_body(body);
-                            }
-                        }
-                        Declaration::ClassDeclaration(cd) => {
-                            if let Some(id) = &cd.id {
-                                self.known_names.insert(id.name.as_str().to_string());
-                            }
-                            self.visit_class_body(&cd.body);
-                        }
-                        _ => {}
-                    }
-                }
-                for spec in &exp.specifiers {
-                    let local = match &spec.local {
-                        oxc_ast::ast::ModuleExportName::IdentifierName(id) => id.name.as_str(),
-                        oxc_ast::ast::ModuleExportName::IdentifierReference(id) => id.name.as_str(),
-                        oxc_ast::ast::ModuleExportName::StringLiteral(s) => s.value.as_str(),
-                    };
-                    self.referenced_idents.insert(local.to_string());
-                }
-            }
-            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
-                oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(fd) => {
-                    if let Some(id) = &fd.id {
-                        self.known_names.insert(id.name.as_str().to_string());
-                    }
-                    self.register_params(&fd.params);
-                    if let Some(body) = &fd.body {
-                        self.visit_function_body(body);
-                    }
-                }
-                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(cd) => {
-                    if let Some(id) = &cd.id {
-                        self.known_names.insert(id.name.as_str().to_string());
-                    }
-                    self.visit_class_body(&cd.body);
-                }
-                _ => {
-                    if let Some(expr) = exp.declaration.as_expression() {
-                        self.visit_expression(expr);
-                    }
-                }
-            },
-            _ => {}
-        }
-    }
-
-    fn register_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
-        match &pat.kind {
-            BindingPatternKind::BindingIdentifier(id) => {
-                self.known_names.insert(id.name.as_str().to_string());
-            }
-            BindingPatternKind::AssignmentPattern(assign) => {
-                self.register_binding_pattern(&assign.left);
-                self.visit_expression(&assign.right);
-            }
-            BindingPatternKind::ArrayPattern(arr) => {
-                for el in arr.elements.iter().flatten() {
-                    self.register_binding_pattern(el);
-                }
-                if let Some(rest) = &arr.rest {
-                    self.register_binding_pattern(&rest.argument);
-                }
-            }
-            BindingPatternKind::ObjectPattern(obj) => {
-                for prop in &obj.properties {
-                    self.register_binding_pattern(&prop.value);
-                }
-                if let Some(rest) = &obj.rest {
-                    self.register_binding_pattern(&rest.argument);
+                if let Some(&sym_id) = root_bindings.get(local) {
+                    root_exported_symbols.insert(sym_id);
                 }
             }
         }
     }
 
-    fn register_params(&mut self, params: &oxc_ast::ast::FormalParameters<'a>) {
-        for param in &params.items {
-            self.register_binding_pattern(&param.pattern);
+    // 2. Unused variables (`RT-53`) and missing TypeScript annotations resolved by exact `SymbolId`.
+    for node in sem.nodes().iter() {
+        let AstKind::VariableDeclarator(decl) = node.kind() else {
+            continue;
+        };
+        let Some(parent_node) = sem.nodes().parent_node(node.id()) else {
+            continue;
+        };
+        if let AstKind::VariableDeclaration(var_decl) = parent_node.kind()
+            && var_decl.declare
+        {
+            continue;
         }
-        if let Some(rest) = &params.rest {
-            self.register_binding_pattern(&rest.argument);
+        let grandparent_kind = sem.nodes().parent_kind(parent_node.id());
+        let is_export_decl = matches!(grandparent_kind, Some(AstKind::ExportNamedDeclaration(_)));
+        let is_for_header = matches!(
+            grandparent_kind,
+            Some(
+                AstKind::ForStatement(_) | AstKind::ForInStatement(_) | AstKind::ForOfStatement(_)
+            )
+        );
+        if is_for_header {
+            continue;
         }
-    }
+        let decl_start = decl.span.start;
+        let decl_end = decl.span.end;
+        let is_local = fn_body_spans
+            .iter()
+            .any(|&(fs, fe)| fs <= decl_start && decl_end <= fe);
 
-    fn visit_class_body(&mut self, body: &oxc_ast::ast::ClassBody<'a>) {
-        for elem in &body.body {
-            match elem {
-                oxc_ast::ast::ClassElement::MethodDefinition(m) => {
-                    self.register_params(&m.value.params);
-                    if let Some(fn_body) = &m.value.body {
-                        self.visit_function_body(fn_body);
-                    }
-                }
-                oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
-                    if let Some(val) = &p.value {
-                        self.visit_expression(val);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+        let mut bound_idents = Vec::new();
+        collect_declarator_binding_idents(&decl.id, false, &mut bound_idents);
+        let is_direct_ident = matches!(decl.id.kind, BindingPatternKind::BindingIdentifier(_));
+        let inferred_type = if is_direct_ident {
+            decl.init.as_ref().and_then(infer_simple_literal_type)
+        } else {
+            None
+        };
 
-    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
-        self.function_depth += 1;
-        for stmt in &body.statements {
-            self.precollect_stmt_names(stmt);
-        }
-        self.check_statement_list(&body.statements);
-        self.function_depth -= 1;
-    }
+        for (ident, inside_destructuring) in bound_idents {
+            let sym_id = ident.symbol_id();
+            let name = ident.name.as_str();
+            let start = ident.span.start as usize;
+            let ident_span = (start, (start + name.len()).min(script.source.len()));
+            let is_used = is_export_decl
+                || root_exported_symbols.contains(&sym_id)
+                || scoping.get_resolved_references(sym_id).next().is_some();
 
-    fn visit_var_decl(&mut self, var_decl: &VariableDeclaration<'a>, is_exported: bool) {
-        for decl in &var_decl.declarations {
-            if let Some(init) = &decl.init {
-                self.visit_expression(init);
-            }
-            if let BindingPatternKind::BindingIdentifier(ident) = &decl.id.kind {
-                let name = ident.name.as_str().to_string();
-                self.known_names.insert(name.clone());
-                let start = ident.span.start as usize;
-                let ident_span = (start, (start + name.len()).min(self.source.len()));
-                let inferred_type = decl.init.as_ref().and_then(infer_simple_literal_type);
-                self.declared_vars.push(DeclaredVar {
-                    local: self.function_depth > 0,
-                    name,
-                    ident_span,
-                    is_exported,
-                    has_type_annotation: decl.id.type_annotation.is_some(),
-                    inferred_type,
-                });
-            } else {
-                self.register_binding_pattern(&decl.id);
-            }
-        }
-    }
-
-    fn visit_expression(&mut self, expr: &Expression<'a>) {
-        if self.expr_depth > crate::MAX_WEB_AST_DEPTH {
-            return;
-        }
-        self.expr_depth += 1;
-        self.visit_expression_inner(expr);
-        self.expr_depth -= 1;
-    }
-
-    fn visit_expression_inner(&mut self, expr: &Expression<'a>) {
-        match expr {
-            Expression::Identifier(ident) => {
-                let name = ident.name.as_str().to_string();
-                self.referenced_idents.insert(name.clone());
-                if !self.known_names.contains(&name) {
-                    self.unresolved_refs.push((
-                        name,
-                        ident.span.start as usize,
-                        ident.span.end as usize,
-                    ));
-                }
-            }
-            Expression::BinaryExpression(bin) => {
-                self.visit_expression(&bin.left);
-                self.visit_expression(&bin.right);
-            }
-            Expression::LogicalExpression(log) => {
-                self.visit_expression(&log.left);
-                self.visit_expression(&log.right);
-            }
-            Expression::UnaryExpression(un) => {
-                self.visit_expression(&un.argument);
-            }
-            Expression::UpdateExpression(up) => {
-                if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) =
-                    &up.argument
-                {
-                    self.referenced_idents.insert(id.name.as_str().to_string());
-                }
-            }
-            Expression::AssignmentExpression(assign) => {
-                if let Some(simple) = assign.left.as_simple_assignment_target()
-                    && let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) =
-                        simple
-                {
-                    let name = id.name.as_str().to_string();
-                    self.referenced_idents.insert(name.clone());
-                    if !self.known_names.contains(&name) {
-                        self.unresolved_refs.push((
-                            name,
-                            id.span.start as usize,
-                            id.span.end as usize,
-                        ));
-                    }
-                }
-                self.visit_expression(&assign.right);
-            }
-            Expression::CallExpression(call) => {
-                self.visit_expression(&call.callee);
-                for arg in &call.arguments {
-                    if let Some(e) = arg.as_expression() {
-                        self.visit_expression(e);
-                    }
-                }
-            }
-            Expression::NewExpression(new_expr) => {
-                self.visit_expression(&new_expr.callee);
-                for arg in &new_expr.arguments {
-                    if let Some(e) = arg.as_expression() {
-                        self.visit_expression(e);
-                    }
-                }
-            }
-            Expression::StaticMemberExpression(mem) => {
-                self.visit_expression(&mem.object);
-            }
-            Expression::ComputedMemberExpression(mem) => {
-                self.visit_expression(&mem.object);
-                self.visit_expression(&mem.expression);
-            }
-            Expression::ConditionalExpression(cond) => {
-                self.visit_expression(&cond.test);
-                self.visit_expression(&cond.consequent);
-                self.visit_expression(&cond.alternate);
-            }
-            Expression::ArrayExpression(arr) => {
-                for elem in &arr.elements {
-                    if let Some(e) = elem.as_expression() {
-                        self.visit_expression(e);
-                    }
-                }
-            }
-            Expression::ObjectExpression(obj) => {
-                for prop in &obj.properties {
-                    if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop {
-                        self.visit_expression(&p.value);
-                    }
-                }
-            }
-            Expression::TemplateLiteral(tpl) => {
-                for e in &tpl.expressions {
-                    self.visit_expression(e);
-                }
-            }
-            Expression::ArrowFunctionExpression(arrow) => {
-                for param in &arrow.params.items {
-                    if let BindingPatternKind::BindingIdentifier(id) = &param.pattern.kind {
-                        self.known_names.insert(id.name.as_str().to_string());
-                    }
-                }
-                self.visit_function_body(&arrow.body);
-            }
-            Expression::FunctionExpression(fn_expr) => {
-                for param in &fn_expr.params.items {
-                    if let BindingPatternKind::BindingIdentifier(id) = &param.pattern.kind {
-                        self.known_names.insert(id.name.as_str().to_string());
-                    }
-                }
-                if let Some(body) = &fn_expr.body {
-                    self.visit_function_body(body);
-                }
-            }
-            Expression::ParenthesizedExpression(p) => {
-                self.visit_expression(&p.expression);
-            }
-            Expression::TSAsExpression(ts_as) => {
-                self.visit_expression(&ts_as.expression);
-            }
-            Expression::JSXElement(el) => {
-                self.visit_jsx_element(el);
-            }
-            Expression::JSXFragment(frag) => {
-                for child in &frag.children {
-                    self.visit_jsx_child(child);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_jsx_element(&mut self, el: &oxc_ast::ast::JSXElement<'a>) {
-        if let oxc_ast::ast::JSXElementName::IdentifierReference(id) = &el.opening_element.name {
-            self.referenced_idents.insert(id.name.as_str().to_string());
-        }
-        for attr in &el.opening_element.attributes {
-            if let oxc_ast::ast::JSXAttributeItem::Attribute(a) = attr
-                && let Some(oxc_ast::ast::JSXAttributeValue::ExpressionContainer(c)) = &a.value
-                && let Some(e) = c.expression.as_expression()
-            {
-                self.visit_expression(e);
-            }
-        }
-        for child in &el.children {
-            self.visit_jsx_child(child);
-        }
-    }
-
-    fn visit_jsx_child(&mut self, child: &oxc_ast::ast::JSXChild<'a>) {
-        match child {
-            oxc_ast::ast::JSXChild::Element(el) => self.visit_jsx_element(el),
-            oxc_ast::ast::JSXChild::ExpressionContainer(c) => {
-                if let Some(e) = c.expression.as_expression() {
-                    self.visit_expression(e);
-                }
-            }
-            oxc_ast::ast::JSXChild::Fragment(frag) => {
-                for ch in &frag.children {
-                    self.visit_jsx_child(ch);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn finish(mut self) -> Vec<CompilerWarning> {
-        for var in &self.declared_vars {
-            if !var.is_exported
-                && !var.name.starts_with('_')
-                && !self.referenced_idents.contains(&var.name)
-            {
-                let (line, column) = byte_offset_to_line_col(self.source, var.ident_span.0);
-                self.warnings.push(CompilerWarning {
+            if !is_used && !name.starts_with('_') {
+                let (line, column) = byte_offset_to_line_col(&script.source, ident_span.0);
+                let prefixed = format!("_{name}");
+                let can_prefix = is_local
+                    && !inside_destructuring
+                    && !all_binding_names.contains(&prefixed)
+                    && !scoping
+                        .root_unresolved_references()
+                        .contains_key(prefixed.as_str());
+                warnings.push(CompilerWarning {
                     code: "unused-variable".to_string(),
                     severity: DiagnosticSeverity::Warning,
-                    language: self.language,
-                    path: self.path.clone(),
+                    language: script.language,
+                    path: path_str.clone(),
                     line,
                     column,
-                    span: var.ident_span,
-                    message: format!("Variable '{}' is declared but never used.", var.name),
-                    quick_fixes: if var.local
-                        && !self.known_names.contains(&format!("_{}", var.name))
-                    {
+                    span: ident_span,
+                    message: format!("Variable '{name}' is declared but never used."),
+                    quick_fixes: if can_prefix {
                         vec![QuickFix {
-                            title: format!("Prefix unused variable '{}' with '_'", var.name),
-                            replacement: format!("_{}", var.name),
-                            span: var.ident_span,
+                            title: format!("Prefix unused variable '{name}' with '_'"),
+                            replacement: prefixed,
+                            span: ident_span,
                             line,
                             column,
                         }]
@@ -1048,62 +587,173 @@ impl<'a> JsTsWarningCollector<'a> {
                 });
             }
 
-            if self.language == ScriptLanguage::TypeScript
-                && !var.has_type_annotation
-                && let Some(inferred) = var.inferred_type
+            if is_direct_ident
+                && script.language == ScriptLanguage::TypeScript
+                && decl.id.type_annotation.is_none()
+                && let Some(inferred) = inferred_type
             {
-                let (line, column) = byte_offset_to_line_col(self.source, var.ident_span.0);
-                self.warnings.push(CompilerWarning {
+                let (line, column) = byte_offset_to_line_col(&script.source, ident_span.0);
+                warnings.push(CompilerWarning {
                     code: "missing-type-annotation".to_string(),
                     severity: DiagnosticSeverity::Info,
-                    language: self.language,
-                    path: self.path.clone(),
+                    language: script.language,
+                    path: path_str.clone(),
                     line,
                     column,
-                    span: var.ident_span,
+                    span: ident_span,
                     message: format!(
-                        "Variable '{}' is missing an explicit type annotation (inferred '{}').",
-                        var.name, inferred
+                        "Variable '{name}' is missing an explicit type annotation (inferred '{inferred}')."
                     ),
                     quick_fixes: vec![QuickFix {
-                        title: format!("Add type annotation ': {inferred}' to '{}'", var.name),
-                        replacement: format!("{}: {inferred}", var.name),
-                        span: var.ident_span,
+                        title: format!("Add type annotation ': {inferred}' to '{name}'"),
+                        replacement: format!("{name}: {inferred}"),
+                        span: ident_span,
                         line,
                         column,
                     }],
                 });
             }
         }
+    }
 
-        for (bad_name, start, end) in &self.unresolved_refs {
-            if let Some((suggestion, _)) =
-                suggest_identifier(bad_name, self.known_names.iter().map(String::as_str))
-            {
-                let (line, column) = byte_offset_to_line_col(self.source, *start);
-                self.warnings.push(CompilerWarning {
-                    code: "misspelled-identifier".to_string(),
-                    severity: DiagnosticSeverity::Warning,
-                    language: self.language,
-                    path: self.path.clone(),
-                    line,
-                    column,
-                    span: (*start, *end),
-                    message: format!(
-                        "Unknown identifier '{bad_name}'. Did you mean '{suggestion}'?"
-                    ),
-                    quick_fixes: vec![QuickFix {
-                        title: format!("Replace '{bad_name}' with '{suggestion}'"),
-                        replacement: suggestion.to_string(),
-                        span: (*start, *end),
-                        line,
-                        column,
-                    }],
-                });
+    // 3. Misspelled unresolved value references in deterministic source order.
+    let mut unresolved_sites: Vec<(&str, usize, usize, oxc_semantic::ScopeId)> = Vec::new();
+    for (bad_name, ref_ids) in scoping.root_unresolved_references() {
+        let name_str: &str = bad_name;
+        if COMMON_BUILTINS.contains(&name_str) {
+            continue;
+        }
+        for &rid in ref_ids {
+            let reference = scoping.get_reference(rid);
+            if !reference.is_value() {
+                continue;
+            }
+            let ref_node = sem.nodes().get_node(reference.node_id());
+            let sp = ref_node.span();
+            unresolved_sites.push((
+                name_str,
+                sp.start as usize,
+                sp.end as usize,
+                ref_node.scope_id(),
+            ));
+        }
+    }
+    unresolved_sites.sort_by_key(|&(_, start, end, _)| (start, end));
+
+    for (bad_name, start, end, scope_id) in unresolved_sites {
+        let mut visible_candidates: BTreeSet<&str> = COMMON_BUILTINS.iter().copied().collect();
+        for anc_scope in scoping.scope_ancestors(scope_id) {
+            for k in scoping.get_bindings(anc_scope).keys() {
+                let k_str: &str = k;
+                visible_candidates.insert(k_str);
             }
         }
+        if let Some((suggestion, _)) = suggest_identifier(bad_name, visible_candidates) {
+            let (line, column) = byte_offset_to_line_col(&script.source, start);
+            warnings.push(CompilerWarning {
+                code: "misspelled-identifier".to_string(),
+                severity: DiagnosticSeverity::Warning,
+                language: script.language,
+                path: path_str.clone(),
+                line,
+                column,
+                span: (start, end),
+                message: format!("Unknown identifier '{bad_name}'. Did you mean '{suggestion}'?"),
+                quick_fixes: vec![QuickFix {
+                    title: format!("Replace '{bad_name}' with '{suggestion}'"),
+                    replacement: suggestion.to_string(),
+                    span: (start, end),
+                    line,
+                    column,
+                }],
+            });
+        }
+    }
 
-        self.warnings
+    warnings
+}
+
+fn collect_declarator_binding_idents<'a>(
+    pat: &'a oxc_ast::ast::BindingPattern<'a>,
+    inside_destructuring: bool,
+    out: &mut Vec<(&'a oxc_ast::ast::BindingIdentifier<'a>, bool)>,
+) {
+    match &pat.kind {
+        BindingPatternKind::BindingIdentifier(ident) => {
+            out.push((ident, inside_destructuring));
+        }
+        BindingPatternKind::AssignmentPattern(assign) => {
+            collect_declarator_binding_idents(&assign.left, inside_destructuring, out);
+        }
+        BindingPatternKind::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_declarator_binding_idents(elem, true, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_declarator_binding_idents(&rest.argument, true, out);
+            }
+        }
+        BindingPatternKind::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_declarator_binding_idents(&prop.value, true, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_declarator_binding_idents(&rest.argument, true, out);
+            }
+        }
+    }
+}
+
+fn check_js_ts_statement_list_unreachable(
+    source: &str,
+    language: ScriptLanguage,
+    path: &Option<String>,
+    stmts: &[Statement<'_>],
+    warnings: &mut Vec<CompilerWarning>,
+) {
+    let mut terminated_by: Option<&'static str> = None;
+    let mut unreachable_reported = false;
+
+    for stmt in stmts {
+        if let Some(term_kw) = terminated_by
+            && !unreachable_reported
+            && !matches!(
+                stmt,
+                Statement::FunctionDeclaration(_)
+                    | Statement::EmptyStatement(_)
+                    | Statement::TSInterfaceDeclaration(_)
+                    | Statement::TSTypeAliasDeclaration(_)
+            )
+        {
+            unreachable_reported = true;
+            let start = stmt.span().start as usize;
+            let end = stmts
+                .last()
+                .map(|s| s.span().end as usize)
+                .unwrap_or(stmt.span().end as usize);
+            let (line, column) = byte_offset_to_line_col(source, start);
+            warnings.push(CompilerWarning {
+                code: "unreachable-code".to_string(),
+                severity: DiagnosticSeverity::Warning,
+                language,
+                path: path.clone(),
+                line,
+                column,
+                span: (start, end),
+                message: format!("Unreachable code after '{term_kw}' statement."),
+                quick_fixes: Vec::new(),
+            });
+        }
+
+        if terminated_by.is_none() {
+            terminated_by = match stmt {
+                Statement::ReturnStatement(_) => Some("return"),
+                Statement::ThrowStatement(_) => Some("throw"),
+                Statement::BreakStatement(_) => Some("break"),
+                Statement::ContinueStatement(_) => Some("continue"),
+                _ => None,
+            };
+        }
     }
 }
 

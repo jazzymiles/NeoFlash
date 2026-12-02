@@ -421,6 +421,7 @@ impl Editor {
         self.timeline_video.follow_preview(None);
         self.timeline_key_drag = None;
         self.document_settings = None;
+        self.document_settings_bg_rgba = None;
         self.edit_envelope = None;
         self.find_replace = None;
         self.confirm_revert = false;
@@ -898,7 +899,7 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
         == crate::recovery::canonical_or_normalized_path(b)
 }
 
-fn canonical_open_identity(path: &Path) -> PathBuf {
+pub(crate) fn canonical_open_identity(path: &Path) -> PathBuf {
     let canon = crate::recovery::canonical_or_normalized_path(path);
     let is_dom = canon
         .file_name()

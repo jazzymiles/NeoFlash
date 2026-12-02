@@ -70,6 +70,25 @@ pub fn has_nflash_bundle_prefix(bytes: &[u8]) -> bool {
         && NFLASH_BUNDLE_MAGIC.starts_with(bytes)
 }
 
+/// Determine the maximum allowed byte budget for a `.nflash` input stream from its initial header
+/// bytes (`<= 8` bytes is sufficient, `IO-02`).
+///
+/// - Returns `Ok(MAX_NFLASH_BUNDLE_BYTES)` (`640 MiB`) when `header` starts with `b"NFLASHB1"`.
+/// - Returns `Err(ProjectError::Invalid(...))` when `header` has a truncated or unsupported
+///   `NFLASH` / `NFLASHB*` binary prefix.
+/// - Returns `Ok(MAX_PROJECT_JSON_BYTES)` (`128 MiB`) otherwise (plain UTF-8 JSON `.nflash`).
+pub fn peek_nflash_file_budget(header: &[u8]) -> Result<usize, ProjectError> {
+    if is_nflash_bundle_bytes(header) {
+        return Ok(MAX_NFLASH_BUNDLE_BYTES);
+    }
+    if has_nflash_bundle_prefix(header) {
+        return Err(ProjectError::Invalid(
+            "truncated or unsupported NFLASHB1 bundle header".into(),
+        ));
+    }
+    Ok(MAX_PROJECT_JSON_BYTES)
+}
+
 impl Project {
     /// Serialize this project to `.nflash` file bytes.
     ///
@@ -110,6 +129,44 @@ impl Project {
         Self::from_json(raw)
     }
 
+    /// Parse and validate `.nflash` bytes from any [`std::io::Read`] stream (zero `std::fs`)
+    /// while enforcing [`peek_nflash_file_budget`] (`640 MiB` for `NFLASHB1`, `128 MiB` for JSON)
+    /// before allocating or decoding (`IO-02`).
+    pub fn from_nflash_reader<R: std::io::Read>(mut reader: R) -> Result<Self, ProjectError> {
+        use std::io::Read as _;
+        let mut prefix = [0u8; 8];
+        let mut prefix_len = 0usize;
+        while prefix_len < prefix.len() {
+            match reader.read(&mut prefix[prefix_len..]) {
+                Ok(0) => break,
+                Ok(n) => prefix_len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(ProjectError::Invalid(format!(
+                        "failed reading project: {e}"
+                    )));
+                }
+            }
+        }
+        let budget = peek_nflash_file_budget(&prefix[..prefix_len])?;
+        let mut bytes = Vec::with_capacity(prefix_len.max(4096));
+        bytes.extend_from_slice(&prefix[..prefix_len]);
+        let max_tail = budget.saturating_sub(prefix_len).saturating_add(1);
+        reader
+            .take(max_tail as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ProjectError::Invalid(format!("failed reading project: {e}")))?;
+        if bytes.len() > budget {
+            let msg = if budget == MAX_NFLASH_BUNDLE_BYTES {
+                "bundle exceeds the 640 MiB container limit"
+            } else {
+                "document exceeds the 128 MiB encoded JSON limit"
+            };
+            return Err(ProjectError::Invalid(msg.into()));
+        }
+        Self::from_nflash_bytes(&bytes)
+    }
+
     fn encode_nflash_bundle(&self) -> Result<Vec<u8>, ProjectError> {
         self.validate()?;
 
@@ -136,6 +193,7 @@ impl Project {
                 data_base64: Arc::from(""),
                 audio_export: res.audio_export,
                 bitmap_export: res.bitmap_export,
+                video_source: res.video_source.clone(),
             })
             .collect();
 
@@ -503,6 +561,7 @@ mod tests {
             data_base64: Arc::from(""),
             audio_export: None,
             bitmap_export: None,
+            video_source: None,
         });
         let skel_bytes = serde_json::to_vec(&skeleton).unwrap();
         let tampered_manifest = serde_json::to_vec(&NflashBundleManifest {

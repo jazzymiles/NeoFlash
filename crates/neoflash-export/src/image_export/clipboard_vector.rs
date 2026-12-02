@@ -176,18 +176,25 @@ impl PdfResourceCollector {
         if fa == 1000 && sa == 1000 && bm_str == "Normal" {
             return None;
         }
+        Some(self.intern_ext_gstate_always(fill_a, stroke_a, bm))
+    }
+
+    fn intern_ext_gstate_always(&mut self, fill_a: f64, stroke_a: f64, bm: BlendMode) -> usize {
+        let fa = (fill_a.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        let sa = (stroke_a.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        let bm_str = pdf_blend_mode_name(bm);
         let key = ExtGStateKey {
             fill_alpha_milli: fa,
             stroke_alpha_milli: sa,
             blend_mode: bm_str,
         };
         if let Some(&idx) = self.ext_gstates.get(&key) {
-            return Some(idx);
+            return idx;
         }
         let idx = self.ext_gstate_list.len();
         self.ext_gstate_list.push(key.clone());
         self.ext_gstates.insert(key, idx);
-        Some(idx)
+        idx
     }
 
     fn intern_font(&mut self, family: &str, bold: bool, italic: bool) -> usize {
@@ -555,6 +562,12 @@ fn emit_pdf_draw(
                     stroke_width,
                     &neoflash_core::StrokeWidthProfile::default(),
                 );
+                let override_gs = ((stroke_a - fill_a).abs() > 1e-4).then(|| {
+                    collector.intern_ext_gstate_always(stroke_a, stroke_a, draw.blend_mode)
+                });
+                if let Some(sgs) = override_gs {
+                    let _ = writeln!(out, "q\n/GS{sgs} gs");
+                }
                 pdf_shading_clipped(
                     out,
                     &mut collector.shadings,
@@ -563,6 +576,9 @@ fn emit_pdf_draw(
                     sg,
                     item.color_transform,
                 );
+                if override_gs.is_some() {
+                    out.push_str("Q\n");
+                }
             } else if eff_stroke[3] > 0 && pdf_path(out, commands) {
                 let _ = writeln!(
                     out,

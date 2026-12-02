@@ -130,51 +130,83 @@ pub(crate) fn set_inline_font_embedding_draft(ctx: &egui::Context, draft: FontEm
 }
 
 fn stored_embedding_entries(project: &neoflash_core::Project) -> Vec<EmbeddedFontEntry> {
-    project
-        .resources
-        .iter()
-        .find(|resource| {
-            resource
-                .path
-                .eq_ignore_ascii_case(FONT_EMBEDDING_METADATA_PATH)
-        })
-        .and_then(|resource| resource.decoded_bytes().ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    for meta_path in [
+        FONT_EMBEDDING_METADATA_PATH,
+        neoflash_core::Project::FONTS_METADATA_RESOURCE_PATH,
+    ] {
+        if let Some(entries) = project
+            .resources
+            .iter()
+            .find(|resource| resource.path.eq_ignore_ascii_case(meta_path))
+            .and_then(|resource| resource.decoded_bytes().ok())
+            .and_then(|bytes| serde_json::from_slice::<Vec<EmbeddedFontEntry>>(&bytes).ok())
+            .filter(|entries| !entries.is_empty())
+        {
+            return entries;
+        }
+    }
+    Vec::new()
 }
 
+fn default_entry_for_font_resource(resource: &ResourceUnit) -> EmbeddedFontEntry {
+    let family = neoflash_export::font_family_for_resource(resource);
+    let class_name: String = family
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+    EmbeddedFontEntry {
+        id: resource.id.clone(),
+        name: family.clone(),
+        family,
+        style: "Regular".to_owned(),
+        ranges: [true, true, true, true, false, false, false, false],
+        extra_chars: String::new(),
+        export_for_actionscript: !class_name.is_empty(),
+        class_name,
+    }
+}
+
+/// Reconcile stored font metadata (`fonts/embedding.json` / `neoflash/fonts.json`) with actual
+/// `font/*` resources in `project.resources` (`ED-34`) so unlisted embedded font resources are
+/// surfaced and preserved unless explicitly removed by the user in the dialog.
 fn embedding_draft_for_project(project: &neoflash_core::Project) -> FontEmbeddingDraft {
     let mut draft = FontEmbeddingDraft::default();
     let stored_entries = stored_embedding_entries(project);
-    let existing_fonts: Vec<EmbeddedFontEntry> = project
+    let font_resources: Vec<&ResourceUnit> = project
         .resources
         .iter()
         .filter(|resource| neoflash_export::is_font_resource(resource))
-        .map(|resource| {
-            let family = neoflash_export::font_family_for_resource(resource);
-            let class_name: String = family
-                .chars()
-                .filter(|character| character.is_ascii_alphanumeric())
-                .collect();
-            EmbeddedFontEntry {
-                id: resource.id.clone(),
-                name: family.clone(),
-                family,
-                style: "Regular".to_owned(),
-                ranges: [true, true, true, true, false, false, false, false],
-                extra_chars: String::new(),
-                export_for_actionscript: !class_name.is_empty(),
-                class_name,
-            }
-        })
         .collect();
-    if !stored_entries.is_empty() {
-        draft.entries = stored_entries;
-        draft.original_entries = draft.entries.clone();
-    } else if !existing_fonts.is_empty() {
-        draft.entries = existing_fonts;
-        draft.original_entries = draft.entries.clone();
+    let mut matched_resource_ids = std::collections::HashSet::new();
+    let mut reconciled = Vec::new();
+    for mut entry in stored_entries {
+        if let Some(res) = font_resources
+            .iter()
+            .copied()
+            .find(|r| r.id == entry.id && !matched_resource_ids.contains(&r.id))
+            .or_else(|| {
+                font_resources.iter().copied().find(|r| {
+                    !matched_resource_ids.contains(&r.id)
+                        && neoflash_export::font_family_for_resource(r)
+                            .eq_ignore_ascii_case(&entry.family)
+                })
+            })
+        {
+            entry.id = res.id.clone();
+            matched_resource_ids.insert(res.id.clone());
+            reconciled.push(entry);
+        } else if font_resources.is_empty() {
+            // Preserve metadata-only face definitions when no `font/*` resources are materialized yet.
+            reconciled.push(entry);
+        }
     }
+    for res in font_resources {
+        if matched_resource_ids.insert(res.id.clone()) {
+            reconciled.push(default_entry_for_font_resource(res));
+        }
+    }
+    draft.entries = reconciled;
+    draft.original_entries = draft.entries.clone();
     draft.selected = 0;
     draft
 }
@@ -292,13 +324,18 @@ impl Editor {
             .or_else(|| ctx.data(|d| d.get_temp::<FontEmbeddingDraft>(inline_draft_id())))
             .unwrap_or_else(|| embedding_draft_for_project(&self.project));
 
-        let count = draft.entries.len();
         let original_fonts: Vec<_> = self
             .project
             .resources
             .iter()
             .filter(|resource| neoflash_export::is_font_resource(resource))
             .cloned()
+            .collect();
+        let removed_original_ids: std::collections::HashSet<&str> = draft
+            .original_entries
+            .iter()
+            .filter(|orig| !draft.entries.iter().any(|cur| cur.id == orig.id))
+            .map(|orig| orig.id.as_str())
             .collect();
         let metadata_id = self
             .project
@@ -319,6 +356,7 @@ impl Editor {
                     .eq_ignore_ascii_case(FONT_EMBEDDING_METADATA_PATH)
         });
         let mut saved_entries = Vec::with_capacity(draft.entries.len());
+        let mut retained_font_ids = std::collections::HashSet::new();
         for entry in &draft.entries {
             let clean_stem: String = entry
                 .name
@@ -376,9 +414,21 @@ impl Editor {
             };
             let mut stored_entry = entry.clone();
             stored_entry.id = unit.id.clone();
+            retained_font_ids.insert(unit.id.clone());
             candidate.resources.push(unit);
             saved_entries.push(stored_entry);
         }
+        // Preserve any embedded `font/*` resources added after the draft was constructed unless
+        // the user explicitly removed them in the dialog (`ED-34`).
+        for font_res in &original_fonts {
+            if !retained_font_ids.contains(&font_res.id)
+                && !removed_original_ids.contains(font_res.id.as_str())
+            {
+                saved_entries.push(default_entry_for_font_resource(font_res));
+                candidate.resources.push(font_res.clone());
+            }
+        }
+        let count = saved_entries.len();
         let metadata = match serde_json::to_vec(&saved_entries)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {

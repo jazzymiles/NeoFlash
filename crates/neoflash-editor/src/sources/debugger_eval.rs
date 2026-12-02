@@ -282,6 +282,622 @@ pub(super) fn find_variable_in_slice_mut<'a>(
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum ExprTok {
+    Ident(String),
+    Number(f64),
+    Str(String),
+    OrOr,
+    AndAnd,
+    StrictEq,
+    StrictNe,
+    EqEq,
+    NotEq,
+    Le,
+    Ge,
+    Lt,
+    Gt,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+}
+
+fn is_ident_start_char(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphabetic()
+}
+
+fn is_ident_continue_char(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphanumeric()
+}
+
+fn tokenize_expr(input: &str) -> Result<Vec<ExprTok>, String> {
+    let mut tokens = Vec::new();
+    let mut it = input.chars().peekable();
+    while let Some(&ch) = it.peek() {
+        if ch.is_whitespace() {
+            it.next();
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            it.next();
+            let mut val = String::new();
+            let mut closed = false;
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    match it.next() {
+                        Some('n') => val.push('\n'),
+                        Some('r') => val.push('\r'),
+                        Some('t') => val.push('\t'),
+                        Some('\\') => val.push('\\'),
+                        Some('\'') => val.push('\''),
+                        Some('"') => val.push('"'),
+                        Some(other) => val.push(other),
+                        None => return Err("Unterminated escape in string literal".to_owned()),
+                    }
+                } else if c == quote {
+                    closed = true;
+                    break;
+                } else {
+                    val.push(c);
+                }
+            }
+            if !closed {
+                return Err("Unterminated string literal".to_owned());
+            }
+            tokens.push(ExprTok::Str(val));
+            continue;
+        }
+        if ch.is_ascii_digit()
+            || (ch == '.' && {
+                let mut clone = it.clone();
+                clone.next();
+                clone.peek().is_some_and(char::is_ascii_digit)
+            })
+        {
+            let mut raw = String::new();
+            raw.push(it.next().unwrap());
+            if raw == "0" && matches!(it.peek(), Some('x' | 'X')) {
+                raw.push(it.next().unwrap());
+                let mut hex_digits = String::new();
+                while let Some(&d) = it.peek() {
+                    if d.is_ascii_hexdigit() || d == '_' {
+                        if d != '_' {
+                            hex_digits.push(d);
+                        }
+                        it.next();
+                    } else {
+                        break;
+                    }
+                }
+                let parsed = u64::from_str_radix(&hex_digits, 16)
+                    .map_err(|_| format!("Invalid hex number literal '{raw}{hex_digits}'"))?;
+                tokens.push(ExprTok::Number(parsed as f64));
+                continue;
+            }
+            while let Some(&d) = it.peek() {
+                if d.is_ascii_digit() || d == '.' || d == '_' {
+                    if d != '_' {
+                        raw.push(d);
+                    }
+                    it.next();
+                } else if (d == 'e' || d == 'E') && !raw.contains(['e', 'E']) {
+                    raw.push(it.next().unwrap());
+                    if matches!(it.peek(), Some('+' | '-')) {
+                        raw.push(it.next().unwrap());
+                    }
+                } else {
+                    break;
+                }
+            }
+            let num = raw
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid number literal '{raw}'"))?;
+            tokens.push(ExprTok::Number(num));
+            continue;
+        }
+        if is_ident_start_char(ch) {
+            let mut ident = String::new();
+            while let Some(&c) = it.peek() {
+                if is_ident_continue_char(c) {
+                    ident.push(c);
+                    it.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ExprTok::Ident(ident));
+            continue;
+        }
+        it.next();
+        match ch {
+            '|' => {
+                if it.next_if_eq(&'|').is_some() {
+                    tokens.push(ExprTok::OrOr);
+                } else {
+                    return Err("Unsupported bitwise '|' in debugger expression".to_owned());
+                }
+            }
+            '&' => {
+                if it.next_if_eq(&'&').is_some() {
+                    tokens.push(ExprTok::AndAnd);
+                } else {
+                    return Err("Unsupported bitwise '&' in debugger expression".to_owned());
+                }
+            }
+            '=' => {
+                if it.next_if_eq(&'=').is_some() {
+                    if it.next_if_eq(&'=').is_some() {
+                        tokens.push(ExprTok::StrictEq);
+                    } else {
+                        tokens.push(ExprTok::EqEq);
+                    }
+                } else {
+                    return Err(
+                        "Assignment '=' is not allowed in debugger condition/watch expressions"
+                            .to_owned(),
+                    );
+                }
+            }
+            '!' => {
+                if it.next_if_eq(&'=').is_some() {
+                    if it.next_if_eq(&'=').is_some() {
+                        tokens.push(ExprTok::StrictNe);
+                    } else {
+                        tokens.push(ExprTok::NotEq);
+                    }
+                } else {
+                    tokens.push(ExprTok::Bang);
+                }
+            }
+            '<' => {
+                if it.next_if_eq(&'=').is_some() {
+                    tokens.push(ExprTok::Le);
+                } else {
+                    tokens.push(ExprTok::Lt);
+                }
+            }
+            '>' => {
+                if it.next_if_eq(&'=').is_some() {
+                    tokens.push(ExprTok::Ge);
+                } else {
+                    tokens.push(ExprTok::Gt);
+                }
+            }
+            '+' => tokens.push(ExprTok::Plus),
+            '-' => tokens.push(ExprTok::Minus),
+            '*' => tokens.push(ExprTok::Star),
+            '/' => tokens.push(ExprTok::Slash),
+            '%' => tokens.push(ExprTok::Percent),
+            '(' => tokens.push(ExprTok::LParen),
+            ')' => tokens.push(ExprTok::RParen),
+            '[' => tokens.push(ExprTok::LBracket),
+            ']' => tokens.push(ExprTok::RBracket),
+            '.' => tokens.push(ExprTok::Dot),
+            other => {
+                return Err(format!(
+                    "Unsupported character '{other}' in debugger expression"
+                ));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn eval_strict_eq(lv: &EvalValue, rv: &EvalValue) -> bool {
+    match (lv, rv) {
+        (EvalValue::Number(a), EvalValue::Number(b)) => a == b,
+        (EvalValue::Bool(a), EvalValue::Bool(b)) => a == b,
+        (EvalValue::Str(a), EvalValue::Str(b)) => a == b,
+        (EvalValue::Null, EvalValue::Null) | (EvalValue::Undefined, EvalValue::Undefined) => true,
+        _ => false,
+    }
+}
+
+fn eval_abstract_eq(lv: &EvalValue, rv: &EvalValue) -> bool {
+    match (lv, rv) {
+        (EvalValue::Null | EvalValue::Undefined, EvalValue::Null | EvalValue::Undefined) => true,
+        (EvalValue::Null | EvalValue::Undefined, _)
+        | (_, EvalValue::Null | EvalValue::Undefined) => false,
+        (EvalValue::Number(a), EvalValue::Number(b)) => (a - b).abs() < 1e-9 || a == b,
+        (EvalValue::Bool(a), EvalValue::Bool(b)) => a == b,
+        (EvalValue::Str(a), EvalValue::Str(b)) => a == b,
+        (EvalValue::Number(a), EvalValue::Str(s)) | (EvalValue::Str(s), EvalValue::Number(a)) => s
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|b| (*a - b).abs() < 1e-9 || *a == b),
+        (EvalValue::Bool(b), other) => {
+            eval_abstract_eq(&EvalValue::Number(if *b { 1.0 } else { 0.0 }), other)
+        }
+        (other, EvalValue::Bool(b)) => {
+            eval_abstract_eq(other, &EvalValue::Number(if *b { 1.0 } else { 0.0 }))
+        }
+    }
+}
+
+enum ResolvedTarget<'a> {
+    Val(EvalValue),
+    Var(&'a DebuggerVariable, String),
+}
+
+impl<'a> ResolvedTarget<'a> {
+    fn into_value(self) -> EvalValue {
+        match self {
+            Self::Val(v) => v,
+            Self::Var(var, _) => EvalValue::from_variable(var),
+        }
+    }
+}
+
+struct ExprParser<'a, 't> {
+    scopes: &'a [DebuggerScope],
+    tokens: &'t [ExprTok],
+    pos: usize,
+}
+
+impl<'a, 't> ExprParser<'a, 't> {
+    fn peek(&self) -> Option<&'t ExprTok> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&'t ExprTok> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn parse_or(&mut self) -> Result<EvalValue, String> {
+        let mut lv = self.parse_and()?;
+        while matches!(self.peek(), Some(ExprTok::OrOr)) {
+            self.next();
+            if lv.is_truthy() {
+                // Parse RHS syntactically while short-circuiting runtime lookup errors? Wait:
+                // in JS `true || missingVar` short-circuits! Let's skip/validate RHS or evaluate lazily:
+                let saved = self.pos;
+                if self.parse_and().is_err() {
+                    // Advance balanced RHS tokens if short-circuited on runtime ReferenceError
+                    self.pos = saved;
+                    self.skip_and_operand()?;
+                }
+                lv = EvalValue::Bool(true);
+            } else {
+                let rv = self.parse_and()?;
+                lv = EvalValue::Bool(rv.is_truthy());
+            }
+        }
+        Ok(lv)
+    }
+
+    fn skip_and_operand(&mut self) -> Result<(), String> {
+        let mut depth_p = 0i32;
+        let mut depth_b = 0i32;
+        while let Some(tok) = self.peek() {
+            if depth_p == 0
+                && depth_b == 0
+                && matches!(tok, ExprTok::OrOr | ExprTok::RParen | ExprTok::RBracket)
+            {
+                break;
+            }
+            match tok {
+                ExprTok::LParen => depth_p += 1,
+                ExprTok::RParen => depth_p -= 1,
+                ExprTok::LBracket => depth_b += 1,
+                ExprTok::RBracket => depth_b -= 1,
+                _ => {}
+            }
+            self.next();
+        }
+        if depth_p != 0 || depth_b != 0 {
+            return Err("Unbalanced brackets in expression".to_owned());
+        }
+        Ok(())
+    }
+
+    fn parse_and(&mut self) -> Result<EvalValue, String> {
+        let mut lv = self.parse_equality()?;
+        while matches!(self.peek(), Some(ExprTok::AndAnd)) {
+            self.next();
+            if !lv.is_truthy() {
+                let saved = self.pos;
+                if self.parse_equality().is_err() {
+                    self.pos = saved;
+                    let mut depth_p = 0i32;
+                    let mut depth_b = 0i32;
+                    while let Some(tok) = self.peek() {
+                        if depth_p == 0
+                            && depth_b == 0
+                            && matches!(
+                                tok,
+                                ExprTok::AndAnd
+                                    | ExprTok::OrOr
+                                    | ExprTok::RParen
+                                    | ExprTok::RBracket
+                            )
+                        {
+                            break;
+                        }
+                        match tok {
+                            ExprTok::LParen => depth_p += 1,
+                            ExprTok::RParen => depth_p -= 1,
+                            ExprTok::LBracket => depth_b += 1,
+                            ExprTok::RBracket => depth_b -= 1,
+                            _ => {}
+                        }
+                        self.next();
+                    }
+                    if depth_p != 0 || depth_b != 0 {
+                        return Err("Unbalanced brackets in expression".to_owned());
+                    }
+                }
+                lv = EvalValue::Bool(false);
+            } else {
+                let rv = self.parse_equality()?;
+                lv = EvalValue::Bool(rv.is_truthy());
+            }
+        }
+        Ok(lv)
+    }
+
+    fn parse_equality(&mut self) -> Result<EvalValue, String> {
+        let mut lv = self.parse_relational()?;
+        while let Some(
+            op @ (ExprTok::StrictEq | ExprTok::StrictNe | ExprTok::EqEq | ExprTok::NotEq),
+        ) = self.peek().cloned()
+        {
+            self.next();
+            let rv = self.parse_relational()?;
+            let res = match op {
+                ExprTok::StrictEq => eval_strict_eq(&lv, &rv),
+                ExprTok::StrictNe => !eval_strict_eq(&lv, &rv),
+                ExprTok::EqEq => eval_abstract_eq(&lv, &rv),
+                ExprTok::NotEq => !eval_abstract_eq(&lv, &rv),
+                _ => unreachable!(),
+            };
+            lv = EvalValue::Bool(res);
+        }
+        Ok(lv)
+    }
+
+    fn parse_relational(&mut self) -> Result<EvalValue, String> {
+        let mut lv = self.parse_additive()?;
+        while let Some(op @ (ExprTok::Le | ExprTok::Ge | ExprTok::Lt | ExprTok::Gt)) =
+            self.peek().cloned()
+        {
+            self.next();
+            let rv = self.parse_additive()?;
+            let res = match (&lv, &rv) {
+                (EvalValue::Str(a), EvalValue::Str(b)) => match op {
+                    ExprTok::Le => a <= b,
+                    ExprTok::Ge => a >= b,
+                    ExprTok::Lt => a < b,
+                    ExprTok::Gt => a > b,
+                    _ => unreachable!(),
+                },
+                _ => {
+                    let a = lv.as_f64()?;
+                    let b = rv.as_f64()?;
+                    match op {
+                        ExprTok::Le => a <= b,
+                        ExprTok::Ge => a >= b,
+                        ExprTok::Lt => a < b,
+                        ExprTok::Gt => a > b,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            lv = EvalValue::Bool(res);
+        }
+        Ok(lv)
+    }
+
+    fn parse_additive(&mut self) -> Result<EvalValue, String> {
+        let mut lv = self.parse_multiplicative()?;
+        while let Some(op @ (ExprTok::Plus | ExprTok::Minus)) = self.peek().cloned() {
+            self.next();
+            let rv = self.parse_multiplicative()?;
+            if op == ExprTok::Plus
+                && (matches!(lv, EvalValue::Str(_)) || matches!(rv, EvalValue::Str(_)))
+            {
+                lv = EvalValue::Str(format!("{}{}", lv.format_display(), rv.format_display()));
+            } else {
+                let a = lv.as_f64()?;
+                let b = rv.as_f64()?;
+                lv = EvalValue::Number(if op == ExprTok::Plus { a + b } else { a - b });
+            }
+        }
+        Ok(lv)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<EvalValue, String> {
+        let mut lv = self.parse_unary()?;
+        while let Some(op @ (ExprTok::Star | ExprTok::Slash | ExprTok::Percent)) =
+            self.peek().cloned()
+        {
+            self.next();
+            let a = lv.as_f64()?;
+            let b = self.parse_unary()?.as_f64()?;
+            let val = match op {
+                ExprTok::Star => a * b,
+                ExprTok::Slash => {
+                    if b == 0.0 {
+                        return Err("RangeError: division by zero".to_owned());
+                    }
+                    a / b
+                }
+                ExprTok::Percent => {
+                    if b == 0.0 {
+                        return Err("RangeError: modulo by zero".to_owned());
+                    }
+                    a % b
+                }
+                _ => unreachable!(),
+            };
+            lv = EvalValue::Number(val);
+        }
+        Ok(lv)
+    }
+
+    fn parse_unary(&mut self) -> Result<EvalValue, String> {
+        match self.peek() {
+            Some(ExprTok::Bang) => {
+                self.next();
+                let v = self.parse_unary()?;
+                Ok(EvalValue::Bool(!v.is_truthy()))
+            }
+            Some(ExprTok::Minus) => {
+                self.next();
+                let v = self.parse_unary()?.as_f64()?;
+                Ok(EvalValue::Number(-v))
+            }
+            Some(ExprTok::Plus) => {
+                self.next();
+                let v = self.parse_unary()?.as_f64()?;
+                Ok(EvalValue::Number(v))
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<EvalValue, String> {
+        let mut target = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Some(ExprTok::Dot) => {
+                    self.next();
+                    let Some(ExprTok::Ident(prop)) = self.next().cloned() else {
+                        return Err("Expected property name after '.'".to_owned());
+                    };
+                    if matches!(self.peek(), Some(ExprTok::LParen)) {
+                        return Err(format!(
+                            "Unsupported method call '.{prop}(...)' in debugger expression"
+                        ));
+                    }
+                    target = match target {
+                        ResolvedTarget::Var(var, path_acc) => {
+                            let next_path = format!("{path_acc}.{prop}");
+                            if let Some(child) =
+                                find_variable_in_slice(&var.children, std::slice::from_ref(&prop))
+                            {
+                                ResolvedTarget::Var(child, next_path)
+                            } else if prop == "length" && var.kind == "Array" {
+                                ResolvedTarget::Val(EvalValue::Number(var.children.len() as f64))
+                            } else {
+                                return Err(format!(
+                                    "ReferenceError: '{next_path}' is not defined in the paused stack frame"
+                                ));
+                            }
+                        }
+                        ResolvedTarget::Val(EvalValue::Str(ref s)) if prop == "length" => {
+                            ResolvedTarget::Val(EvalValue::Number(s.encode_utf16().count() as f64))
+                        }
+                        ResolvedTarget::Val(v) => {
+                            return Err(format!(
+                                "TypeError: cannot read property '{prop}' of '{}'",
+                                v.format_display()
+                            ));
+                        }
+                    };
+                }
+                Some(ExprTok::LBracket) => {
+                    self.next();
+                    let idx_val = self.parse_or()?;
+                    if !matches!(self.next(), Some(ExprTok::RBracket)) {
+                        return Err("Expected ']' after index expression".to_owned());
+                    }
+                    let seg = idx_val.format_display();
+                    target = match target {
+                        ResolvedTarget::Var(var, path_acc) => {
+                            let next_path = format!("{path_acc}[{seg}]");
+                            let child = find_variable_in_slice(
+                                &var.children,
+                                std::slice::from_ref(&seg),
+                            )
+                            .ok_or_else(|| {
+                                format!(
+                                    "ReferenceError: '{next_path}' is not defined in the paused stack frame"
+                                )
+                            })?;
+                            ResolvedTarget::Var(child, next_path)
+                        }
+                        ResolvedTarget::Val(EvalValue::Str(ref s)) => {
+                            let idx = idx_val.as_f64()? as isize;
+                            if idx >= 0
+                                && let Some(ch) = s.chars().nth(idx as usize)
+                            {
+                                ResolvedTarget::Val(EvalValue::Str(ch.to_string()))
+                            } else {
+                                ResolvedTarget::Val(EvalValue::Undefined)
+                            }
+                        }
+                        ResolvedTarget::Val(v) => {
+                            return Err(format!(
+                                "TypeError: cannot index '{}' with '[{seg}]'",
+                                v.format_display()
+                            ));
+                        }
+                    };
+                }
+                Some(ExprTok::LParen) => {
+                    return Err(
+                        "Unsupported function call in debugger expression: debugger evaluation is bounded to pure member paths, indexing, and arithmetic/comparison operators"
+                            .to_owned(),
+                    );
+                }
+                _ => break,
+            }
+        }
+        Ok(target.into_value())
+    }
+
+    fn parse_primary(&mut self) -> Result<ResolvedTarget<'a>, String> {
+        match self.next().cloned() {
+            Some(ExprTok::LParen) => {
+                let inner = self.parse_or()?;
+                if !matches!(self.next(), Some(ExprTok::RParen)) {
+                    return Err("Expected ')' after grouped expression".to_owned());
+                }
+                Ok(ResolvedTarget::Val(inner))
+            }
+            Some(ExprTok::Number(n)) => Ok(ResolvedTarget::Val(EvalValue::Number(n))),
+            Some(ExprTok::Str(s)) => Ok(ResolvedTarget::Val(EvalValue::Str(s))),
+            Some(ExprTok::Ident(ident)) => match ident.as_str() {
+                "true" => Ok(ResolvedTarget::Val(EvalValue::Bool(true))),
+                "false" => Ok(ResolvedTarget::Val(EvalValue::Bool(false))),
+                "null" => Ok(ResolvedTarget::Val(EvalValue::Null)),
+                "undefined" => Ok(ResolvedTarget::Val(EvalValue::Undefined)),
+                "NaN" => Ok(ResolvedTarget::Val(EvalValue::Number(f64::NAN))),
+                "Infinity" => Ok(ResolvedTarget::Val(EvalValue::Number(f64::INFINITY))),
+                _ => {
+                    if matches!(self.peek(), Some(ExprTok::LParen)) {
+                        return Err(format!(
+                            "Unsupported function call '{ident}(...)' in debugger expression"
+                        ));
+                    }
+                    let seg = [ident.clone()];
+                    for scope in self.scopes {
+                        if let Some(var) = find_variable_in_slice(&scope.variables, &seg) {
+                            return Ok(ResolvedTarget::Var(var, ident));
+                        }
+                    }
+                    Err(format!(
+                        "ReferenceError: '{ident}' is not defined in the paused stack frame"
+                    ))
+                }
+            },
+            Some(other) => Err(format!("Unexpected token {other:?} in debugger expression")),
+            None => Err("Unexpected end of debugger expression".to_owned()),
+        }
+    }
+}
+
 pub(super) struct ExprEvaluator<'a> {
     pub(super) scopes: &'a [DebuggerScope],
 }
@@ -292,263 +908,22 @@ impl<'a> ExprEvaluator<'a> {
         if s.is_empty() {
             return Err("Empty expression".to_owned());
         }
-        self.eval_or(s)
-    }
-
-    fn split_top_level<'b>(s: &'b str, ops: &[&'b str]) -> Option<(&'b str, &'b str, &'b str)> {
-        let bytes = s.as_bytes();
-        let mut depth_paren = 0i32;
-        let mut depth_bracket = 0i32;
-        let mut in_quote: Option<u8> = None;
-        let mut i = bytes.len();
-        while i > 0 {
-            i -= 1;
-            let b = bytes[i];
-            if let Some(q) = in_quote {
-                if b == q && (i == 0 || bytes[i - 1] != b'\\') {
-                    in_quote = None;
-                }
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => in_quote = Some(b),
-                b')' => depth_paren += 1,
-                b'(' => depth_paren -= 1,
-                b']' => depth_bracket += 1,
-                b'[' => depth_bracket -= 1,
-                _ if depth_paren == 0 && depth_bracket == 0 => {
-                    for &op in ops {
-                        let op_len = op.len();
-                        if i + op_len <= bytes.len() && &s[i..i + op_len] == op {
-                            if (op == "+" || op == "-") && i == 0 {
-                                continue;
-                            }
-                            if (op == "<" || op == ">")
-                                && i + 1 < bytes.len()
-                                && bytes[i + 1] == b'='
-                            {
-                                continue;
-                            }
-                            if op == "="
-                                && (i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>')
-                                    || (i + 1 < bytes.len() && bytes[i + 1] == b'='))
-                            {
-                                continue;
-                            }
-                            let left = s[..i].trim();
-                            let right = s[i + op_len..].trim();
-                            if !left.is_empty() && !right.is_empty() {
-                                return Some((left, op, right));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let tokens = tokenize_expr(s)?;
+        if tokens.is_empty() {
+            return Err("Empty expression".to_owned());
         }
-        None
-    }
-
-    fn eval_or(&self, s: &str) -> Result<EvalValue, String> {
-        if let Some((l, _, r)) = Self::split_top_level(s, &["||"]) {
-            let lv = self.eval_or(l)?;
-            if lv.is_truthy() {
-                return Ok(EvalValue::Bool(true));
-            }
-            let rv = self.eval_and(r)?;
-            return Ok(EvalValue::Bool(rv.is_truthy()));
-        }
-        self.eval_and(s)
-    }
-
-    fn eval_and(&self, s: &str) -> Result<EvalValue, String> {
-        if let Some((l, _, r)) = Self::split_top_level(s, &["&&"]) {
-            let lv = self.eval_and(l)?;
-            if !lv.is_truthy() {
-                return Ok(EvalValue::Bool(false));
-            }
-            let rv = self.eval_equality(r)?;
-            return Ok(EvalValue::Bool(rv.is_truthy()));
-        }
-        self.eval_equality(s)
-    }
-
-    fn eval_equality(&self, s: &str) -> Result<EvalValue, String> {
-        if let Some((l, op, r)) = Self::split_top_level(s, &["===", "!==", "==", "!="]) {
-            let lv = self.eval_equality(l)?;
-            let rv = self.eval_relational(r)?;
-            let eq = match (&lv, &rv) {
-                (EvalValue::Number(a), EvalValue::Number(b)) => (a - b).abs() < 1e-9,
-                _ => lv.format_display() == rv.format_display(),
-            };
-            let res = if op.starts_with('!') { !eq } else { eq };
-            return Ok(EvalValue::Bool(res));
-        }
-        self.eval_relational(s)
-    }
-
-    fn eval_relational(&self, s: &str) -> Result<EvalValue, String> {
-        if let Some((l, op, r)) = Self::split_top_level(s, &["<=", ">=", "<", ">"]) {
-            let lv = self.eval_relational(l)?.as_f64()?;
-            let rv = self.eval_additive(r)?.as_f64()?;
-            let res = match op {
-                "<=" => lv <= rv,
-                ">=" => lv >= rv,
-                "<" => lv < rv,
-                ">" => lv > rv,
-                _ => unreachable!(),
-            };
-            return Ok(EvalValue::Bool(res));
-        }
-        self.eval_additive(s)
-    }
-
-    fn eval_additive(&self, s: &str) -> Result<EvalValue, String> {
-        if let Some((l, op, r)) = Self::split_top_level(s, &["+", "-"]) {
-            let lv = self.eval_additive(l)?;
-            let rv = self.eval_multiplicative(r)?;
-            if op == "+" && (matches!(lv, EvalValue::Str(_)) || matches!(rv, EvalValue::Str(_))) {
-                return Ok(EvalValue::Str(format!(
-                    "{}{}",
-                    lv.format_display(),
-                    rv.format_display()
-                )));
-            }
-            let a = lv.as_f64()?;
-            let b = rv.as_f64()?;
-            return Ok(EvalValue::Number(if op == "+" { a + b } else { a - b }));
-        }
-        self.eval_multiplicative(s)
-    }
-
-    fn eval_multiplicative(&self, s: &str) -> Result<EvalValue, String> {
-        if let Some((l, op, r)) = Self::split_top_level(s, &["*", "/", "%"]) {
-            let a = self.eval_multiplicative(l)?.as_f64()?;
-            let b = self.eval_unary(r)?.as_f64()?;
-            let val = match op {
-                "*" => a * b,
-                "/" => {
-                    if b == 0.0 {
-                        return Err("RangeError: division by zero".to_owned());
-                    }
-                    a / b
-                }
-                "%" => {
-                    if b == 0.0 {
-                        return Err("RangeError: modulo by zero".to_owned());
-                    }
-                    a % b
-                }
-                _ => unreachable!(),
-            };
-            return Ok(EvalValue::Number(val));
-        }
-        self.eval_unary(s)
-    }
-
-    fn eval_unary(&self, s: &str) -> Result<EvalValue, String> {
-        let s = s.trim();
-        if let Some(rest) = s.strip_prefix('!') {
-            let v = self.eval_unary(rest)?;
-            return Ok(EvalValue::Bool(!v.is_truthy()));
-        }
-        if let Some(rest) = s.strip_prefix('-') {
-            let v = self.eval_unary(rest)?.as_f64()?;
-            return Ok(EvalValue::Number(-v));
-        }
-        if let Some(rest) = s.strip_prefix('+') {
-            let v = self.eval_unary(rest)?.as_f64()?;
-            return Ok(EvalValue::Number(v));
-        }
-        self.eval_primary(s)
-    }
-
-    fn eval_primary(&self, s: &str) -> Result<EvalValue, String> {
-        let s = s.trim();
-        if s.starts_with('(') && s.ends_with(')') {
-            return self.eval(&s[1..s.len() - 1]);
-        }
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            return Ok(EvalValue::Str(s[1..s.len() - 1].to_owned()));
-        }
-        if s == "true" {
-            return Ok(EvalValue::Bool(true));
-        }
-        if s == "false" {
-            return Ok(EvalValue::Bool(false));
-        }
-        if s == "null" {
-            return Ok(EvalValue::Null);
-        }
-        if s == "undefined" {
-            return Ok(EvalValue::Undefined);
-        }
-        if let Ok(n) = s.parse::<f64>() {
-            return Ok(EvalValue::Number(n));
-        }
-        if s.contains('(') || s.contains(')') {
+        let mut parser = ExprParser {
+            scopes: self.scopes,
+            tokens: &tokens,
+            pos: 0,
+        };
+        let value = parser.parse_or()?;
+        if parser.pos < tokens.len() {
             return Err(format!(
-                "Unsupported expression '{s}': debugger evaluation is bounded to pure member paths, indexing, and arithmetic/comparison operators"
+                "Unexpected token {:?} in debugger expression '{s}'",
+                tokens[parser.pos]
             ));
         }
-
-        // Resolve member/index path (supporting expressions inside `[...]`)
-        let mut resolved_segments = Vec::new();
-        let mut current = String::new();
-        let chars: Vec<char> = s.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            match chars[i] {
-                '.' => {
-                    if !current.trim().is_empty() {
-                        resolved_segments.push(current.trim().to_owned());
-                        current.clear();
-                    }
-                    i += 1;
-                }
-                '[' => {
-                    if !current.trim().is_empty() {
-                        resolved_segments.push(current.trim().to_owned());
-                        current.clear();
-                    }
-                    let mut depth = 1;
-                    i += 1;
-                    let start = i;
-                    while i < chars.len() && depth > 0 {
-                        if chars[i] == '[' {
-                            depth += 1;
-                        } else if chars[i] == ']' {
-                            depth -= 1;
-                        }
-                        if depth > 0 {
-                            i += 1;
-                        }
-                    }
-                    let inner: String = chars[start..i].iter().collect();
-                    let idx_val = self.eval(&inner)?;
-                    resolved_segments.push(idx_val.format_display());
-                    if i < chars.len() && chars[i] == ']' {
-                        i += 1;
-                    }
-                }
-                ch => {
-                    current.push(ch);
-                    i += 1;
-                }
-            }
-        }
-        if !current.trim().is_empty() {
-            resolved_segments.push(current.trim().to_owned());
-        }
-
-        for scope in self.scopes {
-            if let Some(var) = find_variable_in_slice(&scope.variables, &resolved_segments) {
-                return Ok(EvalValue::from_variable(var));
-            }
-        }
-
-        Err(format!(
-            "ReferenceError: '{s}' is not defined in the paused stack frame"
-        ))
+        Ok(value)
     }
 }

@@ -766,6 +766,12 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "config", "user.name", "NeoFlash Test"], check=True)
         subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "fixture head"], check=True)
+        head_commit = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], text=True
+        ).strip()
+        head_build_number = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-list", "--count", "HEAD"], text=True
+        ).strip()
 
         # Synthetic upstream archives + Homebrew Cellar for real bundled-media-provenance.py execution.
         upstream_root = base / "upstream"
@@ -857,11 +863,21 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
         ):
             d.mkdir(parents=True, exist_ok=True)
 
-        def adhoc_macho(label: str) -> bytes:
-            return MACHO_ARM64_HEADER + f"neoflash-{label}-arm64-payload".encode("utf-8") + CODESIGN_MARKER + b"id=-:ts=0\n"
+        def adhoc_macho(label: str, extra_payload: bytes = b"") -> bytes:
+            return (
+                MACHO_ARM64_HEADER
+                + f"neoflash-{label}-arm64-payload".encode("utf-8")
+                + extra_payload
+                + CODESIGN_MARKER
+                + b"id=-:ts=0\n"
+            )
 
+        editor_identity = (
+            f"\n__NEOFLASH_BUILD_IDENTITY__:v1:version={VERSION}:"
+            f"commit={head_commit}:build={head_build_number}\n"
+        ).encode("utf-8")
         editor_bin = macos_dir / "neoflash-editor"
-        editor_bin.write_bytes(adhoc_macho("editor"))
+        editor_bin.write_bytes(adhoc_macho("editor", editor_identity))
         editor_bin.chmod(0o755)
 
         ffmpeg_bin = media_bin / "ffmpeg"
@@ -939,14 +955,12 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
         )
         (media_prov / "SHA256SUMS.txt").write_text(
             "\n".join(
-                sorted(
-                    [
-                        f"{sha256_file(ffmpeg_bin)}  bin/ffmpeg",
-                        f"{sha256_file(ffprobe_bin)}  bin/ffprobe",
-                        f"{sha256_file(avcodec_dylib)}  lib/libavcodec.61.dylib",
-                        f"{sha256_file(dav1d_dylib)}  lib/libdav1d.7.dylib",
-                    ]
-                )
+                [
+                    f"{sha256_file(ffmpeg_bin)}  bin/ffmpeg",
+                    f"{sha256_file(ffprobe_bin)}  bin/ffprobe",
+                    f"{sha256_file(avcodec_dylib)}  lib/libavcodec.61.dylib",
+                    f"{sha256_file(dav1d_dylib)}  lib/libdav1d.7.dylib",
+                ]
             )
             + "\n",
             encoding="utf-8",
@@ -960,8 +974,8 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
             "CFBundleIconFile": "NeoFlash",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": VERSION,
-            "CFBundleVersion": "394",
-            "NeoFlashGitCommit": "83ca3e88f8a7bd0475d1c4ab4dcb8ff29184b856",
+            "CFBundleVersion": head_build_number,
+            "NeoFlashGitCommit": head_commit,
             "NeoFlashBuildProfile": "release",
             "LSMinimumSystemVersion": "15.0",
             "NSHighResolutionCapable": True,
@@ -1093,6 +1107,55 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
                 env[key] = value
         return env
 
+    def _refresh_dist_app_zip_and_sums(
+        self,
+        *,
+        plist_commit: str,
+        plist_build: str,
+        plist_profile: str = "release",
+        bin_commit: str | None = None,
+        bin_build: str | None = None,
+    ) -> None:
+        app = self.dist_dir / "NeoFlash.app"
+        plist_path = app / "Contents" / "Info.plist"
+        plist = plistlib.loads(plist_path.read_bytes())
+        plist["CFBundleVersion"] = plist_build
+        plist["NeoFlashGitCommit"] = plist_commit
+        plist["NeoFlashBuildProfile"] = plist_profile
+        plist_path.write_bytes(plistlib.dumps(plist))
+        plist_path.chmod(0o644)
+
+        eff_commit = bin_commit if bin_commit is not None else plist_commit
+        eff_build = bin_build if bin_build is not None else plist_build
+        editor_bin = app / "Contents" / "MacOS" / "neoflash-editor"
+        editor_bin.write_bytes(
+            MACHO_ARM64_HEADER
+            + b"neoflash-editor-arm64-payload\n"
+            + f"__NEOFLASH_BUILD_IDENTITY__:v1:version={VERSION}:commit={eff_commit}:build={eff_build}\n".encode(
+                "utf-8"
+            )
+            + CODESIGN_MARKER
+            + b"id=-:ts=0\n"
+        )
+        editor_bin.chmod(0o755)
+        subprocess.run(["xattr", "-cr", str(app)], check=True)
+
+        zip_path = self.dist_dir / ZIP_NAME
+        zip_path.unlink(missing_ok=True)
+        subprocess.run(
+            ["/usr/bin/ditto", "-c", "-k", "--norsrc", "--keepParent", str(app), str(zip_path)],
+            check=True,
+        )
+        zip_path.chmod(0o644)
+        sums_out = subprocess.check_output(
+            ["shasum", "-a", "256", ZIP_NAME, DMG_NAME, SOURCE_NAME],
+            cwd=self.dist_dir,
+            text=True,
+        )
+        sums_path = self.dist_dir / SUMS_NAME
+        sums_path.write_text(sums_out, encoding="utf-8")
+        sums_path.chmod(0o644)
+
     def install_default_fixture_scripts(self) -> None:
         """Install the default script paths so a test can unset script overrides cleanly."""
         fixture_scripts = self.repo_dir / "scripts"
@@ -1112,6 +1175,13 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
             ["git", "-C", str(self.repo_dir), "commit", "--quiet", "-m", "fixture default tools"],
             check=True,
         )
+        new_commit = subprocess.check_output(
+            ["git", "-C", str(self.repo_dir), "rev-parse", "--verify", "HEAD"], text=True
+        ).strip()
+        new_build = subprocess.check_output(
+            ["git", "-C", str(self.repo_dir), "rev-list", "--count", "HEAD"], text=True
+        ).strip()
+        self._refresh_dist_app_zip_and_sums(plist_commit=new_commit, plist_build=new_build)
 
     def run_pipeline(self, args: list[str] | None = None, **env_overrides: str | None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1737,6 +1807,65 @@ class NotarizeMacosBetaTransactionTests(unittest.TestCase):
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertEqual(sha256_file(win_zip), win_hash)
         self.assertEqual(sha256_file(portable_src), portable_hash)
+        self.assert_clean_mounts_and_temps()
+
+    def test_preflight_refuses_when_head_or_binary_identity_differs_from_packaged_app(self) -> None:
+        # 1. Advance HEAD cleanly so dist/NeoFlash.app belongs to an older commit.
+        marker_file = self.repo_dir / "later-revision.txt"
+        marker_file.write_text("later revision\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo_dir), "add", "later-revision.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo_dir), "commit", "--quiet", "-m", "advance head past dist"],
+            check=True,
+        )
+        stale_dist_snapshot = snapshot_tree(self.dist_dir)
+
+        res_stale = self.run_pipeline()
+        self.assertEqual(res_stale.returncode, 1)
+        self.assertIn("does not match checkout HEAD", res_stale.stderr)
+        self.assertEqual(
+            self.read_events(),
+            [],
+            "HEAD mismatch must fail closed before ditto staging or Rust license rebuild",
+        )
+        self.assertEqual(snapshot_tree(self.dist_dir), stale_dist_snapshot)
+        self.assert_clean_mounts_and_temps()
+
+        # 2. Info.plist matches HEAD, but packaged binary embeds a different commit.
+        head_commit = subprocess.check_output(
+            ["git", "-C", str(self.repo_dir), "rev-parse", "--verify", "HEAD"], text=True
+        ).strip()
+        head_build = subprocess.check_output(
+            ["git", "-C", str(self.repo_dir), "rev-list", "--count", "HEAD"], text=True
+        ).strip()
+        self._refresh_dist_app_zip_and_sums(
+            plist_commit=head_commit,
+            plist_build=head_build,
+            bin_commit="0" * 40,
+            bin_build=head_build,
+        )
+        bad_bin_snapshot = snapshot_tree(self.dist_dir)
+
+        res_bad_bin = self.run_pipeline()
+        self.assertEqual(res_bad_bin.returncode, 1)
+        self.assertIn("embedded build identity", res_bad_bin.stderr)
+        self.assertEqual(self.read_events(), [])
+        self.assertEqual(snapshot_tree(self.dist_dir), bad_bin_snapshot)
+        self.assert_clean_mounts_and_temps()
+
+        # 3. Debug-profile app bundle refused even when commit and build number match HEAD.
+        self._refresh_dist_app_zip_and_sums(
+            plist_commit=head_commit,
+            plist_build=head_build,
+            plist_profile="debug",
+        )
+        debug_snapshot = snapshot_tree(self.dist_dir)
+
+        res_debug = self.run_pipeline()
+        self.assertEqual(res_debug.returncode, 1)
+        self.assertIn("NeoFlashBuildProfile", res_debug.stderr)
+        self.assertEqual(self.read_events(), [])
+        self.assertEqual(snapshot_tree(self.dist_dir), debug_snapshot)
         self.assert_clean_mounts_and_temps()
 
 

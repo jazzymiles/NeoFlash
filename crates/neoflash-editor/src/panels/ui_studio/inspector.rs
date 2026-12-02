@@ -1751,9 +1751,12 @@ fn render_systems_inspector_tab(ui: &mut Ui, state: &mut UiLayoutStudioState, _w
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = space::s1();
                             let side = neoflash_ui::metrics::control();
-                            let resp = c::ColorField::new(&mut col, role.label())
-                                .width(full_w(ui) - side - space::s1())
-                                .show(ui);
+                            let resp = crate::paint_controls::show_safe_color_field(
+                                ui,
+                                &mut col,
+                                role.label(),
+                                Some(full_w(ui) - side - space::s1()),
+                            );
                             if resp.response.changed() {
                                 state
                                     .systems

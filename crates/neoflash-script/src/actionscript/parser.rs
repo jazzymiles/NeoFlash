@@ -540,44 +540,6 @@ impl<'a> Frontend<'a> {
             };
             return Ok(Stmt::LegacyEvent(triggers, Box::new(func)));
         }
-        if matches!(self.token().kind, Kind::Ident(_))
-            && self
-                .peek(self.pos + 1)
-                .is_some_and(|t| t.kind == Kind::Punct(":"))
-        {
-            if self.script.language != ScriptLanguage::ActionScript3 {
-                return Err(self.error(
-                    "Labels require ActionScript 3; AS2 label semantics are not implemented.",
-                ));
-            }
-            let name = self.ident()?;
-            if invalid_binding(&name, true)
-                || self
-                    .controls
-                    .iter()
-                    .any(|c| c.label.as_ref() == Some(&name))
-            {
-                return Err(self.error("Invalid or duplicate active label."));
-            }
-            self.expect(":")?;
-            let mut at = self.pos;
-            while matches!(self.peek(at).map(|t| t.kind), Some(Kind::Ident(_)))
-                && self
-                    .peek(at + 1)
-                    .is_some_and(|t| t.kind == Kind::Punct(":"))
-            {
-                at += 2;
-            }
-            let iteration = matches!(self.peek(at).map(|t| t.kind), Some(Kind::Ident(s)) if matches!(s.as_str(), "for" | "while" | "do"));
-            self.controls.push(ControlTarget {
-                label: Some(name.clone()),
-                iteration,
-                breakable: false,
-            });
-            let body = self.statement()?;
-            self.controls.pop();
-            return Ok(Stmt::Label(name, Box::new(body)));
-        }
         if self.eat("throw") {
             if self.line_break_before_token()
                 || self.is(";")
@@ -739,19 +701,10 @@ impl<'a> Frontend<'a> {
             self.semicolon()?;
             return Ok(Stmt::Return(value, offset));
         }
-        if self.eat(";") {
-            return Ok(Stmt::Empty);
-        }
-        if self.eat("{") {
-            return Ok(Stmt::Block(self.statements(true)?));
-        }
         if self.eat("var") {
             let value = self.variables()?;
             self.semicolon()?;
             return Ok(value);
-        }
-        if self.eat("if") {
-            return self.parse_if();
         }
         if self.eat("while") {
             self.expect("(")?;

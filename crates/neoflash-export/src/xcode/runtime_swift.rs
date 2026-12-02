@@ -1669,6 +1669,10 @@ public final class NFGraphics: NFDynamicObjectProtocol {
         beginFill(rgb.asDouble, alpha)
     }
 
+    public func beginFill(_ rgb: NFValue, _ alpha: NFValue) {
+        beginFill(rgb.asDouble, alpha.asDouble)
+    }
+
     public func beginGradientFill(_ gradient: NFGradientPaint) {
         flushActiveShape()
         activeFillGradient = gradient
@@ -1821,6 +1825,18 @@ public final class NFGraphics: NFDynamicObjectProtocol {
 
     public func lineStyle(_ thickness: Double?, _ color: Double, _ alpha: Double = 1.0) {
         lineStyle(thickness, color: NFRuntime.toUInt32(color), alpha: alpha)
+    }
+
+    public func lineStyle(
+        _ thickness: NFValue,
+        _ color: NFValue = .number(0.0),
+        _ alpha: NFValue = .number(1.0)
+    ) {
+        let w: Double? = switch thickness {
+        case .undefinedVal, .null: nil
+        default: thickness.asDouble
+        }
+        lineStyle(w, color: NFRuntime.toUInt32(color.asDouble), alpha: alpha.asDouble)
     }
 
     public func copyFrom(_ sourceGraphics: NFGraphics) {

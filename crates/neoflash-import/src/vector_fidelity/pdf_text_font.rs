@@ -516,14 +516,45 @@ fn glyph_name_to_unicode(raw_name: &str) -> Option<String> {
         "scaron" => "\u{0161}",
         "Zcaron" => "\u{017D}",
         "zcaron" => "\u{017E}",
-        // Standard Adobe Cyrillic glyph names (`afii10017`..`afii10109`)
+        // Standard Adobe Glyph List Cyrillic glyph names (`afii10017`..`afii10193`, `afii61352`)
         s if s.starts_with("afii") => {
             if let Ok(num) = s[4..].parse::<u32>() {
                 let cp = match num {
-                    10023 => Some(0x0401),
-                    10071 => Some(0x0451),
-                    10017..=10048 => Some(0x0410 + (num - 10017)),
-                    10065..=10096 => Some(0x0430 + (num - 10065)),
+                    10017..=10022 => Some(0x0410 + (num - 10017)), // А..Е
+                    10023 => Some(0x0401),                         // Ё
+                    10024..=10049 => Some(0x0416 + (num - 10024)), // Ж..Я
+                    10050 => Some(0x0490),                         // Ґ
+                    10051 => Some(0x0402),                         // Ђ
+                    10052 => Some(0x0403),                         // Ѓ
+                    10053 => Some(0x0404),                         // Є
+                    10054 => Some(0x0405),                         // Ѕ
+                    10055 => Some(0x0406),                         // І
+                    10056 => Some(0x0407),                         // Ї
+                    10057 => Some(0x0408),                         // Ј
+                    10058 => Some(0x0409),                         // Љ
+                    10059 => Some(0x040A),                         // Њ
+                    10060 => Some(0x040B),                         // Ћ
+                    10061 => Some(0x040C),                         // Ќ
+                    10062 => Some(0x040E),                         // Ў
+                    10145 => Some(0x040F),                         // Џ
+                    10065..=10070 => Some(0x0430 + (num - 10065)), // а..е
+                    10071 => Some(0x0451),                         // ё
+                    10072..=10097 => Some(0x0436 + (num - 10072)), // ж..я
+                    10098 => Some(0x0491),                         // ґ
+                    10099 => Some(0x0452),                         // ђ
+                    10100 => Some(0x0453),                         // ѓ
+                    10101 => Some(0x0454),                         // є
+                    10102 => Some(0x0455),                         // ѕ
+                    10103 => Some(0x0456),                         // і
+                    10104 => Some(0x0457),                         // ї
+                    10105 => Some(0x0458),                         // ј
+                    10106 => Some(0x0459),                         // љ
+                    10107 => Some(0x045A),                         // њ
+                    10108 => Some(0x045B),                         // ћ
+                    10109 => Some(0x045C),                         // ќ
+                    10110 => Some(0x045E),                         // ў
+                    10193 => Some(0x045F),                         // џ
+                    61352 => Some(0x2116),                         // №
                     _ => None,
                 };
                 if let Some(c) = cp.and_then(char::from_u32) {
@@ -1083,7 +1114,7 @@ pub(super) fn decode_pdf_token_raw_bytes(tok: &str) -> Option<Vec<u8>> {
                         bytes.push((val & 0xFF) as u8);
                     }
                     other => {
-                        if other.is_ascii() {
+                        if (other as u32) <= 0xFF {
                             bytes.push(other as u8);
                         } else {
                             let mut buf = [0u8; 4];
@@ -1091,7 +1122,7 @@ pub(super) fn decode_pdf_token_raw_bytes(tok: &str) -> Option<Vec<u8>> {
                         }
                     }
                 }
-            } else if c.is_ascii() {
+            } else if (c as u32) <= 0xFF {
                 bytes.push(c as u8);
             } else {
                 let mut buf = [0u8; 4];
@@ -1434,8 +1465,21 @@ impl PdfTextBlockBuilder {
                         base_fs,
                         None,
                     );
+                    let font_query = format!("{}, sans-serif", raw_runs[0].fmt.font);
                     let cmds = if outline.is_empty() {
-                        text_to_outline_commands(&full_text, 0.0, base_fs * 0.8, base_fs)
+                        super::svg_support::try_svg_text_to_outline_commands(
+                            &Project::blank(),
+                            &BTreeMap::new(),
+                            &full_text,
+                            0.0,
+                            base_fs * 0.8,
+                            &font_query,
+                            base_fs,
+                            raw_runs[0].fmt.bold,
+                            raw_runs[0].fmt.italic,
+                            "start",
+                        )
+                        .unwrap_or_default()
                     } else {
                         outline
                     };

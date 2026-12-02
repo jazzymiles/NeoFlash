@@ -902,18 +902,6 @@ impl Editor {
         }
         handles[idx] = target_stage;
 
-        let bw = (baseline_bounds[2] - baseline_bounds[0]).max(1.0);
-        let bh = (baseline_bounds[3] - baseline_bounds[1]).max(1.0);
-        let uv_points: Vec<[f64; 2]> = handles
-            .iter()
-            .map(|[sx, sy]| {
-                [
-                    ((sx - baseline_bounds[0]) / bw).clamp(-4.0, 5.0),
-                    ((sy - baseline_bounds[1]) / bh).clamp(-4.0, 5.0),
-                ]
-            })
-            .collect();
-
         self.ensure_key(false);
         let symbol = self.symbol_mut();
         let Some(layer) = symbol.timeline.layers.get_mut(layer_idx) else {
@@ -934,21 +922,6 @@ impl Editor {
                 *slot = warped_el.clone();
                 updated_els.push(warped_el);
             }
-            let mut fx = key
-                .vector_effects(id)
-                .cloned()
-                .unwrap_or(ElementVectorEffects {
-                    element_id: id.clone(),
-                    ..Default::default()
-                });
-            fx.envelope_warp = Some(EnvelopeWarp {
-                preset: EnvelopeWarpPreset::CustomGrid,
-                rows: 3,
-                cols: 3,
-                control_points: uv_points.clone(),
-                ..EnvelopeWarp::default()
-            });
-            key.set_vector_effects(fx);
         }
         if updated_els.is_empty() {
             return false;

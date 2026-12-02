@@ -1360,7 +1360,7 @@ fn flush_style_group_named(
             }
         };
 
-        for chunk in split_valid_command_chunks(commands) {
+        for chunk in split_fill_command_chunks(commands, approx_reason) {
             let id = format!("{prefix}-el-{elem_seq}");
             *elem_seq += 1;
             if let SwfPaint::Bitmap {
@@ -1439,7 +1439,7 @@ fn flush_style_group_named(
                 (c, None)
             }
         };
-        for chunk in split_valid_command_chunks(commands) {
+        for chunk in split_stroke_command_chunks(commands) {
             let id = format!("{prefix}-el-{elem_seq}");
             *elem_seq += 1;
             let kind = if let Some(grad) = &gradient {
@@ -1690,32 +1690,302 @@ fn assemble_stroke_polylines(edges: &[TwipEdge], scale: f64) -> Vec<PathCommand>
     cmds
 }
 
-fn split_valid_command_chunks(commands: Vec<PathCommand>) -> Vec<Vec<PathCommand>> {
-    if commands.len() <= MAX_PATH_COMMANDS && validate_path_commands(&commands).is_ok() {
-        return vec![commands];
-    }
-    // Split on `MoveTo` contour boundaries so each chunk stays <= MAX_PATH_COMMANDS.
-    let mut chunks = Vec::new();
-    let mut current = Vec::new();
+fn split_contours_by_moveto(commands: Vec<PathCommand>) -> Vec<Vec<PathCommand>> {
+    let mut contours = Vec::new();
     let mut contour = Vec::new();
     for cmd in commands {
         if matches!(cmd, PathCommand::MoveTo { .. }) && !contour.is_empty() {
-            if current.len() + contour.len() > MAX_PATH_COMMANDS && !current.is_empty() {
-                if validate_path_commands(&current).is_ok() {
-                    chunks.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-            }
-            if contour.len() <= MAX_PATH_COMMANDS {
-                current.append(&mut contour);
-            } else {
-                contour.clear();
-            }
+            contours.push(std::mem::take(&mut contour));
         }
         contour.push(cmd);
     }
     if !contour.is_empty() {
+        contours.push(contour);
+    }
+    contours
+}
+
+fn point_to_chord_dist_sq(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-18 {
+        let px = p[0] - a[0];
+        let py = p[1] - a[1];
+        return px * px + py * py;
+    }
+    let t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq;
+    let tc = t.clamp(0.0, 1.0);
+    let qx = a[0] + tc * dx;
+    let qy = a[1] + tc * dy;
+    (p[0] - qx).powi(2) + (p[1] - qy).powi(2)
+}
+
+fn seg_pair_merge_error_sq(
+    a: [f64; 2],
+    mid: [f64; 2],
+    c: [f64; 2],
+    s0: &PathCommand,
+    s1: &PathCommand,
+) -> f64 {
+    let mut err = point_to_chord_dist_sq(mid, a, c);
+    for cmd in [s0, s1] {
+        match *cmd {
+            PathCommand::QuadraticTo { cx, cy, .. } => {
+                err = err.max(point_to_chord_dist_sq([cx, cy], a, c));
+            }
+            PathCommand::CubicTo {
+                cx1, cy1, cx2, cy2, ..
+            } => {
+                err = err
+                    .max(point_to_chord_dist_sq([cx1, cy1], a, c))
+                    .max(point_to_chord_dist_sq([cx2, cy2], a, c));
+            }
+            _ => {}
+        }
+    }
+    err
+}
+
+fn simplify_overlimit_fill_contour(contour: &[PathCommand]) -> Vec<PathCommand> {
+    let Some(&PathCommand::MoveTo { x: sx, y: sy }) = contour.first() else {
+        return Vec::new();
+    };
+    let origin = [sx, sy];
+    let mut min_x = sx;
+    let mut max_x = sx;
+    let mut min_y = sy;
+    let mut max_y = sy;
+    let mut update_bbox = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    };
+
+    // Collect `(cmd, start_pt, end_pt)` for all segments in the ring.
+    let mut cur = origin;
+    let mut segs: Vec<(PathCommand, [f64; 2], [f64; 2])> = Vec::with_capacity(contour.len());
+    for cmd in &contour[1..] {
+        match *cmd {
+            PathCommand::MoveTo { .. } => {}
+            PathCommand::LineTo { x, y } => {
+                update_bbox(x, y);
+                let end = [x, y];
+                if (end[0] - cur[0]).abs() > 1e-9 || (end[1] - cur[1]).abs() > 1e-9 {
+                    segs.push((*cmd, cur, end));
+                    cur = end;
+                }
+            }
+            PathCommand::QuadraticTo { cx, cy, x, y } => {
+                update_bbox(cx, cy);
+                update_bbox(x, y);
+                let end = [x, y];
+                segs.push((*cmd, cur, end));
+                cur = end;
+            }
+            PathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } => {
+                update_bbox(cx1, cy1);
+                update_bbox(cx2, cy2);
+                update_bbox(x, y);
+                let end = [x, y];
+                segs.push((*cmd, cur, end));
+                cur = end;
+            }
+            PathCommand::Close => {
+                if (cur[0] - origin[0]).abs() > 1e-9 || (cur[1] - origin[1]).abs() > 1e-9 {
+                    segs.push((
+                        PathCommand::LineTo {
+                            x: origin[0],
+                            y: origin[1],
+                        },
+                        cur,
+                        origin,
+                    ));
+                    cur = origin;
+                }
+            }
+        }
+    }
+    if (cur[0] - origin[0]).abs() > 1e-9 || (cur[1] - origin[1]).abs() > 1e-9 {
+        segs.push((
+            PathCommand::LineTo {
+                x: origin[0],
+                y: origin[1],
+            },
+            cur,
+            origin,
+        ));
+    }
+
+    let max_segs = MAX_PATH_COMMANDS - 2; // MoveTo + <= 99,998 segs + Close <= 100,000
+
+    // Pass 1: exact collinear consecutive LineTo collapse.
+    if segs.len() > max_segs {
+        let mut collapsed: Vec<(PathCommand, [f64; 2], [f64; 2])> = Vec::with_capacity(segs.len());
+        for seg in segs {
+            if let Some(prev) = collapsed.last_mut()
+                && matches!(prev.0, PathCommand::LineTo { .. })
+                && matches!(seg.0, PathCommand::LineTo { .. })
+            {
+                let a = prev.1;
+                let b = prev.2;
+                let c = seg.2;
+                let ux = b[0] - a[0];
+                let uy = b[1] - a[1];
+                let vx = c[0] - b[0];
+                let vy = c[1] - b[1];
+                let cross = ux * vy - uy * vx;
+                let dot = ux * vx + uy * vy;
+                if cross.abs() <= 1e-9 && dot >= 0.0 {
+                    prev.0 = PathCommand::LineTo { x: c[0], y: c[1] };
+                    prev.2 = c;
+                    continue;
+                }
+            }
+            collapsed.push(seg);
+        }
+        segs = collapsed;
+    }
+
+    // Pass 2: bounded minimum-chordal-error pair merging down to `<= max_segs`.
+    let mut parity = 0usize;
+    while segs.len() > max_segs && segs.len() > 3 {
+        let excess = segs.len() - max_segs;
+        let offset = parity & 1;
+        parity += 1;
+        let pair_count = (segs.len().saturating_sub(offset)) / 2;
+        if pair_count == 0 {
+            break;
+        }
+        let mut candidates: Vec<(f64, usize)> = (0..pair_count)
+            .map(|p| {
+                let idx = offset + p * 2;
+                let err = seg_pair_merge_error_sq(
+                    segs[idx].1,
+                    segs[idx].2,
+                    segs[idx + 1].2,
+                    &segs[idx].0,
+                    &segs[idx + 1].0,
+                );
+                (err, idx)
+            })
+            .collect();
+        let take_n = excess.min(candidates.len());
+        if take_n < candidates.len() {
+            candidates.select_nth_unstable_by(take_n - 1, |a, b| a.0.total_cmp(&b.0));
+            candidates.truncate(take_n);
+        }
+        let mut merge_at = vec![false; segs.len()];
+        for (_, idx) in candidates {
+            merge_at[idx] = true;
+        }
+        let mut next_segs = Vec::with_capacity(segs.len() - take_n);
+        let mut i = 0usize;
+        while i < segs.len() {
+            if merge_at[i] && i + 1 < segs.len() {
+                let start = segs[i].1;
+                let end = segs[i + 1].2;
+                if (end[0] - start[0]).abs() > 1e-9 || (end[1] - start[1]).abs() > 1e-9 {
+                    next_segs.push((
+                        PathCommand::LineTo {
+                            x: end[0],
+                            y: end[1],
+                        },
+                        start,
+                        end,
+                    ));
+                }
+                i += 2;
+            } else {
+                next_segs.push(segs[i]);
+                i += 1;
+            }
+        }
+        segs = next_segs;
+    }
+
+    // Strip redundant closing LineTo if `Close` already returns to `origin`.
+    if segs.len() > 2
+        && let Some(&(PathCommand::LineTo { x, y }, _, _)) = segs.last()
+        && (x - origin[0]).abs() <= 1e-9
+        && (y - origin[1]).abs() <= 1e-9
+    {
+        segs.pop();
+    }
+
+    // Compute signed area on simplified vertices to ensure non-degenerate filled ring.
+    let mut double_area = 0.0;
+    for &(_, a, b) in &segs {
+        double_area += a[0] * b[1] - b[0] * a[1];
+    }
+    if let Some(&(_, _, last_end)) = segs.last() {
+        double_area += last_end[0] * origin[1] - origin[0] * last_end[1];
+    }
+
+    if segs.len() >= 2 && segs.len() <= max_segs && double_area.abs() > 1e-9 {
+        let mut out = Vec::with_capacity(segs.len() + 2);
+        out.push(PathCommand::MoveTo {
+            x: origin[0],
+            y: origin[1],
+        });
+        for (cmd, _, _) in segs {
+            out.push(cmd);
+        }
+        out.push(PathCommand::Close);
+        if out.len() <= MAX_PATH_COMMANDS && validate_path_commands(&out).is_ok() {
+            return out;
+        }
+    }
+
+    // Non-degenerate bounding-box fallback so valid SWF artwork is never dropped completely.
+    let x1 = if (max_x - min_x).abs() < 0.05 {
+        min_x + 0.05
+    } else {
+        max_x
+    };
+    let y1 = if (max_y - min_y).abs() < 0.05 {
+        min_y + 0.05
+    } else {
+        max_y
+    };
+    vec![
+        PathCommand::MoveTo { x: min_x, y: min_y },
+        PathCommand::LineTo { x: x1, y: min_y },
+        PathCommand::LineTo { x: x1, y: y1 },
+        PathCommand::LineTo { x: min_x, y: y1 },
+        PathCommand::Close,
+    ]
+}
+
+fn split_fill_command_chunks(
+    commands: Vec<PathCommand>,
+    approx_reason: &mut Option<&'static str>,
+) -> Vec<Vec<PathCommand>> {
+    if commands.len() <= MAX_PATH_COMMANDS && validate_path_commands(&commands).is_ok() {
+        return vec![commands];
+    }
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for mut contour in split_contours_by_moveto(commands) {
+        if contour.len() > MAX_PATH_COMMANDS {
+            contour = simplify_overlimit_fill_contour(&contour);
+            approx_reason.get_or_insert(
+                "Dense SWF fill contour simplified to fit the 100,000 path-command limit.",
+            );
+        }
+        if contour.is_empty() || contour.len() > MAX_PATH_COMMANDS {
+            continue;
+        }
         if current.len() + contour.len() > MAX_PATH_COMMANDS && !current.is_empty() {
             if validate_path_commands(&current).is_ok() {
                 chunks.push(std::mem::take(&mut current));
@@ -1723,9 +1993,96 @@ fn split_valid_command_chunks(commands: Vec<PathCommand>) -> Vec<Vec<PathCommand
                 current.clear();
             }
         }
-        if contour.len() <= MAX_PATH_COMMANDS {
-            current.extend(contour);
+        current.extend(contour);
+    }
+    if !current.is_empty() && validate_path_commands(&current).is_ok() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn split_overlimit_stroke_contour(contour: &[PathCommand]) -> Vec<Vec<PathCommand>> {
+    let Some(&PathCommand::MoveTo { x: sx, y: sy }) = contour.first() else {
+        return Vec::new();
+    };
+    let origin = [sx, sy];
+    let mut cur = origin;
+    let mut segs: Vec<(PathCommand, [f64; 2])> = Vec::with_capacity(contour.len());
+    for cmd in &contour[1..] {
+        match *cmd {
+            PathCommand::MoveTo { x, y } => {
+                cur = [x, y];
+            }
+            PathCommand::LineTo { x, y }
+            | PathCommand::QuadraticTo { x, y, .. }
+            | PathCommand::CubicTo { x, y, .. } => {
+                let end = [x, y];
+                segs.push((*cmd, end));
+                cur = end;
+            }
+            PathCommand::Close => {
+                if (cur[0] - origin[0]).abs() > 1e-9 || (cur[1] - origin[1]).abs() > 1e-9 {
+                    segs.push((
+                        PathCommand::LineTo {
+                            x: origin[0],
+                            y: origin[1],
+                        },
+                        origin,
+                    ));
+                    cur = origin;
+                }
+            }
         }
+    }
+    let max_per_chunk = MAX_PATH_COMMANDS - 1;
+    let mut out = Vec::new();
+    let mut run_start = origin;
+    for slice in segs.chunks(max_per_chunk) {
+        if slice.is_empty() {
+            continue;
+        }
+        let mut chunk = Vec::with_capacity(slice.len() + 1);
+        chunk.push(PathCommand::MoveTo {
+            x: run_start[0],
+            y: run_start[1],
+        });
+        for &(cmd, _) in slice {
+            chunk.push(cmd);
+        }
+        run_start = slice.last().unwrap().1;
+        if validate_path_commands(&chunk).is_ok() {
+            out.push(chunk);
+        }
+    }
+    out
+}
+
+fn split_stroke_command_chunks(commands: Vec<PathCommand>) -> Vec<Vec<PathCommand>> {
+    if commands.len() <= MAX_PATH_COMMANDS && validate_path_commands(&commands).is_ok() {
+        return vec![commands];
+    }
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for contour in split_contours_by_moveto(commands) {
+        if contour.len() > MAX_PATH_COMMANDS {
+            if !current.is_empty() {
+                if validate_path_commands(&current).is_ok() {
+                    chunks.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+            chunks.extend(split_overlimit_stroke_contour(&contour));
+            continue;
+        }
+        if current.len() + contour.len() > MAX_PATH_COMMANDS && !current.is_empty() {
+            if validate_path_commands(&current).is_ok() {
+                chunks.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        current.extend(contour);
     }
     if !current.is_empty() && validate_path_commands(&current).is_ok() {
         chunks.push(current);
@@ -1762,5 +2119,51 @@ mod tests {
         assert!(r > 225 && (115..130).contains(&g) && b == 255 && a == 255);
         assert_eq!(paint.sample_at_unit(200. / 255.), [0, 0, 255, 255]);
         assert_eq!(paint.sample_at_unit(225. / 255.), [255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn io28_overlimit_fill_simplifies_with_warning_and_stroke_splits_cleanly() {
+        // 1. Closed filled contour with 100,002 commands (MoveTo + 100,000 non-collinear circle LineTos + Close).
+        let n = 100_000usize;
+        let r = 500.0;
+        let mut fill_cmds = Vec::with_capacity(n + 2);
+        fill_cmds.push(PathCommand::MoveTo { x: r, y: 0.0 });
+        for i in 1..=n {
+            let a = (i as f64) * std::f64::consts::TAU / (n as f64);
+            fill_cmds.push(PathCommand::LineTo {
+                x: r * a.cos(),
+                y: r * a.sin(),
+            });
+        }
+        fill_cmds.push(PathCommand::Close);
+        assert_eq!(fill_cmds.len(), 100_002);
+
+        let mut approx = None;
+        let fill_chunks = split_fill_command_chunks(fill_cmds, &mut approx);
+        assert_eq!(fill_chunks.len(), 1, "filled contour must not be dropped");
+        assert!(fill_chunks[0].len() <= MAX_PATH_COMMANDS);
+        assert_eq!(fill_chunks[0].last(), Some(&PathCommand::Close));
+        assert!(validate_path_commands(&fill_chunks[0]).is_ok());
+        assert!(
+            approx.is_some(),
+            "must record approximation reason for swf_shape_approximated"
+        );
+
+        // 2. Open stroke contour with 100,001 commands (MoveTo + 100,000 LineTos).
+        let mut stroke_cmds = Vec::with_capacity(100_001);
+        stroke_cmds.push(PathCommand::MoveTo { x: 0.0, y: 0.0 });
+        for i in 1..=100_000usize {
+            stroke_cmds.push(PathCommand::LineTo {
+                x: i as f64 * 0.1,
+                y: ((i % 7) as f64) * 2.0,
+            });
+        }
+        let stroke_chunks = split_stroke_command_chunks(stroke_cmds);
+        assert_eq!(stroke_chunks.len(), 2);
+        assert_eq!(stroke_chunks[0].len(), MAX_PATH_COMMANDS);
+        assert_eq!(stroke_chunks[1].len(), 2);
+        for chunk in &stroke_chunks {
+            assert!(validate_path_commands(chunk).is_ok());
+        }
     }
 }

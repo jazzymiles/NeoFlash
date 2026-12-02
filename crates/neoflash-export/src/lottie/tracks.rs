@@ -62,43 +62,46 @@ impl<'a> LottieBuilder<'a> {
         // layer. In Lottie, `layers[0]` is rendered on top, so iterate in reverse order.
         for layer in timeline.layers.iter().rev() {
             self.check_cancelled()?;
-            for kf in &layer.keyframes {
-                if let Some(audio) = self.stream_audio_layer(layer, kf, total_frames, next_ind) {
-                    lottie_layers.push(audio);
-                    next_ind += 1;
-                    self.exported_count += 1;
-                } else if kf.sound.is_some() {
-                    self.add_note_coded(
-                        LottieNoteKind::NotExported,
-                        Some("LOTTIE_TIMELINE_SOUND"),
-                        format!("Layer '{}' (frame {})", layer.name, kf.frame + 1),
-                        "This playback mode, envelope or player profile cannot reproduce the authored sound. lottie-web can export a simple streamed WAV or MP3.",
-                        Some(symbol_id.to_owned()),
-                        Some(layer.id.clone()),
-                        Some(kf.frame),
-                    );
-                }
-                if kf.video.is_some() {
-                    self.add_note_coded(
-                        LottieNoteKind::NotExported,
-                        Some("LOTTIE_TIMELINE_VIDEO"),
-                        format!("Layer '{}' (frame {})", layer.name, kf.frame + 1),
-                        format!(
-                            "timeline video span is not supported in Lottie v{LOTTIE_VERSION} export."
-                        ),
-                        Some(symbol_id.to_owned()),
-                        Some(layer.id.clone()),
-                        Some(kf.frame),
-                    );
-                }
-            }
-            if matches!(
-                layer.properties.role,
-                LayerRole::Guide | LayerRole::Folder | LayerRole::Mask
-            ) {
+            if matches!(layer.properties.role, LayerRole::Guide | LayerRole::Folder) {
                 continue;
             }
             if !self.options.include_hidden_layers && !layer_effectively_visible(timeline, layer) {
+                continue;
+            }
+            if layer.properties.role != LayerRole::Mask {
+                for kf in &layer.keyframes {
+                    if let Some(audio) = self.stream_audio_layer(layer, kf, total_frames, next_ind)
+                    {
+                        lottie_layers.push(audio);
+                        next_ind += 1;
+                        self.exported_count += 1;
+                    } else if kf.sound.is_some() {
+                        self.add_note_coded(
+                            LottieNoteKind::NotExported,
+                            Some("LOTTIE_TIMELINE_SOUND"),
+                            format!("Layer '{}' (frame {})", layer.name, kf.frame + 1),
+                            "This playback mode, envelope or player profile cannot reproduce the authored sound. lottie-web can export a simple streamed WAV or MP3.",
+                            Some(symbol_id.to_owned()),
+                            Some(layer.id.clone()),
+                            Some(kf.frame),
+                        );
+                    }
+                    if kf.video.is_some() {
+                        self.add_note_coded(
+                            LottieNoteKind::NotExported,
+                            Some("LOTTIE_TIMELINE_VIDEO"),
+                            format!("Layer '{}' (frame {})", layer.name, kf.frame + 1),
+                            format!(
+                                "timeline video span is not supported in Lottie v{LOTTIE_VERSION} export."
+                            ),
+                            Some(symbol_id.to_owned()),
+                            Some(layer.id.clone()),
+                            Some(kf.frame),
+                        );
+                    }
+                }
+            }
+            if layer.properties.role == LayerRole::Mask {
                 continue;
             }
 
@@ -428,21 +431,54 @@ impl<'a> LottieBuilder<'a> {
         };
 
         let mut tracks: Vec<String> = Vec::new();
-        let mut track_samples: BTreeMap<String, Vec<(u32, Element)>> = BTreeMap::new();
-        for f in &sample_frames {
+        let mut track_runs: BTreeMap<String, Vec<Vec<(u32, Element)>>> = BTreeMap::new();
+        let mut open_runs: BTreeMap<String, Vec<(u32, Element)>> = BTreeMap::new();
+        for &f in &sample_frames {
             self.check_cancelled()?;
-            for el in sample_filtered_frame(*f) {
-                if !track_samples.contains_key(&el.id) {
+            let mut seen_visible = BTreeSet::new();
+            for el in sample_filtered_frame(f) {
+                if !track_runs.contains_key(&el.id) {
                     tracks.push(el.id.clone());
-                    track_samples.insert(el.id.clone(), Vec::new());
+                    track_runs.insert(el.id.clone(), Vec::new());
                 }
-                if el.visible
-                    && let Some(vec) = track_samples.get_mut(&el.id)
+                if el.visible {
+                    seen_visible.insert(el.id.clone());
+                    open_runs.entry(el.id.clone()).or_default().push((f, el));
+                }
+            }
+            let closed_ids: Vec<String> = open_runs
+                .keys()
+                .filter(|id| !seen_visible.contains(*id))
+                .cloned()
+                .collect();
+            for id in closed_ids {
+                if let Some(run) = open_runs.remove(&id)
+                    && !run.is_empty()
+                    && let Some(runs) = track_runs.get_mut(&id)
                 {
-                    vec.push((*f, el));
+                    runs.push(run);
                 }
             }
         }
+        for (id, run) in open_runs {
+            if !run.is_empty()
+                && let Some(runs) = track_runs.get_mut(&id)
+            {
+                runs.push(run);
+            }
+        }
+
+        // Flatten all samples per element for parent-matrix lookup, while emitting separate Lottie
+        // layers for each contiguous presence interval (`IO-78`).
+        let track_samples: BTreeMap<String, Vec<(u32, Element)>> = track_runs
+            .iter()
+            .map(|(id, runs)| {
+                (
+                    id.clone(),
+                    runs.iter().flat_map(|r| r.iter().cloned()).collect(),
+                )
+            })
+            .collect();
 
         // Pre-detect consistent intra-layer `element_parents` links (`child_id -> parent_id`)
         // across this span when no camera warp is active, so children can emit native Lottie
@@ -507,84 +543,98 @@ impl<'a> LottieBuilder<'a> {
             }
         }
 
-        let mut emitted_ind_by_element: BTreeMap<String, u32> = BTreeMap::new();
-        let mut pending_parent_patch: Vec<(usize, String)> = Vec::new();
+        let mut emitted_runs_by_element: BTreeMap<String, Vec<(u32, u32, u32)>> = BTreeMap::new();
+        let mut pending_parent_patch: Vec<(usize, String, u32, u32)> = Vec::new();
         let mut out = Vec::new();
         for element_id in tracks.into_iter().rev() {
             self.check_cancelled()?;
-            let Some(mut samples) = track_samples.remove(&element_id) else {
+            let Some(runs) = track_runs.remove(&element_id) else {
                 continue;
             };
-            let mut effective_origin = origin_offset;
-            let mut parent_target_id: Option<String> = None;
-            let world_samples_for_mask: Vec<(u32, Transform)> =
-                samples.iter().map(|(f, e)| (*f, e.transform)).collect();
+            for mut samples in runs.into_iter().rev() {
+                if samples.is_empty() {
+                    continue;
+                }
+                let run_start = samples.first().unwrap().0;
+                let run_end = samples.last().unwrap().0 + 1;
+                let mut effective_origin = origin_offset;
+                let mut parent_target_id: Option<String> = None;
+                let world_samples_for_mask: Vec<(u32, Transform)> =
+                    samples.iter().map(|(f, e)| (*f, e.transform)).collect();
 
-            if let Some(pid) = stable_parent_of.get(&element_id)
-                && let Some((pmap, panchor)) = parent_world_tracks.get(pid)
-                && samples.iter().all(|(f, _)| pmap.contains_key(f))
-            {
-                let mut converted_ok = true;
-                let mut local_samples = Vec::with_capacity(samples.len());
-                for (f, mut el) in samples.iter().cloned() {
-                    let pm = pmap[&f];
-                    let Some(inv_pm) = invert_affine(pm) else {
-                        converted_ok = false;
-                        break;
-                    };
-                    let local_m = neoflash_core::affine_multiply(
-                        inv_pm,
-                        neoflash_core::transform_matrix(el.transform),
-                    );
-                    let Some(lt) = Transform::from_matrix(local_m) else {
-                        converted_ok = false;
-                        break;
-                    };
-                    el.transform.x = lt.x;
-                    el.transform.y = lt.y;
-                    el.transform.scale_x = lt.scale_x;
-                    el.transform.scale_y = lt.scale_y;
-                    el.transform.rotation = lt.rotation;
-                    el.transform.skew = lt.skew;
-                    local_samples.push((f, el));
+                if let Some(pid) = stable_parent_of.get(&element_id)
+                    && let Some((pmap, panchor)) = parent_world_tracks.get(pid)
+                    && samples.iter().all(|(f, _)| pmap.contains_key(f))
+                {
+                    let mut converted_ok = true;
+                    let mut local_samples = Vec::with_capacity(samples.len());
+                    for (f, mut el) in samples.iter().cloned() {
+                        let pm = pmap[&f];
+                        let Some(inv_pm) = invert_affine(pm) else {
+                            converted_ok = false;
+                            break;
+                        };
+                        let local_m = neoflash_core::affine_multiply(
+                            inv_pm,
+                            neoflash_core::transform_matrix(el.transform),
+                        );
+                        let Some(lt) = Transform::from_matrix(local_m) else {
+                            converted_ok = false;
+                            break;
+                        };
+                        el.transform.x = lt.x;
+                        el.transform.y = lt.y;
+                        el.transform.scale_x = lt.scale_x;
+                        el.transform.scale_y = lt.scale_y;
+                        el.transform.rotation = lt.rotation;
+                        el.transform.skew = lt.skew;
+                        local_samples.push((f, el));
+                    }
+                    if converted_ok {
+                        samples = local_samples;
+                        effective_origin = *panchor;
+                        parent_target_id = Some(pid.clone());
+                    }
                 }
-                if converted_ok {
-                    samples = local_samples;
-                    effective_origin = *panchor;
-                    parent_target_id = Some(pid.clone());
-                }
-            }
 
-            let emitted_layers = self.emit_element_track(
-                symbol_id,
-                timeline,
-                layer,
-                samples,
-                &world_samples_for_mask,
-                dense,
-                total_frames,
-                layer_bm,
-                layer_synced,
-                mask_layer,
-                effective_origin,
-                origin_offset,
-                stack,
-                next_ind,
-            )?;
-            if !emitted_layers.is_empty() {
-                let content_idx_in_out = out.len() + emitted_layers.len() - 1;
-                if let Some(ind_u64) = emitted_layers.last().and_then(|v| v["ind"].as_u64()) {
-                    emitted_ind_by_element.insert(element_id.clone(), ind_u64 as u32);
+                let emitted_layers = self.emit_element_track(
+                    symbol_id,
+                    timeline,
+                    layer,
+                    samples,
+                    &world_samples_for_mask,
+                    dense,
+                    total_frames,
+                    layer_bm,
+                    layer_synced,
+                    mask_layer,
+                    effective_origin,
+                    origin_offset,
+                    stack,
+                    next_ind,
+                )?;
+                if !emitted_layers.is_empty() {
+                    let content_idx_in_out = out.len() + emitted_layers.len() - 1;
+                    if let Some(ind_u64) = emitted_layers.last().and_then(|v| v["ind"].as_u64()) {
+                        emitted_runs_by_element
+                            .entry(element_id.clone())
+                            .or_default()
+                            .push((run_start, run_end, ind_u64 as u32));
+                    }
+                    if let Some(pid) = parent_target_id {
+                        pending_parent_patch.push((content_idx_in_out, pid, run_start, run_end));
+                    }
+                    out.extend(emitted_layers);
                 }
-                if let Some(pid) = parent_target_id {
-                    pending_parent_patch.push((content_idx_in_out, pid));
-                }
-                out.extend(emitted_layers);
             }
         }
 
-        for (layer_idx, pid) in pending_parent_patch {
-            if let Some(&p_ind) = emitted_ind_by_element.get(&pid)
+        for (layer_idx, pid, c_start, c_end) in pending_parent_patch {
+            if let Some(p_runs) = emitted_runs_by_element.get(&pid)
+                && let Some(&(_, _, p_ind)) = p_runs
+                    .iter()
+                    .find(|&&(ps, pe, _)| ps <= c_start && pe >= c_end)
+                    .or_else(|| p_runs.first())
                 && let Some(obj) = out.get_mut(layer_idx).and_then(Value::as_object_mut)
             {
                 obj.insert("parent".into(), json!(p_ind));

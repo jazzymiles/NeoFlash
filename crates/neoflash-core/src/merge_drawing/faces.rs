@@ -602,10 +602,12 @@ pub fn paint_bucket_planar_face_in_metric(
         });
     }
 
-    // Trace all minimal planar faces and pick the smallest positive-area face containing `seed`.
+    // Trace all minimal planar cycles: positive signed area = bounded interior faces, negative
+    // signed area = exterior perimeters of disconnected obstacle components (`ED-25`).
     let mut visited_half: std::collections::HashSet<(usize, usize)> =
         std::collections::HashSet::new();
     let mut best_face: Option<(f64, Vec<[f64; 2]>)> = None;
+    let mut obstacle_boundaries: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
 
     for u in 0..adj.len() {
         for &v in &adj[u] {
@@ -647,32 +649,85 @@ pub fn paint_bucket_planar_face_in_metric(
                 let q = cycle[(i + 1) % cycle.len()];
                 signed_area2 += p[0] * q[1] - q[0] * p[1];
             }
-            let area = 0.5 * signed_area2.abs();
+            let signed_area = 0.5 * signed_area2;
+            let area = signed_area.abs();
             if area <= 1e-2 {
                 continue;
             }
             let mut ring = cycle.clone();
             ring.push(cycle[0]);
-            if point_in_rings(seed, &[ring.clone()], FillRule::EvenOdd)
-                && best_face.as_ref().is_none_or(|(best_a, _)| area < *best_a)
-            {
-                best_face = Some((area, ring));
+            if signed_area > 0.0 {
+                if point_in_rings(seed, std::slice::from_ref(&ring), FillRule::EvenOdd)
+                    && best_face.as_ref().is_none_or(|(best_a, _)| area < *best_a)
+                {
+                    best_face = Some((area, ring));
+                }
+            } else {
+                obstacle_boundaries.push((area, ring));
             }
         }
     }
 
-    let Some((_, ring)) = best_face else {
+    let Some((outer_area, outer_ring)) = best_face else {
         return Ok(None);
     };
-    let mut cmds = Vec::with_capacity(ring.len() + 1);
-    cmds.push(PathCommand::MoveTo {
-        x: ring[0][0],
-        y: ring[0][1],
-    });
-    for &[x, y] in &ring[1..ring.len().saturating_sub(1)] {
-        cmds.push(PathCommand::LineTo { x, y });
+
+    // Collect disconnected inner obstacle boundaries strictly inside `outer_ring` that do not
+    // enclose `seed` and are not nested inside another excluded obstacle (`ED-25`).
+    let candidate_holes: Vec<(f64, Vec<[f64; 2]>)> = obstacle_boundaries
+        .into_iter()
+        .filter(|(hole_area, hole_ring)| {
+            *hole_area + 1e-2 < outer_area
+                && !point_in_rings(seed, std::slice::from_ref(hole_ring), FillRule::NonZero)
+                && point_in_rings(
+                    hole_ring[0],
+                    std::slice::from_ref(&outer_ring),
+                    FillRule::EvenOdd,
+                )
+                && !outer_ring
+                    .iter()
+                    .any(|&op| dist_sq(op, hole_ring[0]) <= SNAP_EPS * SNAP_EPS)
+        })
+        .collect();
+
+    let mut direct_holes: Vec<&Vec<[f64; 2]>> = Vec::new();
+    for (idx, (hole_area, hole_ring)) in candidate_holes.iter().enumerate() {
+        let nested_in_other =
+            candidate_holes
+                .iter()
+                .enumerate()
+                .any(|(other_idx, (other_area, other_ring))| {
+                    other_idx != idx
+                        && *other_area > *hole_area + 1e-2
+                        && point_in_rings(
+                            hole_ring[0],
+                            std::slice::from_ref(other_ring),
+                            FillRule::NonZero,
+                        )
+                });
+        if !nested_in_other {
+            direct_holes.push(hole_ring);
+        }
     }
-    cmds.push(PathCommand::Close);
+
+    let mut cmds = Vec::with_capacity(
+        outer_ring.len() + 1 + direct_holes.iter().map(|h| h.len() + 1).sum::<usize>(),
+    );
+    let append_closed_ring = |cmds: &mut Vec<PathCommand>, ring: &[[f64; 2]]| {
+        cmds.push(PathCommand::MoveTo {
+            x: ring[0][0],
+            y: ring[0][1],
+        });
+        for &[x, y] in &ring[1..ring.len().saturating_sub(1)] {
+            cmds.push(PathCommand::LineTo { x, y });
+        }
+        cmds.push(PathCommand::Close);
+    };
+    append_closed_ring(&mut cmds, &outer_ring);
+    for hole in direct_holes {
+        append_closed_ring(&mut cmds, hole);
+    }
+    validate_path_commands(&cmds)?;
     Ok(Some(cmds))
 }
 
@@ -781,13 +836,18 @@ pub fn apply_brush_stroke_with_mode(
             let Some((brush_cmds, brush_rule)) = element_world_commands(&brush) else {
                 return Vec::new();
             };
+            let selected_set: std::collections::HashSet<&str> =
+                selected_ids.iter().map(String::as_str).collect();
             let mut mask_cmds = Vec::new();
             for el in elements.iter() {
-                if selected_ids.contains(&el.id)
+                if selected_set.contains(el.id.as_str())
                     && is_merge_fill(el)
-                    && let Some((c, _)) = element_world_commands(el)
+                    && let Some((c, el_rule)) = element_world_commands(el)
                 {
-                    mask_cmds.extend(c);
+                    let rings = flatten_closed_rings(&c);
+                    for island in dissolve_rings_to_islands(&rings, el_rule) {
+                        mask_cmds.extend(island);
+                    }
                 }
             }
             if mask_cmds.is_empty() {

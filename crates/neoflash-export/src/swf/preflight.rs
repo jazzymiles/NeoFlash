@@ -348,6 +348,16 @@ pub(super) fn preflight_swf_publish_inner(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> FlaCompatibilityReport {
+    preflight_swf_publish_inner_with_prepared(project, options, strict, None)
+}
+
+#[must_use]
+pub(super) fn preflight_swf_publish_inner_with_prepared(
+    project: &Project,
+    options: &SwfPublishOptions,
+    strict: bool,
+    prepared_opt: Option<&PreparedSwfProjectScripts>,
+) -> FlaCompatibilityReport {
     let equivalent_fla_profile = match options.profile {
         SwfPublishProfile::FlashPlayer8Avm1 => FlaTargetProfile::LegacyFlash8,
         SwfPublishProfile::FlashPlayer9Avm2 => FlaTargetProfile::LegacyFlashCS4,
@@ -357,21 +367,49 @@ pub(super) fn preflight_swf_publish_inner(
     let published_project_cow = crate::strip_skipped_foreign_scripts(project);
 
     // 1. Document settings & scenes
-    report.push(
-        "swf_document_header",
-        FlaCompatibilityCategory::DocumentSettings,
-        FlaCompatibilityStatus::Exact,
-        format!("project:{}", project.name),
-        format!(
-            "SWF header {}x{} px ({}x{} twips), profile {:?} ({:?}).",
-            project.width,
-            project.height,
-            project.width.saturating_mul(20),
-            project.height.saturating_mul(20),
-            options.profile,
-            options.compression
-        ),
-    );
+    let effective_swf_version = options.effective_swf_version();
+    if effective_swf_version < options.profile.swf_version() {
+        report.push(
+            "swf_version_override_below_profile",
+            FlaCompatibilityCategory::DocumentSettings,
+            FlaCompatibilityStatus::Blocking,
+            "SwfPublishOptions.swf_version_override",
+            format!(
+                "SWF version override {} is older than {:?} (minimum SWF version {}).",
+                effective_swf_version,
+                options.profile,
+                options.profile.swf_version()
+            ),
+        );
+    } else if options.compression == SwfCompression::LzmaZws && effective_swf_version < 13 {
+        report.push(
+            "swf_lzma_version_mismatch",
+            FlaCompatibilityCategory::DocumentSettings,
+            FlaCompatibilityStatus::Blocking,
+            "SwfPublishOptions.compression",
+            format!(
+                "LZMA (ZWS) compression requires SWF version 13 or later (Flash Player 11.4+), which is incompatible with {:?} (SWF version {}). Choose Deflate (CWS), Uncompressed (FWS), or set swf_version_override >= 13.",
+                options.profile, effective_swf_version
+            ),
+        );
+    } else {
+        report.push(
+            "swf_document_header",
+            FlaCompatibilityCategory::DocumentSettings,
+            FlaCompatibilityStatus::Exact,
+            format!("project:{}", project.name),
+            format!(
+                "SWF v{} header {}x{} px ({}x{} twips), profile {:?} ({:?}).",
+                effective_swf_version,
+                project.width,
+                project.height,
+                project.width.saturating_mul(20),
+                project.height.saturating_mul(20),
+                options.profile,
+                options.compression
+            ),
+        );
+    }
     if !(1..=255).contains(&project.fps) {
         report.push(
             "swf_frame_rate_limit",
@@ -606,13 +644,20 @@ pub(super) fn preflight_swf_publish_inner(
         );
     }
     let project = published_project_cow.as_ref();
+    let owned_prepared;
+    let prepared_scripts = match prepared_opt {
+        Some(p) => p,
+        None => {
+            owned_prepared = PreparedSwfProjectScripts::prepare(project);
+            &owned_prepared
+        }
+    };
 
     let mut has_avm1_scripts = false;
     let mut has_avm2_scripts = false;
     let mut parsed_external_as3_classes: BTreeMap<String, AbcClassSpec> = BTreeMap::new();
     let mut source_loc_by_qname: BTreeMap<String, String> = BTreeMap::new();
     let mut used_avm2_symbol_classes: BTreeMap<String, String> = BTreeMap::new();
-    let included_source_paths = swf_collect_included_source_paths(project);
 
     // 2. Inspect external sources first so class definitions are available for document/symbol validation
     for (idx, src) in project.sources.iter().enumerate() {
@@ -636,34 +681,28 @@ pub(super) fn preflight_swf_publish_inner(
             }
             ScriptLanguage::ActionScript3 => {
                 has_avm2_scripts = true;
-                let norm_src_lower = src
-                    .path
-                    .trim()
-                    .replace('\\', "/")
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase();
-                let expanded_res =
-                    expand_swf_includes(project, src.language, &src.path, &src.source);
-                let is_included_snippet = included_source_paths.contains(&norm_src_lower)
-                    && expanded_res
-                        .as_ref()
-                        .is_ok_and(|expanded| !as3_source_declares_package_or_class(expanded));
-                let parsed_spec = if is_included_snippet {
-                    None
-                } else {
-                    expanded_res.as_ref().ok().and_then(|expanded| {
-                        try_compile_avm2_source_in_project(Some(project), expanded, true).ok()
-                    })
-                };
-                let compile_issue = match &expanded_res {
-                    Err(err) => Some(err.clone()),
-                    Ok(expanded) if is_included_snippet => {
-                        try_compile_avm2_source_in_project(Some(project), expanded, false).err()
-                    }
-                    Ok(expanded) => {
-                        try_compile_avm2_source_in_project(Some(project), expanded, true).err()
-                    }
-                };
+                let (is_included_snippet, parsed_spec, compile_issue) =
+                    if let Some(prep) = prepared_scripts.as3_sources_by_idx.get(&idx) {
+                        match (&prep.expanded, &prep.parsed_spec) {
+                            (Err(err), _) => (false, None, Some(err.clone())),
+                            (Ok(_), Some(Err(err))) => {
+                                (prep.is_included_snippet, None, Some(err.clone()))
+                            }
+                            (Ok(_), Some(Ok(raw_spec))) => {
+                                match prepared_scripts.validate_spec(raw_spec) {
+                                    Ok(validated) => (
+                                        prep.is_included_snippet,
+                                        (!prep.is_included_snippet).then_some(validated),
+                                        None,
+                                    ),
+                                    Err(err) => (prep.is_included_snippet, None, Some(err)),
+                                }
+                            }
+                            (Ok(_), None) => (prep.is_included_snippet, None, None),
+                        }
+                    } else {
+                        (false, None, None)
+                    };
                 let duplicate_qname = if compile_issue.is_none()
                     && options.profile.is_avm2()
                     && !options.scriptless_mode
@@ -739,8 +778,7 @@ pub(super) fn preflight_swf_publish_inner(
             }
             ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
                 has_avm1_scripts = true;
-                let compile_issue = swf_script_compilation_issue(
-                    project,
+                let compile_issue = prepared_scripts.validate_script_source(
                     src.language,
                     &src.path,
                     &src.source,
@@ -1139,8 +1177,7 @@ pub(super) fn preflight_swf_publish_inner(
                 }
                 ScriptLanguage::ActionScript3 => {
                     has_avm2_scripts = true;
-                    let compile_issue = swf_script_compilation_issue(
-                        project,
+                    let compile_issue = prepared_scripts.validate_script_source(
                         fs.script.language,
                         "",
                         &fs.script.source,
@@ -1177,8 +1214,7 @@ pub(super) fn preflight_swf_publish_inner(
                 }
                 ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
                     has_avm1_scripts = true;
-                    let compile_issue = swf_script_compilation_issue(
-                        project,
+                    let compile_issue = prepared_scripts.validate_script_source(
                         fs.script.language,
                         "",
                         &fs.script.source,
@@ -1544,8 +1580,7 @@ pub(super) fn preflight_swf_publish_inner(
                                         continue;
                                     }
                                 }
-                                let compile_issue = swf_script_compilation_issue(
-                                    project,
+                                let compile_issue = prepared_scripts.validate_script_source(
                                     os.script.language,
                                     "",
                                     &os.script.source,

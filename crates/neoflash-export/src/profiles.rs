@@ -185,6 +185,17 @@ pub struct NetworkSimulationProfile {
     pub extra_asset_delay_ms: u32,
 }
 
+/// Delivery target route carried by a [`PublishProfile`] (`IO-08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PublishDeliveryRoute {
+    #[default]
+    Html5,
+    CriteoZip,
+    NativeBanner,
+    DesktopApp,
+}
+
 /// Named, serializable document publish profile (`T-116`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishProfile {
@@ -195,6 +206,10 @@ pub struct PublishProfile {
     /// A Criteo HTML5 ZIP delivery profile and its budget for the complete archive, in KiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteo_max_zip_kib: Option<u32>,
+    /// Optional explicit delivery target route (`CriteoZip`, `NativeBanner`, `DesktopApp`) so
+    /// built-in and custom presets round-trip losslessly through JSON (`IO-08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_route: Option<PublishDeliveryRoute>,
     /// Optional custom HTML wrapper template with `$TITLE`, `$WIDTH`, `$HEIGHT`, `$BG`, `$FPS`,
     /// `$SCRIPT_BUNDLE`, `$RUNTIME_SCRIPT`, and `$PROJECT_JSON` tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +232,7 @@ impl Default for PublishProfile {
             options: ExportOptions::default(),
             html_template: None,
             criteo_max_zip_kib: None,
+            delivery_route: None,
             network_profile: NetworkSimulationProfile::default(),
             render_mode: neoflash_core::HtmlRenderMode::Canvas,
         }
@@ -231,8 +247,25 @@ impl PublishProfile {
             options,
             html_template: None,
             criteo_max_zip_kib: None,
+            delivery_route: None,
             network_profile: NetworkSimulationProfile::default(),
             render_mode: neoflash_core::HtmlRenderMode::Canvas,
+        }
+    }
+
+    /// Resolve the effective delivery route, honoring both explicit `delivery_route` and legacy
+    /// `criteo_max_zip_kib` profiles (`IO-08`).
+    #[must_use]
+    pub fn effective_delivery_route(&self) -> PublishDeliveryRoute {
+        match self.delivery_route {
+            Some(PublishDeliveryRoute::Html5) | None => {
+                if self.criteo_max_zip_kib.is_some() {
+                    PublishDeliveryRoute::CriteoZip
+                } else {
+                    PublishDeliveryRoute::Html5
+                }
+            }
+            Some(other) => other,
         }
     }
 
@@ -244,17 +277,19 @@ impl PublishProfile {
             ));
         }
         self.options.validated().map_err(ExportError::Options)?;
-        if let Some(kib) = self.criteo_max_zip_kib {
-            if !(1..=5000).contains(&kib) {
-                return Err(ExportError::Options(
-                    "Criteo ZIP budget must be between 1 and 5000 KiB.".into(),
-                ));
-            }
-            if self.html_template.is_some() {
-                return Err(ExportError::Options(
-                    "Criteo ZIP uses its own offline HTML template.".into(),
-                ));
-            }
+        if let Some(kib) = self.criteo_max_zip_kib
+            && !(1..=5000).contains(&kib)
+        {
+            return Err(ExportError::Options(
+                "Criteo ZIP budget must be between 1 and 5000 KiB.".into(),
+            ));
+        }
+        if self.effective_delivery_route() == PublishDeliveryRoute::CriteoZip
+            && self.html_template.is_some()
+        {
+            return Err(ExportError::Options(
+                "Criteo ZIP uses its own offline HTML template.".into(),
+            ));
         }
         if let Some(template) = &self.html_template {
             validate_custom_html_wrapper(template)
@@ -276,6 +311,7 @@ pub fn duplicate_profile(profile: &PublishProfile, new_name: Option<&str>) -> Pu
         options: profile.options.clone(),
         html_template: profile.html_template.clone(),
         criteo_max_zip_kib: profile.criteo_max_zip_kib,
+        delivery_route: profile.delivery_route,
         network_profile: profile.network_profile.clone(),
         render_mode: profile.render_mode,
     }
@@ -497,8 +533,185 @@ pub fn render_custom_html_wrapper(
     Ok(out)
 }
 
-/// Export a [`Project`] using a [`PublishProfile`], applying its [`PublishOptions`] and optional
-/// custom HTML wrapper template.
+fn normalize_builtin_profile_key(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .replace('·', " ")
+        .replace(['-', '_', '/'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Resolve a built-in publish preset by name or slug (`Default`, `Full`, `Balanced`, `Compact`,
+/// `Shared`, `Web App · DOM`, `Web Banner · Native`, `Criteo · HTML5 ZIP`, `Desktop app`) (`IO-08`).
+pub fn resolve_builtin_publish_profile(
+    selector: &str,
+    runtime_url: Option<&str>,
+) -> Result<Option<PublishProfile>, ExportError> {
+    let key = normalize_builtin_profile_key(selector);
+    let mut profile = PublishProfile::default();
+    match key.as_str() {
+        "default" | "profile default" => {
+            profile.name = "Default".to_owned();
+            profile.options.size = crate::SizeLevel::Full;
+            Ok(Some(profile))
+        }
+        "full" | "web full" | "high quality" | "preview debug" | "debug preview" => {
+            profile.id = format!("builtin-{}", key.replace(' ', "-"));
+            profile.name = selector.trim().to_owned();
+            profile.options.size = crate::SizeLevel::Full;
+            Ok(Some(profile))
+        }
+        "balanced" | "web balanced" => {
+            profile.id = "builtin-balanced".to_owned();
+            profile.name = "Balanced".to_owned();
+            profile.options.size = crate::SizeLevel::Balanced;
+            profile.options.audio = crate::AudioExportPolicy::Mp3_160;
+            Ok(Some(profile))
+        }
+        "compact" | "web compact" => {
+            profile.id = "builtin-compact".to_owned();
+            profile.name = "Compact".to_owned();
+            profile.options.size = crate::SizeLevel::Compact;
+            profile.options.fonts = crate::FontExportPolicy::Subset;
+            profile.options.audio = crate::AudioExportPolicy::Mp3_128;
+            Ok(Some(profile))
+        }
+        "shared" | "web shared" => {
+            profile.id = "builtin-shared".to_owned();
+            profile.name = "Shared".to_owned();
+            profile.options.size =
+                crate::SizeLevel::parse("shared", runtime_url).map_err(ExportError::Options)?;
+            Ok(Some(profile))
+        }
+        "web app dom" | "dom" => {
+            profile.id = "builtin-web-app-dom".to_owned();
+            profile.name = "Web App · DOM".to_owned();
+            profile.options.size = crate::SizeLevel::Balanced;
+            profile.render_mode = neoflash_core::HtmlRenderMode::Dom;
+            Ok(Some(profile))
+        }
+        "web banner native" | "native banner" => {
+            profile.id = "builtin-web-banner-native".to_owned();
+            profile.name = "Web Banner · Native".to_owned();
+            profile.options.size = crate::SizeLevel::Compact;
+            profile.options.fonts = crate::FontExportPolicy::Subset;
+            profile.options.audio = crate::AudioExportPolicy::Mp3_128;
+            profile.delivery_route = Some(PublishDeliveryRoute::NativeBanner);
+            Ok(Some(profile))
+        }
+        "criteo" | "criteo html5 zip" | "builtin criteo" => {
+            profile.id = "builtin-criteo".to_owned();
+            profile.name = "Criteo · HTML5 ZIP".to_owned();
+            profile.options.size = crate::SizeLevel::Compact;
+            profile.options.fonts = crate::FontExportPolicy::Subset;
+            profile.options.audio = crate::AudioExportPolicy::Mp3_128;
+            profile.criteo_max_zip_kib = Some((crate::DEFAULT_CRITEO_MAX_ZIP_BYTES / 1024) as u32);
+            profile.delivery_route = Some(PublishDeliveryRoute::CriteoZip);
+            Ok(Some(profile))
+        }
+        "desktop app" | "desktop" => {
+            profile.id = "builtin-desktop-app".to_owned();
+            profile.name = "Desktop app".to_owned();
+            profile.options.size = crate::SizeLevel::Full;
+            profile.delivery_route = Some(PublishDeliveryRoute::DesktopApp);
+            Ok(Some(profile))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn portable_criteo_stem(raw: &str) -> String {
+    const MAX_STEM_UTF8: usize = 160;
+    const MAX_STEM_UTF16: usize = 160;
+    let mut out = String::new();
+    let mut prev_rep = false;
+    let mut utf16_units = 0usize;
+    for ch in raw.trim().chars() {
+        let forbidden =
+            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        let cand = if forbidden {
+            if prev_rep {
+                continue;
+            }
+            '_'
+        } else {
+            ch
+        };
+        let next_utf8 = out.len().saturating_add(cand.len_utf8());
+        let next_utf16 = utf16_units.saturating_add(cand.len_utf16());
+        if next_utf8 > MAX_STEM_UTF8 || next_utf16 > MAX_STEM_UTF16 {
+            break;
+        }
+        out.push(cand);
+        utf16_units = next_utf16;
+        prev_rep = forbidden;
+    }
+    let trimmed = out.trim_matches(|ch| ch == ' ' || ch == '.');
+    let mut safe = if trimmed.is_empty() || matches!(trimmed, "." | "..") {
+        "Untitled".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let base = safe
+        .split('.')
+        .next()
+        .unwrap_or(&safe)
+        .trim()
+        .to_ascii_uppercase();
+    let is_win_dev = matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    if is_win_dev {
+        while safe.len().saturating_add(1) > MAX_STEM_UTF8
+            || safe.encode_utf16().count().saturating_add(1) > MAX_STEM_UTF16
+        {
+            safe.pop();
+        }
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+/// Default Criteo `.zip` filename derived from `project.name`.
+#[must_use]
+pub fn criteo_default_archive_name(project: &Project) -> String {
+    format!("{}.zip", portable_criteo_stem(&project.name))
+}
+
+/// Resolve a Criteo `.zip` output path from either a directory/extensionless target or an explicit
+/// `.zip` file path (`IO-08`).
+pub fn resolve_criteo_output_path(
+    project: &Project,
+    output: &Path,
+) -> Result<PathBuf, ExportError> {
+    if output.is_dir() || output.extension().is_none() {
+        return Ok(output.join(criteo_default_archive_name(project)));
+    }
+    if output
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("zip"))
+    {
+        return Err(ExportError::Options(
+            "Criteo output must be a .zip file or a directory".into(),
+        ));
+    }
+    Ok(output.to_path_buf())
+}
+
+/// Export a [`Project`] using a [`PublishProfile`], applying its [`PublishOptions`], delivery
+/// route (`Html5`, `CriteoZip`, `NativeBanner`, `DesktopApp`), and optional custom HTML wrapper.
 pub fn export_project_with_profile(
     project: &Project,
     output_dir: &Path,
@@ -512,27 +725,54 @@ pub fn export_project_with_profile(
     } else {
         project.html_render_mode()
     };
-    let dom_cfg =
-        (effective_mode == neoflash_core::HtmlRenderMode::Dom).then(|| crate::HtmlPublishConfig {
-            render_mode: neoflash_core::HtmlRenderMode::Dom,
-            breakpoints: project.publish_settings().breakpoints,
-            ..crate::HtmlPublishConfig::default()
-        });
-    let prepared = crate::prepare_with_config(
-        project,
-        runtime_dir,
-        options.fonts,
-        options.audio,
-        dom_cfg.as_ref(),
-    )?;
-    let package = crate::assemble_with_config(
-        project,
-        &prepared,
-        &options.size,
-        dom_cfg.as_ref(),
-        profile.html_template.as_deref(),
-    )?;
-    write_package(output_dir, &package.files, &project.name, "project")
+    match profile.effective_delivery_route() {
+        PublishDeliveryRoute::CriteoZip => {
+            let archive_path = resolve_criteo_output_path(project, output_dir)?;
+            let budget = profile
+                .criteo_max_zip_kib
+                .map(|kib| kib as usize * 1024)
+                .unwrap_or(crate::DEFAULT_CRITEO_MAX_ZIP_BYTES);
+            crate::export_criteo_banner_zip(project, &archive_path, budget)?;
+            Ok(archive_path)
+        }
+        PublishDeliveryRoute::NativeBanner => {
+            let report = crate::export_native_banner_html(
+                project,
+                output_dir,
+                &crate::BannerOptions::default(),
+            )?;
+            Ok(report.html_path)
+        }
+        PublishDeliveryRoute::DesktopApp => {
+            let mut cfg = crate::HtmlPublishConfig::clean_publish_default();
+            cfg.render_mode = effective_mode;
+            crate::export_desktop_app(project, output_dir, runtime_dir, &options, &cfg)
+        }
+        PublishDeliveryRoute::Html5 => {
+            let dom_cfg = (effective_mode == neoflash_core::HtmlRenderMode::Dom).then(|| {
+                crate::HtmlPublishConfig {
+                    render_mode: neoflash_core::HtmlRenderMode::Dom,
+                    breakpoints: project.publish_settings().breakpoints,
+                    ..crate::HtmlPublishConfig::default()
+                }
+            });
+            let prepared = crate::prepare_with_config(
+                project,
+                runtime_dir,
+                options.fonts,
+                options.audio,
+                dom_cfg.as_ref(),
+            )?;
+            let package = crate::assemble_with_config(
+                project,
+                &prepared,
+                &options.size,
+                dom_cfg.as_ref(),
+                profile.html_template.as_deref(),
+            )?;
+            write_package(output_dir, &package.files, &project.name, "project")
+        }
+    }
 }
 
 /// Per-asset (resource or library symbol) readiness under network simulation.

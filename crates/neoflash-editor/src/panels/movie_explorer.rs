@@ -1103,7 +1103,12 @@ impl Editor {
         });
 
         let w = ui.available_width();
-        ui.add(c::Search::new(&mut self.movie_explorer.query, "Find in movie").width(w));
+        super::dialog_helpers::show_search_field(
+            ui,
+            &mut self.movie_explorer.query,
+            "Find in movie",
+            Some(w),
+        );
 
         let rows = build_movie_explorer_rows(self);
         let filtering = !self.movie_explorer.query.trim().is_empty();

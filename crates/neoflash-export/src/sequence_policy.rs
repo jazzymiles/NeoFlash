@@ -32,6 +32,18 @@ pub(crate) fn apply_sequence_publish_policy(
             let mut next_seq_idx = 0usize;
             for sym_idx in 0..project.symbols.len() {
                 for layer_idx in 0..project.symbols[sym_idx].timeline.layers.len() {
+                    let layer_name = project.symbols[sym_idx].timeline.layers[layer_idx]
+                        .name
+                        .clone();
+                    let layer_id = project.symbols[sym_idx].timeline.layers[layer_idx]
+                        .id
+                        .clone();
+                    let has_later_layer_scripts =
+                        project.symbols[sym_idx].timeline.scripts.iter().any(|s| {
+                            s.frame > 0
+                                && !s.script.source.trim().is_empty()
+                                && s.layer.as_deref() == Some(layer_id.as_str())
+                        });
                     let is_seq_layer = {
                         let layer = &project.symbols[sym_idx].timeline.layers[layer_idx];
                         layer.keyframes.len() >= 3
@@ -45,6 +57,33 @@ pub(crate) fn apply_sequence_publish_policy(
                             })
                     };
                     if !is_seq_layer {
+                        continue;
+                    }
+                    let lossless_metadata_ok = !has_later_layer_scripts && {
+                        let layer = &project.symbols[sym_idx].timeline.layers[layer_idx];
+                        let first_el = &layer.keyframes[0].elements[0];
+                        let first_tf = first_el.transform;
+                        layer.keyframes.iter().enumerate().all(|(idx, kf)| {
+                            let el = &kf.elements[0];
+                            (idx == 0 || kf.label.is_empty())
+                                && kf.filters.is_empty()
+                                && kf.appearances.is_empty()
+                                && kf.vector_effects.is_empty()
+                                && kf.asset_warps.is_empty()
+                                && kf.ik_armatures.is_empty()
+                                && kf.property_expressions.is_empty()
+                                && el.visible
+                                && el.filters.is_empty()
+                                && el.blend_mode.is_normal()
+                                && el.scripts.is_empty()
+                                && el.transform == first_tf
+                        })
+                    };
+                    if !lossless_metadata_ok {
+                        warnings.push(format!(
+                            "Sequence layer '{layer_name}' uses per-frame placement, labels, scripts or effects that MP4 transcoding would discard; falling back to 'Pack atlas'."
+                        ));
+                        fallback_pack_atlas = true;
                         continue;
                     }
                     let frame_ids: Vec<(String, u32, u32, [f64; 2])> =
@@ -75,10 +114,17 @@ pub(crate) fn apply_sequence_publish_policy(
                         continue;
                     }
                     let (_, first_w, first_h, first_pos) = frame_ids[0];
-                    if frame_ids
-                        .iter()
-                        .any(|(_, w, h, _)| *w != first_w || *h != first_h)
+                    if first_w == 0
+                        || first_h == 0
+                        || first_w % 2 != 0
+                        || first_h % 2 != 0
+                        || frame_ids
+                            .iter()
+                            .any(|(_, w, h, _)| *w != first_w || *h != first_h)
                     {
+                        warnings.push(format!(
+                            "Sequence layer '{layer_name}' has odd or varying dimensions ({first_w}x{first_h}); falling back to 'Pack atlas'."
+                        ));
                         fallback_pack_atlas = true;
                         continue;
                     }
@@ -97,6 +143,7 @@ pub(crate) fn apply_sequence_publish_policy(
                     }
                     let _temp_guard = SeqTempGuard(temp_dir.clone());
                     let mut wrote_all = true;
+                    let mut has_transparency = false;
                     for (idx, (res_id, _, _, _)) in frame_ids.iter().enumerate() {
                         let Some(res) = project.resources.iter().find(|r| r.id == *res_id) else {
                             wrote_all = false;
@@ -106,6 +153,15 @@ pub(crate) fn apply_sequence_publish_policy(
                             wrote_all = false;
                             break;
                         };
+                        if img.width != first_w || img.height != first_h {
+                            wrote_all = false;
+                            break;
+                        }
+                        if img.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255) {
+                            has_transparency = true;
+                            wrote_all = false;
+                            break;
+                        }
                         let Some(rgba) =
                             image::RgbaImage::from_raw(img.width, img.height, img.rgba.to_vec())
                         else {
@@ -119,6 +175,13 @@ pub(crate) fn apply_sequence_publish_policy(
                             wrote_all = false;
                             break;
                         }
+                    }
+                    if has_transparency {
+                        warnings.push(format!(
+                            "Sequence layer '{layer_name}' contains alpha transparency that H.264 MP4 (yuv420p) cannot preserve; falling back to 'Pack atlas'."
+                        ));
+                        fallback_pack_atlas = true;
+                        continue;
                     }
                     let out_mp4 = temp_dir.join("seq.mp4");
                     let mp4_bytes = if wrote_all {

@@ -119,6 +119,23 @@ pub(crate) fn safe_output_file_name(
     format!("{stem}.{extension}")
 }
 
+/// Strip the first matching ASCII extension/suffix (case-insensitively) from `name` while
+/// requiring a non-empty stem before the suffix (`name.len() > suffix.len()`), comparing raw
+/// bytes before slicing `&str` so multi-byte UTF-8 project names never panic (`IO-13`).
+pub(crate) fn strip_known_ascii_suffix<'a>(name: &'a str, suffixes: &[&str]) -> &'a str {
+    for suffix in suffixes {
+        if !suffix.is_empty() && name.len() > suffix.len() {
+            let split = name.len() - suffix.len();
+            if name.as_bytes()[split..].eq_ignore_ascii_case(suffix.as_bytes())
+                && name.is_char_boundary(split)
+            {
+                return &name[..split];
+            }
+        }
+    }
+    name
+}
+
 pub(crate) fn criteo_archive_name(project: &Project) -> String {
     format!("{}.zip", safe_output_file_stem(&project.name, "Untitled"))
 }
@@ -387,5 +404,97 @@ mod tests {
         assert_eq!(fs::read(existing_dir.join("keep.txt")).unwrap(), b"unowned");
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn strip_known_ascii_suffix_and_all_four_export_panels_handle_unicode_byte_lengths_1_to_16() {
+        use crate::panels::export_audio::sync_audio_output_path_extension;
+        use crate::panels::export_image::sync_image_output_path_extension;
+        use crate::panels::export_lottie::sync_lottie_output_path_extension;
+        use crate::panels::export_video::sync_video_output_path_extension;
+        use neoflash_export::{AudioFormat, ImageExportFormat, LottieFormat, VideoFormat};
+
+        // Construct valid UTF-8 strings covering every exact byte length 1..=16 using Cyrillic (2B),
+        // CJK (3B), emoji (4B), and ASCII (1B) combinations, plus pure Cyrillic/CJK/emoji names.
+        let mut names = vec![
+            "Тест".to_owned(),
+            "ПриветМир".to_owned(),
+            "アニメーション".to_owned(),
+            "动画测试".to_owned(),
+            "🎬🎨🚀🔥".to_owned(),
+        ];
+        for target_bytes in 1..=16usize {
+            for (ch, width) in [('Я', 2usize), ('漢', 3usize), ('🎬', 4usize)] {
+                let mut s = String::new();
+                while s.len() + width <= target_bytes {
+                    s.push(ch);
+                }
+                while s.len() < target_bytes {
+                    s.push('a');
+                }
+                assert_eq!(s.len(), target_bytes);
+                names.push(s);
+            }
+        }
+
+        for stem in &names {
+            assert_eq!(
+                strip_known_ascii_suffix(stem, &[".lottie.json", ".wave", ".mp4", ".png"]),
+                stem.as_str()
+            );
+
+            // Audio panel (bare + uppercase suffix)
+            for input in [stem.clone(), format!("{stem}.WAVE")] {
+                let mut p = PathBuf::from(&input);
+                sync_audio_output_path_extension(&mut p, AudioFormat::Ogg);
+                assert_eq!(p, PathBuf::from(format!("{stem}.ogg")));
+            }
+
+            // Image panel (bare + uppercase suffix)
+            for input in [stem.clone(), format!("{stem}.JPEG")] {
+                let mut p = PathBuf::from(&input);
+                sync_image_output_path_extension(&mut p, ImageExportFormat::Webp);
+                let expected = safe_output_file_stem(stem, "untitled");
+                assert_eq!(p, PathBuf::from(format!("{expected}.webp")));
+            }
+
+            // Lottie panel (bare + multi-part .lottie.json priority before .json)
+            for input in [
+                stem.clone(),
+                format!("{stem}.LOTTIE.JSON"),
+                format!("{stem}.JSON"),
+            ] {
+                let mut p = PathBuf::from(&input);
+                sync_lottie_output_path_extension(&mut p, LottieFormat::DotLottie);
+                assert_eq!(p, PathBuf::from(format!("{stem}.lottie")));
+            }
+
+            // Video panel (bare + _0001.PNG sequence suffix)
+            for input in [stem.clone(), format!("{stem}_0001.PNG")] {
+                let mut p = PathBuf::from(&input);
+                sync_video_output_path_extension(&mut p, VideoFormat::WebM);
+                let expected = safe_output_file_stem(stem, "movie");
+                assert_eq!(p, PathBuf::from(format!("{expected}.webm")));
+                sync_video_output_path_extension(&mut p, VideoFormat::PngSequence);
+                assert_eq!(p, PathBuf::from(format!("{expected}_0001.png")));
+            }
+        }
+
+        // Empty-stem fallbacks must remain intact across all four helpers.
+        let mut audio_blank = PathBuf::from("   .wav");
+        sync_audio_output_path_extension(&mut audio_blank, AudioFormat::Mp3);
+        assert_eq!(audio_blank, PathBuf::from("Untitled.mp3"));
+
+        let mut image_blank = PathBuf::from("   .png");
+        sync_image_output_path_extension(&mut image_blank, ImageExportFormat::Svg);
+        assert_eq!(image_blank, PathBuf::from("untitled.svg"));
+
+        let mut lottie_blank = PathBuf::from("   .lottie.json");
+        sync_lottie_output_path_extension(&mut lottie_blank, LottieFormat::Json);
+        assert_eq!(lottie_blank, PathBuf::from("animation.json"));
+
+        let mut video_blank = PathBuf::from("   _0001.png");
+        sync_video_output_path_extension(&mut video_blank, VideoFormat::Mp4);
+        assert_eq!(video_blank, PathBuf::from("movie.mp4"));
     }
 }

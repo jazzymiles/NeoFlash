@@ -40,7 +40,9 @@ pub(super) fn state_id(id: egui::Id) -> egui::Id {
 pub(super) fn char_range(source: &str, diagnostic: &Diagnostic) -> std::ops::Range<usize> {
     let (start, end) = diagnostic.span;
     if end > start && source.is_char_boundary(start) && source.is_char_boundary(end) {
-        source[..start].chars().count()..source[..end].chars().count()
+        let prefix_chars = source[..start].chars().count();
+        let span_chars = source[start..end].chars().count();
+        prefix_chars..(prefix_chars + span_chars)
     } else {
         let start = nf::code::char_index(source, diagnostic.line, diagnostic.column);
         let end = nf::code::char_index(
@@ -49,6 +51,180 @@ pub(super) fn char_range(source: &str, diagnostic: &Diagnostic) -> std::ops::Ran
             diagnostic.end_column,
         );
         start..end.max(start)
+    }
+}
+
+/// Resolves character ranges for a batch of diagnostics in one pass over `source` instead of
+/// rescanning `source[..start]` from byte 0 for every diagnostic (`ED-110`).
+pub(super) fn batch_char_ranges(
+    source: &str,
+    diagnostics: &[Diagnostic],
+) -> Vec<std::ops::Range<usize>> {
+    if diagnostics.is_empty() {
+        return Vec::new();
+    }
+    if diagnostics.len() == 1 {
+        return vec![char_range(source, &diagnostics[0])];
+    }
+
+    let mut byte_queries: Vec<usize> = Vec::with_capacity(diagnostics.len() * 2);
+    let mut needs_line_index = false;
+    for d in diagnostics {
+        let (s, e) = d.span;
+        if e > s && source.is_char_boundary(s) && source.is_char_boundary(e) {
+            byte_queries.push(s);
+            byte_queries.push(e);
+        } else {
+            needs_line_index = true;
+        }
+    }
+    byte_queries.sort_unstable();
+    byte_queries.dedup();
+
+    let mut byte_to_char: Vec<(usize, usize)> = Vec::with_capacity(byte_queries.len());
+    let mut line_char_starts: Vec<(usize, usize)> = if needs_line_index {
+        vec![(0, 0)]
+    } else {
+        Vec::new()
+    };
+
+    if !byte_queries.is_empty() || needs_line_index {
+        let max_byte = byte_queries.last().copied().unwrap_or(0);
+        let mut q_idx = 0usize;
+        let mut char_idx = 0usize;
+        for (byte_idx, ch) in source.char_indices() {
+            while q_idx < byte_queries.len() && byte_queries[q_idx] == byte_idx {
+                byte_to_char.push((byte_idx, char_idx));
+                q_idx += 1;
+            }
+            if !needs_line_index && q_idx >= byte_queries.len() && byte_idx >= max_byte {
+                break;
+            }
+            char_idx += 1;
+            if needs_line_index && ch == '\n' {
+                line_char_starts.push((byte_idx + 1, char_idx));
+            }
+        }
+        while q_idx < byte_queries.len() && byte_queries[q_idx] == source.len() {
+            byte_to_char.push((source.len(), char_idx));
+            q_idx += 1;
+        }
+    }
+
+    let lookup_byte = |b: usize| -> Option<usize> {
+        byte_to_char
+            .binary_search_by_key(&b, |&(byte_pos, _)| byte_pos)
+            .ok()
+            .map(|i| byte_to_char[i].1)
+    };
+    let lookup_line_col = |line_1based: usize, col_1based: usize| -> usize {
+        if line_char_starts.is_empty() {
+            return nf::code::char_index(source, line_1based, col_1based);
+        }
+        let line_idx = line_1based
+            .saturating_sub(1)
+            .min(line_char_starts.len() - 1);
+        let (line_byte_start, line_char_start) = line_char_starts[line_idx];
+        let line_byte_end = line_char_starts
+            .get(line_idx + 1)
+            .map_or(source.len(), |&(next_b, _)| next_b.saturating_sub(1));
+        let line_slice = &source[line_byte_start..line_byte_end];
+        let line_chars = line_slice.chars().count();
+        line_char_start + col_1based.saturating_sub(1).min(line_chars)
+    };
+
+    diagnostics
+        .iter()
+        .map(|d| {
+            let (s, e) = d.span;
+            if e > s
+                && let (Some(cs), Some(ce)) = (lookup_byte(s), lookup_byte(e))
+            {
+                cs..ce
+            } else {
+                let start = lookup_line_col(d.line, d.column);
+                let end = lookup_line_col(d.end_line.max(d.line), d.end_column);
+                start..end.max(start)
+            }
+        })
+        .collect()
+}
+
+/// Precomputed cumulative character offsets and optional vertical viewport row bounds for an
+/// `egui::Galley`, enabling `O(log rows)` diagnostic underline lookup per diagnostic (`ED-110`).
+pub(super) struct GalleyRowIndex {
+    row_char_starts: Vec<usize>,
+    vis_rows: std::ops::Range<usize>,
+}
+
+impl GalleyRowIndex {
+    pub(super) fn new(galley: &egui::Galley, origin: egui::Pos2, clip: Option<egui::Rect>) -> Self {
+        let mut row_char_starts = Vec::with_capacity(galley.rows.len() + 1);
+        let mut offset = 0usize;
+        row_char_starts.push(0);
+        for row in &galley.rows {
+            offset += row.char_count_including_newline();
+            row_char_starts.push(offset);
+        }
+        let vis_rows = if let Some(clip) = clip {
+            let first = galley
+                .rows
+                .partition_point(|row| origin.y + row.pos.y + row.height() < clip.top());
+            let last = galley
+                .rows
+                .partition_point(|row| origin.y + row.pos.y <= clip.bottom());
+            first.min(last)..last
+        } else {
+            0..galley.rows.len()
+        };
+        Self {
+            row_char_starts,
+            vis_rows,
+        }
+    }
+
+    pub(super) fn range_rects_for_char_range(
+        &self,
+        range: std::ops::Range<usize>,
+        galley: &egui::Galley,
+        origin: egui::Pos2,
+    ) -> Vec<egui::Rect> {
+        if self.vis_rows.is_empty() || galley.rows.is_empty() {
+            return Vec::new();
+        }
+        let by_char = self.row_char_starts[1..]
+            .partition_point(|&next_start| next_start < range.start)
+            .saturating_sub(1);
+        let start_row = by_char.max(self.vis_rows.start);
+        if start_row >= self.vis_rows.end {
+            return Vec::new();
+        }
+        let mut rects = Vec::new();
+        for row_idx in start_row..self.vis_rows.end {
+            let offset = self.row_char_starts[row_idx];
+            if offset > range.end {
+                break;
+            }
+            let row = &galley.rows[row_idx];
+            let end = offset + row.char_count_excluding_newline();
+            let start = range.start.max(offset);
+            let stop = range.end.min(end);
+            if start < stop
+                || (range.is_empty() && offset <= range.start && range.start <= end)
+                || (start == end && row.ends_with_newline && range.start <= end && range.end > end)
+            {
+                let left = row.pos.x + row.x_offset(start - offset);
+                let right = row.pos.x + row.x_offset(stop.max(start) - offset);
+                rects.push(egui::Rect::from_min_max(
+                    origin + egui::vec2(left, row.pos.y),
+                    origin + egui::vec2(right.max(left + space::s1()), row.pos.y + row.height()),
+                ));
+                if range.is_empty() {
+                    break;
+                }
+            }
+        }
+        rects
     }
 }
 
@@ -270,24 +446,37 @@ impl DiagnosticUi {
         self.pointer = pointer;
         let painter = ui.painter().with_clip_rect(text_clip);
         let mut hit = None;
+        let mut hovered_anchor_rect = None;
         let mut anchor_rect = None;
-        for (index, diagnostic) in diagnostics.iter().enumerate() {
-            for rect in range_rects(source, diagnostic, &output.galley, output.galley_pos) {
-                if !rect.intersects(text_clip) {
-                    continue;
-                }
-                nf::paint_range_underline(
-                    &painter,
-                    rect.x_range(),
-                    rect.bottom(),
-                    diagnostic_severity(diagnostic.severity),
-                );
-                let rect = rect.intersect(text_clip);
-                if pointer.is_some_and(|p| rect.contains(p)) && output.response.contains_pointer() {
-                    hit.get_or_insert(index);
-                }
-                if self.peek == Some(index) && anchor_rect.is_none() {
-                    anchor_rect = Some(rect);
+        if !diagnostics.is_empty() {
+            let row_index = GalleyRowIndex::new(&output.galley, output.galley_pos, Some(text_clip));
+            let char_ranges = batch_char_ranges(source, diagnostics);
+            for (index, (diagnostic, range)) in diagnostics.iter().zip(char_ranges).enumerate() {
+                for rect in
+                    row_index.range_rects_for_char_range(range, &output.galley, output.galley_pos)
+                {
+                    if !rect.intersects(text_clip) {
+                        continue;
+                    }
+                    nf::paint_range_underline(
+                        &painter,
+                        rect.x_range(),
+                        rect.bottom(),
+                        diagnostic_severity(diagnostic.severity),
+                    );
+                    let clipped = rect.intersect(text_clip);
+                    if hit.is_none()
+                        && pointer.is_some_and(|p| clipped.contains(p))
+                        && output.response.contains_pointer()
+                    {
+                        hit = Some(index);
+                    }
+                    if hit == Some(index) && hovered_anchor_rect.is_none() {
+                        hovered_anchor_rect = Some(clipped);
+                    }
+                    if self.peek == Some(index) && anchor_rect.is_none() {
+                        anchor_rect = Some(clipped);
+                    }
                 }
             }
         }
@@ -297,15 +486,7 @@ impl DiagnosticUi {
             && let Some(index) = hit
         {
             self.peek = Some(index);
-            anchor_rect = range_rects(
-                source,
-                &diagnostics[index],
-                &output.galley,
-                output.galley_pos,
-            )
-            .into_iter()
-            .find(|r| r.intersects(text_clip))
-            .map(|r| r.intersect(text_clip));
+            anchor_rect = hovered_anchor_rect;
             self.caret = output
                 .state
                 .cursor
@@ -443,6 +624,7 @@ impl DiagnosticUi {
 }
 
 /// Use shaped rows, rather than font-width estimates, for tabs, Unicode, soft wraps and scrolling.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn range_rects(
     source: &str,
     diagnostic: &Diagnostic,
@@ -450,29 +632,7 @@ pub(super) fn range_rects(
     origin: egui::Pos2,
 ) -> Vec<egui::Rect> {
     let range = char_range(source, diagnostic);
-    let mut offset = 0;
-    let mut rects = Vec::new();
-    for row in &galley.rows {
-        let end = offset + row.char_count_excluding_newline();
-        let start = range.start.max(offset);
-        let stop = range.end.min(end);
-        if start < stop
-            || (range.is_empty() && offset <= start && start <= end)
-            || (start == end && row.ends_with_newline && range.start <= end && range.end > end)
-        {
-            let left = row.pos.x + row.x_offset(start - offset);
-            let right = row.pos.x + row.x_offset(stop.max(start) - offset);
-            rects.push(egui::Rect::from_min_max(
-                origin + egui::vec2(left, row.pos.y),
-                origin + egui::vec2(right.max(left + space::s1()), row.pos.y + row.height()),
-            ));
-            if range.is_empty() {
-                break;
-            }
-        }
-        offset += row.char_count_including_newline();
-    }
-    rects
+    GalleyRowIndex::new(galley, origin, None).range_rects_for_char_range(range, galley, origin)
 }
 
 #[derive(Clone)]
@@ -611,11 +771,16 @@ pub(crate) fn output_location_to_script_location(
     let sym = project.symbol(&symbol)?;
     let max_frame = sym.timeline.frame_count.saturating_sub(1);
     let frame = loc.frame_index.unwrap_or(0).min(max_frame);
-    let layer_from_index = loc
-        .layer_index
-        .and_then(|idx| sym.timeline.layers.get(idx))
-        .map(|l| l.id.clone());
-    let matched_layer = if let Some(lid) = layer_from_index {
+    let layer_from_loc = loc
+        .layer_id
+        .clone()
+        .filter(|id| sym.timeline.layers.iter().any(|l| &l.id == id))
+        .or_else(|| {
+            loc.layer_index
+                .and_then(|idx| sym.timeline.layers.get(idx))
+                .map(|l| l.id.clone())
+        });
+    let matched_layer = if let Some(lid) = layer_from_loc {
         if sym
             .timeline
             .scripts
@@ -932,3 +1097,83 @@ impl crate::app::Editor {
 #[cfg(test)]
 #[path = "sources_diagnostics_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ed110_tests {
+    use super::*;
+    use neoflash_core::ScriptLanguage;
+    use neoflash_script::{DiagnosticDetails, DiagnosticSeverity};
+
+    #[test]
+    fn ed110_galley_row_index_and_batch_char_ranges_match_exact_rects_on_large_unicode_doc() {
+        let ctx = egui::Context::default();
+        let mut lines = Vec::with_capacity(2_500);
+        let mut diagnostics = Vec::with_capacity(120);
+        let mut byte_pos = 0usize;
+        for i in 0..2_500 {
+            let line = format!("// строка {i}: проверка\nvar item_{i} = {i} + 1;\n");
+            if i % 21 == 0 {
+                let var_rel = line.find("item_").unwrap();
+                let var_end = var_rel + format!("item_{i}").len();
+                diagnostics.push(Diagnostic {
+                    language: ScriptLanguage::JavaScript,
+                    line: i * 2 + 2,
+                    column: 5,
+                    message: format!("diag {i}"),
+                    details: Box::new(DiagnosticDetails {
+                        code: Some("TEST".into()),
+                        severity: DiagnosticSeverity::Warning,
+                        span: (byte_pos + var_rel, byte_pos + var_end),
+                        end_line: i * 2 + 2,
+                        end_column: 5 + format!("item_{i}").len(),
+                        path: None,
+                        fixes: Vec::new(),
+                    }),
+                });
+            }
+            byte_pos += line.len();
+            lines.push(line);
+        }
+        let source = lines.concat();
+        let batch_ranges = batch_char_ranges(&source, &diagnostics);
+        for (d, r) in diagnostics.iter().zip(batch_ranges.iter()) {
+            assert_eq!(*r, char_range(&source, d));
+        }
+
+        let mut galley_out = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let galley = ctx.fonts_mut(|f| {
+                f.layout(
+                    source.clone(),
+                    egui::FontId::monospace(12.0),
+                    egui::Color32::WHITE,
+                    240.0, // force soft wraps too
+                )
+            });
+            galley_out = Some(galley);
+        });
+        let galley = galley_out.unwrap();
+        let origin = egui::pos2(16.0, 24.0);
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 1200.0), egui::pos2(600.0, 1800.0));
+        let clipped_index = GalleyRowIndex::new(&galley, origin, Some(clip));
+        let full_index = GalleyRowIndex::new(&galley, origin, None);
+
+        for (d, r) in diagnostics.iter().zip(batch_ranges) {
+            let full_rects: Vec<_> = full_index
+                .range_rects_for_char_range(r.clone(), &galley, origin)
+                .into_iter()
+                .filter(|rect| rect.intersects(clip))
+                .collect();
+            let clipped_rects: Vec<_> = clipped_index
+                .range_rects_for_char_range(r, &galley, origin)
+                .into_iter()
+                .filter(|rect| rect.intersects(clip))
+                .collect();
+            assert_eq!(
+                clipped_rects, full_rects,
+                "mismatch on diagnostic {}",
+                d.line
+            );
+        }
+    }
+}

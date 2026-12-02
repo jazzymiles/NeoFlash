@@ -233,9 +233,19 @@ struct ParsedModuleHeader {
     exported_values: BTreeSet<String>,
     exported_types: BTreeSet<String>,
     exported_classes: BTreeSet<String>,
+    hoisted_function_exports: BTreeSet<String>,
+    sync_top_level_reads: BTreeSet<(String, String)>,
     has_default_export: bool,
     has_star_reexport: bool,
     star_reexport_specifiers: Vec<(String, usize, usize)>,
+}
+
+#[derive(Clone, Default)]
+struct ModuleExportSummary {
+    exported_values: BTreeSet<String>,
+    exported_types: BTreeSet<String>,
+    has_default_export: bool,
+    has_star_reexport: bool,
 }
 
 fn collect_binding_names(pattern: &BindingPatternKind<'_>, out: &mut BTreeSet<String>) {
@@ -346,9 +356,21 @@ fn extract_module_header(
     let mut exported_values = BTreeSet::new();
     let mut exported_types = BTreeSet::new();
     let mut exported_classes = BTreeSet::new();
+    let mut hoisted_function_exports = BTreeSet::new();
+    let mut top_level_functions = BTreeSet::new();
+    let mut deferred_local_reexports: Vec<(String, String)> = Vec::new();
     let mut has_default_export = false;
     let mut has_star_reexport = false;
     let mut star_reexport_specifiers = Vec::new();
+
+    for stmt in &parsed.program.body {
+        if let Statement::FunctionDeclaration(fn_decl) = stmt
+            && !fn_decl.declare
+            && let Some(id) = &fn_decl.id
+        {
+            top_level_functions.insert(id.name.as_str().to_string());
+        }
+    }
 
     for stmt in &parsed.program.body {
         match stmt {
@@ -436,26 +458,36 @@ fn extract_module_header(
                 } else if let Some(decl) = &exp.declaration {
                     match decl {
                         Declaration::VariableDeclaration(var_decl) => {
-                            for d in &var_decl.declarations {
-                                collect_binding_names(&d.id.kind, &mut exported_values);
+                            if !var_decl.declare {
+                                for d in &var_decl.declarations {
+                                    collect_binding_names(&d.id.kind, &mut exported_values);
+                                }
                             }
                         }
                         Declaration::FunctionDeclaration(fn_decl) => {
-                            if let Some(id) = &fn_decl.id {
-                                exported_values.insert(id.name.as_str().to_string());
+                            if !fn_decl.declare
+                                && let Some(id) = &fn_decl.id
+                            {
+                                let name = id.name.as_str().to_string();
+                                exported_values.insert(name.clone());
+                                hoisted_function_exports.insert(name);
                             }
                         }
                         Declaration::ClassDeclaration(cls_decl) => {
                             if let Some(id) = &cls_decl.id {
                                 let name = id.name.as_str().to_string();
-                                exported_values.insert(name.clone());
-                                exported_types.insert(name.clone());
-                                exported_classes.insert(name);
+                                if !cls_decl.declare {
+                                    exported_values.insert(name.clone());
+                                    exported_classes.insert(name.clone());
+                                }
+                                exported_types.insert(name);
                             }
                         }
                         Declaration::TSEnumDeclaration(enum_decl) => {
                             let name = enum_decl.id.name.as_str().to_string();
-                            exported_values.insert(name.clone());
+                            if !enum_decl.declare {
+                                exported_values.insert(name.clone());
+                            }
                             exported_types.insert(name);
                         }
                         Declaration::TSInterfaceDeclaration(iface_decl) => {
@@ -465,28 +497,47 @@ fn extract_module_header(
                             exported_types.insert(alias_decl.id.name.as_str().to_string());
                         }
                         Declaration::TSModuleDeclaration(mod_decl) => {
-                            exported_values.insert(mod_decl.id.name().as_str().to_string());
+                            if !mod_decl.declare {
+                                exported_values.insert(mod_decl.id.name().as_str().to_string());
+                            }
                         }
                         Declaration::TSImportEqualsDeclaration(_) => {}
                     }
                 } else {
                     for s in &exp.specifiers {
                         let exported = module_export_name_str(&s.exported);
+                        let local = module_export_name_str(&s.local);
                         if exp.export_kind.is_type() || s.export_kind.is_type() {
                             exported_types.insert(exported);
                         } else {
-                            exported_values.insert(exported);
+                            exported_values.insert(exported.clone());
+                            deferred_local_reexports.push((local, exported));
                         }
                     }
                 }
             }
             Statement::ExportDefaultDeclaration(exp) => {
-                has_default_export = true;
-                exported_values.insert("default".to_string());
-                if let ExportDefaultDeclarationKind::ClassDeclaration(cls) = &exp.declaration
-                    && let Some(id) = &cls.id
-                {
-                    exported_classes.insert(id.name.as_str().to_string());
+                if !matches!(
+                    exp.declaration,
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                ) {
+                    has_default_export = true;
+                    exported_values.insert("default".to_string());
+                } else {
+                    exported_types.insert("default".to_string());
+                }
+                match &exp.declaration {
+                    ExportDefaultDeclarationKind::ClassDeclaration(cls) => {
+                        if let Some(id) = &cls.id {
+                            exported_classes.insert(id.name.as_str().to_string());
+                        }
+                    }
+                    ExportDefaultDeclarationKind::FunctionDeclaration(fn_decl)
+                        if fn_decl.id.is_some() =>
+                    {
+                        hoisted_function_exports.insert("default".to_string());
+                    }
+                    _ => {}
                 }
             }
             Statement::ExportAllDeclaration(exp) => {
@@ -521,11 +572,86 @@ fn extract_module_header(
         }
     }
 
+    for (local, exported) in deferred_local_reexports {
+        if top_level_functions.contains(&local) {
+            hoisted_function_exports.insert(exported);
+        }
+    }
+
+    let mut sync_top_level_reads = BTreeSet::new();
+    let sem_ret = SemanticBuilder::new().build(&parsed.program);
+    if sem_ret.errors.is_empty() {
+        let sem = &sem_ret.semantic;
+        let scoping = sem.scoping();
+        let fn_body_spans: Vec<(u32, u32)> = sem
+            .nodes()
+            .iter()
+            .filter_map(|node| match node.kind() {
+                oxc_ast::AstKind::FunctionBody(fb) => Some((fb.span.start, fb.span.end)),
+                _ => None,
+            })
+            .collect();
+        let is_top_level_sync_ref = |sym_id: oxc_semantic::SymbolId| -> bool {
+            scoping.get_resolved_references(sym_id).any(|r| {
+                if !r.is_value() {
+                    return false;
+                }
+                let rsp = sem.nodes().get_node(r.node_id()).span();
+                !fn_body_spans
+                    .iter()
+                    .any(|&(fs, fe)| fs <= rsp.start && rsp.end <= fe)
+            })
+        };
+        for stmt in &parsed.program.body {
+            let Statement::ImportDeclaration(imp) = stmt else {
+                continue;
+            };
+            if imp.import_kind.is_type() {
+                continue;
+            }
+            let Some(resolved_path) = resolve_in_lookup(lookup, path, imp.source.value.as_str())
+            else {
+                continue;
+            };
+            let Some(specs) = &imp.specifiers else {
+                continue;
+            };
+            for spec in specs {
+                match spec {
+                    oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                        if s.import_kind.is_type() {
+                            continue;
+                        }
+                        if is_top_level_sync_ref(s.local.symbol_id()) {
+                            sync_top_level_reads.insert((
+                                resolved_path.clone(),
+                                module_export_name_str(&s.imported),
+                            ));
+                        }
+                    }
+                    oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                        if is_top_level_sync_ref(s.local.symbol_id()) {
+                            sync_top_level_reads
+                                .insert((resolved_path.clone(), "default".to_string()));
+                        }
+                    }
+                    oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                        if is_top_level_sync_ref(s.local.symbol_id()) {
+                            sync_top_level_reads.insert((resolved_path.clone(), "*".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(ParsedModuleHeader {
         imports,
         exported_values,
         exported_types,
         exported_classes,
+        hoisted_function_exports,
+        sync_top_level_reads,
         has_default_export,
         has_star_reexport,
         star_reexport_specifiers,
@@ -618,38 +744,113 @@ pub fn compile_web_modules(units: &[&SourceUnit]) -> Result<CompiledModuleGraph,
         return Err(errors);
     }
 
-    // 2. Topological sort & cycle detection using DFS.
-    // Note: runtime imports (and type imports) form edges; we check runtime edges first for circular dependencies,
-    // and also detect cycles across all module imports.
+    // 2. Propagate module export summaries (`export * from ...`) to a fixed point so both
+    //    acyclic graphs and valid ES module live-binding cycles resolve full export sets.
+    let mut export_summaries: BTreeMap<String, ModuleExportSummary> = BTreeMap::new();
+    let mut star_targets_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, (_, header)) in &headers {
+        let mut targets = Vec::new();
+        for (spec_str, _, _) in &header.star_reexport_specifiers {
+            if let Some(target_id) = resolve_in_lookup(&lookup, id, spec_str)
+                && !targets.contains(&target_id)
+            {
+                targets.push(target_id);
+            }
+        }
+        star_targets_by_id.insert(id.clone(), targets);
+        export_summaries.insert(
+            id.clone(),
+            ModuleExportSummary {
+                exported_values: header.exported_values.clone(),
+                exported_types: header.exported_types.clone(),
+                has_default_export: header.has_default_export,
+                has_star_reexport: header.has_star_reexport,
+            },
+        );
+    }
+
+    loop {
+        let mut changed = false;
+        let ids: Vec<String> = export_summaries.keys().cloned().collect();
+        for id in ids {
+            let targets = star_targets_by_id.get(&id).cloned().unwrap_or_default();
+            for target_id in targets {
+                let Some(target_sum) = export_summaries.get(&target_id).cloned() else {
+                    continue;
+                };
+                let cur = export_summaries.get_mut(&id).unwrap();
+                for v in target_sum.exported_values {
+                    if v != "default" && cur.exported_values.insert(v) {
+                        changed = true;
+                    }
+                }
+                for t in target_sum.exported_types {
+                    if t != "default" && cur.exported_types.insert(t) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 3. Detect unresolvable synchronous top-level value initialization cycles, while allowing
+    //    valid ES module live-binding cycles (hoisted `export function`, deferred function reads, `import type`).
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum VisitState {
         Visiting,
         Visited,
     }
-    let mut state: BTreeMap<String, VisitState> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut order: Vec<String> = Vec::new();
 
-    fn dfs(
+    let is_sync_blocking_edge = |from_id: &str, to_id: &str| -> bool {
+        let Some((_, from_h)) = headers.get(from_id) else {
+            return false;
+        };
+        let Some((_, to_h)) = headers.get(to_id) else {
+            return false;
+        };
+        from_h.sync_top_level_reads.iter().any(|(dep, imported)| {
+            if dep != to_id {
+                return false;
+            }
+            if imported == "*" {
+                to_h.exported_values
+                    .iter()
+                    .any(|v| !to_h.hoisted_function_exports.contains(v))
+            } else {
+                !to_h.hoisted_function_exports.contains(imported)
+            }
+        })
+    };
+
+    let mut strict_state: BTreeMap<String, VisitState> = BTreeMap::new();
+    let mut strict_stack: Vec<String> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_strict(
         current: &str,
         headers: &BTreeMap<String, (&SourceUnit, ParsedModuleHeader)>,
+        is_sync_blocking_edge: &dyn Fn(&str, &str) -> bool,
         state: &mut BTreeMap<String, VisitState>,
         stack: &mut Vec<String>,
-        order: &mut Vec<String>,
         errors: &mut Vec<Diagnostic>,
     ) {
         state.insert(current.to_string(), VisitState::Visiting);
         stack.push(current.to_string());
-
         if let Some((unit, header)) = headers.get(current) {
             for imp in &header.imports {
+                if imp.is_type_only {
+                    continue;
+                }
                 let Some(dep) = &imp.resolved_path else {
                     continue;
                 };
+                if !is_sync_blocking_edge(current, dep) {
+                    continue;
+                }
                 match state.get(dep).copied() {
-                    None => {
-                        dfs(dep, headers, state, stack, order, errors);
-                    }
+                    None => dfs_strict(dep, headers, is_sync_blocking_edge, state, stack, errors),
                     Some(VisitState::Visiting) => {
                         let cycle_start = stack.iter().position(|m| m == dep).unwrap_or(0);
                         let mut chain: Vec<String> = stack[cycle_start..].to_vec();
@@ -672,20 +873,18 @@ pub fn compile_web_modules(units: &[&SourceUnit]) -> Result<CompiledModuleGraph,
                 }
             }
         }
-
         stack.pop();
         state.insert(current.to_string(), VisitState::Visited);
-        order.push(current.to_string());
     }
 
     for id in headers.keys() {
-        if !state.contains_key(id) {
-            dfs(
+        if !strict_state.contains_key(id) {
+            dfs_strict(
                 id,
                 &headers,
-                &mut state,
-                &mut stack,
-                &mut order,
+                &is_sync_blocking_edge,
+                &mut strict_state,
+                &mut strict_stack,
                 &mut errors,
             );
         }
@@ -695,43 +894,95 @@ pub fn compile_web_modules(units: &[&SourceUnit]) -> Result<CompiledModuleGraph,
         return Err(errors);
     }
 
-    // 3. Process modules in topological order:
-    //    - Propagate star re-exports (`export * from "./..."`)
-    //    - Validate named & default imports against target module exports
-    //    - Run static TypeScript type checking (`ts_check`)
-    //    - Transform TS + JSX and rewrite ES module syntax into bundled module body
+    let mut state: BTreeMap<String, VisitState> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut has_runtime_cycle = false;
+
+    fn dfs_order(
+        current: &str,
+        headers: &BTreeMap<String, (&SourceUnit, ParsedModuleHeader)>,
+        state: &mut BTreeMap<String, VisitState>,
+        order: &mut Vec<String>,
+        has_runtime_cycle: &mut bool,
+    ) {
+        state.insert(current.to_string(), VisitState::Visiting);
+        if let Some((_, header)) = headers.get(current) {
+            for imp in &header.imports {
+                if imp.is_type_only {
+                    continue;
+                }
+                let Some(dep) = &imp.resolved_path else {
+                    continue;
+                };
+                match state.get(dep).copied() {
+                    None => dfs_order(dep, headers, state, order, has_runtime_cycle),
+                    Some(VisitState::Visiting) => {
+                        *has_runtime_cycle = true;
+                    }
+                    Some(VisitState::Visited) => {}
+                }
+            }
+        }
+        state.insert(current.to_string(), VisitState::Visited);
+        order.push(current.to_string());
+    }
+
+    for id in headers.keys() {
+        if !state.contains_key(id) {
+            dfs_order(id, &headers, &mut state, &mut order, &mut has_runtime_cycle);
+        }
+    }
+
+    // Pre-seed declared TypeScript signatures when a valid live-binding cycle exists so
+    // mutually recursive TS modules (`even.ts` <-> `odd.ts`) see each other's declared types.
+    let mut preseeded_type_exports: BTreeMap<String, ModuleTypeExports> = BTreeMap::new();
+    if has_runtime_cycle {
+        for id in &order {
+            let (unit, _) = headers.get(id).unwrap();
+            if crate::check_web_nesting_bounds(&unit.source).is_ok() {
+                let alloc = Allocator::default();
+                let st = source_type_for(unit.language, Some(id), true);
+                let parsed = Parser::new(&alloc, &unit.source, st).parse();
+                if parsed.errors.is_empty()
+                    && crate::oxc_program_exceeds_depth(&parsed.program, crate::MAX_WEB_AST_DEPTH)
+                        .is_none()
+                {
+                    let mut seed = check_typescript_program(
+                        &parsed.program,
+                        &unit.source,
+                        unit.language,
+                        Some(id),
+                        &BTreeMap::new(),
+                    )
+                    .exports;
+                    if let Some(sum) = export_summaries.get(id) {
+                        for val in &sum.exported_values {
+                            seed.values.entry(val.clone()).or_insert(TsType::Any);
+                        }
+                    }
+                    preseeded_type_exports.insert(id.clone(), seed);
+                }
+            }
+        }
+    }
+
     let mut compiled_modules: BTreeMap<String, CompiledModule> = BTreeMap::new();
     let mut all_exported_classes: Vec<String> = Vec::new();
 
     for id in &order {
         let (unit, header) = headers.get(id).expect("module in topological order");
-        let mut exported_values = header.exported_values.clone();
-        let mut exported_types = header.exported_types.clone();
+        let summary = export_summaries.get(id).cloned().unwrap_or_default();
+        let exported_values = summary.exported_values;
+        let exported_types = summary.exported_types;
         let exported_classes = header.exported_classes.clone();
-        let mut star_targets = Vec::new();
+        let star_targets = star_targets_by_id.get(id).cloned().unwrap_or_default();
 
-        for (spec_str, _, _) in &header.star_reexport_specifiers {
-            if let Some(target_id) = resolve_in_lookup(&lookup, id, spec_str)
-                && let Some(target_mod) = compiled_modules.get(&target_id)
-            {
-                for v in &target_mod.exported_values {
-                    if v != "default" {
-                        exported_values.insert(v.clone());
-                    }
-                }
-                for t in &target_mod.exported_types {
-                    exported_types.insert(t.clone());
-                }
-                star_targets.push(target_id);
-            }
-        }
-
-        // Validate named and default imports against already-compiled dependencies
+        // Validate named and default imports against resolved module export summaries
         for imp in &header.imports {
             let Some(target_id) = &imp.resolved_path else {
                 continue;
             };
-            let Some(target_mod) = compiled_modules.get(target_id) else {
+            let Some(target_mod) = export_summaries.get(target_id) else {
                 continue;
             };
             if let Some((local, dl, dc)) = &imp.default_import
@@ -761,6 +1012,14 @@ pub fn compile_web_modules(units: &[&SourceUnit]) -> Result<CompiledModuleGraph,
                                 "{id}: Module '{target_id}' has no exported type '{imported_name}'.{hint}"
                             )).with_source(&unit.source).with_path(&unit.path));
                     }
+                } else if unit.language == ScriptLanguage::JavaScript
+                    && !exists_val
+                    && exists_ty
+                    && !target_mod.has_star_reexport
+                {
+                    errors.push(Diagnostic::new(unit.language, *sl, *sc, format!(
+                            "{id}: '{imported_name}' in module '{target_id}' is a TypeScript type or interface and has no runtime value in JavaScript."
+                        )).with_source(&unit.source).with_path(&unit.path));
                 } else if !exists_val && !exists_ty && !target_mod.has_star_reexport {
                     let candidates: Vec<&str> = target_mod
                         .exported_values
@@ -779,15 +1038,19 @@ pub fn compile_web_modules(units: &[&SourceUnit]) -> Result<CompiledModuleGraph,
         }
 
         // Build imported_modules map for TypeScript static checker
-        let mut imported_type_map: BTreeMap<String, ModuleTypeExports> = BTreeMap::new();
+        let mut imported_type_map: BTreeMap<String, ModuleTypeExports> =
+            preseeded_type_exports.clone();
         for (mod_id, compiled) in &compiled_modules {
             imported_type_map.insert(mod_id.clone(), compiled.type_exports.clone());
         }
         for imp in &header.imports {
-            if let Some(target_id) = &imp.resolved_path
-                && let Some(target_mod) = compiled_modules.get(target_id)
-            {
-                imported_type_map.insert(imp.specifier.clone(), target_mod.type_exports.clone());
+            if let Some(target_id) = &imp.resolved_path {
+                if let Some(target_mod) = compiled_modules.get(target_id) {
+                    imported_type_map
+                        .insert(imp.specifier.clone(), target_mod.type_exports.clone());
+                } else if let Some(seed_ty) = preseeded_type_exports.get(target_id) {
+                    imported_type_map.insert(imp.specifier.clone(), seed_ty.clone());
+                }
             }
         }
 
@@ -809,23 +1072,29 @@ pub fn compile_web_modules(units: &[&SourceUnit]) -> Result<CompiledModuleGraph,
         };
 
         // Transform TypeScript & JSX, then rewrite ES module imports/exports
-        let (compiled_body, source_map) =
-            match transform_and_rewrite_module(&unit.source, unit.language, id, &lookup) {
-                Ok(output) => output,
-                Err(diags) => {
-                    errors.extend(diags);
-                    (
-                        String::new(),
-                        SourceMap::from_segments(
-                            None,
-                            vec![id.clone()],
-                            vec![unit.source.clone()],
-                            vec![],
-                            vec![],
-                        ),
-                    )
-                }
-            };
+        let (compiled_body, source_map) = match transform_and_rewrite_module(
+            &unit.source,
+            unit.language,
+            id,
+            &lookup,
+            Some(&export_summaries),
+            &header.imports,
+        ) {
+            Ok(output) => output,
+            Err(diags) => {
+                errors.extend(diags);
+                (
+                    String::new(),
+                    SourceMap::from_segments(
+                        None,
+                        vec![id.clone()],
+                        vec![unit.source.clone()],
+                        vec![],
+                        vec![],
+                    ),
+                )
+            }
+        };
 
         for cls in &exported_classes {
             if !all_exported_classes.contains(cls) {
@@ -1103,22 +1372,46 @@ fn transform_and_rewrite_module(
     language: ScriptLanguage,
     module_id: &str,
     lookup: &BTreeMap<String, String>,
+    export_summaries: Option<&BTreeMap<String, ModuleExportSummary>>,
+    header_imports: &[ModuleImport],
 ) -> Result<(String, SourceMap), Vec<Diagnostic>> {
     let (transformed_js, map) =
         transform_ts_and_jsx_mapped(source, language, Some(module_id), true)?;
-    let (code, ranges) =
-        rewrite_esm_with_ranges(&transformed_js, language, module_id, lookup, true)?;
+    let (code, ranges) = rewrite_esm_with_ranges(
+        source,
+        &transformed_js,
+        Some(&map),
+        language,
+        module_id,
+        lookup,
+        export_summaries,
+        header_imports,
+        true,
+    )?;
     let map = crate::sourcemap::relocate_map(&map, &transformed_js, &code, &ranges);
     Ok((code, map))
 }
 
-/// Rewrite ES `import` and `export` statements in JavaScript code produced after TS/JSX transform.
-#[allow(clippy::type_complexity)]
+fn require_module_expr(resolved: &str) -> String {
+    format!(
+        "(typeof __nfRequire === 'function' ? __nfRequire({resolved:?}) : ((typeof __nfProgram === 'object' && __nfProgram && typeof __nfProgram.requireModule === 'function') ? __nfProgram.requireModule({resolved:?}) : globalThis.__nfRequire({resolved:?})))"
+    )
+}
+
+/// Rewrite ES `import` and `export` statements in JavaScript code produced after TS/JSX transform,
+/// lowering named and default imports to live module-namespace bindings (`RT-03`), hoisting static
+/// imports and explicit export getters ahead of executable statements (`RT-36`), and rejecting
+/// runtime value imports of TypeScript-only interfaces/types (`RT-36`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rewrite_esm_with_ranges(
+    orig_source: &str,
     js_code: &str,
+    pre_map: Option<&SourceMap>,
     language: ScriptLanguage,
     importer_path: &str,
     lookup: &BTreeMap<String, String>,
+    export_summaries: Option<&BTreeMap<String, ModuleExportSummary>>,
+    header_imports: &[ModuleImport],
     allow_exports: bool,
 ) -> Result<(String, Vec<(usize, usize, usize)>), Vec<Diagnostic>> {
     let allocator = Allocator::default();
@@ -1134,226 +1427,498 @@ fn rewrite_esm_with_ranges(
     if !parsed.errors.is_empty() {
         return Ok((js_code.to_string(), vec![(0, js_code.len(), 0)]));
     }
+    let sem_ret = SemanticBuilder::new().build(&parsed.program);
+    if !sem_ret.errors.is_empty() {
+        return Ok((js_code.to_string(), vec![(0, js_code.len(), 0)]));
+    }
+    let sem = &sem_ret.semantic;
+    let scoping = sem.scoping();
+    let js_lines = crate::LogicalLineIndex::new(js_code);
+    let diag_prefix = if !importer_path.is_empty() {
+        format!("{importer_path}: ")
+    } else {
+        String::new()
+    };
 
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let loc_in_orig = |js_offset: usize| -> (usize, usize) {
+        let (gl, gc) = js_lines.offset_to_line_utf16_col(js_code, js_offset);
+        if let Some(map) = pre_map
+            && let Some(orig) = map.lookup_original_position(gl + 1, gc + 1)
+        {
+            return (orig.line, orig.column);
+        }
+        byte_offset_to_line_col(js_code, js_offset)
+    };
+
+    let mut replacements: Vec<(usize, usize, String, bool)> = Vec::new();
+    let mut hoisted_export_defs: Vec<String> = Vec::new();
+    let mut hoisted_imports: Vec<String> = Vec::new();
+    let mut hoisted_star_reexports: Vec<String> = Vec::new();
+    let mut erased_export_spans: Vec<(usize, usize)> = Vec::new();
+    let mut live_symbol_exprs: Vec<(oxc_semantic::SymbolId, String, String, String)> = Vec::new();
+    let mut top_scope_live_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut readonly_namespace_symbols: Vec<(oxc_semantic::SymbolId, String)> = Vec::new();
+    let mut errors: Vec<Diagnostic> = Vec::new();
     let mut temp_counter = 0usize;
-    let mut retained = BTreeMap::<usize, (usize, usize, usize)>::new();
 
+    // Pass 1: Process all static `ImportDeclaration`s first so `top_scope_live_by_name` is ready
+    // for `export { imported as alias }` and surviving TS value imports are validated.
     for stmt in &parsed.program.body {
-        match stmt {
-            Statement::ImportDeclaration(imp) => {
-                let start = imp.span.start as usize;
-                let end = imp.span.end as usize;
-                if imp.import_kind.is_type() {
-                    replacements.push((start, end, String::new()));
-                    continue;
-                }
-                let raw_spec = imp.source.value.as_str();
-                let resolved = resolve_in_lookup(lookup, importer_path, raw_spec)
-                    .unwrap_or_else(|| normalize_module_path(raw_spec));
-                let require_expr = format!(
-                    "(typeof __nfRequire === 'function' ? __nfRequire({resolved:?}) : (__nfProgram && __nfProgram.requireModule ? __nfProgram.requireModule({resolved:?}) : globalThis.__nfRequire({resolved:?})))"
-                );
+        let Statement::ImportDeclaration(imp) = stmt else {
+            continue;
+        };
+        let start = imp.span.start as usize;
+        let end = imp.span.end as usize;
+        replacements.push((start, end, String::new(), false));
+        if imp.import_kind.is_type() {
+            continue;
+        }
+        let raw_spec = imp.source.value.as_str();
+        let resolved_opt = resolve_in_lookup(lookup, importer_path, raw_spec);
+        let resolved = resolved_opt
+            .clone()
+            .unwrap_or_else(|| normalize_module_path(raw_spec));
+        let require_expr = require_module_expr(&resolved);
 
-                let Some(specs) = &imp.specifiers else {
-                    replacements.push((start, end, format!("{require_expr};")));
-                    continue;
-                };
-                if specs.is_empty() {
-                    replacements.push((start, end, format!("{require_expr};")));
-                    continue;
-                }
+        let Some(specs) = &imp.specifiers else {
+            hoisted_imports.push(format!("{require_expr};"));
+            continue;
+        };
+        if specs.is_empty() {
+            hoisted_imports.push(format!("{require_expr};"));
+            continue;
+        }
 
-                temp_counter += 1;
-                let mod_var = format!("__nfMod_{temp_counter}");
-                let mut lines = vec![format!("const {mod_var} = {require_expr};")];
-                for spec in specs {
-                    match spec {
-                        oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                            if s.import_kind.is_type() {
-                                continue;
-                            }
-                            let imported = module_export_name_str(&s.imported);
-                            let local = s.local.name.as_str();
-                            lines.push(format!("const {local} = {mod_var}[{imported:?}];"));
-                        }
-                        oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                            let local = s.local.name.as_str();
-                            lines.push(format!(
-                                "const {local} = ({mod_var} && {mod_var}.__esModule) ? {mod_var}.default : (({mod_var} && {mod_var}.default !== undefined) ? {mod_var}.default : {mod_var});"
-                            ));
-                        }
-                        oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                            let local = s.local.name.as_str();
-                            lines.push(format!("const {local} = {mod_var};"));
-                        }
-                    }
-                }
-                replacements.push((start, end, lines.join(" ")));
-            }
-            Statement::ExportNamedDeclaration(exp) if allow_exports => {
-                let start = exp.span.start as usize;
-                let end = exp.span.end as usize;
-                if exp.export_kind.is_type() {
-                    replacements.push((start, end, String::new()));
-                    continue;
-                }
-                if let Some(src) = &exp.source {
-                    let raw_spec = src.value.as_str();
-                    let resolved = resolve_in_lookup(lookup, importer_path, raw_spec)
-                        .unwrap_or_else(|| normalize_module_path(raw_spec));
-                    temp_counter += 1;
-                    let mod_var = format!("__nfReexp_{temp_counter}");
-                    let mut lines = vec![format!("const {mod_var} = __nfRequire({resolved:?});")];
-                    for s in &exp.specifiers {
-                        if s.export_kind.is_type() {
-                            continue;
-                        }
-                        let local = module_export_name_str(&s.local);
-                        let exported = module_export_name_str(&s.exported);
-                        lines.push(format!(
-                            "Object.defineProperty(__nfExports, {exported:?}, {{ enumerable: true, configurable: true, get: function() {{ return {mod_var}[{local:?}]; }} }});"
-                        ));
-                    }
-                    replacements.push((start, end, lines.join(" ")));
-                } else if let Some(decl) = &exp.declaration {
-                    let decl_span = decl.span();
-                    let decl_code = &js_code[decl_span.start as usize..decl_span.end as usize];
-                    retained.insert(start, (decl_span.start as usize, decl_span.end as usize, 0));
-                    let mut bound_names = BTreeSet::new();
-                    match decl {
-                        Declaration::VariableDeclaration(var_decl) => {
-                            for d in &var_decl.declarations {
-                                collect_binding_names(&d.id.kind, &mut bound_names);
-                            }
-                        }
-                        Declaration::FunctionDeclaration(fn_decl) => {
-                            if let Some(id) = &fn_decl.id {
-                                bound_names.insert(id.name.as_str().to_string());
-                            }
-                        }
-                        Declaration::ClassDeclaration(cls_decl) => {
-                            if let Some(id) = &cls_decl.id {
-                                bound_names.insert(id.name.as_str().to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                    let mut out = decl_code.to_string();
-                    if !out.trim_end().ends_with(';') && !out.trim_end().ends_with('}') {
-                        out.push(';');
-                    }
-                    for name in bound_names {
-                        out.push_str(&format!(
-                            "\nObject.defineProperty(__nfExports, {name:?}, {{ enumerable: true, configurable: true, get: function() {{ return {name}; }}, set: function(__v) {{ {name} = __v; }} }});"
-                        ));
-                    }
-                    replacements.push((start, end, out));
-                } else {
-                    let mut lines = Vec::new();
-                    for s in &exp.specifiers {
-                        if s.export_kind.is_type() {
-                            continue;
-                        }
-                        let local = module_export_name_str(&s.local);
-                        let exported = module_export_name_str(&s.exported);
-                        lines.push(format!(
-                            "Object.defineProperty(__nfExports, {exported:?}, {{ enumerable: true, configurable: true, get: function() {{ return {local}; }} }});"
-                        ));
-                    }
-                    replacements.push((start, end, lines.join(" ")));
-                }
-            }
-            Statement::ExportDefaultDeclaration(exp) if allow_exports => {
-                let start = exp.span.start as usize;
-                let end = exp.span.end as usize;
-                let replacement = match &exp.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(fn_decl) => {
-                        let code = &js_code[fn_decl.span.start as usize..fn_decl.span.end as usize];
-                        if let Some(id) = &fn_decl.id {
-                            let name = id.name.as_str();
-                            format!("{code}\n__nfExports.default = {name};")
+        if let Some(target_id) = &resolved_opt
+            && let Some(summary) = export_summaries.and_then(|m| m.get(target_id))
+        {
+            for spec in specs {
+                if let oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) = spec
+                    && !s.import_kind.is_type()
+                {
+                    let imported = module_export_name_str(&s.imported);
+                    if !summary.exported_values.contains(&imported) && !summary.has_star_reexport {
+                        let (line, col) = header_imports
+                            .iter()
+                            .find(|hi| hi.resolved_path.as_deref() == Some(target_id.as_str()))
+                            .and_then(|hi| {
+                                hi.named_imports
+                                    .iter()
+                                    .find(|(imp_n, loc_n, _, _, _)| {
+                                        imp_n == &imported && loc_n == s.local.name.as_str()
+                                    })
+                                    .map(|(_, _, _, l, c)| (*l, *c))
+                            })
+                            .unwrap_or_else(|| loc_in_orig(s.span.start as usize));
+                        let msg = if summary.exported_types.contains(&imported) {
+                            format!(
+                                "{diag_prefix}'{imported}' in module '{target_id}' is a TypeScript type or interface and cannot be imported as a runtime value. Use 'import type {{ {imported} }}' instead."
+                            )
                         } else {
-                            format!("__nfExports.default = ({code});")
-                        }
+                            format!(
+                                "{diag_prefix}Module '{target_id}' has no exported runtime value '{imported}'."
+                            )
+                        };
+                        errors.push(
+                            Diagnostic::new(language, line, col, msg)
+                                .with_source(orig_source)
+                                .with_path(importer_path),
+                        );
                     }
-                    ExportDefaultDeclarationKind::ClassDeclaration(cls_decl) => {
-                        let code =
-                            &js_code[cls_decl.span.start as usize..cls_decl.span.end as usize];
-                        if let Some(id) = &cls_decl.id {
-                            let name = id.name.as_str();
-                            format!("{code}\n__nfExports.default = {name};")
-                        } else {
-                            format!("__nfExports.default = ({code});")
-                        }
-                    }
-                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => String::new(),
-                    other => {
-                        let span = other.span();
-                        let code = &js_code[span.start as usize..span.end as usize];
-                        format!("__nfExports.default = ({code});")
-                    }
-                };
-                let span = exp.declaration.span();
-                if !matches!(
-                    exp.declaration,
-                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
-                ) {
-                    let original = &js_code[span.start as usize..span.end as usize];
-                    let at = if replacement.starts_with(original) {
-                        0
-                    } else {
-                        "__nfExports.default = (".len()
-                    };
-                    retained.insert(start, (span.start as usize, span.end as usize, at));
                 }
-                replacements.push((start, end, replacement));
             }
-            Statement::ExportAllDeclaration(exp) if allow_exports => {
-                let start = exp.span.start as usize;
-                let end = exp.span.end as usize;
-                if exp.export_kind.is_type() {
-                    replacements.push((start, end, String::new()));
-                    continue;
+        }
+
+        temp_counter += 1;
+        let mod_var = format!("__nfMod_{temp_counter}");
+        hoisted_imports.push(format!("const {mod_var} = {require_expr};"));
+
+        for spec in specs {
+            match spec {
+                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    if s.import_kind.is_type() {
+                        continue;
+                    }
+                    let imported = module_export_name_str(&s.imported);
+                    let local = s.local.name.as_str().to_string();
+                    let val_expr = format!("{mod_var}[{imported:?}]");
+                    let call_expr = format!("(0, {mod_var}[{imported:?}])");
+                    top_scope_live_by_name.insert(local.clone(), val_expr.clone());
+                    live_symbol_exprs.push((s.local.symbol_id(), local, val_expr, call_expr));
                 }
-                let raw_spec = exp.source.value.as_str();
-                let resolved = resolve_in_lookup(lookup, importer_path, raw_spec)
-                    .unwrap_or_else(|| normalize_module_path(raw_spec));
-                let replacement = if let Some(exported) = &exp.exported {
-                    let name = module_export_name_str(exported);
-                    format!("__nfExports[{name:?}] = __nfRequire({resolved:?});")
-                } else {
-                    format!(
-                        "{{ const __nfStar = __nfRequire({resolved:?}); Object.keys(__nfStar).forEach(function(__k) {{ if (__k !== 'default' && __k !== '__esModule') {{ Object.defineProperty(__nfExports, __k, {{ enumerable: true, configurable: true, get: function() {{ return __nfStar[__k]; }} }}); }} }}); }}"
-                    )
-                };
-                replacements.push((start, end, replacement));
+                oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    let local = s.local.name.as_str().to_string();
+                    let val_expr = format!(
+                        "({mod_var} && {mod_var}.__esModule ? {mod_var}.default : ({mod_var} && {mod_var}.default !== undefined ? {mod_var}.default : {mod_var}))"
+                    );
+                    let call_expr = format!("(0, {val_expr})");
+                    top_scope_live_by_name.insert(local.clone(), val_expr.clone());
+                    live_symbol_exprs.push((s.local.symbol_id(), local, val_expr, call_expr));
+                }
+                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    let local = s.local.name.as_str().to_string();
+                    hoisted_imports.push(format!("const {local} = {mod_var};"));
+                    readonly_namespace_symbols.push((s.local.symbol_id(), local));
+                }
             }
-            _ => {}
         }
     }
 
-    let _ = language;
-    if replacements.is_empty() {
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    // Pass 2: Process `export` declarations (hoisting explicit getters before `export *` so
+    // explicit exports always take precedence over star re-exports regardless of source order).
+    let mut explicit_exported_names: BTreeSet<String> = BTreeSet::new();
+    if allow_exports {
+        for stmt in &parsed.program.body {
+            match stmt {
+                Statement::ExportNamedDeclaration(exp) => {
+                    let start = exp.span.start as usize;
+                    let end = exp.span.end as usize;
+                    if exp.export_kind.is_type() {
+                        erased_export_spans.push((start, end));
+                        replacements.push((start, end, String::new(), false));
+                        continue;
+                    }
+                    if let Some(src) = &exp.source {
+                        erased_export_spans.push((start, end));
+                        replacements.push((start, end, String::new(), false));
+                        let raw_spec = src.value.as_str();
+                        let resolved = resolve_in_lookup(lookup, importer_path, raw_spec)
+                            .unwrap_or_else(|| normalize_module_path(raw_spec));
+                        temp_counter += 1;
+                        let mod_var = format!("__nfReexp_{temp_counter}");
+                        hoisted_imports.push(format!(
+                            "const {mod_var} = {};",
+                            require_module_expr(&resolved)
+                        ));
+                        for s in &exp.specifiers {
+                            if s.export_kind.is_type() {
+                                continue;
+                            }
+                            let local = module_export_name_str(&s.local);
+                            let exported = module_export_name_str(&s.exported);
+                            explicit_exported_names.insert(exported.clone());
+                            hoisted_export_defs.push(format!(
+                                "Object.defineProperty(__nfExports, {exported:?}, {{ enumerable: true, configurable: true, get: function() {{ return {mod_var}[{local:?}]; }} }});"
+                            ));
+                        }
+                    } else if let Some(decl) = &exp.declaration {
+                        let decl_span = decl.span();
+                        let mut bound_names = BTreeSet::new();
+                        let mut is_type_decl = false;
+                        match decl {
+                            Declaration::VariableDeclaration(var_decl) => {
+                                if var_decl.declare {
+                                    is_type_decl = true;
+                                } else {
+                                    for d in &var_decl.declarations {
+                                        collect_binding_names(&d.id.kind, &mut bound_names);
+                                    }
+                                }
+                            }
+                            Declaration::FunctionDeclaration(fn_decl) => {
+                                if fn_decl.declare {
+                                    is_type_decl = true;
+                                } else if let Some(id) = &fn_decl.id {
+                                    bound_names.insert(id.name.as_str().to_string());
+                                }
+                            }
+                            Declaration::ClassDeclaration(cls_decl) => {
+                                if cls_decl.declare {
+                                    is_type_decl = true;
+                                } else if let Some(id) = &cls_decl.id {
+                                    bound_names.insert(id.name.as_str().to_string());
+                                }
+                            }
+                            Declaration::TSInterfaceDeclaration(_)
+                            | Declaration::TSTypeAliasDeclaration(_) => {
+                                is_type_decl = true;
+                            }
+                            _ => {}
+                        }
+                        if is_type_decl {
+                            erased_export_spans.push((start, end));
+                            replacements.push((start, end, String::new(), false));
+                        } else {
+                            // Strip only the `export ` prefix so inner live-binding references
+                            // and source-map byte offsets inside `decl` stay intact!
+                            replacements.push((
+                                start,
+                                decl_span.start as usize,
+                                String::new(),
+                                false,
+                            ));
+                            for name in bound_names {
+                                explicit_exported_names.insert(name.clone());
+                                hoisted_export_defs.push(format!(
+                                    "Object.defineProperty(__nfExports, {name:?}, {{ enumerable: true, configurable: true, get: function() {{ return {name}; }} }});"
+                                ));
+                            }
+                        }
+                    } else {
+                        erased_export_spans.push((start, end));
+                        replacements.push((start, end, String::new(), false));
+                        for s in &exp.specifiers {
+                            if s.export_kind.is_type() {
+                                continue;
+                            }
+                            let local = module_export_name_str(&s.local);
+                            let exported = module_export_name_str(&s.exported);
+                            explicit_exported_names.insert(exported.clone());
+                            let getter_expr =
+                                top_scope_live_by_name.get(&local).cloned().unwrap_or(local);
+                            hoisted_export_defs.push(format!(
+                                "Object.defineProperty(__nfExports, {exported:?}, {{ enumerable: true, configurable: true, get: function() {{ return {getter_expr}; }} }});"
+                            ));
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(exp) => {
+                    let start = exp.span.start as usize;
+                    let end = exp.span.end as usize;
+                    match &exp.declaration {
+                        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {
+                            erased_export_spans.push((start, end));
+                            replacements.push((start, end, String::new(), false));
+                        }
+                        ExportDefaultDeclarationKind::FunctionDeclaration(fn_decl) => {
+                            explicit_exported_names.insert("default".to_string());
+                            if let Some(id) = &fn_decl.id {
+                                let name = id.name.as_str();
+                                replacements.push((
+                                    start,
+                                    fn_decl.span.start as usize,
+                                    String::new(),
+                                    false,
+                                ));
+                                hoisted_export_defs.push(format!(
+                                    "Object.defineProperty(__nfExports, \"default\", {{ enumerable: true, configurable: true, get: function() {{ return {name}; }} }});"
+                                ));
+                            } else {
+                                temp_counter += 1;
+                                let def_var = format!("__nfDefault_{temp_counter}");
+                                replacements.push((
+                                    start,
+                                    fn_decl.span.start as usize,
+                                    format!("const {def_var} = ("),
+                                    false,
+                                ));
+                                replacements.push((
+                                    fn_decl.span.end as usize,
+                                    end,
+                                    ");".to_string(),
+                                    false,
+                                ));
+                                hoisted_export_defs.push(format!(
+                                    "Object.defineProperty(__nfExports, \"default\", {{ enumerable: true, configurable: true, get: function() {{ return {def_var}; }} }});"
+                                ));
+                            }
+                        }
+                        ExportDefaultDeclarationKind::ClassDeclaration(cls_decl) => {
+                            explicit_exported_names.insert("default".to_string());
+                            if let Some(id) = &cls_decl.id {
+                                let name = id.name.as_str();
+                                replacements.push((
+                                    start,
+                                    cls_decl.span.start as usize,
+                                    String::new(),
+                                    false,
+                                ));
+                                hoisted_export_defs.push(format!(
+                                    "Object.defineProperty(__nfExports, \"default\", {{ enumerable: true, configurable: true, get: function() {{ return {name}; }} }});"
+                                ));
+                            } else {
+                                temp_counter += 1;
+                                let def_var = format!("__nfDefault_{temp_counter}");
+                                replacements.push((
+                                    start,
+                                    cls_decl.span.start as usize,
+                                    format!("const {def_var} = ("),
+                                    false,
+                                ));
+                                replacements.push((
+                                    cls_decl.span.end as usize,
+                                    end,
+                                    ");".to_string(),
+                                    false,
+                                ));
+                                hoisted_export_defs.push(format!(
+                                    "Object.defineProperty(__nfExports, \"default\", {{ enumerable: true, configurable: true, get: function() {{ return {def_var}; }} }});"
+                                ));
+                            }
+                        }
+                        other => {
+                            explicit_exported_names.insert("default".to_string());
+                            let d_span = other.span();
+                            temp_counter += 1;
+                            let def_var = format!("__nfDefault_{temp_counter}");
+                            replacements.push((
+                                start,
+                                d_span.start as usize,
+                                format!("const {def_var} = ("),
+                                false,
+                            ));
+                            replacements.push((d_span.end as usize, end, ");".to_string(), false));
+                            hoisted_export_defs.push(format!(
+                                "Object.defineProperty(__nfExports, \"default\", {{ enumerable: true, configurable: true, get: function() {{ return {def_var}; }} }});"
+                            ));
+                        }
+                    }
+                }
+                Statement::ExportAllDeclaration(exp) => {
+                    let start = exp.span.start as usize;
+                    let end = exp.span.end as usize;
+                    erased_export_spans.push((start, end));
+                    replacements.push((start, end, String::new(), false));
+                    if exp.export_kind.is_type() {
+                        continue;
+                    }
+                    let raw_spec = exp.source.value.as_str();
+                    let resolved = resolve_in_lookup(lookup, importer_path, raw_spec)
+                        .unwrap_or_else(|| normalize_module_path(raw_spec));
+                    let req = require_module_expr(&resolved);
+                    temp_counter += 1;
+                    let star_var = format!("__nfStar_{temp_counter}");
+                    hoisted_imports.push(format!("const {star_var} = {req};"));
+                    if let Some(exported) = &exp.exported {
+                        let name = module_export_name_str(exported);
+                        explicit_exported_names.insert(name.clone());
+                        hoisted_export_defs.push(format!(
+                            "Object.defineProperty(__nfExports, {name:?}, {{ enumerable: true, configurable: true, get: function() {{ return {star_var}; }} }});"
+                        ));
+                    } else {
+                        hoisted_star_reexports.push(format!(
+                            "Object.keys({star_var}).forEach(function(__k) {{ if (__k !== \"default\" && __k !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(__nfExports, __k)) {{ Object.defineProperty(__nfExports, __k, {{ enumerable: true, configurable: true, get: function() {{ return {star_var}[__k]; }} }}); }} }});"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Remove any star re-export keys shadowed by explicit exports declared anywhere in the module
+    let _ = explicit_exported_names;
+
+    // Pass 3: Rewrite live-imported identifier references using Oxc lexical scope resolution,
+    // rejecting illegal writes to imported bindings (`RT-03`).
+    for &(sym_id, ref local_name) in &readonly_namespace_symbols {
+        for reference in scoping.get_resolved_references(sym_id) {
+            if reference.is_write() {
+                let sp = sem.nodes().get_node(reference.node_id()).span();
+                let (line, col) = loc_in_orig(sp.start as usize);
+                errors.push(
+                    Diagnostic::new(
+                        language,
+                        line,
+                        col,
+                        format!(
+                            "{diag_prefix}Cannot assign to imported binding '{local_name}' because ES module imports are read-only."
+                        ),
+                    )
+                    .with_source(orig_source)
+                    .with_path(importer_path),
+                );
+            }
+        }
+    }
+
+    for &(sym_id, ref local_name, ref val_expr, ref call_expr) in &live_symbol_exprs {
+        for reference in scoping.get_resolved_references(sym_id) {
+            let ref_node = sem.nodes().get_node(reference.node_id());
+            let r_start = ref_node.span().start as usize;
+            let r_end = ref_node.span().end as usize;
+            if reference.is_write() {
+                let (line, col) = loc_in_orig(r_start);
+                errors.push(
+                    Diagnostic::new(
+                        language,
+                        line,
+                        col,
+                        format!(
+                            "{diag_prefix}Cannot assign to imported binding '{local_name}' because ES module imports are read-only."
+                        ),
+                    )
+                    .with_source(orig_source)
+                    .with_path(importer_path),
+                );
+                continue;
+            }
+            if !reference.is_read() {
+                continue;
+            }
+            if erased_export_spans
+                .iter()
+                .any(|&(es, ee)| es <= r_start && r_end <= ee)
+            {
+                continue;
+            }
+            let rep = match sem.nodes().parent_kind(reference.node_id()) {
+                Some(oxc_ast::AstKind::ObjectProperty(prop)) if prop.shorthand => {
+                    format!("{local_name}: {val_expr}")
+                }
+                Some(oxc_ast::AstKind::CallExpression(call))
+                    if call.callee.span().start as usize == r_start
+                        && call.callee.span().end as usize == r_end =>
+                {
+                    call_expr.clone()
+                }
+                Some(oxc_ast::AstKind::TaggedTemplateExpression(tagged))
+                    if tagged.tag.span().start as usize == r_start
+                        && tagged.tag.span().end as usize == r_end =>
+                {
+                    call_expr.clone()
+                }
+                _ => val_expr.clone(),
+            };
+            replacements.push((r_start, r_end, rep, true));
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let mut hoisted_lines = Vec::with_capacity(
+        hoisted_export_defs.len() + hoisted_imports.len() + hoisted_star_reexports.len(),
+    );
+    hoisted_lines.extend(hoisted_export_defs);
+    hoisted_lines.extend(hoisted_imports);
+    hoisted_lines.extend(hoisted_star_reexports);
+
+    if replacements.is_empty() && hoisted_lines.is_empty() {
         return Ok((js_code.to_string(), vec![(0, js_code.len(), 0)]));
     }
 
-    let mut out = String::with_capacity(js_code.len() + 256);
+    replacements.sort_by_key(|(start, end, _, _)| (*start, *end));
+    let mut out = String::with_capacity(js_code.len() + 512);
+    if !hoisted_lines.is_empty() {
+        out.push_str(&hoisted_lines.join("\n"));
+        out.push('\n');
+    }
+
     let mut cursor = 0usize;
     let mut ranges = Vec::new();
-    for (start, end, rep) in replacements {
+    for (start, end, rep, map_anchor) in replacements {
         if start >= cursor && end <= js_code.len() {
-            ranges.push((cursor, start, out.len()));
-            out.push_str(&js_code[cursor..start]);
-            if let Some((from, to, at)) = retained.get(&start) {
-                ranges.push((*from, *to, out.len() + at));
+            if start > cursor {
+                ranges.push((cursor, start, out.len()));
+                out.push_str(&js_code[cursor..start]);
+            }
+            if map_anchor && end > start && !rep.is_empty() {
+                ranges.push((start, start + 1, out.len()));
             }
             out.push_str(&rep);
             cursor = end;
         }
     }
-    ranges.push((cursor, js_code.len(), out.len()));
-    out.push_str(&js_code[cursor..]);
+    if cursor < js_code.len() {
+        ranges.push((cursor, js_code.len(), out.len()));
+        out.push_str(&js_code[cursor..]);
+    }
     Ok((out, ranges))
 }
 
@@ -1384,11 +1949,30 @@ pub(crate) fn compile_handler_with_modules_mapped(
 
     // If wrapping inside a function fails to parse because of top-level `import`/`export`,
     // parse as a module so imports can be validated and rewritten!
-    let has_module_syntax = !parsed_fn.errors.is_empty()
-        || script.source.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("import ") || trimmed.starts_with("export ")
-        });
+    let is_module_stmt = |s: &Statement<'_>| {
+        matches!(
+            s,
+            Statement::ImportDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::TSImportEqualsDeclaration(_)
+                | Statement::TSExportAssignment(_)
+        )
+    };
+    let has_module_syntax = if parsed_fn.errors.is_empty() {
+        parsed_fn.program.body.iter().any(|top| match top {
+            Statement::FunctionDeclaration(fn_decl) => fn_decl
+                .body
+                .as_ref()
+                .is_some_and(|b| b.statements.iter().any(is_module_stmt)),
+            other => is_module_stmt(other),
+        })
+    } else {
+        let mod_st = source_type_for(script.language, None, true);
+        let parsed_mod = Parser::new(&allocator, &script.source, mod_st).parse();
+        parsed_mod.program.body.iter().any(is_module_stmt)
+    };
 
     if has_module_syntax {
         let header =
@@ -1432,7 +2016,16 @@ pub(crate) fn compile_handler_with_modules_mapped(
                         for (imported_name, _, is_type, sl, sc) in &imp.named_imports {
                             let exists_val = target_mod.exported_values.contains(imported_name);
                             let exists_ty = target_mod.exported_types.contains(imported_name);
-                            if !exists_val && !exists_ty && !target_mod.has_star_reexport {
+                            if !*is_type
+                                && script.language == ScriptLanguage::JavaScript
+                                && !exists_val
+                                && exists_ty
+                                && !target_mod.has_star_reexport
+                            {
+                                errors.push(Diagnostic::new(script.language, *sl, *sc, format!(
+                                        "'{imported_name}' in module '{target_id}' is a TypeScript type or interface and has no runtime value in JavaScript."
+                                    )).with_source(&script.source));
+                            } else if !exists_val && !exists_ty && !target_mod.has_star_reexport {
                                 let kind_label = if *is_type {
                                     "exported type"
                                 } else {
@@ -1455,6 +2048,15 @@ pub(crate) fn compile_handler_with_modules_mapped(
             let mod_alloc = Allocator::default();
             let mod_st = source_type_for(script.language, None, true);
             let mod_parsed = Parser::new(&mod_alloc, &script.source, mod_st).parse();
+            if let Some(offset) =
+                crate::oxc_program_exceeds_depth(&mod_parsed.program, crate::MAX_WEB_AST_DEPTH)
+            {
+                return Err(vec![Diagnostic::at(
+                    script,
+                    offset,
+                    crate::WEB_NESTING_LIMIT_MSG,
+                )]);
+            }
             let imported_map = graph.type_exports_for_importer("", &header.imports);
             let check = check_typescript_program(
                 &mod_parsed.program,
@@ -1468,10 +2070,35 @@ pub(crate) fn compile_handler_with_modules_mapped(
             }
         }
 
+        let handler_summaries: BTreeMap<String, ModuleExportSummary> = graph
+            .modules
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.clone(),
+                    ModuleExportSummary {
+                        exported_values: m.exported_values.clone(),
+                        exported_types: m.exported_types.clone(),
+                        has_default_export: m.has_default_export,
+                        has_star_reexport: m.has_star_reexport,
+                    },
+                )
+            })
+            .collect();
+
         let (transformed, map) =
             transform_ts_and_jsx_mapped(&script.source, script.language, Some(source_name), true)?;
-        let (rewritten, ranges) =
-            rewrite_esm_with_ranges(&transformed, script.language, "", &graph.path_lookup, false)?;
+        let (rewritten, ranges) = rewrite_esm_with_ranges(
+            &script.source,
+            &transformed,
+            Some(&map),
+            script.language,
+            "",
+            &graph.path_lookup,
+            Some(&handler_summaries),
+            &header.imports,
+            false,
+        )?;
         let map = crate::sourcemap::relocate_map(&map, &transformed, &rewritten, &ranges);
         let trim_start = rewritten.len() - rewritten.trim_start().len();
         let code = rewritten.trim().to_owned();
@@ -1573,7 +2200,7 @@ const Loader = __nfResolveNative("flash.display.Loader", "Loader");"#
 
 /// Inline JSX helper preamble for standalone scripts/handlers that use JSX without a project bundle.
 pub fn jsx_inline_preamble_js() -> &'static str {
-    r#"const __nfFragment = globalThis.__nfFragment || Symbol.for("neoflash.fragment");
+    r#"const __nfFragment = (typeof __nfProgram === "object" && __nfProgram && __nfProgram.Fragment) || globalThis.__nfFragment || Symbol.for("neoflash.fragment");
 const __nfStageB = (typeof __nfBuiltins === "object" && __nfBuiltins) ? __nfBuiltins : ((typeof __nfProgram === "object" && __nfProgram && __nfProgram.builtins) ? __nfProgram.builtins : ((typeof __nfDisplay === "object" && __nfDisplay && __nfDisplay.builtins) ? __nfDisplay.builtins : null));
 const __nfStageG = (typeof global === "object" && global) ? global : globalThis;
 const __nfStageType = (qname, shortName) => {
@@ -1588,7 +2215,7 @@ const Sprite = __nfStageType("flash.display.Sprite", "Sprite");
 const TextField = __nfStageType("flash.text.TextField", "TextField");
 const Shape = __nfStageType("flash.display.Shape", "Shape");
 const SimpleButton = __nfStageType("flash.display.SimpleButton", "SimpleButton");
-const __nfJsx = globalThis.__nfJsx || function __nfJsx(tag, props) {
+const __nfJsx = (typeof __nfProgram === "object" && __nfProgram && typeof __nfProgram.jsx === "function") ? __nfProgram.jsx : ((typeof __nfProgram === "undefined" && globalThis.__nfJsx) ? globalThis.__nfJsx : function __nfJsx(tag, props) {
   var children = [];
   for (var i = 2; i < arguments.length; i++) {
     var arg = arguments[i];
@@ -1714,9 +2341,11 @@ const __nfJsx = globalThis.__nfJsx || function __nfJsx(tag, props) {
     setAttribute: function(name, value) { this.attributes[name] = String(value); if (name === "class") this.className = String(value); },
     appendChild: function(child) { this.children.push(child); return child; }
   };
-};
-globalThis.__nfJsx = __nfJsx;
-globalThis.__nfFragment = __nfFragment;"#
+});
+if (typeof __nfProgram === "undefined") {
+  globalThis.__nfJsx = __nfJsx;
+  globalThis.__nfFragment = __nfFragment;
+}"#
 }
 
 fn emit_bundled_module_runtime(
@@ -1770,7 +2399,9 @@ function __nfRequire(spec) {
   moduleRecord.loaded = true;
   return moduleRecord.exports;
 }
-globalThis.__nfRequire = __nfRequire;
+if (typeof __nfProgram === "undefined" && typeof globalThis !== "undefined") {
+  globalThis.__nfRequire = __nfRequire;
+}
 "#,
     );
 
@@ -1793,7 +2424,7 @@ globalThis.__nfRequire = __nfRequire;
         aliases.sort();
         aliases.dedup();
         let aliases_json = serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".to_string());
-        out.push_str(&format!("__nfRegisterModule({id:?}, {aliases_json}, function(__nfExports, __nfRequire, module, __nfJsx, __nfFragment) {{\n"));
+        out.push_str(&format!("__nfRegisterModule({id:?}, {aliases_json}, function(__nfExports, __nfRequire, module, __nfJsx, __nfFragment) {{\n\"use strict\";\n"));
         maps.push(crate::sourcemap::shift_map(
             &module.source_map,
             out.bytes().filter(|c| *c == b'\n').count(),
@@ -1805,27 +2436,40 @@ globalThis.__nfRequire = __nfRequire;
 
     out.push_str(
         r#"if (typeof __nfProgram === "object" && __nfProgram !== null) {
-  __nfProgram.modules = __nfModuleCache;
-  __nfProgram.requireModule = __nfRequire;
-  __nfProgram.jsx = __nfJsx;
-  __nfProgram.Fragment = __nfFragment;
-  __nfProgram.debug = globalThis.__nfDebug;
-  if (__nfB && !__nfProgram.builtins) {
-    __nfProgram.builtins = __nfB;
-  }
-  if (__nfB && typeof __nfProgram.type !== "function") {
-    __nfProgram.type = function(qname) {
-      if (__nfB[qname]) return __nfB[qname];
-      if (__nfB.__nfXML && __nfB.__nfXML[qname]) return __nfB.__nfXML[qname];
-      if (qname === "flash.utils.Dictionary") return Map;
-      throw new TypeError("Unsupported built-in class " + qname + ".");
-    };
-  }
-  if (__nfB && typeof __nfProgram.is !== "function") {
-    __nfProgram.is = function(val, qname) {
-      const cls = __nfB[qname] || (__nfB.__nfXML && __nfB.__nfXML[qname]);
-      return Boolean(cls && typeof cls.__nfIs === "function" && cls.__nfIs(val));
-    };
+  if (typeof __nfProgram.attachWebRuntime === "function") {
+    __nfProgram.attachWebRuntime({
+      modules: __nfModuleCache,
+      requireModule: __nfRequire,
+      jsx: __nfJsx,
+      Fragment: __nfFragment,
+      debug: globalThis.__nfDebug,
+      builtins: __nfB || null
+    });
+  } else {
+    try {
+      __nfProgram.modules = __nfModuleCache;
+      __nfProgram.requireModule = __nfRequire;
+      __nfProgram.jsx = __nfJsx;
+      __nfProgram.Fragment = __nfFragment;
+      __nfProgram.debug = globalThis.__nfDebug;
+      if (__nfB && !__nfProgram.builtins) {
+        __nfProgram.builtins = __nfB;
+      }
+      if (__nfB && typeof __nfProgram.type !== "function") {
+        __nfProgram.type = function(qname) {
+          if (__nfB[qname]) return __nfB[qname];
+          if (__nfB.__nfXML && __nfB.__nfXML[qname]) return __nfB.__nfXML[qname];
+          if (qname === "flash.utils.Dictionary") return Map;
+          throw new TypeError("Unsupported built-in class " + qname + ".");
+        };
+      }
+      if (__nfB && typeof __nfProgram.is !== "function") {
+        __nfProgram.is = function(val, qname) {
+          const cls = __nfB[qname] || (__nfB.__nfXML && __nfB.__nfXML[qname]);
+          return Boolean(cls && typeof cls.__nfIs === "function" && cls.__nfIs(val));
+        };
+      }
+    } catch (_) {}
   }
 }
 "#,

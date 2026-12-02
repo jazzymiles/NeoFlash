@@ -13,8 +13,8 @@ use neoflash_core::*;
 use neoflash_ui::{
     Icon, TextStyle,
     components::{
-        Button, Checkbox, ColorField, ColorPicker, ColorWell, ColorWellTarget, DragField, Field,
-        IconButton, IconGroup, MenuItem, Segmented, Select,
+        Button, Checkbox, ColorPicker, ColorWell, ColorWellTarget, DragField, Field, IconButton,
+        IconGroup, MenuItem, Segmented, Select,
         color_picker::{Hsb, hsv},
     },
     icons::{i16, i20},
@@ -174,6 +174,8 @@ pub(crate) struct AuthoringModify {
     pub drawing_fill_gradient: Option<GradientPaint>,
     pub drawing_stroke_gradient: Option<GradientPaint>,
     pub drawing_bitmap_fill: Option<usize>,
+    pub drawing_bitmap_resource_id: Option<Id>,
+    pub bitmap_lock_fill: bool,
     /// Transient world-space transformation point for a multi-selection in Free Transform.
     pub group_pivot: Option<(Vec<SelectionTarget>, [f64; 2])>,
     pub distort_session: Option<ActiveDistortSession>,
@@ -194,6 +196,8 @@ impl Default for AuthoringModify {
             drawing_fill_gradient: None,
             drawing_stroke_gradient: None,
             drawing_bitmap_fill: None,
+            drawing_bitmap_resource_id: None,
+            bitmap_lock_fill: false,
             group_pivot: None,
             distort_session: None,
             envelope_session: None,
@@ -320,17 +324,282 @@ fn distribute_unit_base_name(project: &Project, unit: &DistributeUnit) -> String
     }
 }
 
-fn unique_distributed_layer_name(base: &str, used_names: &mut HashSet<String>) -> String {
+fn unique_distributed_layer_name(
+    base: &str,
+    used_names: &mut HashSet<String>,
+    next_suffix_by_base: &mut HashMap<String, usize>,
+) -> String {
     if used_names.insert(base.to_owned()) {
         return base.to_owned();
     }
-    let mut n = 2usize;
+    let n = next_suffix_by_base.entry(base.to_owned()).or_insert(2);
     loop {
-        let candidate = format!("{base} {n}");
+        let cur = *n;
+        *n = cur + 1;
+        let candidate = format!("{base} {cur}");
         if used_names.insert(candidate.clone()) {
             return candidate;
         }
-        n += 1;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ExtractedKeyframeSideTables {
+    pub instance_overrides: Vec<InstancePropertyOverride>,
+    pub bitmap_fills: Vec<AuthoredBitmapFill>,
+    pub asset_warps: Vec<AssetWarpRig>,
+    pub element_parents: Vec<ElementParentLink>,
+    pub controller_elements: Vec<Id>,
+    pub ik_armatures: Vec<IkArmature>,
+    pub ik_joint_specs: Vec<IkJointSpec>,
+    pub ik_skins: Vec<IkShapeSkin>,
+    pub appearances: Vec<ElementAppearance>,
+    pub extended_accessibility: Vec<ExtendedAccessibility>,
+    pub vector_effects: Vec<ElementVectorEffects>,
+}
+
+/// Extract and ID-remap all element-keyed `Keyframe` side tables belonging to `id_map` (`OldId -> NewId`)
+/// for cross-layer `Group`, `Distribute to layers`, and `Convert to Symbol` (`ED-74`, `ED-126`).
+pub(crate) fn extract_keyframe_element_side_tables(
+    src_key: &Keyframe,
+    id_map: &HashMap<Id, Id>,
+    anchor_shift: [f64; 2],
+    occupied_ids: &mut HashSet<Id>,
+) -> ExtractedKeyframeSideTables {
+    if id_map.is_empty() {
+        return ExtractedKeyframeSideTables::default();
+    }
+    let mut out = ExtractedKeyframeSideTables::default();
+    for ov in &src_key.instance_overrides {
+        if let Some(new_id) = id_map.get(&ov.instance_id) {
+            let mut copy = ov.clone();
+            copy.instance_id = new_id.clone();
+            out.instance_overrides.push(copy);
+        }
+    }
+    for bf in &src_key.bitmap_fills {
+        if let Some(new_id) = id_map.get(&bf.element_id) {
+            let mut copy = bf.clone();
+            copy.element_id = new_id.clone();
+            out.bitmap_fills.push(copy);
+        }
+    }
+    for aw in &src_key.asset_warps {
+        if let Some(new_id) = id_map.get(&aw.element_id) {
+            let mut copy = aw.clone();
+            copy.element_id = new_id.clone();
+            out.asset_warps.push(copy);
+        }
+    }
+    for ep in &src_key.element_parents {
+        if let (Some(new_child), Some(new_parent)) =
+            (id_map.get(&ep.child_id), id_map.get(&ep.parent_id))
+        {
+            out.element_parents.push(ElementParentLink {
+                child_id: new_child.clone(),
+                parent_id: new_parent.clone(),
+            });
+        }
+    }
+    for ctrl in &src_key.controller_elements {
+        if let Some(new_id) = id_map.get(ctrl)
+            && !out.controller_elements.contains(new_id)
+        {
+            out.controller_elements.push(new_id.clone());
+        }
+    }
+    let mut arm_id_map: HashMap<Id, Id> = HashMap::new();
+    let mut bone_id_map: HashMap<Id, Id> = HashMap::new();
+    for arm in &src_key.ik_armatures {
+        let mut copy = arm.clone();
+        copy.bones.retain_mut(|b| {
+            if let Some(new_el) = id_map.get(&b.element_id) {
+                b.element_id = new_el.clone();
+                true
+            } else {
+                false
+            }
+        });
+        if copy.bones.is_empty() {
+            continue;
+        }
+        let orig_bone_set: HashSet<Id> = copy.bones.iter().map(|b| b.id.clone()).collect();
+        for bone in &copy.bones {
+            let new_bone_id = if occupied_ids.insert(bone.id.clone()) {
+                bone.id.clone()
+            } else {
+                loop {
+                    let cand = new_id("bone");
+                    if occupied_ids.insert(cand.clone()) {
+                        break cand;
+                    }
+                }
+            };
+            bone_id_map.insert(bone.id.clone(), new_bone_id);
+        }
+        for bone in &mut copy.bones {
+            if let Some(pid) = bone.parent_bone_id.take()
+                && orig_bone_set.contains(&pid)
+            {
+                bone.parent_bone_id = bone_id_map.get(&pid).cloned();
+            }
+            if let Some(new_bid) = bone_id_map.get(&bone.id) {
+                bone.id = new_bid.clone();
+            }
+        }
+        if let Some(new_eff) = bone_id_map.get(&copy.effector_bone_id) {
+            copy.effector_bone_id = new_eff.clone();
+        } else if let Some(last) = copy.bones.last() {
+            copy.effector_bone_id = last.id.clone();
+        }
+        copy.target_pos[0] += anchor_shift[0];
+        copy.target_pos[1] += anchor_shift[1];
+        if let Some(pole) = &mut copy.pole_pos {
+            pole[0] += anchor_shift[0];
+            pole[1] += anchor_shift[1];
+        }
+        let new_arm_id = if occupied_ids.insert(copy.id.clone()) {
+            copy.id.clone()
+        } else {
+            loop {
+                let cand = new_id("ik");
+                if occupied_ids.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        };
+        arm_id_map.insert(arm.id.clone(), new_arm_id.clone());
+        copy.id = new_arm_id;
+        out.ik_armatures.push(copy);
+    }
+    for js in &src_key.ik_joint_specs {
+        if let Some(new_bid) = bone_id_map.get(&js.bone_id) {
+            let mut copy = js.clone();
+            copy.bone_id = new_bid.clone();
+            out.ik_joint_specs.push(copy);
+        }
+    }
+    for skin in &src_key.ik_skins {
+        if let (Some(new_shape_id), Some(new_arm_id)) = (
+            id_map.get(&skin.shape_element_id),
+            arm_id_map.get(&skin.armature_id),
+        ) {
+            let mut copy = skin.clone();
+            copy.shape_element_id = new_shape_id.clone();
+            copy.armature_id = new_arm_id.clone();
+            copy.rest_bones.retain_mut(|(bid, head, _world_angle)| {
+                if let Some(new_bid) = bone_id_map.get(bid) {
+                    *bid = new_bid.clone();
+                    head[0] += anchor_shift[0];
+                    head[1] += anchor_shift[1];
+                    true
+                } else {
+                    false
+                }
+            });
+            if !copy.rest_bones.is_empty() {
+                for vb in &mut copy.bindings {
+                    vb.weights.retain_mut(|bw| {
+                        if let Some(new_bid) = bone_id_map.get(&bw.bone_id) {
+                            bw.bone_id = new_bid.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                out.ik_skins.push(copy);
+            }
+        }
+    }
+    for ap in &src_key.appearances {
+        if let Some(new_id) = id_map.get(&ap.element_id) {
+            let mut copy = ap.clone();
+            copy.element_id = new_id.clone();
+            out.appearances.push(copy);
+        }
+    }
+    for acc in &src_key.extended_accessibility {
+        if let Some(new_id) = id_map.get(&acc.element_id) {
+            let mut copy = acc.clone();
+            copy.element_id = new_id.clone();
+            out.extended_accessibility.push(copy);
+        }
+    }
+    for fx in &src_key.vector_effects {
+        if let Some(new_id) = id_map.get(&fx.element_id) {
+            let mut copy = fx.clone();
+            copy.element_id = new_id.clone();
+            if let Some(vb) = &mut copy.vector_blend {
+                if let Some(new_target) = id_map.get(&vb.target_element_id) {
+                    vb.target_element_id = new_target.clone();
+                } else {
+                    copy.vector_blend = None;
+                }
+            }
+            if !copy.is_empty() {
+                out.vector_effects.push(copy);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn merge_extracted_side_tables_into_keyframe(
+    dest_key: &mut Keyframe,
+    extracted: ExtractedKeyframeSideTables,
+) {
+    for ov in extracted.instance_overrides {
+        dest_key
+            .instance_overrides
+            .retain(|x| x.instance_id != ov.instance_id || x.target_name != ov.target_name);
+        dest_key.instance_overrides.push(ov);
+    }
+    for bf in extracted.bitmap_fills {
+        dest_key.set_bitmap_fill(bf);
+    }
+    for aw in extracted.asset_warps {
+        dest_key
+            .asset_warps
+            .retain(|x| x.element_id != aw.element_id);
+        dest_key.asset_warps.push(aw);
+    }
+    for ep in extracted.element_parents {
+        dest_key
+            .element_parents
+            .retain(|x| x.child_id != ep.child_id);
+        dest_key.element_parents.push(ep);
+    }
+    for ctrl in extracted.controller_elements {
+        if !dest_key.controller_elements.contains(&ctrl) {
+            dest_key.controller_elements.push(ctrl);
+        }
+    }
+    for arm in extracted.ik_armatures {
+        dest_key.ik_armatures.retain(|x| x.id != arm.id);
+        dest_key.ik_armatures.push(arm);
+    }
+    for js in extracted.ik_joint_specs {
+        dest_key.ik_joint_specs.retain(|x| x.bone_id != js.bone_id);
+        dest_key.ik_joint_specs.push(js);
+    }
+    for skin in extracted.ik_skins {
+        dest_key
+            .ik_skins
+            .retain(|x| x.shape_element_id != skin.shape_element_id);
+        dest_key.ik_skins.push(skin);
+    }
+    for ap in extracted.appearances {
+        dest_key.set_appearance(ap);
+    }
+    for acc in extracted.extended_accessibility {
+        dest_key
+            .extended_accessibility
+            .retain(|x| x.element_id != acc.element_id);
+        dest_key.extended_accessibility.push(acc);
+    }
+    for fx in extracted.vector_effects {
+        dest_key.set_vector_effects(fx);
     }
 }
 
@@ -358,13 +627,33 @@ impl Editor {
     }
 
     fn modify_placements(&self, ctx: &egui::Context) -> Vec<Placement> {
+        if !self.has_document()
+            || self.selection.is_empty()
+            || self.selection.symbol != self.symbol_id()
+        {
+            return vec![];
+        }
         let Some(mapping) = self.modify_stage_mapping() else {
             return vec![];
         };
+        let editable_sampled: Vec<(SelectionTarget, Element)> = self
+            .sampled_targets()
+            .into_iter()
+            .filter(|(target, _)| self.target_editable(target))
+            .collect();
+        if editable_sampled.is_empty() {
+            return vec![];
+        }
+        let selected_ids: HashSet<&str> = editable_sampled
+            .iter()
+            .map(|(_, el)| el.id.as_str())
+            .collect();
         let painter = ctx.layer_painter(egui::LayerId::background());
-        let mut bounds = HashMap::<String, (Rect, Rect)>::new();
+        let mut bounds = HashMap::<String, (Rect, Rect)>::with_capacity(selected_ids.len());
         for draw in evaluate(&self.project, self.symbol_id(), self.frame) {
-            if let Some(id) = draw.instance_path.first() {
+            if let Some(id) = draw.instance_path.first()
+                && selected_ids.contains(id.as_str())
+            {
                 let rect = crate::stage::world_bounds(&draw, &painter);
                 let mut mapped = draw.clone();
                 mapped.transform = mapping.map_matrix(mapped.transform);
@@ -380,9 +669,8 @@ impl Editor {
                 }
             }
         }
-        self.sampled_targets()
+        editable_sampled
             .into_iter()
-            .filter(|(target, _)| self.target_editable(target))
             .filter_map(|(target, element)| {
                 let (bounds, context_bounds) = match bounds.remove(&element.id) {
                     Some(pair) => pair,
@@ -464,6 +752,39 @@ impl Editor {
         }
     }
 
+    /// Lightweight `O(limit)` layout-unit counter for Align panel button enablement (`ED-72`).
+    /// Never calls `evaluate` or measures text bounds during UI repaints.
+    pub(crate) fn count_modify_layout_units_up_to(&self, limit: usize) -> usize {
+        if limit == 0
+            || !self.has_document()
+            || self.selection.is_empty()
+            || self.selection.symbol != self.symbol_id()
+            || self.modify_stage_mapping().is_none()
+        {
+            return 0;
+        }
+        let mut units = 0usize;
+        let mut seen_groups = HashSet::<(&str, &str)>::new();
+        for (target, element) in self.sampled_targets() {
+            if !self.target_editable(&target)
+                || !element.transform.x.is_finite()
+                || !element.transform.y.is_finite()
+            {
+                continue;
+            }
+            if let Some((layer, group)) = self.layout_group(&target)
+                && !seen_groups.insert((layer, group.id.as_str()))
+            {
+                continue;
+            }
+            units += 1;
+            if units >= limit {
+                return units;
+            }
+        }
+        units
+    }
+
     fn modify_layout_units(&self, ctx: &egui::Context) -> Vec<LayoutUnit> {
         let mut units: Vec<LayoutUnit> = Vec::new();
         let mut groups = HashMap::<(&str, &str), usize>::new();
@@ -491,65 +812,97 @@ impl Editor {
     }
 
     fn write_modified(&mut self, changes: Vec<(SelectionTarget, Element)>) {
+        if changes.is_empty() {
+            return;
+        }
         let multiple = self.timeline_edit.edit_multiple;
         let (onion_start, onion_end) = self.onion_range();
+        let mut layer_order: Vec<Id> = Vec::new();
+        let mut by_layer: HashMap<Id, HashMap<Id, Element>> = HashMap::new();
         for (target, element) in changes {
-            self.ensure_key_for(&target.layer, false);
-            let Some(index) = self.target_layer_index(&target) else {
-                continue;
-            };
             if element.transform.skew != 0.
                 || !element.transform.color_transform.is_identity()
                 || matches!(element.kind, ElementKind::PaintedPath { .. })
             {
                 self.project.format_version = self.project.format_version.max(5);
             }
-            let frame = self.frame;
-            let prev_transform = self.symbol().timeline.layers[index]
-                .key_at(frame)
-                .and_then(|key| key.elements.iter().find(|e| e.id == target.element))
-                .map(|e| e.transform);
+            if !by_layer.contains_key(&target.layer) {
+                layer_order.push(target.layer.clone());
+            }
+            by_layer
+                .entry(target.layer)
+                .or_default()
+                .insert(target.element, element);
+        }
+        let frame = self.frame;
+        for layer_id in layer_order {
+            let Some(mut elem_updates) = by_layer.remove(&layer_id) else {
+                continue;
+            };
+            self.ensure_key_for(&layer_id, false);
+            let Some(index) = self
+                .symbol()
+                .timeline
+                .layers
+                .iter()
+                .position(|l| l.id == layer_id)
+            else {
+                continue;
+            };
             let own_key_frame = self.symbol().timeline.layers[index]
                 .key_at(frame)
                 .map(|key| key.frame);
-            if let Some(current) = self.symbol_mut().timeline.layers[index]
-                .key_at_mut(frame)
-                .and_then(|key| key.elements.iter_mut().find(|e| e.id == target.element))
-            {
-                current.transform = element.transform;
-                current.kind = element.kind;
+            let mut deltas: HashMap<Id, (f64, f64, f64, f64, f64, f64)> = HashMap::new();
+            if let Some(key) = self.symbol_mut().timeline.layers[index].key_at_mut(frame) {
+                for current in &mut key.elements {
+                    if let Some(updated) = elem_updates.remove(&current.id) {
+                        if multiple {
+                            let old_t = current.transform;
+                            let dx = updated.transform.x - old_t.x;
+                            let dy = updated.transform.y - old_t.y;
+                            let sx_ratio = if old_t.scale_x.abs() > 1e-9 {
+                                updated.transform.scale_x / old_t.scale_x
+                            } else {
+                                1.0
+                            };
+                            let sy_ratio = if old_t.scale_y.abs() > 1e-9 {
+                                updated.transform.scale_y / old_t.scale_y
+                            } else {
+                                1.0
+                            };
+                            let drot = updated.transform.rotation - old_t.rotation;
+                            let dskew = updated.transform.skew - old_t.skew;
+                            deltas.insert(
+                                current.id.clone(),
+                                (dx, dy, sx_ratio, sy_ratio, drot, dskew),
+                            );
+                        }
+                        current.transform = updated.transform;
+                        current.kind = updated.kind;
+                    }
+                }
             }
-            if multiple && let Some(old_t) = prev_transform {
-                let dx = element.transform.x - old_t.x;
-                let dy = element.transform.y - old_t.y;
-                let sx_ratio = if old_t.scale_x.abs() > 1e-9 {
-                    element.transform.scale_x / old_t.scale_x
-                } else {
-                    1.0
-                };
-                let sy_ratio = if old_t.scale_y.abs() > 1e-9 {
-                    element.transform.scale_y / old_t.scale_y
-                } else {
-                    1.0
-                };
-                let drot = element.transform.rotation - old_t.rotation;
-                let dskew = element.transform.skew - old_t.skew;
+            if multiple && !deltas.is_empty() {
                 for key in &mut self.symbol_mut().timeline.layers[index].keyframes {
                     if !(onion_start..=onion_end).contains(&key.frame)
                         || Some(key.frame) == own_key_frame
                     {
                         continue;
                     }
-                    if let Some(other) = key.elements.iter_mut().find(|e| e.id == target.element) {
-                        let mut candidate = other.transform;
-                        candidate.x += dx;
-                        candidate.y += dy;
-                        candidate.scale_x *= sx_ratio;
-                        candidate.scale_y *= sy_ratio;
-                        candidate.rotation += drot;
-                        candidate.skew += dskew;
-                        if valid_transform(candidate) {
-                            other.transform = candidate;
+                    for other in &mut key.elements {
+                        if let Some(&(dx, dy, sx_ratio, sy_ratio, drot, dskew)) =
+                            deltas.get(&other.id)
+                        {
+                            let mut candidate = other.transform;
+                            candidate.x += dx;
+                            candidate.y += dy;
+                            candidate.scale_x *= sx_ratio;
+                            candidate.scale_y *= sy_ratio;
+                            candidate.rotation += drot;
+                            candidate.skew += dskew;
+                            if valid_transform(candidate) {
+                                other.transform = candidate;
+                            }
                         }
                     }
                 }
@@ -1409,8 +1762,9 @@ impl Editor {
             }
             editor.ensure_key_for(&dest_layer_id, false);
             let frame = editor.frame;
+            let mut occupied_ids = editor.project.collect_all_ids();
             let mut moved_elements = Vec::new();
-            let mut moved_bitmap_fills = Vec::new();
+            let mut moved_side_tables = Vec::new();
             let layer_count = editor.symbol().timeline.layers.len();
             for l_idx in 0..layer_count {
                 let lid = editor.symbol().timeline.layers[l_idx].id.clone();
@@ -1432,31 +1786,59 @@ impl Editor {
                 } else {
                     HashSet::new()
                 };
+                let arm_ids_on_other_keys: HashSet<Id> = layer
+                    .keyframes
+                    .iter()
+                    .filter(|k| k.frame != frame)
+                    .flat_map(|k| k.ik_armatures.iter().map(|oa| oa.id.clone()))
+                    .collect();
                 let Some(key) = layer.key_at_mut(frame) else {
                     continue;
                 };
+                let mut id_map = HashMap::new();
                 let mut remaining = Vec::with_capacity(key.elements.len());
                 for mut el in key.elements.drain(..) {
                     if set.contains(&el.id) {
                         let old_id = el.id.clone();
                         if still_in_other_keys.contains(&old_id) {
-                            el.id = new_id("object");
+                            let fresh = loop {
+                                let cand = new_id("object");
+                                if occupied_ids.insert(cand.clone()) {
+                                    break cand;
+                                }
+                            };
+                            el.id = fresh;
                         }
-                        if let Some(bf_pos) = key
-                            .bitmap_fills
-                            .iter()
-                            .position(|bf| bf.element_id == old_id)
-                        {
-                            let mut bf = key.bitmap_fills.remove(bf_pos);
-                            bf.element_id = el.id.clone();
-                            moved_bitmap_fills.push(bf);
-                        }
+                        id_map.insert(old_id, el.id.clone());
                         moved_elements.push(el);
                     } else {
                         remaining.push(el);
                     }
                 }
                 key.elements = remaining;
+                // Snapshot side tables for the moved elements BEFORE pruning source keyframe (`ED-74`).
+                let mut occupied_for_extract = occupied_ids.clone();
+                // Allow moving an armature without renaming its ID when `lid != dest_layer_id` and it is
+                // about to be pruned from `key` (and doesn't exist on other keys of `layer`).
+                for arm in &key.ik_armatures {
+                    if !arm_ids_on_other_keys.contains(&arm.id)
+                        && arm.bones.iter().all(|b| id_map.contains_key(&b.element_id))
+                    {
+                        occupied_for_extract.remove(&arm.id);
+                        for b in &arm.bones {
+                            occupied_for_extract.remove(&b.id);
+                        }
+                    }
+                }
+                let extracted = extract_keyframe_element_side_tables(
+                    key,
+                    &id_map,
+                    [0.0, 0.0],
+                    &mut occupied_for_extract,
+                );
+                occupied_ids = occupied_for_extract;
+                moved_side_tables.push(extracted);
+                crate::timeline_commands::prune_keyframe_orphan_element_refs(key);
                 layer.normalize_motion_keys();
             }
             let ordered: Vec<Id> = moved_elements.iter().map(|el| el.id.clone()).collect();
@@ -1471,8 +1853,8 @@ impl Editor {
             let name = format!("Group {}", dest_layer.properties.groups.len() + 1);
             if let Some(dest_key) = dest_layer.key_at_mut(frame) {
                 dest_key.elements.extend(moved_elements);
-                for bf in moved_bitmap_fills {
-                    dest_key.set_bitmap_fill(bf);
+                for extracted in moved_side_tables {
+                    merge_extracted_side_tables_into_keyframe(dest_key, extracted);
                 }
             }
             dest_layer.properties.groups.push(AuthoringGroup {
@@ -1567,9 +1949,16 @@ impl Editor {
         .into_iter()
         .filter(|e| selected_ids.contains(&e.id))
         .collect();
-        let Some(combined) = combine_elements_boolean(&ordered_elements, op, crop_by_top) else {
-            self.message("Combine objects requires at least two closed vector shapes.");
-            return;
+        let combined = match try_combine_elements_boolean(&ordered_elements, op, crop_by_top) {
+            Ok(combined) => combined,
+            Err(GeometryError::InvalidPath(msg)) => {
+                self.message(msg);
+                return;
+            }
+            Err(err) => {
+                self.message(format!("Combine objects failed: {err}"));
+                return;
+            }
         };
         let uses_painted_path = combined.iter().any(|e| {
             matches!(e.kind, ElementKind::PaintedPath { .. })
@@ -1714,6 +2103,8 @@ impl Editor {
                 .iter()
                 .map(|l| l.name.clone())
                 .collect();
+            let mut next_suffix_by_base: HashMap<String, usize> = HashMap::new();
+            let mut occupied_ids = s.project.collect_all_ids();
             let mut new_selection: Vec<SelectionTarget> = Vec::new();
             let mut last_created_layer_id: Option<Id> = None;
 
@@ -1733,8 +2124,10 @@ impl Editor {
                     .iter()
                     .flat_map(|u| u.members.iter().map(|e| e.id.clone()))
                     .collect();
+                let src_key_snapshot = s.symbol().timeline.layers[src_index].key_at(frame).cloned();
                 if let Some(key) = s.symbol_mut().timeline.layers[src_index].key_at_mut(frame) {
                     key.elements.retain(|e| !moved_ids.contains(&e.id));
+                    crate::timeline_commands::prune_keyframe_orphan_element_refs(key);
                 }
                 s.symbol_mut().timeline.layers[src_index].normalize_motion_keys();
 
@@ -1764,13 +2157,26 @@ impl Editor {
 
                 for unit in entry.units {
                     let base_name = distribute_unit_base_name(&s.project, &unit);
-                    let layer_name = unique_distributed_layer_name(&base_name, &mut used_names);
+                    let layer_name = unique_distributed_layer_name(
+                        &base_name,
+                        &mut used_names,
+                        &mut next_suffix_by_base,
+                    );
                     let new_layer_id = new_id("layer");
+                    occupied_ids.insert(new_layer_id.clone());
+                    let mut id_map = HashMap::with_capacity(unit.members.len());
                     let mut members = Vec::with_capacity(unit.members.len());
                     for mut el in unit.members {
-                        if still_on_source.contains(&el.id) {
-                            el.id = new_id("object");
+                        let old_id = el.id.clone();
+                        if still_on_source.contains(&old_id) {
+                            el.id = loop {
+                                let cand = new_id("object");
+                                if occupied_ids.insert(cand.clone()) {
+                                    break cand;
+                                }
+                            };
                         }
+                        id_map.insert(old_id, el.id.clone());
                         if el.transform.skew != 0.
                             || !el.transform.color_transform.is_identity()
                             || matches!(el.kind, ElementKind::PaintedPath { .. })
@@ -1783,6 +2189,17 @@ impl Editor {
                         });
                         members.push(el);
                     }
+                    let extracted = src_key_snapshot
+                        .as_ref()
+                        .map(|sk| {
+                            extract_keyframe_element_side_tables(
+                                sk,
+                                &id_map,
+                                [0.0, 0.0],
+                                &mut occupied_ids,
+                            )
+                        })
+                        .unwrap_or_default();
                     let groups = if members.len() >= 2 {
                         s.project.format_version = s.project.format_version.max(4);
                         vec![AuthoringGroup {
@@ -1793,12 +2210,14 @@ impl Editor {
                     } else {
                         vec![]
                     };
+                    let mut target_kf = Keyframe {
+                        frame,
+                        elements: members,
+                        ..Default::default()
+                    };
+                    merge_extracted_side_tables_into_keyframe(&mut target_kf, extracted);
                     let keyframes = if frame == 0 {
-                        vec![Keyframe {
-                            frame: 0,
-                            elements: members,
-                            ..Default::default()
-                        }]
+                        vec![target_kf]
                     } else {
                         vec![
                             Keyframe {
@@ -1806,11 +2225,7 @@ impl Editor {
                                 elements: vec![],
                                 ..Default::default()
                             },
-                            Keyframe {
-                                frame,
-                                elements: members,
-                                ..Default::default()
-                            },
+                            target_kf,
                         ]
                     };
                     let new_layer = Layer {

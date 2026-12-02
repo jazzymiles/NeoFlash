@@ -278,9 +278,10 @@ pub fn apply_envelope_warp_to_point(
                     lerp_f64(p01[1], p11[1], fu),
                     fv,
                 );
-                return [bx, by];
+                (min_x + bx * w - pt[0], min_y + by * h - pt[1])
+            } else {
+                (0.0, 0.0)
             }
-            (0.0, 0.0)
         }
     };
 
@@ -618,11 +619,83 @@ pub struct VectorMeshTriangle {
     pub colors: [Color; 3],
 }
 
-///Tessellated vertex-coloured vector triangle buffer produced from a [`VectorMeshPaint`] (`T-501`).
+/// Tessellated vertex-coloured vector triangle buffer produced from a [`VectorMeshPaint`] (`T-501`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TessellatedColorMesh {
     pub vertices: Vec<([f64; 2], Color)>,
     pub indices: Vec<u32>,
+}
+
+impl TessellatedColorMesh {
+    /// Maximum distinct vertices per `u16`-indexed GPU draw batch (`0..65535`, keeping `u16::MAX`
+    /// unindexed when primitive-restart is active) (`ED-82`).
+    pub const MAX_U16_BATCH_VERTICES: usize = u16::MAX as usize;
+
+    /// Partition this tessellated mesh into one or more crack-free sub-meshes where every batch
+    /// contains at most [`Self::MAX_U16_BATCH_VERTICES`] (`65,535`) vertices and valid local `u32`
+    /// indices in `0..batch.vertices.len()`, preventing `u16` index wrap/truncation (`ED-82`).
+    pub fn partition_u16_batches(&self) -> Vec<Self> {
+        if self.vertices.is_empty() || self.indices.len() < 3 {
+            return Vec::new();
+        }
+        if self.vertices.len() <= Self::MAX_U16_BATCH_VERTICES
+            && self
+                .indices
+                .iter()
+                .all(|&idx| (idx as usize) < self.vertices.len())
+        {
+            let usable = (self.indices.len() / 3) * 3;
+            let mut single = self.clone();
+            single.indices.truncate(usable);
+            return vec![single];
+        }
+
+        let mut batches = Vec::new();
+        let mut cur_vertices: Vec<([f64; 2], Color)> = Vec::new();
+        let mut cur_indices: Vec<u32> = Vec::new();
+        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+
+        for &[i0, i1, i2] in self.indices.as_chunks::<3>().0 {
+            if (i0 as usize) >= self.vertices.len()
+                || (i1 as usize) >= self.vertices.len()
+                || (i2 as usize) >= self.vertices.len()
+            {
+                continue;
+            }
+            let mut distinct_new = [u32::MAX; 3];
+            let mut needed = 0usize;
+            for &src in &[i0, i1, i2] {
+                if !remap.contains_key(&src) && !distinct_new[..needed].contains(&src) {
+                    distinct_new[needed] = src;
+                    needed += 1;
+                }
+            }
+            if !cur_indices.is_empty()
+                && cur_vertices.len().saturating_add(needed) > Self::MAX_U16_BATCH_VERTICES
+            {
+                batches.push(Self {
+                    vertices: std::mem::take(&mut cur_vertices),
+                    indices: std::mem::take(&mut cur_indices),
+                });
+                remap.clear();
+            }
+            for src in [i0, i1, i2] {
+                let dst = *remap.entry(src).or_insert_with(|| {
+                    let next = cur_vertices.len() as u32;
+                    cur_vertices.push(self.vertices[src as usize]);
+                    next
+                });
+                cur_indices.push(dst);
+            }
+        }
+        if !cur_indices.is_empty() {
+            batches.push(Self {
+                vertices: cur_vertices,
+                indices: cur_indices,
+            });
+        }
+        batches
+    }
 }
 
 /// True-vector mesh paint storing bicubic Tensor/Coons patches and/or Gouraud triangles in local
@@ -815,13 +888,19 @@ impl VectorMeshPaint {
 
     /// Subdivide all bicubic patches and Gouraud triangles into a crack-free vertex-coloured
     /// triangle mesh in local element coordinates, applying `color_transform`.
+    ///
+    /// Uses `u32` indices and exact shared-vertex deduplication so dense validated meshes
+    /// (`<= 4,096` patches and `<= 32,768` triangles) never drop or truncate patches/triangles
+    /// (`ED-82`); callers targeting `u16` GPU index buffers can split via
+    /// [`TessellatedColorMesh::partition_u16_batches`].
     pub fn tessellate(
         &self,
         steps_override: Option<u8>,
         color_transform: crate::ColorTransform,
     ) -> TessellatedColorMesh {
-        const MAX_TOTAL_VERTICES: usize = 65_536;
-        let patch_count = self.patches.len();
+        const MAX_TOTAL_VERTICES: usize = 1_048_576;
+        let patch_count = self.patches.len().min(MAX_VECTOR_MESH_PATCHES);
+        let tri_count = self.triangles.len().min(MAX_VECTOR_MESH_TRIANGLES);
         let default_steps: usize = if let Some(explicit) = steps_override {
             usize::from(explicit.clamp(2, 24))
         } else if patch_count == 0 {
@@ -836,7 +915,7 @@ impl VectorMeshPaint {
             4
         };
         let max_steps_by_budget = MAX_TOTAL_VERTICES
-            .saturating_sub(self.triangles.len() * 3)
+            .saturating_sub(tri_count.saturating_mul(3))
             .checked_div(patch_count)
             .map_or(default_steps, |raw_v| {
                 (((raw_v.max(9)) as f64).sqrt().floor() as usize)
@@ -845,41 +924,71 @@ impl VectorMeshPaint {
             });
         let steps = default_steps.min(max_steps_by_budget);
 
+        let est_vertices = patch_count
+            .saturating_mul((steps + 1) * (steps + 1))
+            .saturating_add(tri_count.saturating_mul(3))
+            .min(MAX_TOTAL_VERTICES);
+        let est_indices = patch_count
+            .saturating_mul(steps * steps * 6)
+            .saturating_add(tri_count.saturating_mul(3))
+            .min(MAX_TOTAL_VERTICES * 6);
         let mut out = TessellatedColorMesh {
-            vertices: Vec::with_capacity(
-                patch_count
-                    .saturating_mul((steps + 1) * (steps + 1))
-                    .saturating_add(self.triangles.len() * 3)
-                    .min(MAX_TOTAL_VERTICES),
-            ),
-            indices: Vec::with_capacity(
-                patch_count
-                    .saturating_mul(steps * steps * 6)
-                    .saturating_add(self.triangles.len() * 3)
-                    .min(MAX_TOTAL_VERTICES * 6),
-            ),
+            vertices: Vec::with_capacity(est_vertices.min(65_536)),
+            indices: Vec::with_capacity(est_indices.min(393_216)),
         };
-
-        for patch in &self.patches {
-            if out.vertices.len().saturating_add((steps + 1) * (steps + 1)) > MAX_TOTAL_VERTICES {
-                break;
+        let mut dedup: std::collections::HashMap<([u64; 2], Color), u32> =
+            std::collections::HashMap::with_capacity(est_vertices.min(65_536));
+        let canon_bits = |v: f64| -> u64 {
+            if v == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                v.to_bits()
             }
-            let base = out.vertices.len() as u32;
-            let stride = (steps + 1) as u32;
+        };
+        let mut intern_vertex =
+            |out: &mut TessellatedColorMesh, pt: [f64; 2], col: Color| -> Option<u32> {
+                let key = ([canon_bits(pt[0]), canon_bits(pt[1])], col);
+                if let Some(&idx) = dedup.get(&key) {
+                    return Some(idx);
+                }
+                if out.vertices.len() >= MAX_TOTAL_VERTICES {
+                    return None;
+                }
+                let idx = out.vertices.len() as u32;
+                out.vertices.push((pt, col));
+                dedup.insert(key, idx);
+                Some(idx)
+            };
+
+        let stride = steps + 1;
+        let mut grid_indices = vec![0u32; stride * stride];
+        for patch in self.patches.iter().take(MAX_VECTOR_MESH_PATCHES) {
+            let mut patch_ok = true;
             for r in 0..=steps {
                 let v = (r as f64) / (steps as f64);
                 for c in 0..=steps {
                     let u = (c as f64) / (steps as f64);
                     let (pt, col) = patch.evaluate(u, v, self.linear_rgb);
-                    out.vertices.push((pt, color_transform.apply(col)));
+                    if let Some(idx) = intern_vertex(&mut out, pt, color_transform.apply(col)) {
+                        grid_indices[r * stride + c] = idx;
+                    } else {
+                        patch_ok = false;
+                        break;
+                    }
+                }
+                if !patch_ok {
+                    break;
                 }
             }
-            for r in 0..(steps as u32) {
-                for c in 0..(steps as u32) {
-                    let i00 = base + r * stride + c;
-                    let i10 = i00 + 1;
-                    let i01 = i00 + stride;
-                    let i11 = i01 + 1;
+            if !patch_ok {
+                break;
+            }
+            for r in 0..steps {
+                for c in 0..steps {
+                    let i00 = grid_indices[r * stride + c];
+                    let i10 = grid_indices[r * stride + c + 1];
+                    let i01 = grid_indices[(r + 1) * stride + c];
+                    let i11 = grid_indices[(r + 1) * stride + c + 1];
                     // Alternate diagonal on checkerboard cells to eliminate directional Gouraud Mach banding
                     if (r + c) % 2 == 0 {
                         out.indices
@@ -892,16 +1001,29 @@ impl VectorMeshPaint {
             }
         }
 
-        for tri in &self.triangles {
-            if out.vertices.len().saturating_add(3) > MAX_TOTAL_VERTICES {
+        for tri in self.triangles.iter().take(MAX_VECTOR_MESH_TRIANGLES) {
+            let Some(i0) = intern_vertex(
+                &mut out,
+                tri.points[0],
+                color_transform.apply(tri.colors[0]),
+            ) else {
                 break;
-            }
-            let base = out.vertices.len() as u32;
-            for i in 0..3 {
-                out.vertices
-                    .push((tri.points[i], color_transform.apply(tri.colors[i])));
-            }
-            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            };
+            let Some(i1) = intern_vertex(
+                &mut out,
+                tri.points[1],
+                color_transform.apply(tri.colors[1]),
+            ) else {
+                break;
+            };
+            let Some(i2) = intern_vertex(
+                &mut out,
+                tri.points[2],
+                color_transform.apply(tri.colors[2]),
+            ) else {
+                break;
+            };
+            out.indices.extend_from_slice(&[i0, i1, i2]);
         }
 
         out
@@ -1264,22 +1386,33 @@ fn deterministic_hash_f64(seed: u32, index: u32) -> f64 {
     ((x as f64) / (u32::MAX as f64)) * 2.0 - 1.0
 }
 
-/// Apply a [`ProceduralVectorEffect`] to `commands` and return the resulting path (`T-120`).
-pub fn apply_procedural_effect_to_path(
+/// Maximum number of stacked [`ProceduralVectorEffect`] entries per [`ElementVectorEffects`] (`ED-84`).
+pub const MAX_PROCEDURAL_VECTOR_EFFECTS: usize = 16;
+
+/// Try applying a [`ProceduralVectorEffect`] to `commands` while strictly enforcing
+/// [`crate::MAX_PATH_COMMANDS`] (`100,000`) *before* allocating oversized paths (`ED-84`).
+/// Returns `None` if `commands` or the generated path would exceed [`crate::MAX_PATH_COMMANDS`].
+pub fn try_apply_procedural_effect_to_path(
     effect: &ProceduralVectorEffect,
     commands: &[PathCommand],
-) -> Vec<PathCommand> {
+) -> Option<Vec<PathCommand>> {
+    if commands.len() > crate::MAX_PATH_COMMANDS {
+        return None;
+    }
     if commands.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     match *effect {
-        ProceduralVectorEffect::OffsetPath { offset } => crate::apply_vector_modifier(
-            commands,
-            &crate::VectorModifier::OffsetContour { delta: offset },
-        ),
+        ProceduralVectorEffect::OffsetPath { offset } => {
+            let out = crate::apply_vector_modifier(
+                commands,
+                &crate::VectorModifier::OffsetContour { delta: offset },
+            );
+            (out.len() <= crate::MAX_PATH_COMMANDS).then_some(out)
+        }
         ProceduralVectorEffect::Twist { angle_deg } => {
             let Ok(Some(b)) = path_bounds(commands) else {
-                return commands.to_vec();
+                return Some(commands.to_vec());
             };
             let cx = (b.x_min + b.x_max) * 0.5;
             let cy = (b.y_min + b.y_max) * 0.5;
@@ -1293,54 +1426,56 @@ pub fn apply_procedural_effect_to_path(
                 let (s, c) = theta.sin_cos();
                 (cx + dx * c - dy * s, cy + dx * s + dy * c)
             };
-            commands
-                .iter()
-                .map(|cmd| match *cmd {
-                    PathCommand::MoveTo { x, y } => {
-                        let (nx, ny) = twist_pt(x, y);
-                        PathCommand::MoveTo { x: nx, y: ny }
-                    }
-                    PathCommand::LineTo { x, y } => {
-                        let (nx, ny) = twist_pt(x, y);
-                        PathCommand::LineTo { x: nx, y: ny }
-                    }
-                    PathCommand::QuadraticTo { cx, cy, x, y } => {
-                        let (ncx, ncy) = twist_pt(cx, cy);
-                        let (nx, ny) = twist_pt(x, y);
-                        PathCommand::QuadraticTo {
-                            cx: ncx,
-                            cy: ncy,
-                            x: nx,
-                            y: ny,
+            Some(
+                commands
+                    .iter()
+                    .map(|cmd| match *cmd {
+                        PathCommand::MoveTo { x, y } => {
+                            let (nx, ny) = twist_pt(x, y);
+                            PathCommand::MoveTo { x: nx, y: ny }
                         }
-                    }
-                    PathCommand::CubicTo {
-                        cx1,
-                        cy1,
-                        cx2,
-                        cy2,
-                        x,
-                        y,
-                    } => {
-                        let (ncx1, ncy1) = twist_pt(cx1, cy1);
-                        let (ncx2, ncy2) = twist_pt(cx2, cy2);
-                        let (nx, ny) = twist_pt(x, y);
+                        PathCommand::LineTo { x, y } => {
+                            let (nx, ny) = twist_pt(x, y);
+                            PathCommand::LineTo { x: nx, y: ny }
+                        }
+                        PathCommand::QuadraticTo { cx, cy, x, y } => {
+                            let (ncx, ncy) = twist_pt(cx, cy);
+                            let (nx, ny) = twist_pt(x, y);
+                            PathCommand::QuadraticTo {
+                                cx: ncx,
+                                cy: ncy,
+                                x: nx,
+                                y: ny,
+                            }
+                        }
                         PathCommand::CubicTo {
-                            cx1: ncx1,
-                            cy1: ncy1,
-                            cx2: ncx2,
-                            cy2: ncy2,
-                            x: nx,
-                            y: ny,
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                            x,
+                            y,
+                        } => {
+                            let (ncx1, ncy1) = twist_pt(cx1, cy1);
+                            let (ncx2, ncy2) = twist_pt(cx2, cy2);
+                            let (nx, ny) = twist_pt(x, y);
+                            PathCommand::CubicTo {
+                                cx1: ncx1,
+                                cy1: ncy1,
+                                cx2: ncx2,
+                                cy2: ncy2,
+                                x: nx,
+                                y: ny,
+                            }
                         }
-                    }
-                    PathCommand::Close => PathCommand::Close,
-                })
-                .collect()
+                        PathCommand::Close => PathCommand::Close,
+                    })
+                    .collect(),
+            )
         }
         ProceduralVectorEffect::PuckerBloat { amount } => {
             let Ok(Some(b)) = path_bounds(commands) else {
-                return commands.to_vec();
+                return Some(commands.to_vec());
             };
             let cx = (b.x_min + b.x_max) * 0.5;
             let cy = (b.y_min + b.y_max) * 0.5;
@@ -1376,7 +1511,7 @@ pub fn apply_procedural_effect_to_path(
                     }
                 }
             }
-            out
+            Some(out)
         }
         ProceduralVectorEffect::ZigZag {
             size,
@@ -1384,12 +1519,27 @@ pub fn apply_procedural_effect_to_path(
             smooth,
         } => {
             let ridges = ridges_per_segment.clamp(1, 32);
-            let mut out = Vec::new();
+            let per_line = if smooth {
+                ridges as usize
+            } else {
+                (ridges as usize) * 2
+            };
+            let mut est = 0usize;
+            for cmd in commands {
+                est = est.saturating_add(match cmd {
+                    PathCommand::LineTo { .. } => per_line,
+                    _ => 1,
+                });
+            }
+            let mut out = Vec::with_capacity(est.min(crate::MAX_PATH_COMMANDS));
             let mut cur = (0.0, 0.0);
             let mut start = (0.0, 0.0);
             for cmd in commands {
                 match *cmd {
                     PathCommand::MoveTo { x, y } => {
+                        if out.len() >= crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         cur = (x, y);
                         start = (x, y);
                         out.push(PathCommand::MoveTo { x, y });
@@ -1399,6 +1549,9 @@ pub fn apply_procedural_effect_to_path(
                         let dy = y - cur.1;
                         let len = dx.hypot(dy);
                         if len > 1e-6 {
+                            if out.len().saturating_add(per_line) > crate::MAX_PATH_COMMANDS {
+                                return None;
+                            }
                             let nx = -dy / len;
                             let ny = dx / len;
                             for r in 1..=ridges {
@@ -1422,37 +1575,63 @@ pub fn apply_procedural_effect_to_path(
                                 }
                             }
                         } else {
+                            if out.len() >= crate::MAX_PATH_COMMANDS {
+                                return None;
+                            }
                             out.push(PathCommand::LineTo { x, y });
                         }
                         cur = (x, y);
                     }
                     PathCommand::Close => {
+                        if out.len() >= crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         cur = start;
                         out.push(PathCommand::Close);
                     }
                     other @ (PathCommand::QuadraticTo { x, y, .. }
                     | PathCommand::CubicTo { x, y, .. }) => {
+                        if out.len() >= crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         cur = (x, y);
                         out.push(other);
                     }
                 }
             }
-            out
+            Some(out)
         }
         ProceduralVectorEffect::Roughen { size, detail, seed } => {
             let sub = detail.clamp(1, 16);
-            let mut out = Vec::new();
+            let sub_usize = sub as usize;
+            let mut est = 0usize;
+            for cmd in commands {
+                est = est.saturating_add(match cmd {
+                    PathCommand::LineTo { .. } => sub_usize,
+                    _ => 1,
+                });
+            }
+            if est > crate::MAX_PATH_COMMANDS {
+                return None;
+            }
+            let mut out = Vec::with_capacity(est);
             let mut cur = (0.0, 0.0);
             let mut start = (0.0, 0.0);
             let mut step_idx = 0u32;
             for cmd in commands {
                 match *cmd {
                     PathCommand::MoveTo { x, y } => {
+                        if out.len() >= crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         cur = (x, y);
                         start = (x, y);
                         out.push(PathCommand::MoveTo { x, y });
                     }
                     PathCommand::LineTo { x, y } => {
+                        if out.len().saturating_add(sub_usize) > crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         for s in 1..=sub {
                             let t = (s as f64) / (sub as f64);
                             let jx = if s < sub {
@@ -1474,19 +1653,34 @@ pub fn apply_procedural_effect_to_path(
                         cur = (x, y);
                     }
                     PathCommand::Close => {
+                        if out.len() >= crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         cur = start;
                         out.push(PathCommand::Close);
                     }
                     other @ (PathCommand::QuadraticTo { x, y, .. }
                     | PathCommand::CubicTo { x, y, .. }) => {
+                        if out.len() >= crate::MAX_PATH_COMMANDS {
+                            return None;
+                        }
                         cur = (x, y);
                         out.push(other);
                     }
                 }
             }
-            out
+            Some(out)
         }
     }
+}
+
+/// Apply a [`ProceduralVectorEffect`] to `commands` and return the resulting path (`T-120`, `ED-84`).
+/// Falls back cleanly to `commands` when applying the effect would exceed [`crate::MAX_PATH_COMMANDS`].
+pub fn apply_procedural_effect_to_path(
+    effect: &ProceduralVectorEffect,
+    commands: &[PathCommand],
+) -> Vec<PathCommand> {
+    try_apply_procedural_effect_to_path(effect, commands).unwrap_or_else(|| commands.to_vec())
 }
 
 // ============================================================================
@@ -1563,8 +1757,15 @@ pub fn expand_vector_effects(element: &Element, effects: &ElementVectorEffects) 
     if let Some(warp) = &effects.envelope_warp {
         commands = apply_envelope_warp_to_path(warp, &commands);
     }
-    for proc_eff in &effects.procedural_effects {
-        commands = apply_procedural_effect_to_path(proc_eff, &commands);
+    for proc_eff in effects
+        .procedural_effects
+        .iter()
+        .take(MAX_PROCEDURAL_VECTOR_EFFECTS)
+    {
+        let Some(next) = try_apply_procedural_effect_to_path(proc_eff, &commands) else {
+            break;
+        };
+        commands = next;
     }
 
     let (mut fill, stroke, stroke_width, fill_gradient, stroke_gradient) = match &result.kind {
@@ -1661,18 +1862,72 @@ impl Keyframe {
         }
     }
 
-    /// Deterministically bake an element's [`ElementVectorEffects`] into its editable geometry and
-    /// remove the non-destructive effect entry (`T-120`).
+    /// Deterministically bake an element's [`ElementVectorEffects`] into its editable geometry
+    /// (including live `vector_blend` intermediate steps matching [`crate::evaluate`], reserving
+    /// generated IDs against existing keyframe IDs, and retaining `vector_mesh` if present)
+    /// (`T-120`, `ED-44`).
     pub fn expand_element_vector_effects(&mut self, element_id: &str) -> bool {
+        let mut occupied: std::collections::HashSet<Id> =
+            self.elements.iter().map(|e| e.id.clone()).collect();
+        self.expand_element_vector_effects_with_occupied(element_id, &mut occupied)
+    }
+
+    /// Bake an element's [`ElementVectorEffects`] while reserving generated `vector_blend` step
+    /// IDs against a caller-supplied project-wide `occupied_ids` set (`ED-44`).
+    pub fn expand_element_vector_effects_with_occupied(
+        &mut self,
+        element_id: &str,
+        occupied_ids: &mut std::collections::HashSet<Id>,
+    ) -> bool {
         let Some(eff) = self.vector_effects(element_id).cloned() else {
             return false;
         };
         let Some(idx) = self.elements.iter().position(|e| e.id == element_id) else {
             return false;
         };
+        for el in &self.elements {
+            occupied_ids.insert(el.id.clone());
+        }
+        let snapshot = self.elements.clone();
+        let resolved_mesh = eff
+            .resolved_vector_mesh(&self.elements[idx])
+            .filter(|mesh| mesh.validate().is_ok());
         let baked = expand_vector_effects(&self.elements[idx], &eff);
-        self.elements[idx] = baked;
-        self.vector_effects.retain(|v| v.element_id != element_id);
+        if let Some((cmds, _)) = baked.to_path_commands()
+            && crate::geometry::validate_path_commands(&cmds).is_err()
+        {
+            return false;
+        }
+        let mut replacement = vec![baked.clone()];
+        if let Some(blend_spec) = &eff.vector_blend
+            && let Some(target_el) = snapshot
+                .iter()
+                .find(|cand| cand.id == blend_spec.target_element_id)
+        {
+            for mut step in generate_vector_blend_steps(&baked, target_el, blend_spec) {
+                if let Some((cmds, _)) = step.to_path_commands()
+                    && crate::geometry::validate_path_commands(&cmds).is_err()
+                {
+                    return false;
+                }
+                step.id = crate::reserve_synthetic_id(occupied_ids, step.id);
+                replacement.push(step);
+            }
+        }
+        self.elements.splice(idx..=idx, replacement);
+        if let Some(mesh) = resolved_mesh {
+            self.set_vector_effects(ElementVectorEffects {
+                element_id: eff.element_id,
+                envelope_warp: None,
+                procedural_effects: Vec::new(),
+                vector_blend: None,
+                freeform_gradient: None,
+                gradient_mesh: None,
+                vector_mesh: Some(mesh),
+            });
+        } else {
+            self.vector_effects.retain(|v| v.element_id != element_id);
+        }
         true
     }
 }
@@ -1688,16 +1943,21 @@ impl Timeline {
 
     /// Set or clear the [`PerspectiveGridSpec`] on this timeline (`T-120`, format 9).
     pub fn set_perspective_grid(&mut self, grid: Option<PerspectiveGridSpec>) {
+        if grid.is_none() {
+            for layer in &mut self.layers {
+                for key in &mut layer.keyframes {
+                    key.perspective_grid = None;
+                }
+            }
+            return;
+        }
+        let (host_l, host_k) = self.ensure_metadata_host_keyframe_indices();
         for layer in &mut self.layers {
             for key in &mut layer.keyframes {
                 key.perspective_grid = None;
             }
         }
-        if let Some(first_layer) = self.layers.first_mut()
-            && let Some(first_key) = first_layer.keyframes.first_mut()
-        {
-            first_key.perspective_grid = grid;
-        }
+        self.layers[host_l].keyframes[host_k].perspective_grid = grid;
     }
 }
 

@@ -1,5 +1,19 @@
 //! Read-only native screen/pointer coordinates; no window mutation or document access.
 use crate::workspace::ScreenRect;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static WIN32_PHYSICAL_DOCK_QUERY: AtomicBool = AtomicBool::new(false);
+
+/// Marks whether `front_dock_window_at` is being called with physical desktop coordinates from an
+/// active panel drag (`true`) versus an unscaled per-viewport logical query (`false`).
+pub(crate) fn set_win32_physical_dock_query(active: bool) {
+    WIN32_PHYSICAL_DOCK_QUERY.store(active, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_win32_physical_dock_query() -> bool {
+    WIN32_PHYSICAL_DOCK_QUERY.load(Ordering::Relaxed)
+}
 
 /// Continue an already captured panel gesture after the pointer leaves its
 /// viewport. Winit may omit MouseInput release after CursorLeft clears its
@@ -204,11 +218,156 @@ pub fn available_work_areas() -> Vec<ScreenRect> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn win32_px_to_logical(px: [i32; 2], dpi: u32) -> Option<eframe::egui::Pos2> {
+pub(crate) fn win32_dpi_scale(dpi: u32) -> Option<f32> {
     let scale = (if dpi == 0 { 96.0 } else { dpi as f32 }) / 96.0;
-    if !scale.is_finite() || scale <= 0.0 {
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win32_px_to_desktop(px: [i32; 2]) -> Option<eframe::egui::Pos2> {
+    let pos = eframe::egui::pos2(px[0] as f32, px[1] as f32);
+    pos.is_finite().then_some(pos)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win32_px_rect_to_desktop_screen_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<ScreenRect> {
+    if right <= left || bottom <= top {
         return None;
     }
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    let area = ScreenRect {
+        origin: [left as f32, top as f32],
+        size: [width as f32, height as f32],
+    };
+    area.is_valid().then_some(area)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win32_px_rect_contains(rect_px: [i32; 4], desktop_pos: eframe::egui::Pos2) -> bool {
+    let [left, top, right, bottom] = rect_px;
+    right > left
+        && bottom > top
+        && desktop_pos.is_finite()
+        && desktop_pos.x >= left as f32
+        && desktop_pos.x < right as f32
+        && desktop_pos.y >= top as f32
+        && desktop_pos.y < bottom as f32
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn win32_local_offset_in_window(
+    desktop_pos: eframe::egui::Pos2,
+    window_origin_px: [i32; 2],
+    dpi: u32,
+) -> Option<eframe::egui::Vec2> {
+    let scale = win32_dpi_scale(dpi)?;
+    let local = eframe::egui::vec2(
+        (desktop_pos.x - window_origin_px[0] as f32) / scale,
+        (desktop_pos.y - window_origin_px[1] as f32) / scale,
+    );
+    local.is_finite().then_some(local)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn win32_px_size_to_logical(size_px: [i32; 2], dpi: u32) -> Option<eframe::egui::Vec2> {
+    if size_px[0] <= 0 || size_px[1] <= 0 {
+        return None;
+    }
+    let scale = win32_dpi_scale(dpi)?;
+    let size = eframe::egui::vec2(size_px[0] as f32 / scale, size_px[1] as f32 / scale);
+    size.is_finite().then_some(size)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Win32WindowCandidate {
+    pub outer_px: [i32; 4],
+    pub client_px: [i32; 4],
+    pub dpi: u32,
+    pub is_current_process: bool,
+    pub is_current_thread: bool,
+    pub is_main: bool,
+    pub title: Option<String>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win32_select_front_dock_window(
+    desktop_pos: eframe::egui::Pos2,
+    windows_top_to_bottom: &[Win32WindowCandidate],
+    excluded_title: Option<&str>,
+    excluded_rects: &[eframe::egui::Rect],
+    exclude_all_floating: bool,
+    return_physical_rect: bool,
+) -> Option<NativeDockWindow> {
+    for win in windows_top_to_bottom {
+        if (win.outer_px[2] - win.outer_px[0]) < 32
+            || (win.outer_px[3] - win.outer_px[1]) < 32
+            || !win32_px_rect_contains(win.outer_px, desktop_pos)
+        {
+            continue;
+        }
+        if !win.is_current_process {
+            return None;
+        }
+        if !win.is_current_thread {
+            continue;
+        }
+        let area = if return_physical_rect {
+            win32_px_rect_to_desktop_screen_rect(
+                win.client_px[0],
+                win.client_px[1],
+                win.client_px[2],
+                win.client_px[3],
+            )?
+        } else {
+            win32_rect_to_screen_rect(
+                win.client_px[0],
+                win.client_px[1],
+                win.client_px[2],
+                win.client_px[3],
+                win.dpi,
+            )?
+        };
+        let rect = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(area.origin[0], area.origin[1]),
+            eframe::egui::vec2(area.size[0], area.size[1]),
+        );
+        if win.is_main {
+            return Some(NativeDockWindow::Main(rect));
+        }
+        let tol = if return_physical_rect {
+            28.0 * win32_dpi_scale(win.dpi).unwrap_or(1.0)
+        } else {
+            28.0
+        };
+        if exclude_all_floating
+            || excluded_title.is_some_and(|ex| win.title.as_deref() == Some(ex))
+            || excluded_rects.iter().any(|ex| {
+                rect.min.distance(ex.min) < tol && (rect.width() - ex.width()).abs() < tol
+            })
+        {
+            continue;
+        }
+        return Some(NativeDockWindow::Floating {
+            rect,
+            title: win.title.clone(),
+        });
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+fn win32_px_to_logical(px: [i32; 2], dpi: u32) -> Option<eframe::egui::Pos2> {
+    let scale = win32_dpi_scale(dpi)?;
     let pos = eframe::egui::pos2(px[0] as f32 / scale, px[1] as f32 / scale);
     pos.is_finite().then_some(pos)
 }
@@ -221,8 +380,8 @@ fn win32_rect_to_screen_rect(
     bottom: i32,
     dpi: u32,
 ) -> Option<ScreenRect> {
-    let scale = (if dpi == 0 { 96.0 } else { dpi as f32 }) / 96.0;
-    if !scale.is_finite() || scale <= 0.0 || right <= left || bottom <= top {
+    let scale = win32_dpi_scale(dpi)?;
+    if right <= left || bottom <= top {
         return None;
     }
     let area = ScreenRect {
@@ -234,7 +393,11 @@ fn win32_rect_to_screen_rect(
 
 #[cfg(all(target_os = "windows", not(test)))]
 mod win32_screens {
-    use super::{NativeDockWindow, ScreenRect, win32_px_to_logical, win32_rect_to_screen_rect};
+    use super::{
+        NativeDockWindow, ScreenRect, Win32WindowCandidate, is_win32_physical_dock_query,
+        win32_px_rect_contains, win32_px_rect_to_desktop_screen_rect, win32_px_to_desktop,
+        win32_select_front_dock_window,
+    };
 
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
@@ -356,7 +519,7 @@ mod win32_screens {
         (!s.is_empty()).then_some(s)
     }
 
-    fn client_logical_rect(hwnd: isize, dpi: u32) -> Option<eframe::egui::Rect> {
+    fn client_px_rect(hwnd: isize) -> Option<[i32; 4]> {
         let mut cr = WinRect::default();
         if unsafe { GetClientRect(hwnd, &mut cr) } == 0 {
             return None;
@@ -365,45 +528,12 @@ mod win32_screens {
         if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
             return None;
         }
-        let area = win32_rect_to_screen_rect(
+        Some([
             origin.x,
             origin.y,
             origin.x.saturating_add(cr.right - cr.left),
             origin.y.saturating_add(cr.bottom - cr.top),
-            dpi,
-        )?;
-        Some(eframe::egui::Rect::from_min_size(
-            eframe::egui::pos2(area.origin[0], area.origin[1]),
-            eframe::egui::vec2(area.size[0], area.size[1]),
-        ))
-    }
-
-    fn neoflash_window_dpi_at_px(pt: Point) -> u32 {
-        let current_pid = unsafe { GetCurrentProcessId() };
-        let current_tid = unsafe { GetCurrentThreadId() };
-        let mut hwnd = unsafe { GetTopWindow(0) };
-        for _ in 0..128 {
-            if hwnd == 0 {
-                break;
-            }
-            if unsafe { IsWindowVisible(hwnd) } != 0 && unsafe { IsIconic(hwnd) } == 0 {
-                let mut pid = 0u32;
-                let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-                if pid == current_pid && tid == current_tid {
-                    let mut wr = WinRect::default();
-                    if unsafe { GetWindowRect(hwnd, &mut wr) } != 0
-                        && pt.x >= wr.left
-                        && pt.x < wr.right
-                        && pt.y >= wr.top
-                        && pt.y < wr.bottom
-                    {
-                        return dpi_for_hwnd_or_system(hwnd);
-                    }
-                }
-            }
-            hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
-        }
-        dpi_for_hwnd_or_system(crate::native_windows::root_window_number())
+        ])
     }
 
     pub fn pointer_state() -> Option<(eframe::egui::Pos2, bool)> {
@@ -411,8 +541,7 @@ mod win32_screens {
         if unsafe { GetCursorPos(&mut pt) } == 0 {
             return None;
         }
-        let dpi = neoflash_window_dpi_at_px(pt);
-        let pos = win32_px_to_logical([pt.x, pt.y], dpi)?;
+        let pos = win32_px_to_desktop([pt.x, pt.y])?;
         let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
             VK_RBUTTON
         } else {
@@ -428,13 +557,27 @@ mod win32_screens {
         excluded_rects: &[eframe::egui::Rect],
         exclude_all_floating: bool,
     ) -> Option<Option<NativeDockWindow>> {
+        let physical_query = is_win32_physical_dock_query();
+        let query_pos = if physical_query {
+            position
+        } else {
+            let mut pt = Point::default();
+            if unsafe { GetCursorPos(&mut pt) } != 0
+                && let Some(cursor_px) = win32_px_to_desktop([pt.x, pt.y])
+            {
+                cursor_px
+            } else {
+                position
+            }
+        };
         let current_pid = unsafe { GetCurrentProcessId() };
         let current_tid = unsafe { GetCurrentThreadId() };
         let root_hwnd = crate::native_windows::root_window_number();
+        let mut candidates = Vec::with_capacity(8);
         let mut hwnd = unsafe { GetTopWindow(0) };
         for _ in 0..192 {
             if hwnd == 0 {
-                return Some(None);
+                break;
             }
             if unsafe { IsWindowVisible(hwnd) } == 0
                 || unsafe { IsIconic(hwnd) } != 0
@@ -452,60 +595,56 @@ mod win32_screens {
             if unsafe { GetWindowRect(hwnd, &mut wr) } == 0
                 || (wr.right - wr.left) < 32
                 || (wr.bottom - wr.top) < 32
+                || !win32_px_rect_contains([wr.left, wr.top, wr.right, wr.bottom], query_pos)
             {
-                hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
-                continue;
-            }
-            let dpi = dpi_for_hwnd_or_system(hwnd);
-            let Some(outer_area) =
-                win32_rect_to_screen_rect(wr.left, wr.top, wr.right, wr.bottom, dpi)
-            else {
-                hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
-                continue;
-            };
-            let outer_rect = eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(outer_area.origin[0], outer_area.origin[1]),
-                eframe::egui::vec2(outer_area.size[0], outer_area.size[1]),
-            );
-            if !outer_rect.contains(position) {
                 hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
                 continue;
             }
 
             let mut win_pid = 0u32;
             let win_tid = unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
-            if win_pid != current_pid {
-                return Some(None);
-            }
-            if win_tid != current_tid {
-                hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
-                continue;
-            }
-
-            let Some(rect) = client_logical_rect(hwnd, dpi) else {
-                return Some(None);
+            let is_current_process = win_pid == current_pid;
+            let is_current_thread = is_current_process && win_tid == current_tid;
+            let client_px = if is_current_thread {
+                let Some(cpx) = client_px_rect(hwnd) else {
+                    return Some(None);
+                };
+                cpx
+            } else {
+                [wr.left, wr.top, wr.right, wr.bottom]
             };
-            if (root_hwnd != 0 && hwnd == root_hwnd) || (style & WS_MAXIMIZEBOX) != 0 {
-                return Some(Some(NativeDockWindow::Main(rect)));
+            let is_main = (root_hwnd != 0 && hwnd == root_hwnd) || (style & WS_MAXIMIZEBOX) != 0;
+            let title = if is_current_thread && !is_main {
+                crate::native_windows::floating_window_title_for_number(hwnd)
+                    .or_else(|| read_window_title_nonempty(hwnd))
+            } else {
+                None
+            };
+            candidates.push(Win32WindowCandidate {
+                outer_px: [wr.left, wr.top, wr.right, wr.bottom],
+                client_px,
+                dpi: dpi_for_hwnd_or_system(hwnd),
+                is_current_process,
+                is_current_thread,
+                is_main,
+                title,
+            });
+            if !is_current_process || (is_current_thread && is_main) {
+                break;
             }
-            let title = crate::native_windows::floating_window_title_for_number(hwnd)
-                .or_else(|| read_window_title_nonempty(hwnd));
-            if exclude_all_floating
-                || excluded_title.is_some_and(|ex| title.as_deref() == Some(ex))
-                || excluded_rects.iter().any(|ex| {
-                    rect.min.distance(ex.min) < 28. && (rect.width() - ex.width()).abs() < 28.
-                })
-            {
-                hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
-                continue;
-            }
-            return Some(Some(NativeDockWindow::Floating { rect, title }));
+            hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
         }
-        Some(None)
+        Some(win32_select_front_dock_window(
+            query_pos,
+            &candidates,
+            excluded_title,
+            excluded_rects,
+            exclude_all_floating,
+            physical_query,
+        ))
     }
 
     struct MonitorCollectCtx {
-        dpi: u32,
         areas: Vec<ScreenRect>,
     }
 
@@ -526,12 +665,11 @@ mod win32_screens {
             dw_flags: 0,
         };
         if unsafe { GetMonitorInfoW(hmonitor, &mut mi) } != 0
-            && let Some(area) = win32_rect_to_screen_rect(
+            && let Some(area) = win32_px_rect_to_desktop_screen_rect(
                 mi.rc_work.left,
                 mi.rc_work.top,
                 mi.rc_work.right,
                 mi.rc_work.bottom,
-                ctx.dpi,
             )
         {
             ctx.areas.push(area);
@@ -541,7 +679,6 @@ mod win32_screens {
 
     pub fn available_work_areas() -> Vec<ScreenRect> {
         let mut ctx = MonitorCollectCtx {
-            dpi: dpi_for_hwnd_or_system(crate::native_windows::root_window_number()),
             areas: Vec::with_capacity(4),
         };
         unsafe {
@@ -621,5 +758,121 @@ mod tests {
         // Invalid empty / inverted rects return `None`:
         assert!(win32_rect_to_screen_rect(100, 100, 100, 200, 144).is_none());
         assert!(win32_rect_to_screen_rect(0, 200, 100, 100, 144).is_none());
+    }
+
+    #[test]
+    fn ed97_mixed_dpi_windows_pointer_deltas_and_hit_testing_have_no_discontinuity_or_false_overlap()
+     {
+        // Adjacent 100% (`96` DPI, `[0..1920, 0..1080]`) and 200% (`192` DPI, `[1920..5760, 0..2160]`) monitors:
+        let mon1 = win32_px_rect_to_desktop_screen_rect(0, 0, 1920, 1040).unwrap();
+        let mon2 = win32_px_rect_to_desktop_screen_rect(1920, 0, 5760, 2080).unwrap();
+        assert_eq!(mon1.origin[0] + mon1.size[0], mon2.origin[0]);
+
+        // 1. Stepping 1 physical pixel across the 100% -> 200% boundary (`1919 -> 1920`) has a
+        // continuous `+1.0` desktop delta instead of jumping from `1919` to `960` (`-959`!).
+        let p_before = win32_px_to_desktop([1919, 300]).unwrap();
+        let p_after = win32_px_to_desktop([1920, 300]).unwrap();
+        assert_eq!(p_after - p_before, eframe::egui::vec2(1.0, 0.0));
+
+        // 2. Hit-testing in physical desktop space never overlaps a `200%` floating window at
+        // `[1920..3840]` onto a `100%` main window at `[0..1920]`:
+        let windows = vec![
+            Win32WindowCandidate {
+                outer_px: [1920, 100, 3840, 1700],
+                client_px: [1920, 100, 3840, 1700],
+                dpi: 192,
+                is_current_process: true,
+                is_current_thread: true,
+                is_main: false,
+                title: Some("Library — NeoFlash".to_owned()),
+            },
+            Win32WindowCandidate {
+                outer_px: [0, 0, 1920, 1040],
+                client_px: [0, 0, 1920, 1040],
+                dpi: 96,
+                is_current_process: true,
+                is_current_thread: true,
+                is_main: true,
+                title: Some("NeoFlash".to_owned()),
+            },
+        ];
+
+        // At `x = 1200` on Monitor 1 (`96` DPI), must hit `Main`, NEVER the `192` DPI floating
+        // window (whose naive `/ 2.0` outer rect `[960..1920]` previously overlapped `x = 1200`!).
+        assert_eq!(
+            win32_select_front_dock_window(
+                eframe::egui::pos2(1200.0, 400.0),
+                &windows,
+                None,
+                &[],
+                false,
+                true,
+            ),
+            Some(NativeDockWindow::Main(eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(0.0, 0.0),
+                eframe::egui::vec2(1920.0, 1040.0),
+            )))
+        );
+
+        // At `x = 2020` on Monitor 2 (`192` DPI), hits the `200%` floating window, and local
+        // offsets/dimensions inside that window convert cleanly by its `192` DPI (`2.0x`):
+        let hit_mon2 = win32_select_front_dock_window(
+            eframe::egui::pos2(2020.0, 260.0),
+            &windows,
+            None,
+            &[],
+            false,
+            true,
+        );
+        assert!(matches!(
+            hit_mon2,
+            Some(NativeDockWindow::Floating {
+                title: Some(ref t),
+                ..
+            }) if t == "Library — NeoFlash"
+        ));
+        assert_eq!(
+            win32_local_offset_in_window(eframe::egui::pos2(2020.0, 260.0), [1920, 100], 192),
+            Some(eframe::egui::vec2(50.0, 80.0))
+        );
+        assert_eq!(
+            win32_px_size_to_logical([1920, 1600], 192),
+            Some(eframe::egui::vec2(960.0, 800.0))
+        );
+
+        // 3. Cross-monitor resize and drag helpers in `detached.rs` keep deltas continuous across
+        // `100%` (`1.0`) and `200%` (`2.0`) windows:
+        let start_geom = crate::workspace::WindowGeometry {
+            outer_position: [1920.0, 100.0],
+            inner_size: [300.0, 400.0],
+        };
+        // Dragging the left edge 40 physical px left (`1920 -> 1880` onto the 96-DPI monitor)
+        // while the window is at 200% (`scale = 2.0`) widens logical*zoom width by `40 / 2.0 = 20`:
+        let resized = crate::detached::compute_mixed_dpi_window_resize(
+            start_geom,
+            eframe::egui::pos2(1920.0, 200.0),
+            eframe::egui::pos2(1880.0, 200.0),
+            (true, false, false, false),
+            [200.0, 200.0],
+            [1200.0, 1200.0],
+            2.0,
+        );
+        assert_eq!(resized.outer_position, [1880.0, 100.0]);
+        assert_eq!(resized.inner_size, [320.0, 400.0]);
+        // Viewport `OuterPosition` command converts desktop px `[1880, 100]` by target `scale * zoom`:
+        assert_eq!(
+            crate::detached::outer_desktop_to_viewport_points(resized.outer_position, 1.0, 2.0),
+            eframe::egui::pos2(940.0, 50.0)
+        );
+        assert_eq!(
+            crate::detached::outer_desktop_to_viewport_points(resized.outer_position, 1.0, 1.0),
+            eframe::egui::pos2(1880.0, 100.0)
+        );
+        let dragged_2x = crate::detached::compute_mixed_dpi_window_drag_outer_px(
+            eframe::egui::pos2(2020.0, 130.0),
+            eframe::egui::vec2(50.0, 15.0),
+            2.0,
+        );
+        assert_eq!(dragged_2x, eframe::egui::pos2(1920.0, 100.0));
     }
 }

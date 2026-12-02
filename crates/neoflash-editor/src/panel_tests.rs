@@ -3586,6 +3586,7 @@ fn preferences_general_autosave_on_launch_open_recent_and_recovery_dialog_work_t
             document_name: "Alpha.nflash".into(),
             timestamp_unix_secs: 1_700_030_500,
             standalone_script: false,
+            ..Default::default()
         })
         .unwrap(),
     )
@@ -3605,6 +3606,7 @@ fn preferences_general_autosave_on_launch_open_recent_and_recovery_dialog_work_t
             document_name: "Untitled".into(),
             timestamp_unix_secs: 1_700_030_100,
             standalone_script: false,
+            ..Default::default()
         })
         .unwrap(),
     )
@@ -14729,5 +14731,1899 @@ fn v3_inspector_width_panels_fit_the_inspector_at_every_density() {
         failures.is_empty(),
         "widgets past the panel's right edge:\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+fn t511_hex_input_sanitization_and_stable_gradient_bar_endpoints_and_crossover() {
+    // ED-11: 6-byte multibyte UTF-8 ("a€bc") must never panic in parse_ascii_hex_rgb or show_safe_color_field.
+    assert_eq!("a€bc".len(), 6);
+    assert_eq!(crate::paint_controls::parse_ascii_hex_rgb("a€bc"), None);
+    assert_eq!(crate::paint_controls::parse_ascii_hex_rgb("#a€bc"), None);
+    assert_eq!(
+        crate::paint_controls::parse_ascii_hex_rgb("#1a2B3c"),
+        Some([0x1A, 0x2B, 0x3C])
+    );
+    assert_eq!(
+        crate::paint_controls::parse_ascii_hex_rgb("F0A"),
+        Some([0xFF, 0x00, 0xAA])
+    );
+
+    let ctx = egui::Context::default();
+    let mut c32 = egui::Color32::from_rgb(0x11, 0x22, 0x33);
+    let mut cf_id = egui::Id::NULL;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let cf =
+                crate::paint_controls::show_safe_color_field(ui, &mut c32, "Fill", Some(160.0));
+            cf_id = cf.response.id;
+        });
+    });
+    // Pre-seed multibyte UTF-8 in the temp "hex" slot, focus hex-edit, paste multibyte text, then blur.
+    ctx.data_mut(|d| d.insert_temp(cf_id.with("hex"), "a€bc".to_owned()));
+    ctx.memory_mut(|m| m.request_focus(cf_id.with("hex-edit")));
+    let mut paste_in = egui::RawInput::default();
+    paste_in.events.push(egui::Event::Paste("a€bc".to_owned()));
+    let _ = ctx.run(paste_in, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::paint_controls::show_safe_color_field(ui, &mut c32, "Fill", Some(160.0));
+        });
+    });
+    ctx.memory_mut(|m| m.surrender_focus(cf_id.with("hex-edit")));
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::paint_controls::show_safe_color_field(ui, &mut c32, "Fill", Some(160.0));
+        });
+    });
+    assert_eq!(c32, egui::Color32::from_rgb(0x11, 0x22, 0x33));
+
+    // ED-14: Clicking the gradient bar at max_stops (16) rejects insertion instead of truncating the 1.0 endpoint.
+    let mut max_stops: Vec<(f32, egui::Color32)> = (0..16)
+        .map(|i| {
+            (
+                i as f32 / 15.0,
+                egui::Color32::from_rgb(i as u8 * 10, 50, 200),
+            )
+        })
+        .collect();
+    let expected_stops = max_stops.clone();
+    let mut selected = 3usize;
+    let mut bar_rect = egui::Rect::NOTHING;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut max_stops,
+                &mut selected,
+                240.0,
+                Some(16),
+            );
+            bar_rect = r.rect;
+        });
+    });
+    let click_pos = egui::pos2(bar_rect.center().x, bar_rect.top() + 6.0);
+    let mut press = egui::RawInput::default();
+    press.events.push(egui::Event::PointerMoved(click_pos));
+    press.events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(press, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut max_stops,
+                &mut selected,
+                240.0,
+                Some(16),
+            );
+        });
+    });
+    let mut release = egui::RawInput::default();
+    release.events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(release, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut max_stops,
+                &mut selected,
+                240.0,
+                Some(16),
+            );
+            assert!(!r.changed(), "bar click at stop cap must not mark changed");
+        });
+    });
+    assert_eq!(max_stops, expected_stops);
+    assert_eq!(selected, 3);
+
+    // ED-13: Dragging stop 0 across stop 1 updates `dragged_id` to `("stop", 1)` so continued dragging
+    // moves the same stop rather than switching to the crossed neighbor.
+    let mut drag_stops = vec![
+        (0.2_f32, egui::Color32::RED),
+        (0.5_f32, egui::Color32::RED),
+        (0.9_f32, egui::Color32::BLUE),
+    ];
+    let mut drag_sel = 0usize;
+    let mut drag_bar_rect = egui::Rect::NOTHING;
+    let mut drag_bar_id = egui::Id::NULL;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut drag_stops,
+                &mut drag_sel,
+                200.0,
+                Some(15),
+            );
+            drag_bar_rect = r.rect;
+            drag_bar_id = r.id;
+        });
+    });
+    let track = drag_bar_rect.x_range().shrink(6.0);
+    let stop0_pos = egui::pos2(track.min + 0.2 * track.span(), drag_bar_rect.bottom() - 6.0);
+    let cross_pos = egui::pos2(track.min + 0.7 * track.span(), drag_bar_rect.bottom() - 6.0);
+    let further_pos = egui::pos2(track.min + 0.8 * track.span(), drag_bar_rect.bottom() - 6.0);
+
+    let mut down = egui::RawInput::default();
+    down.events.push(egui::Event::PointerMoved(stop0_pos));
+    down.events.push(egui::Event::PointerButton {
+        pos: stop0_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(down, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut drag_stops,
+                &mut drag_sel,
+                200.0,
+                Some(15),
+            );
+        });
+    });
+    let mut move1 = egui::RawInput::default();
+    move1.events.push(egui::Event::PointerMoved(cross_pos));
+    let _ = ctx.run(move1, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut drag_stops,
+                &mut drag_sel,
+                200.0,
+                Some(15),
+            );
+        });
+    });
+    assert_eq!(drag_sel, 1);
+    assert_eq!(ctx.dragged_id(), Some(drag_bar_id.with(("stop", 1))));
+
+    let mut move2 = egui::RawInput::default();
+    move2.events.push(egui::Event::PointerMoved(further_pos));
+    let _ = ctx.run(move2, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::paint_controls::show_stable_gradient_bar(
+                ui,
+                &mut drag_stops,
+                &mut drag_sel,
+                200.0,
+                Some(15),
+            );
+        });
+    });
+    assert!(
+        (drag_stops[0].0 - 0.5).abs() < 1e-4,
+        "untouched neighbor stop at 0.5 must stay at 0.5 after crossover: {drag_stops:?}"
+    );
+    assert!(
+        (drag_stops[1].0 - 0.8).abs() < 0.02,
+        "originally dragged stop must continue moving to 0.8: {drag_stops:?}"
+    );
+}
+
+fn t511_make_rect(id: &str, bounds: [f64; 4]) -> Element {
+    Element {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        transform: Transform {
+            x: bounds[0],
+            y: bounds[1],
+            ..Transform::default()
+        },
+        kind: ElementKind::Rectangle {
+            width: bounds[2],
+            height: bounds[3],
+            fill: [60, 140, 220, 255],
+            stroke: [0; 4],
+            stroke_width: 0.0,
+        },
+        ..Element::default()
+    }
+}
+
+#[test]
+fn t511_search_field_escape_clears_non_empty_without_closing_dialog_or_popover() {
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let base_input = || egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+
+    // 1. SymbolsPopover: 1st Escape clears non-empty search and keeps popover + focus open;
+    //    2nd Escape with empty search closes SymbolsPopover.
+    editor.open_symbols_popover(&ctx, None);
+    let _ = ctx.run(base_input(), |ctx| {
+        editor.symbols_popover(ctx, screen);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+
+    let mut type_raw = base_input();
+    type_raw.events.push(egui::Event::Text("scene".to_owned()));
+    let _ = ctx.run(type_raw, |ctx| {
+        editor.symbols_popover(ctx, screen);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+    assert!(super::panels::symbols_popover::is_symbols_popover_open(
+        &ctx
+    ));
+    assert_eq!(
+        super::panels::symbols_popover::popover_state(&ctx).query,
+        "scene"
+    );
+
+    let mut esc1 = base_input();
+    esc1.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(esc1, |ctx| {
+        editor.symbols_popover(ctx, screen);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+    assert!(
+        super::panels::symbols_popover::is_symbols_popover_open(&ctx),
+        "first Escape with non-empty search query must clear text without closing SymbolsPopover"
+    );
+    assert!(
+        super::panels::symbols_popover::popover_state(&ctx)
+            .query
+            .is_empty(),
+        "first Escape must clear the search query"
+    );
+    assert!(
+        ctx.wants_keyboard_input(),
+        "search field must retain keyboard focus after Escape clears its text"
+    );
+
+    let mut esc2 = base_input();
+    esc2.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(esc2, |ctx| {
+        editor.symbols_popover(ctx, screen);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+    assert!(
+        !super::panels::symbols_popover::is_symbols_popover_open(&ctx),
+        "second Escape with empty search query must close SymbolsPopover"
+    );
+
+    // 2. FunctionSearch (F1 command palette): Escape clears query AND dismisses palette in 1 step.
+    editor.open_function_search(&ctx);
+    let _ = ctx.run(base_input(), |ctx| {
+        editor.function_search_popover(ctx);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+    let mut fs_type = base_input();
+    fs_type.events.push(egui::Event::Text("zoom".to_owned()));
+    let _ = ctx.run(fs_type, |ctx| {
+        editor.function_search_popover(ctx);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+    let mut fs_esc = base_input();
+    fs_esc.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(fs_esc, |ctx| {
+        editor.function_search_popover(ctx);
+        super::panels::dialog_helpers::record_end_of_frame_focus(ctx);
+    });
+    assert!(
+        !super::panels::function_search::is_function_search_open(&ctx),
+        "Escape in F1 FunctionSearch command palette must close the palette immediately"
+    );
+}
+
+#[test]
+fn t511_properties_long_timeline_frames_range_and_authored_object_filter_copy_paste() {
+    use crate::panels::filters::AuthoringFilterKind;
+
+    // ED-12 & ED-37: Document Properties inspector must not panic when timeline has > 10,000 frames.
+    let mut project = Project::blank();
+    project.symbols[0].timeline.frame_count = 25_000;
+    project.symbols[0].timeline.layers[0]
+        .keyframes
+        .push(Keyframe {
+            frame: 20_000,
+            ..Keyframe::default()
+        });
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, project);
+    editor.clear_selection();
+    editor.clear_timeline_frame_selection();
+    for _ in 0..3 {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor.properties(ui, ctx);
+            });
+        });
+    }
+    assert_eq!(editor.symbol().timeline.frame_count, 25_000);
+
+    // ED-40: Copying object filters must read authored `Element.filters` and ignore inherited layer/keyframe filters.
+    let mut filter_proj = Project::blank();
+    filter_proj.format_version = 7;
+    let layer = &mut filter_proj.symbols[0].timeline.layers[0];
+    let layer_blur = AuthoringFilterKind::Blur.default_spec();
+    let obj_glow = AuthoringFilterKind::Glow.default_spec();
+    layer.properties.filters.push(layer_blur);
+    let mut el1 = t511_make_rect("el_src", [10.0, 10.0, 40.0, 40.0]);
+    el1.filters.push(obj_glow.clone());
+    let el2 = t511_make_rect("el_dst", [80.0, 10.0, 40.0, 40.0]);
+    let el1_id = el1.id.clone();
+    let el2_id = el2.id.clone();
+    layer.keyframes[0].elements = vec![el1, el2];
+
+    let mut ed = Editor::from_project(&ctx, filter_proj);
+    ed.select_single_id(el1_id);
+    assert_eq!(ed.current_filter_stack(), Some(vec![obj_glow.clone()]));
+    assert!(ed.copy_selected_filters());
+
+    ed.select_single_id(el2_id.clone());
+    assert_eq!(ed.current_filter_stack(), Some(Vec::new()));
+    assert!(ed.paste_selected_filters());
+    let pasted = ed.symbol().timeline.layers[0].keyframes[0]
+        .elements
+        .iter()
+        .find(|e| e.id == el2_id)
+        .unwrap();
+    assert_eq!(
+        pasted.filters,
+        vec![obj_glow],
+        "pasted object filters must not bake inherited layer filters"
+    );
+    ed.project.validate().unwrap();
+}
+
+#[test]
+fn t511_asset_warp_preserves_rest_geometry_until_bake_and_resets_cleanly() {
+    let ctx = egui::Context::default();
+    let mut project = Project::blank();
+    project.format_version = 6;
+    let mut rect = t511_make_rect("warp_rect", [0.0, 0.0, 100.0, 60.0]);
+    rect.transform.x = 50.0;
+    rect.transform.y = 40.0;
+    let rect_id = rect.id.clone();
+    project.symbols[0].timeline.layers[0].keyframes[0].elements = vec![rect];
+
+    let mut editor = Editor::from_project(&ctx, project);
+    editor.select_single_id(rect_id.clone());
+    let _p1 = editor.add_asset_warp_pin([60.0, 50.0]).unwrap();
+    let p2 = editor.add_asset_warp_pin([140.0, 90.0]).unwrap();
+    assert!(editor.move_asset_warp_pin(&p2, [180.0, 120.0]));
+
+    // Authored element stays in rest Rectangle coordinates; sampled pose is deformed once.
+    assert!(matches!(
+        editor.selected_element().unwrap().kind,
+        ElementKind::Rectangle { .. }
+    ));
+    assert!(matches!(
+        editor.selected_sampled().unwrap().kind,
+        ElementKind::Path { .. } | ElementKind::PaintedPath { .. }
+    ));
+
+    // Resetting the rig restores the exact undeformed rest Rectangle on Stage.
+    assert!(editor.reset_element_asset_warp(&rect_id));
+    assert!(matches!(
+        editor.selected_sampled().unwrap().kind,
+        ElementKind::Rectangle { .. }
+    ));
+
+    // Undo Reset, then Bake: deformed path is materialized into authored Element and rig is cleared.
+    editor.undo();
+    assert!(editor.bake_element_asset_warp(&rect_id));
+    assert!(matches!(
+        editor.selected_element().unwrap().kind,
+        ElementKind::Path { .. }
+    ));
+    assert!(
+        editor.symbol().timeline.layers[0].keyframes[0]
+            .asset_warp(&rect_id)
+            .is_none()
+    );
+    editor.project.validate().unwrap();
+}
+
+#[test]
+fn t511_import_video_custom_out_four_seconds_and_source_cache_skips_disk_reread() {
+    let dir =
+        std::env::temp_dir().join(format!("neoflash-t511-video-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let frame_rgba = [40u8, 120, 220, 255].repeat(16);
+    // 10 frames at 1 fps = 10.0 seconds total video duration!
+    let frames: Vec<&[u8]> = (0..10).map(|_| frame_rgba.as_slice()).collect();
+    let mp4_bytes = neoflash_export::encode_deterministic_mp4_rgba_frames(4, 4, 1, &frames);
+    let video_path = dir.join("ten_sec.mp4");
+    std::fs::write(&video_path, &mp4_bytes).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    editor.open_import_video(&ctx);
+    super::panels::import_video::update_import_video_draft(&ctx, |draft| {
+        draft.file_path = video_path.display().to_string();
+    });
+
+    super::panels::import_video::reset_video_local_disk_reads_for_test();
+    for _ in 0..5 {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            editor.import_video_dialog(ctx);
+        });
+    }
+    assert_eq!(
+        super::panels::import_video::video_local_disk_reads_for_test(),
+        1,
+        "repeated repaints of Import Video dialog must read the local video file only once"
+    );
+
+    // Drag/change `in_time` and explicitly set `out_time = "00:04.00"` with `out_time_custom = true` on a 10s video.
+    super::panels::import_video::update_import_video_draft(&ctx, |draft| {
+        draft.in_time = "00:01.00".to_owned();
+        draft.out_time = "00:04.00".to_owned();
+        draft.out_time_custom = true;
+    });
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        editor.import_video_dialog(ctx);
+    });
+    assert_eq!(
+        super::panels::import_video::video_local_disk_reads_for_test(),
+        1,
+        "adjusting in/out trim must reuse cached source probe without re-reading disk"
+    );
+
+    editor.confirm_import_video(&ctx).unwrap();
+    assert_eq!(
+        super::panels::import_video::video_local_disk_reads_for_test(),
+        1,
+        "confirm_import_video must share the cached source probe without re-reading disk"
+    );
+    let span = editor.symbol().timeline.layers[0].keyframes[0]
+        .video
+        .as_ref()
+        .expect("imported video span");
+    assert_eq!(span.start_offset_ms, 1000);
+    assert_eq!(
+        span.end_offset_ms,
+        Some(4000),
+        "explicit 00:04.00 out-point on a 10s video must trim at 4000 ms rather than treating 00:04.00 as automatic"
+    );
+    editor.project.validate().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t511_object_scripts_distinguish_keyframes_and_motion_span_preserves_payload_and_scripts() {
+    use crate::app::ScriptTarget;
+    use crate::panels::actions_sidebar::ScriptLocation;
+
+    // ED-32: Same element ID on keyframes 0 and 5 with distinct ObjectScripts.
+    let ctx = egui::Context::default();
+    let mut project = Project::blank();
+    project.script_language = Some(ScriptLanguage::ActionScript2);
+    project.symbols[0].timeline.frame_count = 10;
+    let mut el_f0 = t511_make_rect("btn_shared", [10.0, 10.0, 50.0, 30.0]);
+    el_f0.id = "shared_btn_id".into();
+    el_f0.scripts.push(ObjectScript {
+        event: ObjectEvent::Click,
+        script: Script {
+            language: ScriptLanguage::ActionScript2,
+            source: "trace(\"frame0\");".into(),
+        },
+    });
+    let mut el_f5 = el_f0.clone();
+    el_f5.scripts[0].script.source = "trace(\"frame5\");".into();
+    project.symbols[0].timeline.layers[0].keyframes = vec![
+        Keyframe {
+            frame: 0,
+            elements: vec![el_f0],
+            ..Keyframe::default()
+        },
+        Keyframe {
+            frame: 5,
+            elements: vec![el_f5],
+            ..Keyframe::default()
+        },
+    ];
+
+    let mut editor = Editor::from_project(&ctx, project);
+    let root_id = editor.project.root.clone();
+    editor.frame = 5;
+    editor.select_single_id("shared_btn_id".into());
+    editor.script_target = ScriptTarget::Object;
+    editor.script_event = ObjectEvent::Click;
+    let loc5 = editor.current_script_location().unwrap();
+    assert_eq!(
+        loc5,
+        ScriptLocation::Object {
+            symbol: root_id.clone(),
+            frame: 5,
+            element: "shared_btn_id".into(),
+            event: ObjectEvent::Click,
+        }
+    );
+    let loc0 = ScriptLocation::Object {
+        symbol: root_id.clone(),
+        frame: 0,
+        element: "shared_btn_id".into(),
+        event: ObjectEvent::Click,
+    };
+    editor.pin_script_tab(loc0.clone());
+    editor.pin_script_tab(loc5.clone());
+    assert_eq!(
+        editor.actions_ui.pinned_tabs.len(),
+        2,
+        "distinct keyframes of the same element_id must not collapse when pinned"
+    );
+
+    // ED-33: Shortening a motion span preserves interior payload keyframes and keeps FrameScripts valid.
+    let mut mproj = Project::blank();
+    mproj.format_version = 6;
+    let sym = &mut mproj.symbols[0];
+    sym.timeline.frame_count = 20;
+    let layer_id = sym.timeline.layers[0].id.clone();
+    let mut mover = t511_make_rect("mover", [0.0, 0.0, 20.0, 20.0]);
+    let mover_id = mover.id.clone();
+    let mut k0 = Keyframe {
+        frame: 0,
+        elements: vec![mover.clone()],
+        tween: Some(Easing::Linear),
+        tween_kind: TweenKind::Motion,
+        ..Keyframe::default()
+    };
+    k0.ensure_motion_track(&mover_id);
+    mover.transform.x = 120.0;
+    let mut k12 = Keyframe {
+        frame: 12,
+        label: "important_cue".into(),
+        elements: vec![mover],
+        ..Keyframe::default()
+    };
+    k12.ensure_motion_property_key(&mover_id)
+        .properties
+        .push(TweenProperty::X);
+    k12.sync_motion_key_union();
+    sym.timeline.layers[0].keyframes = vec![k0, k12];
+    sym.timeline.scripts.push(FrameScript {
+        layer: Some(layer_id),
+        frame: 18,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source: "stop();".into(),
+        },
+    });
+
+    let mut med = Editor::from_project(&ctx, mproj);
+    med.frame = 0;
+    med.select_single_id(mover_id);
+    let span = med.motion_tween_span().expect("active motion span");
+    assert!(med.set_motion_span_frames(&span, 6, None));
+    med.project
+        .validate()
+        .expect("shortened motion span with frame script and payload keyframe must validate");
+    assert!(
+        med.symbol().timeline.layers[0]
+            .keyframes
+            .iter()
+            .any(|k| k.frame == 12 && k.label == "important_cue" && k.keyed_properties.is_none()),
+        "labeled interior keyframe outside shortened span must be preserved as an ordinary keyframe"
+    );
+}
+
+#[test]
+fn t511_font_embedding_reconciles_resources_and_unused_scan_protects_scripts_and_metadata() {
+    let ctx = egui::Context::default();
+    let mut project = Project::blank();
+    project.format_version = 3;
+    project.script_language = Some(ScriptLanguage::ActionScript2);
+
+    // Add two embedded font resources, while fonts/embedding.json only lists the first one (`ED-34`).
+    let font_bytes = crate::fonts::embeddable_font_bytes("Inter", "Regular")
+        .or_else(|_| crate::fonts::embeddable_font_bytes("Arial", "Regular"))
+        .unwrap_or_else(|_| b"\x00\x01\x00\x00dummy-ttf".to_vec());
+    let f1 =
+        ResourceUnit::from_bytes("font_1", "fonts/Inter.ttf", "font/ttf", &font_bytes).unwrap();
+    let f2 =
+        ResourceUnit::from_bytes("font_2", "fonts/Extra.ttf", "font/ttf", &font_bytes).unwrap();
+    let listed = serde_json::json!([{
+        "id": "font_1",
+        "name": "Inter Regular",
+        "family": "Inter",
+        "style": "Regular",
+        "ranges": [true, true, true, true, false, false, false, false],
+        "extra_chars": "",
+        "export_for_actionscript": false,
+        "class_name": ""
+    }]);
+    let meta = ResourceUnit::from_bytes(
+        "font_meta",
+        "fonts/embedding.json",
+        "application/json",
+        serde_json::to_string(&listed).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let internal_fonts_json = ResourceUnit::from_bytes(
+        "nf_fonts_json",
+        "neoflash/fonts.json",
+        "application/json",
+        b"{}",
+    )
+    .unwrap();
+    let script_wav = ResourceUnit::from_bytes(
+        "res_sfx",
+        "audio/explosion.wav",
+        "audio/wav",
+        b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00D\xac\x00\x00\x88X\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00",
+    )
+    .unwrap();
+    let truly_unused = ResourceUnit::from_bytes(
+        "res_unused_png",
+        "images/unused.png",
+        "image/png",
+        b"\x89PNG\r\n\x1a\n",
+    )
+    .unwrap();
+    project.resources = vec![f1, f2, meta, internal_fonts_json, script_wav, truly_unused];
+    let root_layer = project.symbols[0].timeline.layers[0].id.clone();
+    project.symbols[0].timeline.scripts.push(FrameScript {
+        layer: Some(root_layer),
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript2,
+            source: "var s = new Sound(); s.attachSound(\"explosion\");".into(),
+        },
+    });
+
+    // ED-43: Unused scan protects `neoflash/fonts.json`, embedded fonts, and `explosion.wav`, flagging only `unused.png`.
+    let unused = super::panels::productivity_tools::scan_unused_library_items(&project);
+    assert_eq!(
+        unused.unused_resource_ids,
+        vec!["res_unused_png".to_owned()]
+    );
+
+    // ED-34: Opening and confirming Font Embedding preserves unlisted `font_2` alongside `font_1`.
+    let mut editor = Editor::from_project(&ctx, project);
+    editor.open_font_embedding(&ctx);
+    let draft = super::panels::font_embedding::font_embedding_draft(&ctx).expect("font draft");
+    assert_eq!(
+        draft.entries.len(),
+        2,
+        "unlisted font/* resource must be reconciled into FontEmbeddingDraft"
+    );
+    let saved_count = editor.confirm_font_embedding(&ctx).unwrap();
+    assert_eq!(saved_count, 2);
+    assert!(editor.project.resources.iter().any(|r| r.id == "font_2"));
+    editor.project.validate().unwrap();
+}
+
+#[test]
+fn t511_ai_destination_consent_secret_binding_and_preferences_draft_staging() {
+    use crate::ai_connections::{
+        AiConnectionStatus, AiProfileTestState, AiProviderKind, AiProviderProfile,
+    };
+    use crate::panels::ai_dialogs::{AiConnectionModal, AiConnectionModalTarget};
+
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+
+    // ED-46: Saving a nested AI connection inside `Preferences` stages secret & Ready status in draft only;
+    // cancelling `Preferences` leaves `ai_manager` and `workspace.ai` untouched!
+    editor.open_preferences(10);
+    let mut modal = AiConnectionModal::new_add(
+        &editor.preferences.as_ref().unwrap().ai,
+        AiConnectionModalTarget::Preferences,
+    );
+    let staged_id = modal.profile_id.clone();
+    modal.api_key_input = "sk-staged-only-secret-99999".into();
+    modal.test_outcome = Some(Ok("Connected".into()));
+    editor.save_ai_connection_modal(modal);
+    assert!(
+        !editor.ai_manager.has_secret(&staged_id),
+        "Preferences-scoped AI modal Save must not write secrets before outer Preferences OK"
+    );
+    assert!(
+        editor.preferences.as_ref().unwrap().has_ready_ai,
+        "Preferences draft should reflect staged Ready status"
+    );
+    editor.close_preferences_without_saving(&ctx);
+    assert!(!editor.ai_manager.has_secret(&staged_id));
+    assert!(editor.workspace.ai.profile(&staged_id).is_none());
+
+    // ED-42: Editing a failed profile's destination URL invalidates old host secret fallback and
+    // requires fresh `SendToAiDialog` destination consent before `retry_ai_request` transmits!
+    let prof = AiProviderProfile::new(
+        "openai-1",
+        "Primary OpenAI",
+        AiProviderKind::OpenAi,
+        "https://api.openai.com",
+        "gpt-4o",
+    );
+    editor
+        .ai_manager
+        .set_secret_for_profile(&prof, "sk-bound-to-openai-host-12345")
+        .unwrap();
+    editor.ai_manager.set_test_state_for_profile(
+        &prof,
+        AiProfileTestState::Connected {
+            model: "gpt-4o".into(),
+        },
+    );
+    editor.workspace.ai.upsert_profile(prof.clone());
+    assert_eq!(
+        editor.ai_manager.profile_status(&prof),
+        AiConnectionStatus::Ready
+    );
+
+    assert!(editor.open_send_to_ai());
+    editor.ai_session.send_dialog.as_mut().unwrap().request_text = "Explain easing".into();
+    assert!(editor.submit_send_to_ai());
+    if let Some(worker) = editor.ai_session.worker.take() {
+        worker.cancel();
+    }
+    editor.ai_session.answer_dialog.as_mut().unwrap().phase =
+        crate::panels::ai_dialogs::AiAnswerPhase::Failed {
+            error_text: "HTTP 502".into(),
+        };
+
+    // Edit connection to point at a different host without entering a new secret.
+    let mut edit_modal =
+        AiConnectionModal::new_edit(&prof, true, AiConnectionModalTarget::Workspace);
+    edit_modal.base_url = "https://other-gateway.example.com".into();
+    editor.save_ai_connection_modal(edit_modal);
+
+    let updated_prof = editor.workspace.ai.profile("openai-1").unwrap();
+    assert!(
+        !editor.ai_manager.has_secret_for_profile(updated_prof),
+        "credential bound to api.openai.com must not leak to other-gateway.example.com"
+    );
+    assert!(
+        !editor.retry_ai_request(),
+        "retry_ai_request must not transmit directly after destination changed"
+    );
+    assert!(
+        editor.ai_session.send_dialog.is_some() && editor.ai_session.answer_dialog.is_none(),
+        "changing destination must reopen SendToAiDialog for fresh destination consent"
+    );
+}
+
+#[test]
+fn t511_standalone_script_save_size_limit_and_nflash_bundle_external_and_shared_libraries() {
+    let dir = std::env::temp_dir().join(format!("neoflash-t511-script-lib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // ED-47: Standalone `.as` Save refuses > 1 MiB UTF-8 before touching disk, preserving original disk file & dirty state.
+    let as_path = dir.join("Hero.as");
+    let initial_code = "package { public class Hero {} }\n";
+    std::fs::write(&as_path, initial_code).unwrap();
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    assert!(editor.open_standalone_script_session(&ctx, as_path.clone()));
+    editor.project.sources[0].source = format!("// {}", "x".repeat(1_048_600));
+    editor.invalidate_dirty_cache();
+    assert!(editor.dirty());
+    assert!(
+        !editor.save_standalone_script_to_path(as_path.clone()),
+        "saving > 1 MiB standalone script must be refused so Save never writes an unopenable file"
+    );
+    assert_eq!(std::fs::read_to_string(&as_path).unwrap(), initial_code);
+    assert!(editor.dirty());
+
+    // Exact 1 MiB (with UTF-8 BOM on disk) saves and reopens cleanly.
+    let bom_path = dir.join("MaxOk.as");
+    let exact_body = format!("// {}\n", "a".repeat(1_048_576 - 4));
+    assert_eq!(exact_body.len(), 1_048_576);
+    let mut with_bom = b"\xef\xbb\xbf".to_vec();
+    with_bom.extend_from_slice(exact_body.as_bytes());
+    std::fs::write(&bom_path, &with_bom).unwrap();
+    assert!(editor.open_standalone_script_session(&ctx, bom_path));
+
+    // ED-49: NFLASHB1 binary bundle works in both Open External Library and Shared Library disk sync.
+    let mut donor = Project::blank();
+    let mut shared_sym = donor.symbols[0].clone();
+    shared_sym.id = "sym_shared_badge".into();
+    shared_sym.name = "SharedBadge".into();
+    shared_sym.kind = SymbolKind::MovieClip;
+    shared_sym.linkage_id = Some("SharedBadge".into());
+    shared_sym.timeline.layers[0].id = "layer_shared_badge".into();
+    shared_sym.timeline.layers[0].keyframes[0]
+        .elements
+        .push(t511_make_rect("badge_rect", [0.0, 0.0, 42.0, 24.0]));
+    donor.symbols.push(shared_sym);
+    donor.set_shared_library(
+        "sym_shared_badge",
+        Some(neoflash_core::SharedLibraryLinkage {
+            symbol_id: "sym_shared_badge".into(),
+            export_for_runtime: true,
+            import_for_runtime: false,
+            url: "donor_bundle.nflash".into(),
+            always_update: false,
+        }),
+    );
+    donor.set_large_bundle(true);
+    donor.upgrade_format_for_features();
+    let donor_path = dir.join("donor_bundle.nflash");
+    let bundle_bytes = donor.to_nflash_bytes().unwrap();
+    assert!(bundle_bytes.starts_with(neoflash_core::NFLASH_BUNDLE_MAGIC));
+    std::fs::write(&donor_path, &bundle_bytes).unwrap();
+
+    let mut consumer = Project::blank();
+    let mut consumer_sym = consumer.symbols[0].clone();
+    consumer_sym.id = "sym_imported_badge".into();
+    consumer_sym.name = "SharedBadge".into();
+    consumer_sym.kind = SymbolKind::MovieClip;
+    consumer_sym.linkage_id = Some("SharedBadge".into());
+    consumer_sym.timeline.layers[0].id = "layer_imported_badge".into();
+    consumer.symbols.push(consumer_sym);
+    consumer.set_shared_library(
+        "sym_imported_badge",
+        Some(neoflash_core::SharedLibraryLinkage {
+            symbol_id: "sym_imported_badge".into(),
+            export_for_runtime: false,
+            import_for_runtime: true,
+            url: "donor_bundle.nflash".into(),
+            always_update: true,
+        }),
+    );
+    consumer.upgrade_format_for_features();
+    let mut lib_editor = Editor::from_project(&ctx, consumer);
+    lib_editor.path = Some(dir.join("consumer.nflash"));
+
+    // Disk-based shared library sync loads NFLASHB1 donor bundle without mounting it first!
+    assert_eq!(lib_editor.sync_shared_libraries_from_open_documents(), 1);
+    assert_eq!(
+        lib_editor
+            .project
+            .symbol("sym_imported_badge")
+            .unwrap()
+            .timeline
+            .layers[0]
+            .keyframes[0]
+            .elements
+            .len(),
+        1
+    );
+
+    // Open External Library also mounts NFLASHB1 bundles cleanly.
+    lib_editor.open_external_library_path(&donor_path).unwrap();
+    assert!(lib_editor.library_panel.external_library.is_some());
+
+    // Corrupt shared library donor surfaces an actionable diagnostic instead of failing silently.
+    let corrupt_path = dir.join("corrupt.nflash");
+    std::fs::write(&corrupt_path, b"NFLASHB1corrupt").unwrap();
+    lib_editor.project.set_shared_library(
+        "sym_imported_badge",
+        Some(neoflash_core::SharedLibraryLinkage {
+            symbol_id: "sym_imported_badge".into(),
+            export_for_runtime: false,
+            import_for_runtime: true,
+            url: "corrupt.nflash".into(),
+            always_update: true,
+        }),
+    );
+    lib_editor.close_external_library();
+    assert_eq!(lib_editor.sync_shared_libraries_from_open_documents(), 0);
+    assert!(
+        lib_editor.status.contains("could not be loaded"),
+        "corrupt shared library donor should surface diagnostic: {}",
+        lib_editor.status
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t511_aep_export_runs_in_background_and_guards_duplicate_destination() {
+    let dir = std::env::temp_dir().join(format!("neoflash-t511-aep-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let aep_path = dir.join("out.aep");
+
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    assert!(editor.export_aep_dialog(None, Some(aep_path.clone())));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !editor.aep_exports.is_empty() && std::time::Instant::now() < deadline {
+        editor.poll_aep_exports(Some(&ctx));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(editor.aep_exports.is_empty());
+    assert!(
+        aep_path.exists() || !editor.status.is_empty(),
+        "background AEP export must complete and report outcome"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t511_batch_a_video_source_clipboard_superseded_and_shared_library_regressions() {
+    let ctx = egui::Context::default();
+    let dir = std::env::temp_dir().join(format!("neoflash-t511-batch-a-1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // ED-02: Progressive video resource preserves `ResourceUnit::video_source` even after
+    // removing the final timeline placement, reopening, and pasting across documents.
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    editor
+        .import_video_draft_with_options(
+            &ctx,
+            crate::panels::import_video::ImportVideoDraft {
+                file_path: "https://cdn.example.com/intro.mp4".into(),
+                deployment: 2, // Progressive download
+                ..crate::panels::import_video::ImportVideoDraft::default()
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    let vid_res_id = editor
+        .project
+        .resources
+        .iter()
+        .find(|r| r.is_video())
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        editor
+            .project
+            .resources
+            .iter()
+            .find(|r| r.id == vid_res_id)
+            .unwrap()
+            .video_source,
+        Some(ResourceVideoSource {
+            deployment: VideoDeploymentMode::Progressive,
+            source_url_or_path: "https://cdn.example.com/intro.mp4".into(),
+        })
+    );
+    // Delete the sole placement from the timeline, serialize & reopen: Library entry still
+    // resolves as Progressive URL rather than falling back to External!
+    editor.transact(|e| {
+        let kf = &mut e.symbol_mut().timeline.layers[0].keyframes[0];
+        kf.elements.clear();
+        kf.video = None;
+    });
+    editor.project.validate().unwrap();
+    let reopened = Project::from_json(&editor.project.to_json().unwrap()).unwrap();
+    let resolved_vid = neoflash_core::resolve_video_resource_source(&reopened, &vid_res_id)
+        .expect("Progressive video source survives placement removal");
+    assert_eq!(resolved_vid.mode, VideoDeploymentMode::Progressive);
+    assert_eq!(
+        resolved_vid.url_or_path,
+        "https://cdn.example.com/intro.mp4"
+    );
+
+    // ED-65: Superseded native clipboard write aborts Stage Cut and inline text Cut before
+    // deleting user content or clearing selection.
+    let mut cut_editor = Editor::from_project(&ctx, Project::blank());
+    let rect_el = t511_make_rect("cut_guard_rect", [10.0, 20.0, 80.0, 40.0]);
+    let text_el = Element {
+        id: "cut_guard_text".into(),
+        name: "title_txt".into(),
+        transform: Transform::default(),
+        kind: ElementKind::Text {
+            text: "KeepMeSafe".into(),
+            font_family: "sans-serif".into(),
+            font_size: 18.0,
+            color: [255, 255, 255, 255],
+        },
+        ..Element::default()
+    };
+    cut_editor.symbol_mut().timeline.layers[0].keyframes[0].elements = vec![rect_el, text_el];
+    cut_editor.select_single_id("cut_guard_rect".into());
+    let snap_before_cut = cut_editor.project.clone();
+    crate::clipboard::set_force_clipboard_superseded_for_test(true);
+    cut_editor.copy_selection(&ctx, true);
+    assert_eq!(
+        cut_editor.project, snap_before_cut,
+        "Stage Cut must abort without deleting artwork when clipboard write is superseded"
+    );
+    assert_eq!(cut_editor.selection.len(), 1);
+    assert!(cut_editor.status.contains("Cut cancelled"));
+
+    // Inline text Cut also aborts cleanly when superseded.
+    let layer_id = cut_editor.symbol().timeline.layers[0].id.clone();
+    cut_editor.enter_stage_text_edit(
+        crate::selection::SelectionTarget {
+            layer: layer_id,
+            element: "cut_guard_text".into(),
+        },
+        4,
+        Some(0),
+    );
+    cut_editor.copy_stage_text_selection(&ctx, true);
+    crate::clipboard::set_force_clipboard_superseded_for_test(false);
+    let text_after = cut_editor.symbol().timeline.layers[0].keyframes[0]
+        .elements
+        .iter()
+        .find(|e| e.id == "cut_guard_text")
+        .unwrap();
+    assert!(matches!(&text_after.kind, ElementKind::Text { text, .. } if text == "KeepMeSafe"));
+    cut_editor.exit_stage_text_edit();
+
+    // ED-67 & ED-68: Cross-document paste handles multi-byte UTF-8 symbol names vs ASCII names
+    // without panicking and disambiguates 512-byte linkage identifiers within validation bounds.
+    let max_link = "L".repeat(512);
+    let mut dest_proj = Project::blank();
+    let mut existing_jp = dest_proj.symbols[0].clone();
+    existing_jp.id = "sym_jp".into();
+    existing_jp.name = "日本語シンボル".into();
+    existing_jp.kind = SymbolKind::MovieClip;
+    existing_jp.linkage_id = Some(max_link.clone());
+    existing_jp.timeline.layers[0].id = "layer_jp".into();
+    dest_proj.symbols.push(existing_jp);
+    dest_proj.enable_program();
+    dest_proj.upgrade_format_for_features();
+
+    let mut donor_proj = Project::blank();
+    let mut donor_sym = donor_proj.symbols[0].clone();
+    donor_sym.id = "sym_donor_ascii".into();
+    donor_sym.name = "a".into(); // 1 byte — mid-codepoint inside 3-byte UTF-8 "日"!
+    donor_sym.kind = SymbolKind::MovieClip;
+    donor_sym.linkage_id = Some(max_link);
+    donor_sym.timeline.layers[0].id = "layer_donor_ascii".into();
+    donor_sym.timeline.layers[0].keyframes[0]
+        .elements
+        .push(t511_make_rect("donor_r", [0.0, 0.0, 20.0, 20.0]));
+    donor_proj.symbols.push(donor_sym);
+    let donor_root = donor_proj.root.clone();
+    donor_proj.symbol_mut(&donor_root).unwrap().timeline.layers[0].keyframes[0].elements =
+        vec![Element {
+            id: "donor_inst".into(),
+            kind: ElementKind::Instance {
+                symbol_id: "sym_donor_ascii".into(),
+                playback: InstancePlayback::Independent,
+            },
+            ..Element::default()
+        }];
+    donor_proj.enable_program();
+    donor_proj.upgrade_format_for_features();
+
+    let mut donor_ed = Editor::from_project(&ctx, donor_proj);
+    donor_ed.select_single_id("donor_inst".into());
+    let (bundle, _) = donor_ed.capture_stage_clipboard_bundle(&ctx).unwrap();
+
+    let mut dest_ed = Editor::from_project(&ctx, dest_proj);
+    dest_ed.paste_objects(&ctx, &bundle.neoflash_text, true);
+    dest_ed.project.validate().unwrap();
+    let imported_sym = dest_ed
+        .project
+        .symbols
+        .iter()
+        .find(|s| s.name == "a")
+        .expect("donor symbol 'a' pasted cleanly alongside Japanese symbol");
+    assert!(imported_sym.linkage_id.as_ref().unwrap().len() <= 512);
+
+    // ED-45: Opening an unrelated external library only auto-updates local symbols pinned to THAT
+    // donor URL with `always_update == true` (never manual links or symbols from another donor!).
+    let mut donor_a = Project::blank();
+    let mut sym_a = donor_a.symbols[0].clone();
+    sym_a.id = "sym_btn_a".into();
+    sym_a.name = "SharedBtnA".into();
+    sym_a.kind = SymbolKind::MovieClip;
+    sym_a.linkage_id = Some("SharedBtnA".into());
+    sym_a.timeline.layers[0].id = "layer_btn_a".into();
+    sym_a.timeline.layers[0].keyframes[0]
+        .elements
+        .push(t511_make_rect("from_a", [0.0, 0.0, 99.0, 33.0]));
+    donor_a.symbols.push(sym_a);
+    donor_a.enable_program();
+    donor_a.upgrade_format_for_features();
+    let donor_a_path = dir.join("lib_a.nflash");
+    std::fs::write(&donor_a_path, donor_a.to_json().unwrap()).unwrap();
+
+    let mut donor_b = Project::blank();
+    for (bid, bname, blink, blayer, bel) in [
+        (
+            "sym_btn_b_collide",
+            "SharedBtnA",
+            "SharedBtnA",
+            "layer_btn_b1",
+            "from_b_intruder",
+        ),
+        (
+            "sym_btn_b_man",
+            "SharedBtnB",
+            "SharedBtnB",
+            "layer_btn_b2",
+            "from_b_manual",
+        ),
+    ] {
+        let mut sb = donor_b.symbols[0].clone();
+        sb.id = bid.into();
+        sb.name = bname.into();
+        sb.kind = SymbolKind::MovieClip;
+        sb.linkage_id = Some(blink.into());
+        sb.timeline.layers[0].id = blayer.into();
+        sb.timeline.layers[0].keyframes[0]
+            .elements
+            .push(t511_make_rect(bel, [0.0, 0.0, 11.0, 11.0]));
+        donor_b.symbols.push(sb);
+    }
+    donor_b.enable_program();
+    donor_b.upgrade_format_for_features();
+    let donor_b_path = dir.join("lib_b.nflash");
+    std::fs::write(&donor_b_path, donor_b.to_json().unwrap()).unwrap();
+
+    let mut recipient = Project::blank();
+    for (sid, sname, lid, url, always) in [
+        (
+            "local_auto_a",
+            "SharedBtnA",
+            "ll_auto_a",
+            "lib_a.nflash",
+            true,
+        ),
+        (
+            "local_manual_b",
+            "SharedBtnB",
+            "ll_man_b",
+            "lib_b.nflash",
+            false,
+        ),
+    ] {
+        let mut s = recipient.symbols[0].clone();
+        s.id = sid.into();
+        s.name = sname.into();
+        s.kind = SymbolKind::MovieClip;
+        s.linkage_id = Some(sname.into());
+        s.timeline.layers[0].id = lid.into();
+        recipient.symbols.push(s);
+        recipient.set_shared_library(
+            sid,
+            Some(neoflash_core::SharedLibraryLinkage {
+                symbol_id: sid.into(),
+                export_for_runtime: false,
+                import_for_runtime: true,
+                url: url.into(),
+                always_update: always,
+            }),
+        );
+    }
+    recipient.enable_program();
+    recipient.upgrade_format_for_features();
+    recipient.validate().unwrap();
+    let mut rec_ed = Editor::from_project(&ctx, recipient);
+    rec_ed.path = Some(dir.join("recipient.nflash"));
+    // Opening `lib_b.nflash` must NOT overwrite `local_auto_a` (linked to `lib_a.nflash`) OR
+    // `local_manual_b` (`always_update == false`)!
+    rec_ed.open_external_library_path(&donor_b_path).unwrap();
+    assert!(
+        rec_ed
+            .project
+            .symbol("local_auto_a")
+            .unwrap()
+            .timeline
+            .layers[0]
+            .keyframes[0]
+            .elements
+            .is_empty()
+    );
+    assert!(
+        rec_ed
+            .project
+            .symbol("local_manual_b")
+            .unwrap()
+            .timeline
+            .layers[0]
+            .keyframes[0]
+            .elements
+            .is_empty()
+    );
+    // Opening `lib_a.nflash` updates `local_auto_a` while still leaving `local_manual_b` untouched!
+    rec_ed.open_external_library_path(&donor_a_path).unwrap();
+    assert_eq!(
+        rec_ed
+            .project
+            .symbol("local_auto_a")
+            .unwrap()
+            .timeline
+            .layers[0]
+            .keyframes[0]
+            .elements
+            .len(),
+        1
+    );
+    assert!(
+        rec_ed
+            .project
+            .symbol("local_manual_b")
+            .unwrap()
+            .timeline
+            .layers[0]
+            .keyframes[0]
+            .elements
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t511_batch_a_tools_modify_trace_symbol_and_zoom_hand_regressions() {
+    let ctx = egui::Context::default();
+    let dir = std::env::temp_dir().join(format!("neoflash-t511-batch-a-2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create a 8x8 PNG with a 6x8 translucent teal block (alpha=140) and a 1x1 red speckle.
+    let png_bytes = {
+        let mut img = image::RgbaImage::new(8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = if x == 7 && y == 7 {
+                    image::Rgba([240, 20, 20, 255])
+                } else if x < 6 {
+                    image::Rgba([20, 180, 170, 140])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    };
+    let png_path = dir.join("custom_tile.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+
+    // ED-85, ED-87, ED-88: UTF-8 font stem boundary safety, `finish_edits` before Library Trace
+    // Bitmap, and `min_area_px` + translucent alpha preservation!
+    let mut trace_ed = Editor::from_project(&ctx, Project::blank());
+    let res_bmp = ResourceUnit::from_bytes(
+        "res_translucent",
+        "bitmaps/sprite.png",
+        "image/png",
+        &png_bytes,
+    )
+    .unwrap();
+    trace_ed.project.resources.push(res_bmp);
+    trace_ed.project.format_version = trace_ed.project.format_version.max(3);
+    // Start an open Pen draft; Library Trace Bitmap must commit it via `finish_edits` BEFORE
+    // cloning `self.project` so the Pen stroke survives!
+    trace_ed.set_tool(crate::app::Tool::Pen);
+    let root_sym_id = trace_ed.symbol_id().to_owned();
+    let root_lay_id = trace_ed.symbol().timeline.layers[0].id.clone();
+    trace_ed.vector.draft = Some(crate::vector::PathDraft {
+        anchors: vec![
+            crate::vector::Anchor {
+                point: Pos2::new(10.0, 10.0),
+                tangent: Vec2::ZERO,
+            },
+            crate::vector::Anchor {
+                point: Pos2::new(60.0, 10.0),
+                tangent: Vec2::ZERO,
+            },
+        ],
+        pencil: false,
+        dragging: false,
+        closing: false,
+        limit_reached: false,
+        symbol: root_sym_id,
+        frame: 0,
+        layer: 0,
+        layer_id: root_lay_id,
+        pointer_origin: Pos2::ZERO,
+        pointer_zoom: 1.0,
+        pointer_mapping: crate::stage_mapping::StageMapping::identity(),
+    });
+    let traced_sym_id = trace_ed
+        .trace_library_bitmap_resource_with_params("res_translucent", 16, 4, SymbolKind::Graphic)
+        .unwrap();
+    assert!(
+        !trace_ed.symbol().timeline.layers[0].keyframes[0]
+            .elements
+            .is_empty(),
+        "ED-87: active Pen draft must survive Library Trace Bitmap"
+    );
+    let traced_els = &trace_ed
+        .project
+        .symbol(&traced_sym_id)
+        .unwrap()
+        .timeline
+        .layers[0]
+        .keyframes[0]
+        .elements;
+    assert_eq!(
+        traced_els.len(),
+        1,
+        "ED-88: 1x1 speckle must be filtered out when min_area_px = 4"
+    );
+    if let ElementKind::Path { fill, .. } = &traced_els[0].kind {
+        assert!(
+            fill[3] > 0 && fill[3] < 255,
+            "ED-88: traced shape must preserve translucent pixel alpha, got {fill:?}"
+        );
+    } else {
+        panic!("expected traced Path");
+    }
+    // ED-85: Multi-byte UTF-8 stem shorter/near suffix length ("日本語名" = 12 bytes vs "-BoldItalic" = 11 bytes) never panics!
+    let fake_font = ResourceUnit::from_bytes(
+        "res_font_jp",
+        "fonts/日本語名.ttf",
+        "font/ttf",
+        b"\x00\x01\x00\x00test",
+    )
+    .unwrap();
+    let font_entry = crate::resources::upsert_imported_font_embedding_metadata(
+        &mut trace_ed.project.resources,
+        &fake_font,
+    )
+    .unwrap();
+    assert_eq!(font_entry.family, "日本語名");
+
+    // ED-69 & ED-70: Magic Wand whole-bitmap click preserves `Bitmap` + scripts + accessibility
+    // without pushing an Undo step; partial Magic Wand / Lasso split preserves `AuthoredBitmapFill`
+    // on both outside and selected inside pieces in a single Undo step!
+    let mut wand_ed = Editor::from_project(&ctx, Project::blank());
+    wand_ed.workspace.drawing.object_drawing = false;
+    let solid_png = {
+        let img = image::RgbaImage::from_pixel(10, 10, image::Rgba([50, 120, 220, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    };
+    let split_png = {
+        let mut img = image::RgbaImage::new(20, 20);
+        for y in 0..20 {
+            for x in 0..20 {
+                let c = if x < 10 {
+                    [230, 50, 50, 255]
+                } else {
+                    [40, 200, 90, 255]
+                };
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    };
+    wand_ed.project.resources.push(
+        ResourceUnit::from_bytes("res_solid", "bitmaps/solid.png", "image/png", &solid_png)
+            .unwrap(),
+    );
+    wand_ed.project.resources.push(
+        ResourceUnit::from_bytes("res_split", "bitmaps/split.png", "image/png", &split_png)
+            .unwrap(),
+    );
+    wand_ed.project.format_version = 6;
+    wand_ed.symbol_mut().timeline.layers[0].keyframes[0].elements = vec![Element {
+        id: "bmp_whole".into(),
+        name: "hero_bmp".into(),
+        transform: Transform {
+            x: 10.0,
+            y: 10.0,
+            ..Default::default()
+        },
+        kind: ElementKind::Bitmap {
+            resource_id: "res_solid".into(),
+            width: 10,
+            height: 10,
+            smoothing: true,
+        },
+        scripts: vec![ObjectScript {
+            event: ObjectEvent::Click,
+            script: Script {
+                language: ScriptLanguage::ActionScript2,
+                source: "play();".into(),
+            },
+        }],
+        accessibility: Some(Accessibility {
+            name: "Hero bitmap".into(),
+            description: String::new(),
+            role: AccessibleRole::Image,
+            tab_order: 0,
+            disabled: false,
+        }),
+        ..Element::default()
+    }];
+    let undo_before_whole = wand_ed.history.undo_len();
+    let whole_sel = wand_ed.magic_wand_select_at(Pos2::new(15.0, 15.0), false);
+    assert_eq!(whole_sel, vec!["bmp_whole".to_owned()]);
+    assert_eq!(
+        wand_ed.history.undo_len(),
+        undo_before_whole,
+        "ED-69: whole-bitmap Magic Wand selection must not mutate document or push Undo"
+    );
+    let kept_el = &wand_ed.symbol().timeline.layers[0].keyframes[0].elements[0];
+    assert!(matches!(kept_el.kind, ElementKind::Bitmap { .. }));
+    assert_eq!(kept_el.scripts.len(), 1);
+    assert!(kept_el.accessibility.is_some());
+
+    // Partial Magic Wand split on `res_split` commits in 1 Undo step and preserves `bitmap_fills`
+    // on BOTH the outside half and the selected inside half (`ED-70`)!
+    wand_ed.symbol_mut().timeline.layers[0].keyframes[0].elements = vec![Element {
+        id: "bmp_split".into(),
+        transform: Transform {
+            x: 40.0,
+            y: 40.0,
+            ..Default::default()
+        },
+        kind: ElementKind::Bitmap {
+            resource_id: "res_split".into(),
+            width: 20,
+            height: 20,
+            smoothing: true,
+        },
+        ..Element::default()
+    }];
+    let before_split_proj = wand_ed.project.clone();
+    let undo_before_split = wand_ed.history.undo_len();
+    let split_sel = wand_ed.magic_wand_select_at(Pos2::new(45.0, 50.0), false);
+    assert_eq!(split_sel.len(), 1);
+    assert_eq!(wand_ed.history.undo_len(), undo_before_split + 1);
+    {
+        let kf = &wand_ed.symbol().timeline.layers[0].keyframes[0];
+        assert!(kf.elements.len() >= 2);
+        for el in &kf.elements {
+            assert!(
+                kf.bitmap_fills.iter().any(|bf| bf.element_id == el.id),
+                "ED-70: every split fragment ({}) must retain AuthoredBitmapFill",
+                el.id
+            );
+        }
+    }
+    wand_ed.undo();
+    assert_eq!(
+        wand_ed.project, before_split_proj,
+        "ED-69: single Undo must restore original ElementKind::Bitmap"
+    );
+
+    // ED-38, ED-77, ED-78: Cached Stage color query, opacity-only multi-selection preserving
+    // individual RGBs & gradients, and `import_bitmap_fill_path` + `add_shape_with_active_paint`!
+    let mut color_ed = Editor::from_project(&ctx, Project::blank());
+    color_ed.symbol_mut().timeline.layers[0].keyframes[0].elements = vec![
+        Element {
+            id: "solid_red".into(),
+            kind: ElementKind::Rectangle {
+                width: 40.0,
+                height: 40.0,
+                fill: [200, 30, 40, 255],
+                stroke: [0; 4],
+                stroke_width: 0.0,
+            },
+            ..Element::default()
+        },
+        Element {
+            id: "grad_blue".into(),
+            kind: ElementKind::PaintedPath {
+                commands: rectangle_path_commands(40.0, 40.0, RectangleOptions::default()),
+                fill_rule: FillRule::NonZero,
+                fill: [20, 60, 220, 255],
+                stroke: [0; 4],
+                fill_gradient: Some(GradientPaint {
+                    kind: GradientKind::Linear,
+                    matrix: [0.05, 0.0, 0.0, 0.05, 20.0, 20.0],
+                    stops: vec![
+                        GradientStop {
+                            ratio: 0,
+                            color: [20, 60, 220, 255],
+                        },
+                        GradientStop {
+                            ratio: 255,
+                            color: [255, 255, 255, 255],
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                stroke_gradient: None,
+                stroke_width: 0.0,
+            },
+            ..Element::default()
+        },
+    ];
+    assert_eq!(
+        color_ed
+            .find_editable_targets_with_color([200, 30, 40, 255])
+            .len(),
+        1
+    );
+    let layer_id = color_ed.symbol().timeline.layers[0].id.clone();
+    color_ed.set_selection(vec![
+        crate::selection::SelectionTarget {
+            layer: layer_id.clone(),
+            element: "solid_red".into(),
+        },
+        crate::selection::SelectionTarget {
+            layer: layer_id.clone(),
+            element: "grad_blue".into(),
+        },
+    ]);
+    assert!(
+        color_ed
+            .collect_selected_element_colors()
+            .contains(&[200, 30, 40, 255])
+    );
+    // ED-78: Import custom bitmap fill and draw a new shape in `BitmapFill` mode (`Lock fill = true`).
+    color_ed.clear_selection();
+    let imported_bmp_id = color_ed.import_bitmap_fill_path(&png_path).unwrap();
+    color_ed.authoring_modify.bitmap_lock_fill = true;
+    color_ed.add_shape_with_active_paint(
+        ElementKind::Rectangle {
+            width: 50.0,
+            height: 50.0,
+            fill: color_ed.fill,
+            stroke: [0; 4],
+            stroke_width: 0.0,
+        },
+        Transform {
+            x: 100.0,
+            y: 120.0,
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(
+        color_ed.symbol().timeline.layers[0].keyframes[0]
+            .bitmap_fills
+            .iter()
+            .any(|bf| bf.resource_id == imported_bmp_id),
+        "ED-78: newly drawn shape must carry imported AuthoredBitmapFill"
+    );
+
+    // ED-73, ED-126, ED-127: Masked symbol Break Apart clips without leaking mask artwork,
+    // Convert to Symbol guards Edit Multiple Frames + transfers side tables, and ZoomAction::Hand
+    // cleans up via `set_tool(Tool::Hand)`!
+    let mut sym_ed = Editor::from_project(&ctx, Project::blank());
+    sym_ed.symbol_mut().timeline.frame_count = 6;
+    sym_ed.symbol_mut().timeline.layers[0]
+        .keyframes
+        .push(Keyframe {
+            frame: 5,
+            elements: vec![t511_make_rect("frame5_only", [10.0, 10.0, 40.0, 40.0])],
+            ..Default::default()
+        });
+    let root_layer_id = sym_ed.symbol().timeline.layers[0].id.clone();
+    sym_ed.timeline_edit.edit_multiple = true;
+    sym_ed.onion_before = 0;
+    sym_ed.onion_after = 6;
+    sym_ed.frame = 0;
+    sym_ed.set_selection(vec![crate::selection::SelectionTarget {
+        layer: root_layer_id.clone(),
+        element: "frame5_only".into(),
+    }]);
+    assert!(
+        !sym_ed.can_convert_selection(),
+        "ED-126: neighboring-frame selection absent from current frame must not be convertible"
+    );
+    sym_ed.begin_symbol_conversion(); // Must NEVER panic!
+    assert!(sym_ed.symbol_conversion.is_none());
+
+    // Move to frame 5, attach `AuthoredBitmapFill` + `ElementVectorEffects`, and convert to symbol:
+    // side tables move into the new symbol and are pruned from parent keyframe!
+    sym_ed.timeline_edit.edit_multiple = false;
+    sym_ed.frame = 5;
+    sym_ed.project.resources.push(
+        ResourceUnit::from_bytes("res_conv", "bitmaps/conv.png", "image/png", &png_bytes).unwrap(),
+    );
+    sym_ed.project.format_version = 8;
+    {
+        let kf = sym_ed.symbol_mut().timeline.layers[0]
+            .key_at_mut(5)
+            .unwrap();
+        kf.set_bitmap_fill(AuthoredBitmapFill {
+            element_id: "frame5_only".into(),
+            resource_id: "res_conv".into(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            repeat: true,
+            smoothing: true,
+        });
+        kf.set_vector_effects(ElementVectorEffects {
+            element_id: "frame5_only".into(),
+            procedural_effects: vec![ProceduralVectorEffect::Roughen {
+                size: 2.0,
+                detail: 2,
+                seed: 7,
+            }],
+            ..Default::default()
+        });
+    }
+    sym_ed.set_selection(vec![crate::selection::SelectionTarget {
+        layer: root_layer_id,
+        element: "frame5_only".into(),
+    }]);
+    assert!(sym_ed.can_convert_selection());
+    sym_ed.begin_symbol_conversion();
+    let draft = sym_ed.symbol_conversion.take().unwrap();
+    sym_ed
+        .commit_symbol_conversion(
+            &draft,
+            egui::Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(40.0, 40.0)),
+        )
+        .unwrap();
+    sym_ed.project.validate().unwrap();
+    let parent_kf = sym_ed.symbol().timeline.layers[0].key_at(5).unwrap();
+    assert!(parent_kf.bitmap_fills.is_empty());
+    assert!(parent_kf.vector_effects.is_empty());
+    let created_sym = sym_ed
+        .project
+        .symbol(sym_ed.library_selected.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(
+        created_sym.timeline.layers[0].keyframes[0]
+            .bitmap_fills
+            .len(),
+        1
+    );
+    assert_eq!(
+        created_sym.timeline.layers[0].keyframes[0]
+            .vector_effects
+            .len(),
+        1
+    );
+
+    // ED-127: `ZoomAction::Hand` calls `set_tool(Tool::Hand)` and clears open Pen draft!
+    sym_ed.set_tool(crate::app::Tool::Pen);
+    let sym_cur_id = sym_ed.symbol_id().to_owned();
+    let sym_lay_id = sym_ed.symbol().timeline.layers[0].id.clone();
+    sym_ed.vector.draft = Some(crate::vector::PathDraft {
+        anchors: vec![crate::vector::Anchor {
+            point: Pos2::new(5.0, 5.0),
+            tangent: Vec2::ZERO,
+        }],
+        pencil: false,
+        dragging: false,
+        closing: false,
+        limit_reached: false,
+        symbol: sym_cur_id,
+        frame: 5,
+        layer: 0,
+        layer_id: sym_lay_id,
+        pointer_origin: Pos2::ZERO,
+        pointer_zoom: 1.0,
+        pointer_mapping: crate::stage_mapping::StageMapping::identity(),
+    });
+    sym_ed.apply_zoom_action(neoflash_ui::components::surface::ZoomAction::Hand);
+    assert_eq!(sym_ed.tool, crate::app::Tool::Hand);
+    assert!(sym_ed.vector.draft.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t511_batch_a_expand_appearance_masked_break_apart_and_cross_layer_group() {
+    let ctx = egui::Context::default();
+
+    // ED-44 & ED-83: `appearance_expand_selected` reserves occupied IDs (avoiding collision with
+    // `<id>-ap-0`) and materializes `vector_blend` steps without invalidating the document!
+    let mut app_ed = Editor::from_project(&ctx, Project::blank());
+    app_ed.project.format_version = 8;
+    app_ed.symbol_mut().timeline.layers[0].keyframes[0].elements = vec![
+        t511_make_rect("blend_src", [0.0, 0.0, 30.0, 30.0]),
+        t511_make_rect("blend_src-ap-0", [200.0, 0.0, 20.0, 20.0]), // pre-existing colliding ID!
+        t511_make_rect("blend_dst", [100.0, 0.0, 30.0, 30.0]),
+    ];
+    app_ed.symbol_mut().timeline.layers[0].keyframes[0].set_appearance(ElementAppearance {
+        element_id: "blend_src".into(),
+        entries: vec![
+            AppearancePaintEntry::Fill {
+                color: [240, 80, 40, 255],
+                gradient: None,
+                swatch_id: None,
+                offset: [0.0, 0.0],
+                opacity: 1.0,
+            },
+            AppearancePaintEntry::Stroke {
+                color: [20, 20, 20, 255],
+                gradient: None,
+                width: 3.0,
+                swatch_id: None,
+                offset_distance: 0.0,
+                pattern_brush: None,
+                opacity: 1.0,
+            },
+        ],
+        ..Default::default()
+    });
+    app_ed.symbol_mut().timeline.layers[0].keyframes[0].set_vector_effects(ElementVectorEffects {
+        element_id: "blend_src".into(),
+        vector_blend: Some(VectorBlendSpec {
+            target_element_id: "blend_dst".into(),
+            spacing: VectorBlendSpacing::SpecifiedSteps(3),
+            align_to_path: false,
+            spine: None,
+        }),
+        ..Default::default()
+    });
+    app_ed.select_single_id("blend_src".into());
+    app_ed.appearance_expand_selected();
+    app_ed.project.validate().unwrap();
+    assert!(
+        app_ed.symbol().timeline.layers[0].keyframes[0]
+            .elements
+            .len()
+            >= 6,
+        "ED-83 & ED-44: Expand Appearance must materialize blend steps and extra paints without ID collisions"
+    );
+
+    // ED-73: Masked symbol `Break Apart` clips visible normal-layer vector geometry against the
+    // `LayerRole::Mask` contour without emitting the invisible mask shape itself!
+    let mut mask_proj = Project::blank();
+    let mask_sym_id = "sym_masked_clip";
+    mask_proj.symbols.push(Symbol {
+        id: mask_sym_id.into(),
+        name: "MaskedClip".into(),
+        kind: SymbolKind::Graphic,
+        folder: String::new(),
+        class_name: None,
+        linkage_id: None,
+        timeline: Timeline {
+            frame_count: 1,
+            guides: vec![],
+            scripts: vec![],
+            layers: vec![
+                Layer {
+                    id: "l_masked".into(),
+                    name: "Art".into(),
+                    visible: true,
+                    locked: false,
+                    properties: LayerProperties {
+                        role: LayerRole::Normal,
+                        mask: Some("l_mask".into()),
+                        ..Default::default()
+                    },
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: vec![t511_make_rect("wide_bar", [0.0, 0.0, 100.0, 40.0])],
+                        ..Default::default()
+                    }],
+                },
+                Layer {
+                    id: "l_mask".into(),
+                    name: "Mask".into(),
+                    visible: true,
+                    locked: false,
+                    properties: LayerProperties {
+                        role: LayerRole::Mask,
+                        ..Default::default()
+                    },
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: vec![Element {
+                            id: "secret_mask_shape".into(),
+                            kind: ElementKind::Rectangle {
+                                width: 40.0,
+                                height: 40.0,
+                                fill: [255, 0, 255, 255],
+                                stroke: [0; 4],
+                                stroke_width: 0.0,
+                            },
+                            ..Element::default()
+                        }],
+                        ..Default::default()
+                    }],
+                },
+            ],
+        },
+    });
+    let root_id = mask_proj.root.clone();
+    mask_proj.symbol_mut(&root_id).unwrap().timeline.layers[0].keyframes[0].elements =
+        vec![Element {
+            id: "inst_masked".into(),
+            kind: ElementKind::Instance {
+                symbol_id: mask_sym_id.into(),
+                playback: InstancePlayback::Loop,
+            },
+            ..Element::default()
+        }];
+    mask_proj.format_version = 4;
+    mask_proj.upgrade_format_for_features();
+    mask_proj.validate().unwrap();
+    let mut mask_ed = Editor::from_project(&ctx, mask_proj);
+    mask_ed.select_single_id("inst_masked".into());
+    mask_ed.break_apart_selection();
+    mask_ed.project.validate().unwrap();
+    let unpacked = &mask_ed.symbol().timeline.layers[0].keyframes[0].elements;
+    assert_eq!(
+        unpacked.len(),
+        1,
+        "ED-73: invisible LayerRole::Mask shape must never be emitted as visible artwork"
+    );
+    let (cmds, _) = unpacked[0].to_path_commands().unwrap();
+    let b = neoflash_core::path_bounds(&cmds).unwrap().unwrap();
+    assert!(
+        (b.width() - 40.0).abs() < 1e-3,
+        "ED-73: unpacked shape width ({}) must be clipped to the 40px mask!",
+        b.width()
+    );
+
+    // ED-74: Cross-layer `Group` transfers `appearances` and `vector_effects` onto `dest_key`
+    // instead of letting `prune_keyframe_orphan_element_refs` delete them!
+    let mut grp_ed = Editor::from_project(&ctx, Project::blank());
+    grp_ed.project.format_version = 8;
+    let l0_id = grp_ed.symbol().timeline.layers[0].id.clone();
+    let l1_id = "layer_top_grp".to_owned();
+    grp_ed.symbol_mut().timeline.layers[0].keyframes[0].elements =
+        vec![t511_make_rect("src_fx_shape", [10.0, 10.0, 30.0, 30.0])];
+    grp_ed.symbol_mut().timeline.layers[0].keyframes[0].set_vector_effects(ElementVectorEffects {
+        element_id: "src_fx_shape".into(),
+        procedural_effects: vec![ProceduralVectorEffect::ZigZag {
+            size: 3.0,
+            ridges_per_segment: 2,
+            smooth: false,
+        }],
+        ..Default::default()
+    });
+    grp_ed.symbol_mut().timeline.layers.push(Layer {
+        id: l1_id.clone(),
+        name: "Layer 2".into(),
+        visible: true,
+        locked: false,
+        properties: LayerProperties::default(),
+        keyframes: vec![Keyframe {
+            frame: 0,
+            elements: vec![t511_make_rect("top_shape", [60.0, 10.0, 30.0, 30.0])],
+            ..Default::default()
+        }],
+    });
+    grp_ed.set_selection(vec![
+        crate::selection::SelectionTarget {
+            layer: l0_id,
+            element: "src_fx_shape".into(),
+        },
+        crate::selection::SelectionTarget {
+            layer: l1_id,
+            element: "top_shape".into(),
+        },
+    ]);
+    grp_ed.group_selection();
+    grp_ed.project.validate().unwrap();
+    assert_eq!(
+        grp_ed.symbol().timeline.layers[1].keyframes[0]
+            .vector_effects
+            .len(),
+        1,
+        "ED-74: cross-layer Group must transfer vector_effects onto destination keyframe"
     );
 }

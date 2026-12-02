@@ -156,6 +156,156 @@ pub fn layer_effectively_synced(timeline: &Timeline, layer: &Layer) -> bool {
     }
     false
 }
+/// Per-snapshot `O(1)` hit-testing index and mask-coverage evaluator for [`AuthoredScene`]
+/// (`ED-01`, `ED-03`).
+pub struct AuthoredHitIndex<'a> {
+    scene: &'a AuthoredScene,
+    draw_by_path: HashMap<&'a [Id], usize>,
+    clip_by_id: HashMap<&'a str, &'a RuntimeClip>,
+    coverage: Option<MaskCoverage>,
+}
+
+impl<'a> AuthoredHitIndex<'a> {
+    /// Build an `O(1)` path-to-draw and clip index over `scene` (also preparing [`MaskCoverage`]
+    /// automatically when masks do not depend on external `Project` bitmap resources).
+    #[must_use]
+    pub fn new(scene: &'a AuthoredScene) -> Self {
+        let mut draw_by_path = HashMap::with_capacity(scene.draws.len());
+        for (idx, draw) in scene.draws.iter().enumerate() {
+            draw_by_path
+                .entry(draw.item.instance_path.as_slice())
+                .or_insert(idx);
+        }
+        let mut clip_by_id = HashMap::with_capacity(scene.clips.len());
+        for clip in &scene.clips {
+            clip_by_id.entry(clip.id.as_str()).or_insert(clip);
+        }
+        let coverage = if scene.clips.is_empty() {
+            None
+        } else {
+            MaskCoverage::from_resources(&[], &scene.clips).ok()
+        };
+        Self {
+            scene,
+            draw_by_path,
+            clip_by_id,
+            coverage,
+        }
+    }
+
+    /// Build an `O(1)` path-to-draw index paired with full [`MaskCoverage`] (including bitmap
+    /// mask resources from `project`) so Stage picking matches rendered mask opacity (`ED-03`).
+    #[must_use]
+    pub fn with_project(project: &Project, scene: &'a AuthoredScene) -> Self {
+        let mut draw_by_path = HashMap::with_capacity(scene.draws.len());
+        for (idx, draw) in scene.draws.iter().enumerate() {
+            draw_by_path
+                .entry(draw.item.instance_path.as_slice())
+                .or_insert(idx);
+        }
+        let mut clip_by_id = HashMap::with_capacity(scene.clips.len());
+        for clip in &scene.clips {
+            clip_by_id.entry(clip.id.as_str()).or_insert(clip);
+        }
+        let coverage = if scene.clips.is_empty() {
+            None
+        } else {
+            MaskCoverage::new(project, &scene.clips).ok()
+        };
+        Self {
+            scene,
+            draw_by_path,
+            clip_by_id,
+            coverage,
+        }
+    }
+
+    #[must_use]
+    pub fn draw_index(&self, path: &[Id]) -> Option<usize> {
+        self.draw_by_path.get(path).copied()
+    }
+
+    #[must_use]
+    pub fn draw_for_path(&self, path: &[Id]) -> Option<&'a AuthoredDraw> {
+        self.draw_index(path).map(|idx| &self.scene.draws[idx])
+    }
+
+    /// Test whether `draw`'s active mask chain admits `point` (`alpha > 0.0`).
+    /// Short-circuits immediately in `O(1)` when `scene.clips.is_empty()` or `draw.clip_ids.is_empty()`.
+    #[must_use]
+    pub fn contains_draw(&self, draw: &AuthoredDraw, point: [f64; 2]) -> bool {
+        if self.scene.clips.is_empty() || draw.clip_ids.is_empty() {
+            return true;
+        }
+        if let Some(cov) = &self.coverage {
+            return cov.alpha(&draw.clip_ids, point) > 0.0;
+        }
+        draw.clip_ids
+            .iter()
+            .all(|id| clip_contains_point_indexed(&self.clip_by_id, id, point, 0))
+    }
+
+    /// Test whether `path` exists in `scene.draws` and its active mask chain admits `point`.
+    #[must_use]
+    pub fn contains_point(&self, path: &[Id], point: [f64; 2]) -> bool {
+        let Some(draw) = self.draw_for_path(path) else {
+            return false;
+        };
+        self.contains_draw(draw, point)
+    }
+}
+
+fn clip_contains_point_indexed(
+    clip_by_id: &HashMap<&str, &RuntimeClip>,
+    id: &str,
+    point: [f64; 2],
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    clip_by_id.get(id).is_some_and(|clip| {
+        let is_inside = clip.components.iter().enumerate().any(|(idx, component)| {
+            if let Some(alpha_comp) = clip
+                .alpha_components
+                .as_ref()
+                .and_then(|list| list.get(idx))
+                && alpha_comp.fill_gradient.is_none()
+                && alpha_comp.fill_bitmap.is_none()
+                && alpha_comp.resource_bitmap.is_none()
+                && alpha_comp.alpha <= 0.0
+            {
+                return false;
+            }
+            let m = component.matrix;
+            let determinant = m[0] * m[3] - m[1] * m[2];
+            if determinant.abs() < 1e-12 {
+                return false;
+            }
+            let x = point[0] - m[4];
+            let y = point[1] - m[5];
+            let local = [
+                (m[3] * x - m[2] * y) / determinant,
+                (-m[1] * x + m[0] * y) / determinant,
+            ];
+            hit_test_path(
+                &component.commands,
+                component.fill_rule,
+                local,
+                true,
+                0.,
+                FlattenOptions::default(),
+            )
+            .unwrap_or(false)
+                && component
+                    .clip_ids
+                    .iter()
+                    .all(|cid| clip_contains_point_indexed(clip_by_id, cid, point, depth + 1))
+        });
+        if clip.invert { !is_inside } else { is_inside }
+    })
+}
+
 impl AuthoredScene {
     pub fn has_blend_modes(&self) -> bool {
         self.draws.iter().any(|draw| !draw.blend_mode.is_normal())
@@ -163,6 +313,70 @@ impl AuthoredScene {
                 .mask_groups
                 .iter()
                 .any(|group| !group.blend_mode.is_normal())
+    }
+
+    #[must_use]
+    pub fn hit_index(&self) -> AuthoredHitIndex<'_> {
+        AuthoredHitIndex::new(self)
+    }
+
+    #[must_use]
+    pub fn hit_index_with_coverage(&self, project: &Project) -> AuthoredHitIndex<'_> {
+        AuthoredHitIndex::with_project(project, self)
+    }
+
+    #[must_use]
+    pub fn contains_draw(&self, draw: &AuthoredDraw, point: [f64; 2]) -> bool {
+        if self.clips.is_empty() || draw.clip_ids.is_empty() {
+            return true;
+        }
+        let mut clip_by_id = HashMap::with_capacity(self.clips.len());
+        let mut needs_alpha_coverage = false;
+        for clip in &self.clips {
+            clip_by_id.entry(clip.id.as_str()).or_insert(clip);
+            if clip.alpha_components.is_some() {
+                needs_alpha_coverage = true;
+            }
+        }
+        if needs_alpha_coverage && let Ok(cov) = MaskCoverage::from_resources(&[], &self.clips) {
+            return cov.alpha(&draw.clip_ids, point) > 0.0;
+        }
+        draw.clip_ids
+            .iter()
+            .all(|id| clip_contains_point_indexed(&clip_by_id, id, point, 0))
+    }
+
+    #[must_use]
+    pub fn contains_draw_with_coverage(
+        &self,
+        project: &Project,
+        draw: &AuthoredDraw,
+        point: [f64; 2],
+    ) -> bool {
+        if self.clips.is_empty() || draw.clip_ids.is_empty() {
+            return true;
+        }
+        if let Ok(cov) = MaskCoverage::new(project, &self.clips) {
+            return cov.alpha(&draw.clip_ids, point) > 0.0;
+        }
+        self.contains_draw(draw, point)
+    }
+
+    #[must_use]
+    pub fn contains_point_with_coverage(
+        &self,
+        project: &Project,
+        path: &[Id],
+        point: [f64; 2],
+    ) -> bool {
+        let Some(draw) = self
+            .draws
+            .iter()
+            .find(|draw| draw.item.instance_path == path)
+        else {
+            return false;
+        };
+        self.contains_draw_with_coverage(project, draw, point)
     }
 
     pub fn contains_point(&self, path: &[Id], point: [f64; 2]) -> bool {
@@ -173,56 +387,7 @@ impl AuthoredScene {
         else {
             return false;
         };
-        fn inside(scene: &AuthoredScene, id: &str, point: [f64; 2], depth: usize) -> bool {
-            if depth > 64 {
-                return false;
-            }
-            scene
-                .clips
-                .iter()
-                .find(|clip| clip.id == id)
-                .is_some_and(|clip| {
-                    let is_inside = clip.components.iter().enumerate().any(|(idx, component)| {
-                        if let Some(alpha_comp) = clip
-                            .alpha_components
-                            .as_ref()
-                            .and_then(|list| list.get(idx))
-                            && alpha_comp.fill_gradient.is_none()
-                            && alpha_comp.fill_bitmap.is_none()
-                            && alpha_comp.resource_bitmap.is_none()
-                            && alpha_comp.alpha <= 0.0
-                        {
-                            return false;
-                        }
-                        let m = component.matrix;
-                        let determinant = m[0] * m[3] - m[1] * m[2];
-                        if determinant.abs() < 1e-12 {
-                            return false;
-                        }
-                        let x = point[0] - m[4];
-                        let y = point[1] - m[5];
-                        let local = [
-                            (m[3] * x - m[2] * y) / determinant,
-                            (-m[1] * x + m[0] * y) / determinant,
-                        ];
-                        hit_test_path(
-                            &component.commands,
-                            component.fill_rule,
-                            local,
-                            true,
-                            0.,
-                            FlattenOptions::default(),
-                        )
-                        .unwrap_or(false)
-                            && component
-                                .clip_ids
-                                .iter()
-                                .all(|id| inside(scene, id, point, depth + 1))
-                    });
-                    if clip.invert { !is_inside } else { is_inside }
-                })
-        }
-        draw.clip_ids.iter().all(|id| inside(self, id, point, 0))
+        self.contains_draw(draw, point)
     }
 
     /// Evaluate `symbol` at `frame` as Flash's editable authoring stage (`t.currentFrame = f;

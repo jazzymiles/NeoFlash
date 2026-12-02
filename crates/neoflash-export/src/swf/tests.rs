@@ -1159,6 +1159,8 @@ fn avm1_and_avm2_logical_operators_short_circuit_rhs_evaluation() {
             finally_stack: Vec::new(),
             imports: Avm2ImportCtx::default(),
             post_super: None,
+            return_type: None,
+            var_types: HashMap::new(),
         };
         compile_avm2_expr(
             &mut pool,

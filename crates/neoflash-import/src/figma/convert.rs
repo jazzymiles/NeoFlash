@@ -2742,8 +2742,10 @@ pub(super) fn build_project_from_figma_doc(
                 "No Figma pages were selected for import.".into(),
             ));
         }
-        let by_id: HashMap<&str, &FigmaNode> =
-            all_user_pages.iter().map(|&p| (p.id.as_str(), p)).collect();
+        let mut by_id: HashMap<&str, &FigmaNode> = HashMap::with_capacity(all_user_pages.len());
+        for &p in &all_user_pages {
+            by_id.entry(p.id.as_str()).or_insert(p);
+        }
         let mut chosen = Vec::with_capacity(sel_ids.len());
         let mut seen_ids = HashSet::new();
         for sid in sel_ids {
@@ -2763,7 +2765,8 @@ pub(super) fn build_project_from_figma_doc(
         all_user_pages
     };
 
-    let mut layouts = HashMap::new();
+    let page_key = |page: &FigmaNode| std::ptr::from_ref(page) as usize;
+    let mut layouts = HashMap::with_capacity(user_pages.len());
     let mut stage = (0, 0);
     for &page in &user_pages {
         let layout = PageLayout::measure(page, options.import_hidden_layers);
@@ -2780,7 +2783,7 @@ pub(super) fn build_project_from_figma_doc(
                 );
             }
         }
-        layouts.insert(&page.id, layout);
+        layouts.insert(page_key(page), layout);
     }
     if stage != (0, 0) {
         project.width = stage.0.max(1);
@@ -2865,8 +2868,13 @@ pub(super) fn build_project_from_figma_doc(
                     ctx.warn_page_limit(page, true);
                     continue;
                 }
-                let (layer, p_exp) =
-                    ctx.build_single_layer_for_page(page, layouts[&page.id], idx, idx == 0, rem);
+                let (layer, p_exp) = ctx.build_single_layer_for_page(
+                    page,
+                    layouts[&page_key(page)],
+                    idx,
+                    idx == 0,
+                    rem,
+                );
                 expanded_used = expanded_used.saturating_add(p_exp);
                 if ctx.retain_page(page, p_exp) {
                     page_layers.push(layer);
@@ -2889,8 +2897,12 @@ pub(super) fn build_project_from_figma_doc(
 
             // Separate scenes are never evaluated at the same time.
             let scene_budget = MAX_EXPANDED_SCENE_NODES - 1;
-            let (root_layers, root_exp) =
-                ctx.build_page_layers(primary_page, layouts[&primary_page.id], true, scene_budget);
+            let (root_layers, root_exp) = ctx.build_page_layers(
+                primary_page,
+                layouts[&page_key(primary_page)],
+                true,
+                scene_budget,
+            );
             ctx.retain_page(primary_page, root_exp);
 
             let root_id = ctx.project.root.clone();
@@ -2912,8 +2924,12 @@ pub(super) fn build_project_from_figma_doc(
                     ctx.warn_page_limit(extra_page, true);
                     continue;
                 }
-                let (mut page_layers, p_exp) =
-                    ctx.build_page_layers(extra_page, layouts[&extra_page.id], false, scene_budget);
+                let (mut page_layers, p_exp) = ctx.build_page_layers(
+                    extra_page,
+                    layouts[&page_key(extra_page)],
+                    false,
+                    scene_budget,
+                );
                 if !ctx.retain_page(extra_page, p_exp) {
                     continue;
                 }

@@ -199,7 +199,7 @@ pub fn deform_shape_with_pins(element: &Element, pins: &[PuppetPin]) -> Element 
 }
 
 /// Bake an IK armature span on `layer` from `start_frame` through `end_frame` (inclusive) into
-/// explicit frame-by-frame keyframes with interpolated target poses (`T-186`).
+/// explicit frame-by-frame keyframes with interpolated target poses (`T-186`, `ED-120`).
 pub fn bake_armature_to_keyframes(
     layer: &mut Layer,
     start_frame: u32,
@@ -222,13 +222,21 @@ pub fn bake_armature_to_keyframes(
     else {
         return 0;
     };
-    let base_key = layer.keyframes[source_idx].clone();
+    let original_layer = layer.clone();
+    let base_key = original_layer.keyframes[source_idx].clone();
     let base_armatures = base_key.ik_armatures.clone();
-    let end_target_armatures: Option<Vec<IkArmature>> = layer
+    let end_target_armatures: Option<Vec<IkArmature>> = original_layer
         .keyframes
         .iter()
         .find(|k| k.frame == end_frame && !k.ik_armatures.is_empty())
         .map(|k| k.ik_armatures.clone());
+
+    let baked_arm_ids: std::collections::HashSet<&str> =
+        base_armatures.iter().map(|a| a.id.as_str()).collect();
+    let ik_bone_element_ids: std::collections::HashSet<&str> = base_armatures
+        .iter()
+        .flat_map(|a| a.bones.iter().map(|b| b.element_id.as_str()))
+        .collect();
 
     let span_len = (end_frame - start_frame).max(1) as f64;
     let mut baked = 0usize;
@@ -238,34 +246,118 @@ pub fn bake_armature_to_keyframes(
         } else {
             f64::from(f - start_frame) / span_len
         };
-        let mut elements = base_key.elements.clone();
+        let mut ik_elements = base_key.elements.clone();
         let mut armatures = base_armatures.clone();
-        for (arm_i, arm) in armatures.iter_mut().enumerate() {
+        for arm in &mut armatures {
             if let Some(end_arms) = &end_target_armatures
-                && let Some(end_arm) = end_arms.get(arm_i)
+                && let Some(end_arm) = end_arms.iter().find(|cand| cand.id == arm.id)
             {
                 arm.target_pos = [
                     arm.target_pos[0] + (end_arm.target_pos[0] - arm.target_pos[0]) * t,
                     arm.target_pos[1] + (end_arm.target_pos[1] - arm.target_pos[1]) * t,
                 ];
+                if let (Some(p0), Some(p1)) = (arm.pole_pos, end_arm.pole_pos) {
+                    arm.pole_pos = Some([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]);
+                }
             }
-            solve_armature_ccd(&mut elements, arm, joint_specs);
+            solve_armature_ccd(&mut ik_elements, arm, joint_specs);
         }
+
+        let overlay_ik_bones = |dst_elements: &mut Vec<Element>| {
+            for solved_el in &ik_elements {
+                if !ik_bone_element_ids.contains(solved_el.id.as_str()) {
+                    continue;
+                }
+                if let Some(slot) = dst_elements.iter_mut().find(|e| e.id == solved_el.id) {
+                    *slot = solved_el.clone();
+                } else {
+                    dst_elements.push(solved_el.clone());
+                }
+            }
+        };
+
         if let Some(existing) = layer.keyframes.iter_mut().find(|k| k.frame == f) {
-            existing.elements = elements;
-            existing.ik_armatures = armatures;
+            overlay_ik_bones(&mut existing.elements);
+            existing
+                .ik_armatures
+                .retain(|a| !baked_arm_ids.contains(a.id.as_str()));
+            existing.ik_armatures.extend(armatures);
+            for skin in &base_key.ik_skins {
+                if baked_arm_ids.contains(skin.armature_id.as_str())
+                    && !existing
+                        .ik_skins
+                        .iter()
+                        .any(|s| s.shape_element_id == skin.shape_element_id)
+                {
+                    existing.ik_skins.push(skin.clone());
+                }
+            }
+            for js in &base_key.ik_joint_specs {
+                if !existing
+                    .ik_joint_specs
+                    .iter()
+                    .any(|s| s.bone_id == js.bone_id)
+                {
+                    existing.ik_joint_specs.push(js.clone());
+                }
+            }
+            existing.tween = None;
+            existing.keyed_properties = None;
+            existing.prune_element_side_tables();
         } else {
-            let mut kf = base_key.clone();
+            let span_key = original_layer
+                .keyframes
+                .iter()
+                .rfind(|k| k.frame <= f && k.keyed_properties.is_none())
+                .unwrap_or(&base_key);
+            let mut kf = span_key.clone();
             kf.frame = f;
-            kf.elements = elements;
-            kf.ik_armatures = armatures;
+            if span_key.tween.is_some() {
+                kf.elements = sample_layer_authored_pose_at_fps(&original_layer, f, 24.0);
+            }
+            overlay_ik_bones(&mut kf.elements);
+            kf.ik_armatures
+                .retain(|a| !baked_arm_ids.contains(a.id.as_str()));
+            kf.ik_armatures.extend(armatures);
+            for skin in &base_key.ik_skins {
+                if baked_arm_ids.contains(skin.armature_id.as_str())
+                    && !kf
+                        .ik_skins
+                        .iter()
+                        .any(|s| s.shape_element_id == skin.shape_element_id)
+                {
+                    kf.ik_skins.push(skin.clone());
+                }
+            }
+            for js in &base_key.ik_joint_specs {
+                if !kf.ik_joint_specs.iter().any(|s| s.bone_id == js.bone_id) {
+                    kf.ik_joint_specs.push(js.clone());
+                }
+            }
+            kf.label.clear();
+            kf.label_type = FrameLabelType::Name;
+            kf.sound = None;
+            kf.video = None;
             kf.tween = None;
             kf.keyed_properties = None;
+            kf.orient_to_path = false;
+            kf.property_eases.clear();
+            kf.motion_path = None;
+            kf.motion_tracks.clear();
+            kf.motion_keys = None;
+            kf.shape_hints.clear();
+            kf.roving = false;
+            kf.property_expressions.clear();
+            kf.perspective_grid = None;
+            kf.work_area = None;
+            kf.markers.clear();
+            kf.prune_element_side_tables();
             layer.keyframes.push(kf);
         }
         baked += 1;
     }
     layer.keyframes.sort_by_key(|k| k.frame);
+    layer.normalize_motion_keys();
     baked
 }
 

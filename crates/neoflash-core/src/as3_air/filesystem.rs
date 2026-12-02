@@ -774,8 +774,28 @@ impl AirFileSystem {
         overwrite: bool,
         now_ms: f64,
     ) -> Result<(), AirError> {
+        let snap = self.clone();
+        let res = self.copy_to_inner(src_path, dst_path, overwrite, now_ms);
+        if res.is_err() {
+            *self = snap;
+        }
+        res
+    }
+
+    fn copy_to_inner(
+        &mut self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        now_ms: f64,
+    ) -> Result<(), AirError> {
         let src = normalize_air_path(src_path)?;
         let dst = normalize_air_path(dst_path)?;
+        if src == "/" || dst == "/" {
+            return Err(AirError::Io(
+                "Cannot copy or overwrite the virtual filesystem root.".into(),
+            ));
+        }
         if src == dst {
             return if overwrite {
                 Ok(())
@@ -788,6 +808,11 @@ impl AirFileSystem {
         if dst.starts_with(&format!("{src}/")) {
             return Err(AirError::Io(
                 "Cannot copy a directory into one of its own descendants.".into(),
+            ));
+        }
+        if src.starts_with(&format!("{dst}/")) {
+            return Err(AirError::Io(
+                "Cannot overwrite an ancestor directory of the source.".into(),
             ));
         }
         self.ensure_writable(&dst)?;
@@ -839,13 +864,33 @@ impl AirFileSystem {
         overwrite: bool,
         now_ms: f64,
     ) -> Result<(), AirError> {
+        let snap = self.clone();
+        let res = self.move_to_inner(src_path, dst_path, overwrite, now_ms);
+        if res.is_err() {
+            *self = snap;
+        }
+        res
+    }
+
+    fn move_to_inner(
+        &mut self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        now_ms: f64,
+    ) -> Result<(), AirError> {
         let src = normalize_air_path(src_path)?;
         let dst = normalize_air_path(dst_path)?;
+        if src == "/" || dst == "/" {
+            return Err(AirError::Io(
+                "Cannot move or overwrite the virtual filesystem root.".into(),
+            ));
+        }
         self.ensure_writable(&src)?;
         if src == dst {
             return Ok(());
         }
-        self.copy_to(&src, &dst, overwrite, now_ms)?;
+        self.copy_to_inner(&src, &dst, overwrite, now_ms)?;
         if self.nodes.get(&src).is_some_and(VfsNode::is_dir) {
             self.delete_directory(&src, true)
         } else {

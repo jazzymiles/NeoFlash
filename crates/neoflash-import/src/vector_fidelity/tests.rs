@@ -1396,3 +1396,573 @@ showpage
         assert_eq!(rout.stage_bounds, [30.0, 20.0, 80.0, 60.0]);
     }
 }
+
+#[test]
+fn t511_svg_arc_cubics_viewbox_aspect_ratio_scoped_clips_and_real_text_outlines() {
+    // 1. IO-42: SVG elliptical arc (`A`/`a`) -> CubicTo (upper/lower sweep, compact flags, zero-radius fallback)
+    let upper_arc = parse_svg_path_data("M 0 50 A 50 50 0 0 1 100 50");
+    assert!(
+        upper_arc
+            .iter()
+            .any(|c| matches!(c, PathCommand::CubicTo { .. })),
+        "SVG elliptical arc must convert to CubicTo segments: {upper_arc:?}"
+    );
+    let b_up = neoflash_core::path_bounds(&upper_arc).unwrap().unwrap();
+    assert!((b_up.x_min - 0.0).abs() < 1e-3 && (b_up.x_max - 100.0).abs() < 1e-3);
+    assert!(
+        b_up.y_min < 2.0 && (b_up.y_max - 50.0).abs() < 1e-3,
+        "sweep=1 from (0,50) to (100,50) must arch upward to y≈0: {b_up:?}"
+    );
+
+    let compact_arc = parse_svg_path_data("M0,50 a50,50 0 10 100,0");
+    let b_lo = neoflash_core::path_bounds(&compact_arc).unwrap().unwrap();
+    assert!(
+        b_lo.y_max > 98.0,
+        "compact single-digit flags `10` (large=1, sweep=0) must arch downward to y≈100: {b_lo:?}"
+    );
+
+    let zero_rad = parse_svg_path_data("M 10 10 A 0 40 0 0 1 30 25");
+    assert_eq!(
+        zero_rad,
+        vec![
+            PathCommand::MoveTo { x: 10.0, y: 10.0 },
+            PathCommand::LineTo { x: 30.0, y: 25.0 }
+        ]
+    );
+
+    // 2. IO-45: Root SVG `viewBox` + `preserveAspectRatio` mapping into Stage coordinates
+    let svg_vb = r##"<svg width="100" height="100" viewBox="200 300 20 20" xmlns="http://www.w3.org/2000/svg">
+        <rect id="box" x="200" y="300" width="20" height="20" fill="#ff0000"/>
+    </svg>"##;
+    let (proj_vb, _) =
+        import_svg_with_options(svg_vb, "vb.svg", &VectorImportOptions::default()).unwrap();
+    assert_eq!((proj_vb.width, proj_vb.height), (100, 100));
+    let root_vb = proj_vb.symbol(&proj_vb.root).unwrap();
+    let ElementKind::Path { ref commands, .. } =
+        root_vb.timeline.layers[0].keyframes[0].elements[0].kind
+    else {
+        panic!("expected Path");
+    };
+    let vb_bounds = neoflash_core::path_bounds(commands).unwrap().unwrap();
+    assert!((vb_bounds.x_min - 0.0).abs() < 1e-6 && (vb_bounds.x_max - 100.0).abs() < 1e-6);
+    assert!((vb_bounds.y_min - 0.0).abs() < 1e-6 && (vb_bounds.y_max - 100.0).abs() < 1e-6);
+
+    // Non-uniform `preserveAspectRatio="none"` vs `xMaxYMax meet`
+    let svg_par = r##"<svg width="200" height="100" viewBox="0 0 50 50" preserveAspectRatio="xMaxYMax meet" xmlns="http://www.w3.org/2000/svg">
+        <rect x="0" y="0" width="50" height="50" fill="#00aa00"/>
+    </svg>"##;
+    let (proj_par, _) =
+        import_svg_with_options(svg_par, "par.svg", &VectorImportOptions::default()).unwrap();
+    let ElementKind::Path {
+        commands: ref par_cmds,
+        ..
+    } = proj_par.symbol(&proj_par.root).unwrap().timeline.layers[0].keyframes[0].elements[0].kind
+    else {
+        panic!("expected Path");
+    };
+    let par_b = neoflash_core::path_bounds(par_cmds).unwrap().unwrap();
+    // Scale = min(200/50, 100/50) = 2 -> 100x100 aligned to right (x = 100..200, y = 0..100)
+    assert!((par_b.x_min - 100.0).abs() < 1e-6 && (par_b.x_max - 200.0).abs() < 1e-6);
+
+    // 3. IO-43: Clip-path scoped strictly to clipped child across all 4 layer modes & both mask modes
+    let svg_scoped = r##"<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+            <clipPath id="halfClip"><rect x="0" y="0" width="40" height="40"/></clipPath>
+        </defs>
+        <g id="Main">
+            <rect id="clipped" clip-path="url(#halfClip)" x="0" y="0" width="80" height="80" fill="#ff0000"/>
+            <rect id="sibling" x="60" y="60" width="30" height="30" fill="#00ff00"/>
+        </g>
+    </svg>"##;
+    for mapping in [
+        VectorLayerMapping::PreserveGroupsAsLayers,
+        VectorLayerMapping::ConvertGroupsToSymbols,
+        VectorLayerMapping::KeyframesPerTopGroup,
+        VectorLayerMapping::FlattenToSingleLayer,
+    ] {
+        for mask_handling in [
+            VectorMaskHandling::MaskLayers,
+            VectorMaskHandling::FlattenClip,
+        ] {
+            let opts = VectorImportOptions {
+                layer_mapping: mapping,
+                text_handling: VectorTextHandling::EditableText,
+                mask_handling,
+                transform_handling: VectorTransformHandling::BakeTransformsIntoPaths,
+                resize_stage_to_viewbox: true,
+            };
+            let (proj, rep) = import_svg_with_options(svg_scoped, "scoped.svg", &opts).unwrap();
+            proj.validate().unwrap();
+            if mask_handling == VectorMaskHandling::FlattenClip {
+                let mut found_clipped = false;
+                let mut found_sibling = false;
+                for sym in &proj.symbols {
+                    for layer in &sym.timeline.layers {
+                        for kf in &layer.keyframes {
+                            for el in &kf.elements {
+                                if let ElementKind::Path { ref commands, .. } = el.kind {
+                                    let b = neoflash_core::path_bounds(commands).unwrap().unwrap();
+                                    if el.name == "clipped" {
+                                        assert!(
+                                            (b.x_max - 40.0).abs() < 1e-3
+                                                && (b.y_max - 40.0).abs() < 1e-3,
+                                            "FlattenClip must geometrically clip `clipped` to 40x40 in {mapping:?}: {b:?}"
+                                        );
+                                        found_clipped = true;
+                                    } else if el.name == "sibling" {
+                                        assert!(
+                                            (b.x_min - 60.0).abs() < 1e-3
+                                                && (b.x_max - 90.0).abs() < 1e-3,
+                                            "unclipped `sibling` must stay untouched at 60..90: {b:?}"
+                                        );
+                                        found_sibling = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(found_clipped && found_sibling);
+            } else {
+                assert!(
+                    rep.diagnostics
+                        .iter()
+                        .any(|d| d.code == "svg-mask-layer-created")
+                );
+                // Verify `sibling` sits on an UNMASKED layer in every mapping mode!
+                let mut sibling_is_unmasked = false;
+                for sym in &proj.symbols {
+                    for layer in &sym.timeline.layers {
+                        for kf in &layer.keyframes {
+                            if kf.elements.iter().any(|e| e.name == "sibling") {
+                                assert!(
+                                    layer.properties.mask.is_none(),
+                                    "`sibling` must NOT inherit `clipped`'s mask layer in {mapping:?}"
+                                );
+                                sibling_is_unmasked = true;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    sibling_is_unmasked,
+                    "missing unmasked `sibling` in {mapping:?}"
+                );
+            }
+        }
+    }
+
+    // 4. IO-44: Real glyph outlines in ConvertToPaths vs honest editable fallback on missing font
+    let svg_missing_font = r#"<svg viewBox="0 0 200 60" xmlns="http://www.w3.org/2000/svg">
+        <text id="missingTxt" x="10" y="40" font-family="NonExistentMissingFontXYZ" font-size="24">IO</text>
+    </svg>"#;
+    let opts_paths = VectorImportOptions {
+        text_handling: VectorTextHandling::ConvertToPaths,
+        ..VectorImportOptions::default()
+    };
+    let (proj_miss, rep_miss) =
+        import_svg_with_options(svg_missing_font, "miss.svg", &opts_paths).unwrap();
+    assert!(
+        rep_miss
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "svg-text-outline-font-unavailable"),
+        "missing font must emit svg-text-outline-font-unavailable: {:?}",
+        rep_miss.diagnostics
+    );
+    assert!(matches!(
+        proj_miss.symbol(&proj_miss.root).unwrap().timeline.layers[0].keyframes[0].elements[0].kind,
+        ElementKind::Text { .. }
+    ));
+
+    let svg_real_glyphs = r#"<svg viewBox="0 0 200 80" xmlns="http://www.w3.org/2000/svg">
+        <text id="glyphI" x="10" y="50" font-family="sans-serif" font-size="36">I</text>
+        <text id="glyphO" x="80" y="50" font-family="sans-serif" font-size="36">O</text>
+    </svg>"#;
+    let (proj_gl, rep_gl) =
+        import_svg_with_options(svg_real_glyphs, "glyphs.svg", &opts_paths).unwrap();
+    if rep_gl
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "svg-text-converted-to-paths")
+    {
+        let els = &proj_gl.symbol(&proj_gl.root).unwrap().timeline.layers[0].keyframes[0].elements;
+        let ElementKind::Path {
+            commands: ref cmds_i,
+            ..
+        } = els[0].kind
+        else {
+            panic!("expected Path for 'I'");
+        };
+        let ElementKind::Path {
+            commands: ref cmds_o,
+            ..
+        } = els[1].kind
+        else {
+            panic!("expected Path for 'O'");
+        };
+        let bi = neoflash_core::path_bounds(cmds_i).unwrap().unwrap();
+        let bo = neoflash_core::path_bounds(cmds_o).unwrap().unwrap();
+        let wi = bi.x_max - bi.x_min;
+        let wo = bo.x_max - bo.x_min;
+        assert!(
+            wo > wi * 1.4
+                && cmds_o.iter().any(|c| matches!(
+                    c,
+                    PathCommand::QuadraticTo { .. } | PathCommand::CubicTo { .. }
+                )),
+            "real font outlines must distinguish curved 'O' (w={wo}) from narrow 'I' (w={wi})"
+        );
+    }
+}
+
+#[test]
+fn t511_pdf_weak_caches_clip_intersection_form_inheritance_raw_winansi_afii_and_subbyte_tiff() {
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    // 1. IO-46 + IO-48: Form XObject cache Weak lifecycle & caller graphics-state color inheritance
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    // Form paints a 20x20 rect WITHOUT setting its own fill color — must inherit caller's `rg`!
+    let form_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+            "Resources" => dictionary! {},
+        },
+        b"0 0 20 20 re f\n".to_vec(),
+    );
+    let form_id = doc.add_object(form_stream);
+    let shared_res_id = doc.add_object(dictionary! {
+        "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) },
+        "Font" => dictionary! {
+            "FWin" => dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+                "Encoding" => "WinAnsiEncoding",
+            },
+            "FCyr" => dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+                "Encoding" => dictionary! {
+                    "Type" => "Encoding",
+                    "Differences" => vec![
+                        Object::Integer(128),
+                        Object::Name(b"afii10017".to_vec()), // А
+                        Object::Name(b"afii10022".to_vec()), // Е
+                        Object::Name(b"afii10023".to_vec()), // Ё
+                        Object::Name(b"afii10024".to_vec()), // Ж
+                        Object::Name(b"afii10048".to_vec()), // Ю
+                        Object::Name(b"afii10049".to_vec()), // Я
+                        Object::Name(b"afii10065".to_vec()), // а
+                        Object::Name(b"afii10070".to_vec()), // е
+                        Object::Name(b"afii10071".to_vec()), // ё
+                        Object::Name(b"afii10072".to_vec()), // ж
+                        Object::Name(b"afii10096".to_vec()), // ю
+                        Object::Name(b"afii10097".to_vec()), // я
+                        Object::Name(b"afii61352".to_vec()), // №
+                    ],
+                },
+            },
+        },
+    });
+
+    // Build raw content stream containing:
+    // - IO-47: two sequential `W n` clips [0,0,60,60] ∩ [40,40,100,100] = [40..60, 40..60]
+    // - IO-48: `/Fm1 Do` under red `1 0 0 rg` and green `0 1 0 rg`
+    // - IO-49: literal raw WinAnsi byte 0xE9 `(caf\xe9)`, octal `(caf\351)`, hex `<636166E9>`
+    // - IO-50: Cyrillic `/Differences` bytes 128..=140
+    let mut content_bytes = Vec::new();
+    content_bytes.extend_from_slice(
+        b"q 0 0 60 60 re W n 40 40 60 60 re W n 0 0 1 1 rg 0 0 100 100 re f Q\n",
+    );
+    content_bytes.extend_from_slice(b"q 1 0 0 rg /Fm1 Do Q\n");
+    content_bytes.extend_from_slice(b"q 0 1 0 rg 1 0 0 1 30 0 cm /Fm1 Do Q\n");
+    content_bytes.extend_from_slice(b"BT /FWin 14 Tf 10 80 Td (caf");
+    content_bytes.push(0xE9);
+    content_bytes.extend_from_slice(b") Tj ET\n");
+    content_bytes.extend_from_slice(b"BT /FWin 14 Tf 10 65 Td (caf\\351) Tj ET\n");
+    content_bytes.extend_from_slice(b"BT /FWin 14 Tf 10 50 Td <636166E9> Tj ET\n");
+    content_bytes
+        .extend_from_slice(b"BT /FCyr 14 Tf 10 35 Td <808182838485868788898A8B8C> Tj ET\n");
+
+    let contents_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 120.into(), 120.into()],
+        "Resources" => Object::Reference(shared_res_id),
+        "Contents" => contents_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Count" => 1,
+            "Kids" => vec![Object::Reference(page_id)],
+        }
+        .into(),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).unwrap();
+
+    // IO-46: Prove zero Arc/Mutex reference leak once PdfParsedPages drops!
+    {
+        let parsed = super::pdf::pages(&pdf_bytes).unwrap();
+        let weak_caches = std::sync::Arc::downgrade(&parsed.caches);
+        let weak_doc = std::sync::Arc::downgrade(&parsed.pages[0].scope.doc);
+        let fm_ref = parsed.pages[0].scope.forms.get("Fm1").unwrap().clone();
+        let resolved_form = parsed.pages[0].scope.resolve_form(&fm_ref).unwrap();
+        drop(resolved_form);
+        drop(parsed);
+        assert!(
+            weak_caches.upgrade().is_none(),
+            "PdfParseCaches must drop to 0 strong refs immediately after PdfParsedPages drops"
+        );
+        assert!(
+            weak_doc.upgrade().is_none(),
+            "lopdf::Document must drop to 0 strong refs immediately after PdfParsedPages drops"
+        );
+    }
+
+    // Verify IO-47 (FlattenClip & MaskLayers), IO-48 (red & green Form XObjects), IO-49 ("café"), IO-50 ("АЕЁЖЮЯаеёжюя№")
+    for mask_mode in [
+        VectorMaskHandling::FlattenClip,
+        VectorMaskHandling::MaskLayers,
+    ] {
+        let opts = VectorImportOptions {
+            mask_handling: mask_mode,
+            ..VectorImportOptions::default()
+        };
+        let (proj, _) = import_pdf_ai_with_options(&pdf_bytes, "t511.pdf", &opts).unwrap();
+        proj.validate().unwrap();
+
+        // Check intersected clip geometry is 20x20 ([40..60] in X, [60..80] in Stage Y on 120h page)
+        let root_sym = proj.symbol(&proj.root).unwrap();
+        if mask_mode == VectorMaskHandling::FlattenClip {
+            let first_el = &root_sym.timeline.layers[0].keyframes[0].elements[0];
+            let ElementKind::Path { ref commands, .. } = first_el.kind else {
+                panic!("expected clipped Path");
+            };
+            let b = neoflash_core::path_bounds(commands).unwrap().unwrap();
+            assert!((b.x_min - 40.0).abs() < 1e-3 && (b.x_max - 60.0).abs() < 1e-3);
+            assert!((b.y_min - 60.0).abs() < 1e-3 && (b.y_max - 80.0).abs() < 1e-3);
+        } else {
+            let mask_layer = root_sym
+                .timeline
+                .layers
+                .iter()
+                .find(|l| l.properties.role == LayerRole::Mask)
+                .expect("expected Mask layer");
+            let ElementKind::Path { ref commands, .. } = mask_layer.keyframes[0].elements[0].kind
+            else {
+                panic!("expected Mask Path");
+            };
+            let b = neoflash_core::path_bounds(commands).unwrap().unwrap();
+            assert!((b.x_min - 40.0).abs() < 1e-3 && (b.x_max - 60.0).abs() < 1e-3);
+            assert!((b.y_min - 60.0).abs() < 1e-3 && (b.y_max - 80.0).abs() < 1e-3);
+        }
+
+        // Check Form XObject symbols inherited [255, 0, 0, 255] AND [0, 255, 0, 255] instead of black!
+        let mut form_fills = Vec::new();
+        for sym in &proj.symbols {
+            if sym.id == proj.root {
+                continue;
+            }
+            for layer in &sym.timeline.layers {
+                for kf in &layer.keyframes {
+                    for el in &kf.elements {
+                        if let ElementKind::Path { fill, .. } = el.kind {
+                            form_fills.push(fill);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            form_fills.contains(&[255, 0, 0, 255]) && form_fills.contains(&[0, 255, 0, 255]),
+            "Form XObject must inherit caller red and green fill colors: {form_fills:?}"
+        );
+
+        // Check texts: three `"café"` strings + `"АЕЁЖЮЯаеёжюя№"`
+        let mut texts = Vec::new();
+        for layer in &root_sym.timeline.layers {
+            for kf in &layer.keyframes {
+                for el in &kf.elements {
+                    match &el.kind {
+                        ElementKind::Text { text, .. } | ElementKind::TextBox { text, .. } => {
+                            texts.push(text.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let cafe_count = texts.iter().filter(|t| t.as_str() == "café").count();
+        assert_eq!(
+            cafe_count, 3,
+            "raw 0xE9, octal \\351, and hex <636166E9> must all decode to 'café': {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "АЕЁЖЮЯаеёжюя№"),
+            "afii Cyrillic glyph names must decode without +1 shift: {texts:?}"
+        );
+    }
+
+    // 2. IO-51: Sub-byte (`bpc` = 1, 2, 4) TIFF Predictor 2 horizontal differencing
+    // 2-bit grayscale, 4 columns: samples [0, 1, 2, 3] -> horizontal diffs [0, 1, 1, 1] = 0b00_01_01_01 = 0x15
+    // Reconstructed samples [0, 1, 2, 3] = 0b00_01_10_11 = 0x1B!
+    let compressed_2bit = zlib_compress_test(&[0x15, 0x3F]); // row 0: [0,1,1,1]->[0,1,2,3] (0x1B); row 1: [0,3,3,3]->[0,3,2,1] (0b00_11_10_01 = 0x39)
+    let pred_stream_2bit = Stream::new(
+        dictionary! {
+            "Filter" => "FlateDecode",
+            "DecodeParms" => dictionary! {
+                "Predictor" => 2,
+                "Columns" => 4,
+                "Colors" => 1,
+                "BitsPerComponent" => 2,
+            },
+        },
+        compressed_2bit,
+    );
+    let decoded_2bit = super::pdf_xref::decode_pdf_stream_bounded(&pred_stream_2bit, 1024).unwrap();
+    assert_eq!(decoded_2bit, vec![0x1B, 0x39]);
+
+    // 4-bit RGB (3 colors), 2 columns (6 samples = 3 bytes):
+    // Pixel 0 = (2, 5, 10), Pixel 1 = (5, 7, 15) -> diffs = [2, 5, 10, 3, 2, 5] = [0x25, 0xA3, 0x25]
+    // Reconstructed = [2, 5, 10, 5, 7, 15] = [0x25, 0xA5, 0x7F]
+    let compressed_4bit = zlib_compress_test(&[0x25, 0xA3, 0x25]);
+    let pred_stream_4bit = Stream::new(
+        dictionary! {
+            "Filter" => "FlateDecode",
+            "DecodeParms" => dictionary! {
+                "Predictor" => 2,
+                "Columns" => 2,
+                "Colors" => 3,
+                "BitsPerComponent" => 4,
+            },
+        },
+        compressed_4bit,
+    );
+    let decoded_4bit = super::pdf_xref::decode_pdf_stream_bounded(&pred_stream_4bit, 1024).unwrap();
+    assert_eq!(decoded_4bit, vec![0x25, 0xA5, 0x7F]);
+
+    // 1-bit monochrome, 8 columns: samples [1,0,1,0,1,0,1,0] -> diffs [1, 1, 1, 1, 1, 1, 1, 1] = 0xFF -> reconstructed 0b1010_1010 = 0xAA!
+    let compressed_1bit = zlib_compress_test(&[0xFF]);
+    let pred_stream_1bit = Stream::new(
+        dictionary! {
+            "Filter" => "FlateDecode",
+            "DecodeParms" => dictionary! {
+                "Predictor" => 2,
+                "Columns" => 8,
+                "Colors" => 1,
+                "BitsPerComponent" => 1,
+            },
+        },
+        compressed_1bit,
+    );
+    let decoded_1bit = super::pdf_xref::decode_pdf_stream_bounded(&pred_stream_1bit, 1024).unwrap();
+    assert_eq!(decoded_1bit, vec![0xAA]);
+}
+
+#[test]
+fn t511_eps_construction_time_ctm_arcs_and_flatten_clip() {
+    // 1. IO-52: Path coordinates lock in CTM at construction time; subsequent translate/scale before `stroke`
+    //    must NOT move already-constructed segments, while paint-time CTM scales stroke width!
+    let eps_ctm = "\
+%!PS-Adobe-3.0 EPSF-3.0
+%%BoundingBox: 0 0 100 100
+1 0 0 setrgbcolor
+3 setlinewidth
+10 20 moveto
+30 20 lineto
+50 40 translate
+2 2 scale
+stroke
+newpath
+50 50 10 0 180 arc
+25 0 translate
+stroke
+%%EOF
+";
+    let (proj_ctm, _) = import_pdf_ai_with_options(
+        eps_ctm.as_bytes(),
+        "ctm.eps",
+        &VectorImportOptions::default(),
+    )
+    .unwrap();
+    proj_ctm.validate().unwrap();
+    let els = &proj_ctm.symbol(&proj_ctm.root).unwrap().timeline.layers[0].keyframes[0].elements;
+    assert_eq!(els.len(), 2);
+    let ElementKind::Path {
+        commands: ref seg_cmds,
+        stroke_width,
+        ..
+    } = els[0].kind
+    else {
+        panic!("expected Path");
+    };
+    let b0 = neoflash_core::path_bounds(seg_cmds).unwrap().unwrap();
+    assert!(
+        (b0.x_min - 10.0).abs() < 1e-4 && (b0.x_max - 30.0).abs() < 1e-4,
+        "post-lineto `50 40 translate 2 2 scale` must NOT shift segment X from 10..30: {b0:?}"
+    );
+    assert!(
+        (b0.y_min - 80.0).abs() < 1e-4 && (b0.y_max - 80.0).abs() < 1e-4,
+        "post-lineto transform must NOT shift segment Stage Y (100 - 20 = 80): {b0:?}"
+    );
+    assert!(
+        (stroke_width - 6.0).abs() < 1e-4,
+        "paint-time `2 2 scale` must scale 3pt linewidth to 6pt: {stroke_width}"
+    );
+
+    // 2. IO-53: Sequential `rectclip` intersection + `FlattenClip` geometric fill & stroke clipping
+    let eps_clip = "\
+%!PS-Adobe-3.0 EPSF-3.0
+%%BoundingBox: 0 0 100 100
+0 0 40 40 rectclip
+20 20 40 40 rectclip
+0 0 1 setrgbcolor
+0 0 80 80 rectfill
+1 0 0 setrgbcolor
+2 setlinewidth
+0 30 moveto 80 30 lineto stroke
+%%EOF
+";
+    let opts_flat = VectorImportOptions {
+        mask_handling: VectorMaskHandling::FlattenClip,
+        ..VectorImportOptions::default()
+    };
+    let (proj_clip, rep_clip) =
+        import_pdf_ai_with_options(eps_clip.as_bytes(), "clip.eps", &opts_flat).unwrap();
+    proj_clip.validate().unwrap();
+    assert!(
+        rep_clip
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "eps-clipping-path-flattened")
+    );
+    let clip_els =
+        &proj_clip.symbol(&proj_clip.root).unwrap().timeline.layers[0].keyframes[0].elements;
+    assert_eq!(clip_els.len(), 2, "expected clipped fill + clipped stroke");
+    // Intersected clip in PostScript [0..40, 0..40] ∩ [20..60, 20..60] = [20..40, 20..40] -> Stage [20..40, 60..80]
+    for el in clip_els {
+        let ElementKind::Path { ref commands, .. } = el.kind else {
+            panic!("expected Path");
+        };
+        let b = neoflash_core::path_bounds(commands).unwrap().unwrap();
+        assert!(
+            b.x_min >= 20.0 - 1e-3 && b.x_max <= 40.0 + 1e-3,
+            "FlattenClip EPS path must stay within X=[20..40]: {b:?}"
+        );
+        assert!(
+            b.y_min >= 60.0 - 1e-3 && b.y_max <= 80.0 + 1e-3,
+            "FlattenClip EPS path must stay within Stage Y=[60..80]: {b:?}"
+        );
+    }
+}

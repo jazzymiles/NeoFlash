@@ -18,9 +18,19 @@ mod timeline;
 
 use self::timeline::*;
 
+#[cfg(test)]
 pub(crate) fn convert(
     files: &BTreeMap<String, String>,
     binary_files: &BTreeMap<String, Vec<u8>>,
+    report: &mut ImportReport,
+) -> Option<Project> {
+    convert_with_script_warnings(files, binary_files, &BTreeMap::new(), report)
+}
+
+pub(crate) fn convert_with_script_warnings(
+    files: &BTreeMap<String, String>,
+    binary_files: &BTreeMap<String, Vec<u8>>,
+    script_warnings: &BTreeMap<String, String>,
     report: &mut ImportReport,
 ) -> Option<Project> {
     let xml = files.get("DOMDocument.xml")?;
@@ -70,6 +80,7 @@ pub(crate) fn convert(
         stage_size: [550.0, 400.0],
         view_angle_3d: None,
         vanishing_point_3d: None,
+        line_starts_cache: std::cell::RefCell::new(HashMap::new()),
     };
     parser.audit(
         root,
@@ -689,7 +700,13 @@ pub(crate) fn convert(
             }
         }
     }
-    import_bundled_as_sources(files, &mut p, parser.language, parser.report);
+    import_bundled_as_sources(
+        files,
+        script_warnings,
+        &mut p,
+        parser.language,
+        parser.report,
+    );
     if p.has_program() {
         p.enable_program();
     }
@@ -1025,30 +1042,51 @@ struct Parser<'a> {
     stage_size: [f64; 2],
     view_angle_3d: Option<f64>,
     vanishing_point_3d: Option<[f64; 2]>,
+    line_starts_cache: std::cell::RefCell<HashMap<(usize, usize), Vec<usize>>>,
+}
+
+fn build_xml_line_starts(text: &str) -> Vec<usize> {
+    text.as_bytes()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))
+        .collect()
 }
 
 impl Parser<'_> {
+    fn row_at(&self, doc: &Document<'_>, byte_offset: usize) -> usize {
+        let text = doc.input_text();
+        let key = (text.as_ptr() as usize, text.len());
+        let mut cache = self.line_starts_cache.borrow_mut();
+        let starts = cache
+            .entry(key)
+            .or_insert_with(|| build_xml_line_starts(text));
+        1 + starts.partition_point(|&start| start <= byte_offset)
+    }
+
     fn location(&self, node: Node<'_, '_>, file: &str) -> String {
         format!(
             "{file}:{} <{}>",
-            node.document().text_pos_at(node.range().start).row,
+            self.row_at(node.document(), node.range().start),
             node.tag_name().name()
         )
     }
 
     fn audit(&mut self, node: Node<'_, '_>, file: &str, attrs: &[&str], children: &[&str]) {
-        let location = self.location(node, file);
+        let mut cached_loc: Option<String> = None;
         if node.tag_name().namespace().is_some_and(|ns| {
             ns != "http://ns.adobe.com/xfl/2008/" && !is_fl_motion_namespace_element(node, ns)
         }) {
+            let loc = cached_loc.get_or_insert_with(|| self.location(node, file));
             self.report
-                .error("unknown_namespace", &location, "Unknown XML namespace.");
+                .error("unknown_namespace", loc.as_str(), "Unknown XML namespace.");
         }
         for attr in node.attributes() {
             if let Some(namespace) = attr.namespace() {
+                let loc = cached_loc.get_or_insert_with(|| self.location(node, file));
                 self.report.error(
                     "unsupported_attribute_namespace",
-                    &location,
+                    loc.as_str(),
                     format!(
                         "Namespaced attribute {{{namespace}}}{} is unsupported; XFL attributes must have no namespace.",
                         attr.name()
@@ -1057,9 +1095,10 @@ impl Parser<'_> {
                 continue;
             }
             if !attrs.contains(&attr.name()) {
+                let loc = cached_loc.get_or_insert_with(|| self.location(node, file));
                 self.report.error(
                     "unsupported_attribute",
-                    &location,
+                    loc.as_str(),
                     format!(
                         "Attribute {}={:?} is not represented in the current document model.",
                         attr.name(),
@@ -1073,9 +1112,10 @@ impl Parser<'_> {
                 .children()
                 .any(|n| n.is_text() && n.text().is_some_and(|text| !text.trim().is_empty()))
         {
+            let loc = cached_loc.get_or_insert_with(|| self.location(node, file));
             self.report.error(
                 "unexpected_text",
-                &location,
+                loc.as_str(),
                 "Unexpected text content in a structural XML node.",
             );
         }
@@ -1149,9 +1189,10 @@ impl Parser<'_> {
                 .count()
                 > 1
             {
+                let loc = cached_loc.get_or_insert_with(|| self.location(node, file));
                 self.report.error(
                     "duplicate_container",
-                    &location,
+                    loc.as_str(),
                     format!("Repeated {tag} container is not valid for this importer."),
                 );
             }
@@ -1240,6 +1281,24 @@ impl Parser<'_> {
             );
             [0, 0, 0, 255]
         }
+    }
+
+    fn color_on_node(&mut self, node: Node<'_, '_>, file: &str, value: &str, alpha: f64) -> Color {
+        let valid_alpha = (0.0..=1.0).contains(&alpha);
+        let parsed = value
+            .strip_prefix('#')
+            .filter(|s| s.len() == 6)
+            .and_then(|s| u32::from_str_radix(s, 16).ok());
+        if valid_alpha && let Some(rgb) = parsed {
+            return [
+                (rgb >> 16) as u8,
+                (rgb >> 8) as u8,
+                rgb as u8,
+                (alpha * 255.).round() as u8,
+            ];
+        }
+        let loc = self.location(node, file);
+        self.color(value, alpha, &loc)
     }
 
     fn stage_dimension(
@@ -1653,18 +1712,20 @@ impl Parser<'_> {
 
     fn audit_unmodeled_xfl_subtree(&mut self, root_sub: Node<'_, '_>, file: &str) {
         for n in root_sub.descendants().filter(Node::is_element) {
-            let loc = self.location(n, file);
+            let mut cached_loc: Option<String> = None;
             if n.tag_name().namespace().is_some_and(|ns| {
                 ns != "http://ns.adobe.com/xfl/2008/" && !is_fl_motion_namespace_element(n, ns)
             }) {
+                let loc = cached_loc.get_or_insert_with(|| self.location(n, file));
                 self.report
-                    .error("unknown_namespace", &loc, "Unknown XML namespace.");
+                    .error("unknown_namespace", loc.as_str(), "Unknown XML namespace.");
             }
             for attr in n.attributes() {
                 if let Some(namespace) = attr.namespace() {
+                    let loc = cached_loc.get_or_insert_with(|| self.location(n, file));
                     self.report.error(
                         "unsupported_attribute_namespace",
-                        &loc,
+                        loc.as_str(),
                         format!(
                             "Namespaced attribute {{{namespace}}}{} is unsupported; XFL attributes must have no namespace.",
                             attr.name()
@@ -1677,19 +1738,21 @@ impl Parser<'_> {
 
     fn audit_tlf_subtree(&mut self, root_sub: Node<'_, '_>, file: &str) {
         for n in root_sub.descendants().filter(Node::is_element) {
-            let loc = self.location(n, file);
+            let mut cached_loc: Option<String> = None;
             if let Some(ns) = n.tag_name().namespace()
                 && ns != "http://ns.adobe.com/xfl/2008/"
                 && !is_tlf_namespace_element(n.tag_name().name(), ns)
             {
+                let loc = cached_loc.get_or_insert_with(|| self.location(n, file));
                 self.report
-                    .error("unknown_namespace", &loc, "Unknown XML namespace.");
+                    .error("unknown_namespace", loc.as_str(), "Unknown XML namespace.");
             }
             for attr in n.attributes() {
                 if let Some(namespace) = attr.namespace() {
+                    let loc = cached_loc.get_or_insert_with(|| self.location(n, file));
                     self.report.error(
                         "unsupported_attribute_namespace",
-                        &loc,
+                        loc.as_str(),
                         format!(
                             "Namespaced attribute {{{namespace}}}{} is unsupported.",
                             attr.name()
@@ -1923,6 +1986,7 @@ fn parse_neoflash_object_scripts(source: &str) -> Vec<ObjectScript> {
 
 fn import_bundled_as_sources(
     files: &BTreeMap<String, String>,
+    script_warnings: &BTreeMap<String, String>,
     project: &mut Project,
     default_lang: Option<ScriptLanguage>,
     report: &mut ImportReport,
@@ -1939,6 +2003,9 @@ fn import_bundled_as_sources(
         } else {
             continue;
         };
+        if let Some(msg) = script_warnings.get(path) {
+            report.warning("xfl_script_encoding_fallback", path, msg.clone());
+        }
         if project.sources.len() >= 1024 {
             report.warning(
                 "xfl_sources_truncated",

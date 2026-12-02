@@ -852,27 +852,10 @@ pub(super) fn build_timeline_from_tags(
         .max(shown_frames)
         .clamp(1, MAX_SWF_FRAMES);
 
-    let mut layers = Vec::with_capacity(depth_tracks.len());
-    let mut clip_ranges: Vec<(u16, u16, String)> = Vec::new();
+    let mut layers: Vec<(u16, u16, Layer)> = Vec::with_capacity(depth_tracks.len());
 
-    for (depth, changes) in depth_tracks {
-        let layer_id = format!("swf-{}-{scope_prefix}-d{depth}", ctx.mount_seq);
-        let max_clip_depth = max_clip_by_depth.get(&depth).copied().unwrap_or(0);
-        if max_clip_depth > depth {
-            clip_ranges.push((depth, max_clip_depth, layer_id.clone()));
-        }
-
-        let mut keyframes: Vec<Keyframe> = Vec::with_capacity(changes.len() + 1);
-        if changes.first().is_none_or(|(f_idx, _)| *f_idx > 0) {
-            keyframes.push(Keyframe {
-                frame: 0,
-                ..Default::default()
-            });
-        }
-        for (f_idx, placement_opt) in changes {
-            let element = placement_opt
-                .as_ref()
-                .and_then(|p| placement_to_element(ctx, scope_prefix, depth, p));
+    let push_keyframe_if_changed =
+        |keyframes: &mut Vec<Keyframe>, f_idx: u32, element: Option<Element>| {
             let same_as_prev = keyframes.last().is_some_and(|prev_kf| {
                 match (prev_kf.elements.first(), element.as_ref()) {
                     (None, None) => true,
@@ -890,34 +873,226 @@ pub(super) fn build_timeline_from_tags(
                 }
                 keyframes.push(kf);
             }
-        }
+        };
 
-        let mut props = LayerProperties::default();
-        if max_clip_depth > depth {
-            props.role = LayerRole::Mask;
-        }
-        layers.push((
-            depth,
-            Layer {
-                id: layer_id,
-                name: format!("Depth {depth}"),
-                visible: true,
-                locked: false,
-                keyframes,
-                properties: props,
-            },
-        ));
+    fn placement_at_frame(
+        changes: &[(u32, Option<ActivePlacement>)],
+        frame: u32,
+    ) -> Option<&ActivePlacement> {
+        let idx = changes.partition_point(|(f_idx, _)| *f_idx <= frame);
+        idx.checked_sub(1).and_then(|i| changes[i].1.as_ref())
     }
 
-    for (clip_start, clip_end, mask_layer_id) in clip_ranges {
-        for (d, layer) in &mut layers {
-            if *d > clip_start && *d <= clip_end && layer.properties.role == LayerRole::Normal {
-                layer.properties.mask = Some(mask_layer_id.clone());
+    let mask_depths: BTreeSet<u16> = max_clip_by_depth
+        .iter()
+        .filter_map(|(&d, &max_c)| (max_c > d).then_some(d))
+        .collect();
+
+    if mask_depths.is_empty() {
+        for (depth, changes) in depth_tracks {
+            let layer_id = format!("swf-{}-{scope_prefix}-d{depth}", ctx.mount_seq);
+            let mut keyframes: Vec<Keyframe> = Vec::with_capacity(changes.len() + 1);
+            if changes.first().is_none_or(|(f_idx, _)| *f_idx > 0) {
+                keyframes.push(Keyframe {
+                    frame: 0,
+                    ..Default::default()
+                });
+            }
+            for (f_idx, placement_opt) in changes {
+                let element = placement_opt
+                    .as_ref()
+                    .and_then(|p| placement_to_element(ctx, scope_prefix, depth, p));
+                push_keyframe_if_changed(&mut keyframes, f_idx, element);
+            }
+            layers.push((
+                depth,
+                0,
+                Layer {
+                    id: layer_id,
+                    name: format!("Depth {depth}"),
+                    visible: true,
+                    locked: false,
+                    keyframes,
+                    properties: LayerProperties::default(),
+                },
+            ));
+        }
+    } else {
+        let mut mask_change_frames: BTreeSet<u32> = BTreeSet::from([0]);
+        for &md in &mask_depths {
+            if let Some(changes) = depth_tracks.get(&md) {
+                for &(f_idx, _) in changes {
+                    mask_change_frames.insert(f_idx);
+                }
+            }
+        }
+
+        let mut mask_layer_id_by_depth: HashMap<u16, String> =
+            HashMap::with_capacity(mask_depths.len());
+        for &md in &mask_depths {
+            let has_normal_frames = depth_tracks.get(&md).is_some_and(|changes| {
+                changes
+                    .iter()
+                    .any(|(_, p_opt)| p_opt.as_ref().is_some_and(|p| p.clip_depth <= md))
+            });
+            let mask_layer_id = if has_normal_frames {
+                format!("swf-{}-{scope_prefix}-mask-d{md}", ctx.mount_seq)
+            } else {
+                format!("swf-{}-{scope_prefix}-d{md}", ctx.mount_seq)
+            };
+            mask_layer_id_by_depth.insert(md, mask_layer_id);
+        }
+
+        let active_mask_for_depth = |depth: u16, frame: u32| -> Option<u16> {
+            mask_depths.range(..depth).rev().copied().find(|&md| {
+                depth_tracks
+                    .get(&md)
+                    .and_then(|changes| placement_at_frame(changes, frame))
+                    .is_some_and(|mp| mp.clip_depth >= depth)
+            })
+        };
+
+        let all_depths: Vec<u16> = depth_tracks.keys().copied().collect();
+        for depth in all_depths {
+            let changes = &depth_tracks[&depth];
+            if mask_depths.contains(&depth) {
+                let mask_layer_id = mask_layer_id_by_depth[&depth].clone();
+                let mut mask_kfs: Vec<Keyframe> = Vec::with_capacity(changes.len() + 1);
+                if changes.first().is_none_or(|(f_idx, _)| *f_idx > 0) {
+                    mask_kfs.push(Keyframe {
+                        frame: 0,
+                        ..Default::default()
+                    });
+                }
+                for (f_idx, placement_opt) in changes {
+                    let element = placement_opt
+                        .as_ref()
+                        .filter(|p| p.clip_depth > depth)
+                        .and_then(|p| placement_to_element(ctx, scope_prefix, depth, p));
+                    push_keyframe_if_changed(&mut mask_kfs, *f_idx, element);
+                }
+                layers.push((
+                    depth,
+                    0,
+                    Layer {
+                        id: mask_layer_id,
+                        name: format!("Depth {depth}"),
+                        visible: true,
+                        locked: false,
+                        keyframes: mask_kfs,
+                        properties: LayerProperties {
+                            role: LayerRole::Mask,
+                            ..Default::default()
+                        },
+                    },
+                ));
+
+                let has_normal_frames = changes
+                    .iter()
+                    .any(|(_, p_opt)| p_opt.as_ref().is_some_and(|p| p.clip_depth <= depth));
+                if !has_normal_frames {
+                    continue;
+                }
+            }
+
+            let mut event_frames: BTreeSet<u32> = BTreeSet::from([0]);
+            for &(f_idx, _) in changes {
+                event_frames.insert(f_idx);
+            }
+            if mask_depths
+                .range(..depth)
+                .any(|md| max_clip_by_depth.get(md).copied().unwrap_or(0) >= depth)
+            {
+                event_frames.extend(mask_change_frames.iter().copied());
+            }
+
+            let mut distinct_masks: BTreeSet<Option<u16>> = BTreeSet::new();
+            let mut sampled: Vec<(u32, Option<&ActivePlacement>, Option<u16>)> =
+                Vec::with_capacity(event_frames.len());
+            for frame in event_frames {
+                let normal_p = placement_at_frame(changes, frame).filter(|p| p.clip_depth <= depth);
+                let gov = if normal_p.is_some() {
+                    let m = active_mask_for_depth(depth, frame);
+                    distinct_masks.insert(m);
+                    m
+                } else {
+                    None
+                };
+                sampled.push((frame, normal_p, gov));
+            }
+
+            if distinct_masks.len() <= 1 {
+                let single_mask = distinct_masks.iter().next().copied().flatten();
+                let layer_id = format!("swf-{}-{scope_prefix}-d{depth}", ctx.mount_seq);
+                let mut keyframes: Vec<Keyframe> = Vec::with_capacity(sampled.len());
+                for (frame, normal_p, _) in sampled {
+                    let element =
+                        normal_p.and_then(|p| placement_to_element(ctx, scope_prefix, depth, p));
+                    push_keyframe_if_changed(&mut keyframes, frame, element);
+                }
+                let mut props = LayerProperties::default();
+                if let Some(md) = single_mask {
+                    props.mask = mask_layer_id_by_depth.get(&md).cloned();
+                }
+                layers.push((
+                    depth,
+                    1,
+                    Layer {
+                        id: layer_id,
+                        name: format!("Depth {depth}"),
+                        visible: true,
+                        locked: false,
+                        keyframes,
+                        properties: props,
+                    },
+                ));
+            } else {
+                for (sub_idx, target_mask) in distinct_masks.into_iter().enumerate() {
+                    let layer_id = match target_mask {
+                        None => format!("swf-{}-{scope_prefix}-d{depth}", ctx.mount_seq),
+                        Some(md) => {
+                            format!("swf-{}-{scope_prefix}-d{depth}-m{md}", ctx.mount_seq)
+                        }
+                    };
+                    let mut keyframes: Vec<Keyframe> = Vec::with_capacity(sampled.len());
+                    for &(frame, normal_p, gov) in &sampled {
+                        let element = if normal_p.is_some() && gov == target_mask {
+                            normal_p
+                                .and_then(|p| placement_to_element(ctx, scope_prefix, depth, p))
+                                .map(|mut el| {
+                                    if let Some(md) = target_mask {
+                                        el.id = format!("{}-m{md}", el.id);
+                                    }
+                                    el
+                                })
+                        } else {
+                            None
+                        };
+                        push_keyframe_if_changed(&mut keyframes, frame, element);
+                    }
+                    let mut props = LayerProperties::default();
+                    if let Some(md) = target_mask {
+                        props.mask = mask_layer_id_by_depth.get(&md).cloned();
+                    }
+                    layers.push((
+                        depth,
+                        (sub_idx as u16).saturating_add(1),
+                        Layer {
+                            id: layer_id,
+                            name: format!("Depth {depth}"),
+                            visible: true,
+                            locked: false,
+                            keyframes,
+                            properties: props,
+                        },
+                    ));
+                }
             }
         }
     }
 
-    let mut final_layers: Vec<Layer> = layers.into_iter().map(|(_, l)| l).collect();
+    layers.sort_by_key(|(d, sub, _)| (*d, *sub));
+    let mut final_layers: Vec<Layer> = layers.into_iter().map(|(_, _, l)| l).collect();
     let (label_layers, omitted) = neoflash_core::swf_label_layers(
         &format!("swf-{}-{scope_prefix}-labels", ctx.mount_seq),
         frame_labels

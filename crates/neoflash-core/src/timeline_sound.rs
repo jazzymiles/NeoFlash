@@ -282,6 +282,14 @@ impl SoundState {
         self.started
     }
 
+    /// Prepend a global silence command ahead of newly queued scene-entry sounds (`RT-75`).
+    pub(crate) fn prepend_stop_all(&mut self) {
+        self.started = true;
+        if self.commands.first() != Some(&SoundCommand::StopAll) {
+            self.commands.insert(0, SoundCommand::StopAll);
+        }
+    }
+
     /// Preserve commands drained from linked players that are about to be retired.
     pub(crate) fn extend(&mut self, commands: Vec<SoundCommand>) {
         if !commands.is_empty() {

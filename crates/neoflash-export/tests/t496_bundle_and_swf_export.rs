@@ -78,13 +78,15 @@ fn t496b_bundle_diet_field_initializers_const_defaults_swf_roundtrip_and_multi_k
         audio: AudioExportPolicy::Original,
     };
 
+    // Includes the T-510 editable terrain, sprite, and HUD artwork while keeping
+    // compact script bundles bounded (separate assertion checks `as_prelude` externalization).
     for (slug, rel_path, max_compiled_script_bytes) in [
-        ("doom-as2", "examples/games/doom-as2.nflash", 140_000usize),
-        ("snake-as2", "examples/games/snake-as2.nflash", 14_000usize),
+        ("doom-as2", "examples/games/doom-as2.nflash", 180_000usize),
+        ("snake-as2", "examples/games/snake-as2.nflash", 22_000usize),
         (
             "fallout-as2",
             "examples/games/fallout-as2.nflash",
-            285_000usize,
+            340_000usize,
         ),
     ] {
         let raw_json = fs::read_to_string(root.join(rel_path)).unwrap();
@@ -160,13 +162,13 @@ fn t496b_bundle_diet_field_initializers_const_defaults_swf_roundtrip_and_multi_k
             let code_bundle_len = fs::metadata(code_out.join("bundle.js")).unwrap().len();
             println!("[T-496B FO-10] doom-as2 code-only bundle.js = {code_bundle_len} B");
             assert!(
-                code_bundle_len < 160_000,
-                "doom-as2 code-only bundle.js must be < 160 KB, got {code_bundle_len} B"
+                code_bundle_len < 210_000,
+                "doom-as2 code-only bundle.js must be < 210 KB, got {code_bundle_len} B"
             );
         }
         if slug == "fallout-as2" {
-            // Also verify the original 38 KB Fallout v13 multi-class AS2 scale (`VaultData`, `PathLos`, `ArtGen`
-            // = 48 KB of `.as` classes!) produces a complete `bundle.js` well under 120 KB!
+            // Also verify the Fallout v13 multi-class AS2 library (`VaultData`, `PathLos`, `ArtGen`
+            // = 63 KB of `.as` classes incl. T-510 cavern/unit artwork) produces a lean `bundle.js`!
             let mut classes_only = Project::blank();
             classes_only.script_language = Some(ScriptLanguage::ActionScript2);
             classes_only.sources = proj.sources.clone();
@@ -190,11 +192,11 @@ fn t496b_bundle_diet_field_initializers_const_defaults_swf_roundtrip_and_multi_k
             .unwrap();
             let v13_bundle_len = fs::metadata(v13_out.join("bundle.js")).unwrap().len();
             println!(
-                "[T-496B FO-10] fallout-as2 3-class (48 KB .as) bundle.js = {v13_bundle_len} B"
+                "[T-496B FO-10] fallout-as2 3-class (63 KB .as) bundle.js = {v13_bundle_len} B"
             );
             assert!(
-                v13_bundle_len < 120_000,
-                "48 KB 3-class Fallout AS2 bundle.js must be < 120 KB (was ~808 KB), got {v13_bundle_len} B"
+                v13_bundle_len < 170_000,
+                "63 KB 3-class Fallout AS2 bundle.js must be < 170 KB (was ~808 KB), got {v13_bundle_len} B"
             );
         }
     }

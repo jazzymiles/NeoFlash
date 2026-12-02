@@ -54,6 +54,21 @@ fn execute_js_tetris_in_node(js_project: &Project) {
         r#"
 globalThis.trace = () => {{}};
 globalThis.performance = globalThis.performance || {{ now: () => 0 }};
+globalThis.ColorTransform = globalThis.ColorTransform || class ColorTransform {{
+    constructor(rm = 1, gm = 1, bm = 1, am = 1, ro = 0, go = 0, bo = 0, ao = 0) {{
+        this.redMultiplier = rm;
+        this.greenMultiplier = gm;
+        this.blueMultiplier = bm;
+        this.alphaMultiplier = am;
+        this.redOffset = ro;
+        this.greenOffset = go;
+        this.blueOffset = bo;
+        this.alphaOffset = ao;
+        this._color = 0;
+    }}
+    get color() {{ return this._color; }}
+    set color(rgb) {{ this._color = rgb >>> 0; }}
+}};
 
 function makeDisplayMock(name) {{
     return {{
@@ -66,6 +81,7 @@ function makeDisplayMock(name) {{
         rotation: 0,
         visible: true,
         text: "",
+        transform: {{ colorTransform: new globalThis.ColorTransform() }},
         children: [],
         listeners: {{}},
         graphics: {{
@@ -1040,5 +1056,803 @@ fn warnings_guardrails_validate_swift_host_contract_and_xcode_target_constructs(
     assert!(
         unsupported_ws.iter().any(|w| w.message.contains("eval()")),
         "missing eval() Xcode warning: {unsupported_ws:?}"
+    );
+}
+
+fn eval_node_script(js_harness: &str, context_label: &str) -> String {
+    let out = Command::new(node_binary())
+        .arg("-e")
+        .arg(js_harness)
+        .output()
+        .expect("failed to launch node");
+    assert!(
+        out.status.success(),
+        "Node execution failed ({context_label}):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn run_compiled_as_frame_in_node(compiled_as_js: &str, host_setup_js: &str) -> String {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let runtime_js = manifest_dir.join("../../web/runtime.js");
+    let harness = format!(
+        r#"
+const {{ createAs2Methods }} = require({runtime_path});
+const as2Bridge = createAs2Methods();
+const traces = [];
+const ctx = {{}};
+{host_setup_js}
+const fn = new Function(
+    "console",
+    "trace",
+    "stop",
+    "__nfAs2Method",
+    "__nfAs2Value",
+    "__nfDisplay",
+    "__nfLegacy",
+    '"use strict"; return (function(){{\n' + {code_json} + '\n}}).call(this);'
+);
+fn.call(
+    ctx,
+    console,
+    (...args) => traces.push(args.join(",")),
+    () => {{ ctx.__stopped = true; }},
+    as2Bridge.method,
+    as2Bridge.value,
+    ctx.__nfDisplay,
+    ctx.__nfLegacy || {{}}
+);
+console.log(JSON.stringify({{ traces, result: ctx.result }}));
+"#,
+        runtime_path = serde_json::to_string(runtime_js.to_str().unwrap()).unwrap(),
+        code_json = serde_json::to_string(compiled_as_js).unwrap(),
+    );
+    eval_node_script(&harness, compiled_as_js)
+}
+
+#[test]
+fn rt57_js_conversion_resolves_same_short_name_classes_across_packages() {
+    let mut proj = Project::blank();
+    proj.script_language = Some(ScriptLanguage::ActionScript3);
+    proj.sources = vec![
+        SourceUnit {
+            id: "u1".into(),
+            path: "a/Brush.as".into(),
+            language: ScriptLanguage::ActionScript3,
+            source: r#"package a {
+                public class Brush {
+                    public function paint():String { return "alpha"; }
+                }
+            }"#
+            .into(),
+        },
+        SourceUnit {
+            id: "u2".into(),
+            path: "z/Brush.as".into(),
+            language: ScriptLanguage::ActionScript3,
+            source: r#"package z {
+                public class Brush {
+                    public function paint():String { return "zeta"; }
+                }
+            }"#
+            .into(),
+        },
+        SourceUnit {
+            id: "u3".into(),
+            path: "a/Peer.as".into(),
+            language: ScriptLanguage::ActionScript3,
+            source: r#"package a {
+                public class Peer {
+                    public function run():String {
+                        var b:Brush = new Brush();
+                        return b.paint();
+                    }
+                }
+            }"#
+            .into(),
+        },
+        SourceUnit {
+            id: "u4".into(),
+            path: "app/Caller.as".into(),
+            language: ScriptLanguage::ActionScript3,
+            source: r#"package app {
+                import a.Brush;
+                public class Caller {
+                    public function run():String {
+                        var b:Brush = new Brush();
+                        return b.paint();
+                    }
+                }
+            }"#
+            .into(),
+        },
+    ];
+    proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source: r#"import a.Peer;
+import app.Caller;
+var p:Peer = new Peer();
+var c:Caller = new Caller();
+var ba:a.Brush = new a.Brush();
+var bz:z.Brush = new z.Brush();
+this.summary = p.run() + ":" + c.run() + ":" + ba.paint() + ":" + bz.paint();
+"#
+            .into(),
+        },
+    });
+
+    let (js_proj, _) =
+        convert_project_scripts(&proj, ConversionTarget::JavaScript).expect("RT-57 AS3 -> JS");
+    let caller_js = js_proj
+        .sources
+        .iter()
+        .find(|u| u.path == "app/Caller.js")
+        .expect("app/Caller.js");
+    assert!(
+        caller_js.source.contains("../a/Brush.js"),
+        "Caller importing a.Brush must NOT bind to z/Brush.js:\n{}",
+        caller_js.source
+    );
+
+    let program = compile_project(&js_proj).expect("RT-57 JS compile_project");
+    let f0 = &js_proj.symbols[0].timeline.scripts[0].script;
+    let handler = compile_with_program(f0, &program).expect("RT-57 JS compile_with_program");
+
+    let out = eval_node_script(
+        &format!(
+            r#"
+const prog = (new Function("__nfBuiltins", {prog_code}))({{ __nfTrace: () => {{}} }});
+const clip = {{}};
+(new Function("__nfProgram", {handler_code})).call(clip, prog);
+console.log(clip.summary);
+"#,
+            prog_code = serde_json::to_string(&program.code).unwrap(),
+            handler_code = serde_json::to_string(&handler).unwrap(),
+        ),
+        &f0.source,
+    );
+    assert_eq!(out, "alpha:alpha:alpha:zeta");
+}
+
+#[test]
+fn rt58_save_as_javascript_converts_typescript_modules_and_handlers() {
+    let mut ts_proj = Project::blank();
+    ts_proj.script_language = Some(ScriptLanguage::TypeScript);
+    ts_proj.sources = vec![
+        SourceUnit {
+            id: "t1".into(),
+            path: "core/types.ts".into(),
+            language: ScriptLanguage::TypeScript,
+            source: "export interface Metric { readonly base: number; label?: string; }\nexport type Multiplier = number;\n".into(),
+        },
+        SourceUnit {
+            id: "t2".into(),
+            path: "core/math.ts".into(),
+            language: ScriptLanguage::TypeScript,
+            source: "import type { Metric, Multiplier } from \"./types.ts\";\nexport function compute(m: Metric, k: Multiplier): number {\n    return m.base * k;\n}\n".into(),
+        },
+        SourceUnit {
+            id: "t3".into(),
+            path: "index.ts".into(),
+            language: ScriptLanguage::TypeScript,
+            source: "export type { Metric } from \"./core/types.ts\";\nexport { compute } from \"./core/math.ts\";\n".into(),
+        },
+    ];
+    ts_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::TypeScript,
+            source: "import { compute, type Metric } from \"./index.ts\";\nconst m: Metric = { base: 7 };\nthis.answer = compute(m, 6);\n".into(),
+        },
+    });
+
+    // Verify original TypeScript project publishes cleanly
+    let orig_prog = compile_project(&ts_proj).expect("original TS modules must compile");
+    compile_with_program(&ts_proj.symbols[0].timeline.scripts[0].script, &orig_prog)
+        .expect("original TS handler must compile");
+
+    // Convert `Save As -> JavaScript`
+    let (js_proj, rep) = convert_project_scripts(&ts_proj, ConversionTarget::JavaScript)
+        .expect("RT-58 TS modules Save As -> JavaScript must succeed");
+    assert_eq!(rep.converted_source_units, 3);
+    assert_eq!(rep.converted_frame_scripts, 1);
+    assert!(js_proj.sources.iter().all(|u| u.path.ends_with(".js")));
+    assert!(
+        js_proj
+            .sources
+            .iter()
+            .all(|u| !u.source.contains(".ts\"") && !u.source.contains(".ts'")),
+        "relative .ts specifiers must be rewritten to .js: {:?}",
+        js_proj.sources
+    );
+
+    let js_prog = compile_project(&js_proj).expect("converted JS module project must compile");
+    let js_handler = compile_with_program(&js_proj.symbols[0].timeline.scripts[0].script, &js_prog)
+        .expect("converted JS frame handler must compile");
+
+    let out = eval_node_script(
+        &format!(
+            r#"
+const prog = (new Function("__nfBuiltins", {prog_code}))({{ __nfTrace: () => {{}} }});
+const clip = {{}};
+(new Function("__nfProgram", {handler_code})).call(clip, prog);
+console.log(clip.answer);
+"#,
+            prog_code = serde_json::to_string(&js_prog.code).unwrap(),
+            handler_code = serde_json::to_string(&js_handler).unwrap(),
+        ),
+        "RT-58 converted JS",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn rt59_as1_case_insensitive_bindings_canonicalize_across_js_as2_and_as3() {
+    let mut as1_proj = Project::blank();
+    as1_proj.script_language = Some(ScriptLanguage::ActionScript1);
+    as1_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript1,
+            source: r#"var myScore = 10;
+MyScore += 5;
+function bumpVal(StepAmt) {
+    var localCopy = stepamt * 2;
+    return LOCALCOPY;
+}
+var finalTotal = myscore + BUMPVAL(3);
+trace(FinalTotal);
+"#
+            .into(),
+        },
+    });
+
+    // 1. AS1 -> JS
+    let (js_proj, _) =
+        convert_project_scripts(&as1_proj, ConversionTarget::JavaScript).expect("AS1 -> JS");
+    let js_prog = compile_project(&js_proj).expect("AS1 -> JS compile_project");
+    let js_h = compile_with_program(&js_proj.symbols[0].timeline.scripts[0].script, &js_prog)
+        .expect("AS1 -> JS handler");
+    let js_out = eval_node_script(
+        &format!(
+            r#"
+const traces = [];
+globalThis.trace = v => traces.push(v);
+const clip = {{}};
+(new Function({h})).call(clip);
+console.log(traces.join(","));
+"#,
+            h = serde_json::to_string(&js_h).unwrap()
+        ),
+        &js_proj.symbols[0].timeline.scripts[0].script.source,
+    );
+    assert_eq!(js_out, "21");
+
+    // 2. AS1 -> AS2 & AS1 -> AS3
+    for target in [
+        ConversionTarget::ActionScript2,
+        ConversionTarget::ActionScript3,
+    ] {
+        let (conv_proj, _) =
+            convert_project_scripts(&as1_proj, target).expect("AS1 -> AS2/AS3 conversion");
+        check_project(&conv_proj).unwrap_or_else(|e| {
+            panic!(
+                "RT-59 {target:?} check_project failed: {e:?}\n{}",
+                conv_proj.symbols[0].timeline.scripts[0].script.source
+            )
+        });
+        let compiled = crate::compile(&conv_proj.symbols[0].timeline.scripts[0].script)
+            .expect("RT-59 AS2/AS3 compile");
+        let raw = run_compiled_as_frame_in_node(&compiled, "");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["traces"], serde_json::json!(["21"]), "{target:?}");
+    }
+}
+
+#[test]
+fn rt60_as2_drawing_rewrite_guards_custom_methods_and_plain_objects() {
+    let mut as2_proj = Project::blank();
+    as2_proj.script_language = Some(ScriptLanguage::ActionScript2);
+    as2_proj.sources = vec![SourceUnit {
+        id: "store".into(),
+        path: "Store.as".into(),
+        language: ScriptLanguage::ActionScript2,
+        source: r#"class Store {
+    public function clear():String {
+        return "store-clear";
+    }
+    public function moveTo(slot:Number):String {
+        return "slot-" + slot;
+    }
+}
+"#
+        .into(),
+    }];
+    as2_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript2,
+            source: r#"var store:Store = new Store();
+var bag:Object = { clear: function():String { return "bag-clear"; } };
+function runLocal():String {
+    var endFill:Function = function():String { return "local-end"; };
+    return endFill();
+}
+var canvas:MovieClip = this.createEmptyMovieClip("canvas", 1);
+canvas.beginFill(0xFF0000, 50);
+canvas.moveTo(0, 0);
+canvas.lineTo(10, 10);
+canvas.endFill();
+canvas.clear();
+var summary:String = store.clear() + ":" + store.moveTo(7) + ":" + bag.clear() + ":" + runLocal();
+trace(summary);
+"#
+            .into(),
+        },
+    });
+
+    // 1. AS2 -> AS3
+    let (as3_proj, _) =
+        convert_project_scripts(&as2_proj, ConversionTarget::ActionScript3).expect("AS2 -> AS3");
+    let as3_src = &as3_proj.symbols[0].timeline.scripts[0].script.source;
+    assert!(!as3_src.contains("store.graphics"), "as3_src:\n{as3_src}");
+    assert!(!as3_src.contains("bag.graphics"), "as3_src:\n{as3_src}");
+    assert!(
+        as3_src.contains("canvas.graphics.beginFill"),
+        "real MovieClip drawing must rewrite to .graphics:\n{as3_src}"
+    );
+    check_project(&as3_proj)
+        .unwrap_or_else(|e| panic!("RT-60 AS2 -> AS3 check_project failed: {e:?}\n{as3_src}"));
+
+    // 2. AS2 -> JS + Node execution
+    let (js_proj, _) =
+        convert_project_scripts(&as2_proj, ConversionTarget::JavaScript).expect("AS2 -> JS");
+    let js_src = &js_proj.symbols[0].timeline.scripts[0].script.source;
+    assert!(!js_src.contains("store.graphics"), "js_src:\n{js_src}");
+    assert!(!js_src.contains("bag.graphics"), "js_src:\n{js_src}");
+    assert!(
+        js_src.contains("canvas.graphics.beginFill"),
+        "js_src:\n{js_src}"
+    );
+
+    let js_prog = compile_project(&js_proj).expect("RT-60 JS compile_project");
+    let js_h = compile_with_program(&js_proj.symbols[0].timeline.scripts[0].script, &js_prog)
+        .expect("RT-60 JS handler");
+    let out = eval_node_script(
+        &format!(
+            r#"
+const traces = [];
+globalThis.trace = v => traces.push(v);
+globalThis.MovieClip = class MovieClip {{
+    constructor() {{
+        this.children = [];
+        this.graphics = {{
+            ops: 0,
+            beginFill() {{ this.ops++; }},
+            moveTo() {{ this.ops++; }},
+            lineTo() {{ this.ops++; }},
+            endFill() {{ this.ops++; }},
+            clear() {{ this.ops++; }},
+        }};
+    }}
+    addChild(c) {{ this.children.push(c); return c; }}
+}};
+const prog = (new Function("__nfBuiltins", {prog_code}))({{ __nfTrace: v => traces.push(v) }});
+const clip = new globalThis.MovieClip();
+(new Function("__nfProgram", {handler_code})).call(clip, prog);
+console.log(traces[0] + "|ops=" + clip.children[0].graphics.ops);
+"#,
+            prog_code = serde_json::to_string(&js_prog.code).unwrap(),
+            handler_code = serde_json::to_string(&js_h).unwrap(),
+        ),
+        js_src,
+    );
+    assert_eq!(out, "store-clear:slot-7:bag-clear:local-end|ops=5");
+}
+
+#[test]
+fn rt61_multi_var_for_headers_and_rt62_postfix_percentage_updates() {
+    // 1. RT-61 & RT-62 in AS2 -> AS3 and AS2 -> JS
+    let mut as2_proj = Project::blank();
+    as2_proj.script_language = Some(ScriptLanguage::ActionScript2);
+    as2_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript2,
+            source: r#"var sum:Number = 0;
+for (var i:Number = 0, j:Number = 10; i < 3; i++) {
+    sum += i + j;
+    j--;
+}
+var preDecl:Number = 0;
+for (var preDecl:Number = 1, step:Number = 4; preDecl < 3; preDecl++) {
+    sum += preDecl + step;
+}
+var mc:MovieClip = this.createEmptyMovieClip("mc", 1);
+mc._alpha = 50;
+mc._xscale = 100;
+var aPost:Number = mc._alpha++;
+var aPre:Number = ++mc._alpha;
+var picks:Number = 0;
+function getClip():MovieClip {
+    picks++;
+    return mc;
+}
+var xPost:Number = getClip()._xscale--;
+trace(sum + ":" + Math.round(aPost) + ":" + Math.round(aPre) + ":" + Math.round(xPost) + ":" + picks);
+"#
+            .into(),
+        },
+    });
+
+    let (as3_proj, _) =
+        convert_project_scripts(&as2_proj, ConversionTarget::ActionScript3).expect("AS2 -> AS3");
+    let as3_src = &as3_proj.symbols[0].timeline.scripts[0].script.source;
+    check_project(&as3_proj)
+        .unwrap_or_else(|e| panic!("RT-61/62 AS2 -> AS3 check_project failed: {e:?}\n{as3_src}"));
+
+    let (js_proj, _) =
+        convert_project_scripts(&as2_proj, ConversionTarget::JavaScript).expect("AS2 -> JS");
+    let js_prog = compile_project(&js_proj).expect("RT-61/62 JS compile_project");
+    let js_h = compile_with_program(&js_proj.symbols[0].timeline.scripts[0].script, &js_prog)
+        .expect("RT-61/62 JS handler");
+    let js_out = eval_node_script(
+        &format!(
+            r#"
+const traces = [];
+globalThis.trace = v => traces.push(v);
+globalThis.Sprite = class Sprite {{
+    constructor() {{ this.alpha = 1; this.scaleX = 1; this.scaleY = 1; this.children = []; }}
+    addChild(c) {{ this.children.push(c); return c; }}
+}};
+globalThis.MovieClip = globalThis.Sprite;
+const clip = new globalThis.MovieClip();
+(new Function({h})).call(clip);
+const child = clip.children[0];
+console.log(traces[0] + ":" + Math.round(child.alpha * 100) + ":" + Math.round(child.scaleX * 100));
+"#,
+            h = serde_json::to_string(&js_h).unwrap()
+        ),
+        &js_proj.symbols[0].timeline.scripts[0].script.source,
+    );
+    // sum: (0+10)+(1+9)+(2+8) = 30; + (1+4)+(2+4) = 41
+    // aPost = 50, aPre = 52, xPost = 100, picks = 1, final alpha = 52, final scaleX = 99
+    assert_eq!(js_out, "41:50:52:100:1:52:99");
+
+    // 2. RT-61 in AS3 -> AS2
+    let mut as3_for_proj = Project::blank();
+    as3_for_proj.script_language = Some(ScriptLanguage::ActionScript3);
+    as3_for_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source: "var acc:int = 0;\nfor (var a:int = 1, b:int = 5; a <= 3; a++) { acc += a * b; }\ntrace(acc);\n".into(),
+        },
+    });
+    let (as2_conv, _) = convert_project_scripts(&as3_for_proj, ConversionTarget::ActionScript2)
+        .expect("RT-61 AS3 -> AS2");
+    let compiled_as2 =
+        crate::compile(&as2_conv.symbols[0].timeline.scripts[0].script).expect("RT-61 AS2 compile");
+    let raw = run_compiled_as_frame_in_node(&compiled_as2, "");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["traces"], serde_json::json!(["30"]));
+}
+
+#[test]
+fn rt63_rt64_rt65_rt66_as3_to_as2_exceptions_events_display_order_and_labels() {
+    let mut as3_proj = Project::blank();
+    as3_proj.script_language = Some(ScriptLanguage::ActionScript3);
+    as3_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source: r#"var log:Array = [];
+
+// RT-63: typed catches & unmatched rethrow
+try {
+    try {
+        throw new Error("boom");
+    } catch (te:TypeError) {
+        log.push("wrong-inner");
+    } finally {
+        log.push("inner-fin");
+    }
+} catch (ge:Error) {
+    log.push("outer:" + ge.message);
+}
+
+function classifyThrow(kind:int):String {
+    try {
+        if (kind == 0) throw new TypeError("t");
+        if (kind == 1) throw "str-err";
+        if (kind == 2) throw 7;
+        throw true;
+    } catch (e1:TypeError) {
+        return "type:" + e1.message;
+    } catch (e2:String) {
+        return "str:" + e2;
+    } catch (e3:int) {
+        return "int:" + e3;
+    }
+    return "none";
+}
+var rethrown:Boolean = false;
+try {
+    classifyThrow(3);
+} catch (unmatched:*) {
+    rethrown = (unmatched === true);
+}
+log.push(classifyThrow(0) + "|" + classifyThrow(1) + "|" + classifyThrow(2) + "|re=" + rethrown);
+
+// RT-64: custom addEventListener must NOT run on registration, must fire on dispatchEvent, and stop after removeEventListener
+function onPaintDone(ev:Event):void {
+    log.push("evt:" + ev.type);
+}
+addEventListener("paintDone", onPaintDone);
+log.push("after-reg");
+dispatchEvent(new Event("paintDone"));
+removeEventListener("paintDone", onPaintDone);
+dispatchEvent(new Event("paintDone"));
+
+// RT-65: child constructed & drawn BEFORE parent is constructed, then parent attached, then child attached to parent, plus reversed sibling order
+var child:Sprite = new Sprite();
+child.x = 12;
+child.graphics.beginFill(0xFF0000, 0.5);
+child.graphics.drawRect(0, 0, 8, 8);
+child.graphics.endFill();
+var holder:Sprite = new Sprite();
+holder.x = 40;
+addChild(holder);
+holder.addChild(child);
+
+var firstCreated:Sprite = new Sprite();
+var secondCreated:Sprite = new Sprite();
+addChild(secondCreated);
+addChild(firstCreated);
+log.push("pos:" + holder.x + "," + child.x + "|ord=" + (secondCreated.y == firstCreated.y));
+
+// RT-66: labelled continue, labelled break, and labelled block break
+var visited:Array = [];
+outer: for (var i:int = 0; i < 4; i++) {
+    for (var j:int = 0; j < 3; j++) {
+        if (i == 1 && j == 1) {
+            continue outer;
+        }
+        if (i == 2 && j == 1) {
+            break outer;
+        }
+        visited.push(i + "" + j);
+    }
+    visited.push("end" + i);
+}
+blk: {
+    visited.push("blkA");
+    if (visited.length > 0) {
+        break blk;
+    }
+    visited.push("blkDead");
+}
+log.push("lbl:" + visited.join(","));
+trace(log.join(";;"));
+"#
+            .into(),
+        },
+    });
+
+    let (as2_proj, rep) = convert_project_scripts(&as3_proj, ConversionTarget::ActionScript2)
+        .expect("AS3 -> AS2 conversion");
+    assert!(
+        rep.issues
+            .iter()
+            .any(|i| i.kind == ConversionIssueKind::Approximated),
+        "expected Approximated diagnostics for custom listener / labels: {:?}",
+        rep.issues
+    );
+    let as2_src = &as2_proj.symbols[0].timeline.scripts[0].script.source;
+    let as2_prog = check_project(&as2_proj)
+        .unwrap_or_else(|e| panic!("RT-63..66 AS2 check_project failed: {e:?}\n{as2_src}"));
+    let compiled_as2 =
+        compile_with_program(&as2_proj.symbols[0].timeline.scripts[0].script, &as2_prog)
+            .unwrap_or_else(|e| {
+                panic!("RT-63..66 AS2 compile_with_program failed: {e:?}\n{as2_src}")
+            });
+
+    let mock_mc_host = r#"
+function makeMockClip(name, depth) {
+    const mc = {
+        _name: name,
+        _depth: depth,
+        _x: 0,
+        _y: 0,
+        _xscale: 100,
+        _yscale: 100,
+        _alpha: 100,
+        _rotation: 0,
+        _visible: true,
+        __nextDepth: 0,
+        __drawOps: 0,
+        getNextHighestDepth() { return this.__nextDepth; },
+        getDepth() { return this._depth; },
+        createEmptyMovieClip(cname, d) {
+            if (d >= this.__nextDepth) this.__nextDepth = d + 1;
+            const child = makeMockClip(cname, d);
+            child._parent = this;
+            this[cname] = child;
+            return child;
+        },
+        clear() { this.__drawOps++; },
+        beginFill() { this.__drawOps++; },
+        endFill() { this.__drawOps++; },
+        lineStyle() { this.__drawOps++; },
+        moveTo() { this.__drawOps++; },
+        lineTo() { this.__drawOps++; },
+        curveTo() { this.__drawOps++; },
+        removeMovieClip() {},
+    };
+    return mc;
+}
+Object.assign(ctx, makeMockClip("root", 0));
+ctx.__nfDisplay = {
+    alive: () => true,
+    setLegacyCallback(t, k, v) { t[k] = v; return v; },
+};
+"#;
+    let raw = eval_node_script(
+        &format!(
+            r#"
+const {{ createAs2Methods }} = require({runtime_path});
+const as2Bridge = createAs2Methods();
+const traces = [];
+const ctx = {{}};
+{mock_mc_host}
+const fn = new Function(
+    "console",
+    "trace",
+    "stop",
+    "__nfAs2Method",
+    "__nfAs2Value",
+    "__nfDisplay",
+    "__nfLegacy",
+    '"use strict"; return (function(){{\n' + {code_json} + '\n}}).call(this);'
+);
+fn.call(
+    ctx,
+    console,
+    (...args) => traces.push(args.join(",")),
+    () => {{}},
+    as2Bridge.method,
+    as2Bridge.value,
+    ctx.__nfDisplay,
+    {{}}
+);
+console.log(JSON.stringify({{
+    trace: traces[0],
+    holderChildX: ctx.holder && ctx.holder.child ? ctx.holder.child._x : null,
+    childDrawOps: ctx.holder && ctx.holder.child ? ctx.holder.child.__drawOps : 0,
+    depthOrderOk: ctx.secondCreated.getDepth() < ctx.firstCreated.getDepth(),
+}}));
+"#,
+            runtime_path = serde_json::to_string(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../web/runtime.js")
+                    .to_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            code_json = serde_json::to_string(&compiled_as2).unwrap(),
+        ),
+        as2_src,
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["trace"],
+        "inner-fin;;outer:boom;;type:t|str:str-err|int:7|re=true;;after-reg;;evt:paintDone;;pos:40,12|ord=true;;lbl:00,01,02,end0,10,20,blkA"
+    );
+    assert_eq!(parsed["holderChildX"], 12);
+    assert!(parsed["childDrawOps"].as_i64().unwrap_or(0) >= 6);
+    assert_eq!(parsed["depthOrderOk"], true);
+}
+
+#[test]
+fn rt67_rt68_rt69_as_to_js_loop_var_hoisting_single_eval_type_tests_and_typed_catches() {
+    let mut as3_proj = Project::blank();
+    as3_proj.script_language = Some(ScriptLanguage::ActionScript3);
+    as3_proj.symbols[0].timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source:
+                r#"// RT-67: loop var accessible after `for` and `for..in`, plus repeated loop var
+for (var i:int = 0; i < 3; i++) {}
+var afterFor:int = i;
+for (var i:int = 10; i < 12; i++) {}
+var afterSecondFor:int = i;
+var dict:Object = { alphaKey: 1 };
+for (var k:String in dict) {}
+var afterForIn:String = k;
+
+// RT-68: single evaluation of side-effecting `is` / `as` operands & exact int/uint/Object semantics
+var evalCount:int = 0;
+function nextNum():* {
+    evalCount++;
+    return evalCount;
+}
+var firstIsInt:Boolean = (nextNum() is int);
+var secondAsInt:* = (nextNum() as int);
+var thirdIsUint:Boolean = (nextNum() is uint);
+var fracAsInt:* = (1.5 as int);
+var negAsUint:* = (-1 as uint);
+var numIsObj:Boolean = (42 is Object);
+var nullIsObj:Boolean = (null is Object);
+
+// RT-69: single typed catch rethrows unmatched Error, and primitive typed catches work
+var catchLog:Array = [];
+try {
+    try {
+        throw new Error("for-outer");
+    } catch (innerTe:TypeError) {
+        catchLog.push("bad-inner");
+    }
+} catch (outerErr:Error) {
+    catchLog.push("outer:" + outerErr.message);
+}
+try {
+    throw "prim-str";
+} catch (te:TypeError) {
+    catchLog.push("bad-te");
+} catch (s:String) {
+    catchLog.push("str:" + s);
+}
+
+this.summary = [
+    afterFor,
+    afterSecondFor,
+    afterForIn,
+    evalCount,
+    firstIsInt,
+    secondAsInt,
+    thirdIsUint,
+    fracAsInt === null,
+    negAsUint === null,
+    numIsObj,
+    nullIsObj,
+    catchLog.join("|")
+].join(",");
+"#
+                .into(),
+        },
+    });
+
+    let (js_proj, _) =
+        convert_project_scripts(&as3_proj, ConversionTarget::JavaScript).expect("AS3 -> JS");
+    let js_prog = compile_project(&js_proj).expect("RT-67..69 JS compile_project");
+    let js_h = compile_with_program(&js_proj.symbols[0].timeline.scripts[0].script, &js_prog)
+        .expect("RT-67..69 JS handler");
+    let out = eval_node_script(
+        &format!(
+            r#"
+const clip = {{}};
+(new Function({h})).call(clip);
+console.log(clip.summary);
+"#,
+            h = serde_json::to_string(&js_h).unwrap()
+        ),
+        &js_proj.symbols[0].timeline.scripts[0].script.source,
+    );
+    assert_eq!(
+        out,
+        "3,12,alphaKey,3,true,2,true,true,true,true,false,outer:for-outer|str:prim-str"
     );
 }

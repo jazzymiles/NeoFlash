@@ -640,6 +640,7 @@ fn authored_filters_blends_masks_is_move_resets_scaling_grid_and_scripts_swf_rou
         let opts = SwfPublishOptions {
             profile: SwfPublishProfile::FlashPlayer8Avm1,
             compression,
+            swf_version_override: (compression == SwfCompression::LzmaZws).then_some(13),
             outline_text: true,
             ..SwfPublishOptions::default()
         };
@@ -782,6 +783,7 @@ fn authored_filters_blends_masks_is_move_resets_scaling_grid_and_scripts_swf_rou
         let opts = SwfPublishOptions {
             profile: SwfPublishProfile::FlashPlayer10Avm2,
             compression,
+            swf_version_override: (compression == SwfCompression::LzmaZws).then_some(13),
             outline_text: true,
             ..SwfPublishOptions::default()
         };
@@ -914,6 +916,7 @@ fn reconstructed_as1_as2_as3_and_corpus_swfs_export_valid_html5_bundles_and_roun
             &SwfPublishOptions {
                 profile,
                 compression: SwfCompression::LzmaZws,
+                swf_version_override: Some(13),
                 outline_text: true,
                 ..SwfPublishOptions::default()
             },

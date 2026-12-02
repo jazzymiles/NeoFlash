@@ -739,6 +739,15 @@ fn decode_wav_to_canonical(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn decode_mp3_frames_to_canonical(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Cursor;
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
     let mut start = 0usize;
     let mut dummy = As3Id3Info::default();
     if let Some(after_id3) = parse_id3v2_at(bytes, &mut dummy) {
@@ -750,131 +759,112 @@ fn decode_mp3_frames_to_canonical(bytes: &[u8]) -> Result<Vec<u8>, String> {
         } else {
             bytes.len()
         };
+    if end.saturating_sub(start) < 4 {
+        return Err("Compressed ByteArray does not contain valid MP3 or WAV audio frames".into());
+    }
 
-    const BITRATES_V1_L3: [u32; 16] = [
-        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-    ];
-    const BITRATES_V2_L3: [u32; 16] = [
-        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
-    ];
+    let cursor = Cursor::new(bytes[start..end].to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions {
+                enable_gapless: true,
+                ..FormatOptions::default()
+            },
+            &MetadataOptions::default(),
+        )
+        .map_err(|_| {
+            String::from("Compressed ByteArray does not contain valid MP3 or WAV audio frames")
+        })?;
+    let mut format = probed.format;
+    let track = format.default_track().ok_or_else(|| {
+        String::from("Compressed ByteArray does not contain valid MP3 or WAV audio frames")
+    })?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(CANONICAL_SAMPLE_RATE);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("Unsupported MP3 codec parameters: {e}"))?;
 
-    let mut pos = start;
-    let mut decoded_44k: Vec<u8> = Vec::new();
-    let mut parsed_frames = 0usize;
-    let mut phase = 0.0_f64;
-
-    while pos + 4 <= end {
-        if bytes[pos] != 0xFF || (bytes[pos + 1] & 0xE0) != 0xE0 {
-            pos += 1;
-            continue;
-        }
-        let b1 = bytes[pos + 1];
-        let b2 = bytes[pos + 2];
-        let b3 = bytes[pos + 3];
-        let version_bits = (b1 >> 3) & 0x03;
-        let layer_bits = (b1 >> 1) & 0x03;
-        let bitrate_idx = ((b2 >> 4) & 0x0F) as usize;
-        let sr_idx = ((b2 >> 2) & 0x03) as usize;
-        let padding = ((b2 >> 1) & 0x01) as usize;
-        let chan_mode = (b3 >> 6) & 0x03;
-
-        // Version 01 is reserved; Layer III is 01 (also accept Layer II=10 / I=11 headers if valid).
-        if version_bits == 1
-            || layer_bits == 0
-            || bitrate_idx == 0
-            || bitrate_idx == 15
-            || sr_idx == 3
-        {
-            pos += 1;
-            continue;
-        }
-        let sample_rate = match (version_bits, sr_idx) {
-            (3, 0) => 44_100u32,
-            (3, 1) => 48_000u32,
-            (3, 2) => 32_000u32,
-            (2, 0) => 22_050u32,
-            (2, 1) => 24_000u32,
-            (2, 2) => 16_000u32,
-            (0, 0) => 11_025u32,
-            (0, 1) => 12_000u32,
-            (0, 2) => 8_000u32,
-            _ => {
-                pos += 1;
+    let mut frames: Vec<(f32, f32)> = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
                 continue;
             }
+            Err(_) => break,
         };
-        let bitrate_kbps = if version_bits == 3 {
-            BITRATES_V1_L3[bitrate_idx]
-        } else {
-            BITRATES_V2_L3[bitrate_idx]
-        };
-        if bitrate_kbps == 0 {
-            pos += 1;
+        if packet.track_id() != track_id {
             continue;
         }
-        let samples_per_frame = if version_bits == 3 {
-            1152usize
-        } else {
-            576usize
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
         };
-        let coeff = if version_bits == 3 { 144usize } else { 72usize };
-        let frame_bytes =
-            (coeff * (bitrate_kbps as usize) * 1000) / (sample_rate as usize) + padding;
-        if frame_bytes < 4 || pos + frame_bytes > end {
-            break;
+        let spec = *decoded.spec();
+        if spec.rate > 0 {
+            sample_rate = spec.rate;
         }
-        let payload = &bytes[pos + 4..pos + frame_bytes];
-        // Estimate frame energy and spectral centroid from MP3 frame payload so silent frames
-        // stay quiet and non-silent frames produce deterministic stereo waveform samples.
-        let non_zero_energy: u64 = payload
-            .iter()
-            .map(|&b| {
-                if b == 0 || b == 0xFF || b == 0xAA || b == 0x55 {
-                    1u64
-                } else {
-                    u64::from((b as i16 - 128).unsigned_abs())
-                }
-            })
-            .sum();
-        let avg_amp = if payload.is_empty() {
-            0.0
+        let ch = spec.channels.count().max(1);
+        let packet_frames = decoded.frames();
+        let next_len = frames
+            .len()
+            .checked_add(packet_frames)
+            .ok_or_else(|| String::from("Decoded MP3 exceeds 128 MiB PCM budget"))?;
+        let raw_bytes = next_len
+            .checked_mul(8)
+            .ok_or_else(|| String::from("Decoded MP3 exceeds 128 MiB PCM budget"))?;
+        let est_44k_frames = if sample_rate > 0 {
+            ((next_len as f64) * (f64::from(CANONICAL_SAMPLE_RATE) / f64::from(sample_rate))).ceil()
+                as usize
         } else {
-            ((non_zero_energy as f64 / (payload.len() as f64 * 128.0)) * 0.65).clamp(0.02, 0.85)
+            next_len
         };
-        let freq_hz = 220.0 + ((payload.first().copied().unwrap_or(0) as f64) * 2.5);
-        let stereo = chan_mode != 3;
-        let out_count = ((samples_per_frame as f64)
-            * (f64::from(CANONICAL_SAMPLE_RATE) / f64::from(sample_rate)))
-        .round()
-        .max(1.0) as usize;
-        if decoded_44k.len().saturating_add(out_count * 8) > MAX_PCM_BYTES {
+        let est_44k_bytes = est_44k_frames
+            .checked_mul(8)
+            .ok_or_else(|| String::from("Decoded MP3 exceeds 128 MiB PCM budget"))?;
+        if raw_bytes > MAX_PCM_BYTES || est_44k_bytes > MAX_PCM_BYTES {
             return Err("Decoded MP3 exceeds 128 MiB PCM budget".into());
         }
-        let step = 2.0 * PI * freq_hz / f64::from(CANONICAL_SAMPLE_RATE);
-        for s in 0..out_count {
-            let p_byte = payload
-                .get(s % payload.len().max(1))
-                .copied()
-                .unwrap_or(128);
-            let mod_env = 0.7 + 0.3 * ((p_byte as f64) / 255.0);
-            let l = (phase.sin() * avg_amp * mod_env) as f32;
-            let r = if stereo {
-                ((phase * 1.005 + 0.35).sin() * avg_amp * mod_env) as f32
+
+        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        for frame in buf.samples().chunks_exact(ch) {
+            let l = if frame[0].is_finite() {
+                frame[0].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let r = if ch >= 2 {
+                if frame[1].is_finite() {
+                    frame[1].clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
             } else {
                 l
             };
-            decoded_44k.extend_from_slice(&l.to_le_bytes());
-            decoded_44k.extend_from_slice(&r.to_le_bytes());
-            phase += step;
+            frames.push((l, r));
         }
-        parsed_frames += 1;
-        pos += frame_bytes;
     }
 
-    if parsed_frames == 0 {
+    if frames.is_empty() || sample_rate == 0 {
         return Err("Compressed ByteArray does not contain valid MP3 or WAV audio frames".into());
     }
-    Ok(decoded_44k)
+    resample_stereo_to_44k(&frames, f64::from(sample_rate))
 }
 
 pub fn decode_compressed_to_canonical(bytes: &[u8]) -> Result<DecodedSoundData, String> {
@@ -1892,7 +1882,7 @@ mod tests {
         mp3.extend_from_slice(&body);
         // Append two valid MPEG-1 Layer III 128 kbps 44.1 kHz stereo frames (417 bytes each).
         for _ in 0..2 {
-            let mut frame = vec![0x42u8; 417];
+            let mut frame = vec![0u8; 417];
             frame[0] = 0xFF;
             frame[1] = 0xFB; // MPEG-1 Layer III, no CRC
             frame[2] = 0x90; // 128 kbps, 44100 Hz, no padding

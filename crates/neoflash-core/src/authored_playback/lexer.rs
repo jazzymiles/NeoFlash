@@ -331,6 +331,42 @@ pub(super) fn strip_comments_and_trim(s: &str) -> String {
         .to_owned()
 }
 
+pub(super) fn scan_next_non_comment_byte(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if b == b'/' && pos + 1 < bytes.len() {
+            if bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if bytes[pos + 1] == b'*' {
+                pos += 2;
+                while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(bytes.len());
+                continue;
+            }
+        }
+        return Some(pos);
+    }
+    None
+}
+
+fn starts_with_else_keyword(s: &str) -> bool {
+    s.starts_with("else")
+        && s.as_bytes()
+            .get(4)
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_' && *c != b'$')
+}
+
 /// Brace-, paren-, bracket-, string- and comment-aware top-level statement splitter.
 /// Returns `(1_based_line, statement_slice)`.
 pub(super) fn split_script_statements(source: &str) -> Vec<(usize, &str)> {
@@ -348,6 +384,19 @@ pub(super) fn split_script_statements(source: &str) -> Vec<(usize, &str)> {
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
     let bytes = source.as_bytes();
+    let mut lookahead_cache: Option<(usize, Option<usize>)> = None;
+    let mut peek_next_token = |pos: usize| -> Option<&str> {
+        let tok_idx = match lookahead_cache {
+            Some((cached_from, Some(idx))) if pos >= cached_from && idx >= pos => Some(idx),
+            Some((cached_from, None)) if pos >= cached_from => None,
+            _ => {
+                let found = scan_next_non_comment_byte(bytes, pos);
+                lookahead_cache = Some((pos, found));
+                found
+            }
+        };
+        tok_idx.map(|idx| &source[idx..])
+    };
     let mut i = 0;
 
     while i < bytes.len() {
@@ -356,12 +405,17 @@ pub(super) fn split_script_statements(source: &str) -> Vec<(usize, &str)> {
             if b == b'\n' {
                 in_line_comment = false;
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && saw_token_in_seg {
-                    let seg = source[start..i].trim();
-                    if !seg.is_empty() {
-                        out.push((start_line, seg));
+                    let keep_open = peek_next_token(i + 1).is_some_and(|after| {
+                        starts_with_else_keyword(after) || after.starts_with('{')
+                    });
+                    if !keep_open {
+                        let seg = source[start..i].trim();
+                        if !seg.is_empty() {
+                            out.push((start_line, seg));
+                        }
+                        start = i + 1;
+                        saw_token_in_seg = false;
                     }
-                    start = i + 1;
-                    saw_token_in_seg = false;
                 }
                 cur_line += 1;
             }
@@ -460,13 +514,13 @@ pub(super) fn split_script_statements(source: &str) -> Vec<(usize, &str)> {
                 brace_depth = brace_depth.saturating_sub(1);
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
                     // Check if followed by `else` (after optional whitespace/comments) or `;`
-                    let after = &source[i + 1..];
-                    let after_trimmed = strip_comments_and_trim(after);
-                    if !after_trimmed.starts_with("else")
-                        && !after_trimmed.starts_with(';')
-                        && !after_trimmed.starts_with(')')
-                        && !after_trimmed.starts_with(',')
-                    {
+                    let keep_open = peek_next_token(i + 1).is_some_and(|after| {
+                        starts_with_else_keyword(after)
+                            || after.starts_with(';')
+                            || after.starts_with(')')
+                            || after.starts_with(',')
+                    });
+                    if !keep_open {
                         let seg = source[start..=i].trim();
                         if !seg.is_empty() {
                             out.push((start_line, seg));
@@ -486,8 +540,10 @@ pub(super) fn split_script_statements(source: &str) -> Vec<(usize, &str)> {
             }
             b'\n' => {
                 if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && saw_token_in_seg {
-                    let after = strip_comments_and_trim(&source[i + 1..]);
-                    if !after.starts_with("else") && !after.starts_with('{') {
+                    let keep_open = peek_next_token(i + 1).is_some_and(|after| {
+                        starts_with_else_keyword(after) || after.starts_with('{')
+                    });
+                    if !keep_open {
                         let seg = source[start..i].trim();
                         if !seg.is_empty() {
                             out.push((start_line, seg));
@@ -511,15 +567,29 @@ pub(super) fn split_script_statements(source: &str) -> Vec<(usize, &str)> {
     out
 }
 
-pub(super) fn collect_local_functions(source: &str) -> HashMap<String, (usize, String)> {
+pub(super) fn collect_local_functions_from_statements(
+    stmts: &[(usize, &str)],
+) -> HashMap<String, (usize, String)> {
     let mut map = HashMap::new();
-    for (line, raw_stmt) in split_script_statements(source) {
+    for &(line, raw_stmt) in stmts {
+        let Some(first_idx) = scan_next_non_comment_byte(raw_stmt.as_bytes(), 0) else {
+            continue;
+        };
+        if !raw_stmt[first_idx..].starts_with("function") {
+            continue;
+        }
         let stmt = strip_comments_and_trim(raw_stmt);
         if let Some((name, body)) = parse_named_function_decl(&stmt) {
             map.insert(name.to_owned(), (line, body.to_owned()));
         }
     }
     map
+}
+
+#[allow(dead_code)]
+pub(super) fn collect_local_functions(source: &str) -> HashMap<String, (usize, String)> {
+    let stmts = split_script_statements(source);
+    collect_local_functions_from_statements(&stmts)
 }
 
 pub(super) fn parse_named_function_decl(stmt: &str) -> Option<(&str, &str)> {

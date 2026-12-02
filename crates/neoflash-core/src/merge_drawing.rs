@@ -567,18 +567,22 @@ pub fn point_in_rings(pt: [f64; 2], rings: &[Vec<[f64; 2]>], fill_rule: FillRule
     }
 }
 
-/// Pre-indexed horizontal Y-slab accelerator for repeated `point_in_rings` queries.
+/// Pre-indexed dyadic Y-slab segment tree for repeated `point_in_rings` queries (`ED-23`).
 ///
-/// Because winding number contributions (`+1`, `-1`, `0`) are summed as exact `i32` integers and
-/// an edge `(a, b)` only contributes when its Y-span covers `pt[1]`, bucketing non-horizontal
-/// edges into Y-slabs produces the exact same `total_winding` as scanning all rings while testing
-/// only edges overlapping `pt[1]`'s slab.
+/// Stores each unique non-horizontal edge once in `edges` and indexes its `[s0..=s1]` slab span
+/// into at most `2 * log2(num_slabs)` canonical segment-tree nodes (replacing `O(N * 8192)` slab
+/// duplication with `O(N log S)` `u32` references). Nodes with `>= 32` edges are sorted by
+/// `max_x = a[0].max(b[0])` so `+X` ray winding skips edges strictly left of `pt[0]` in `O(log N)`
+/// while preserving exact `i32` winding parity.
 struct PreparedRings {
     fill_rule: FillRule,
     bounds: Option<([f64; 2], [f64; 2])>,
     y_min: f64,
     inv_slab_height: f64,
-    slabs: Vec<Vec<([f64; 2], [f64; 2])>>,
+    num_slabs: usize,
+    tree_base: usize,
+    edges: Vec<([f64; 2], [f64; 2])>,
+    tree: Vec<Vec<u32>>,
 }
 
 impl PreparedRings {
@@ -590,15 +594,23 @@ impl PreparedRings {
                 bounds: None,
                 y_min: 0.0,
                 inv_slab_height: 1.0,
-                slabs: Vec::new(),
+                num_slabs: 0,
+                tree_base: 0,
+                edges: Vec::new(),
+                tree: Vec::new(),
             };
         };
         let total_edges: usize = rings.iter().filter(|r| r.len() >= 3).map(|r| r.len()).sum();
-        let num_slabs = (total_edges / 4).clamp(16, 8192);
+        let num_slabs = (total_edges / 4)
+            .clamp(16, 8192)
+            .next_power_of_two()
+            .min(8192);
+        let tree_base = num_slabs;
         let y_min = min[1];
         let height = (max[1] - min[1]).max(1e-6);
         let inv_slab_height = (num_slabs as f64) / height;
-        let mut slabs = vec![Vec::new(); num_slabs];
+        let mut edges: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(total_edges);
+        let mut tree: Vec<Vec<u32>> = vec![Vec::new(); tree_base * 2];
         let max_slab = num_slabs as isize - 1;
 
         for ring in rings {
@@ -612,15 +624,40 @@ impl PreparedRings {
                 if a[1] == b[1] {
                     continue;
                 }
+                let Ok(edge_idx) = u32::try_from(edges.len()) else {
+                    break;
+                };
+                edges.push((a, b));
                 let ey_min = a[1].min(b[1]);
                 let ey_max = a[1].max(b[1]);
                 let s0 = (((ey_min - y_min) * inv_slab_height).floor() as isize).clamp(0, max_slab)
                     as usize;
                 let s1 = (((ey_max - y_min) * inv_slab_height).floor() as isize).clamp(0, max_slab)
                     as usize;
-                for slab in &mut slabs[s0..=s1] {
-                    slab.push((a, b));
+                let mut l = tree_base + s0;
+                let mut r = tree_base + s1;
+                while l <= r {
+                    if (l & 1) == 1 {
+                        tree[l].push(edge_idx);
+                        l += 1;
+                    }
+                    if (r & 1) == 0 {
+                        tree[r].push(edge_idx);
+                        r -= 1;
+                    }
+                    l >>= 1;
+                    r >>= 1;
                 }
+            }
+        }
+
+        for bucket in &mut tree {
+            if bucket.len() >= 32 {
+                bucket.sort_unstable_by(|&ia, &ib| {
+                    let (a0, a1) = edges[ia as usize];
+                    let (b0, b1) = edges[ib as usize];
+                    a0[0].max(a1[0]).total_cmp(&b0[0].max(b1[0]))
+                });
             }
         }
 
@@ -629,7 +666,10 @@ impl PreparedRings {
             bounds,
             y_min,
             inv_slab_height,
-            slabs,
+            num_slabs,
+            tree_base,
+            edges,
+            tree,
         }
     }
 
@@ -638,27 +678,46 @@ impl PreparedRings {
         let Some((min, max)) = self.bounds else {
             return false;
         };
-        if pt[0] < min[0] || pt[0] > max[0] || pt[1] < min[1] || pt[1] > max[1] {
+        if pt[0] < min[0]
+            || pt[0] > max[0]
+            || pt[1] < min[1]
+            || pt[1] > max[1]
+            || self.num_slabs == 0
+        {
             return false;
         }
-        let max_slab = self.slabs.len() as isize - 1;
+        let max_slab = self.num_slabs as isize - 1;
         let slab_idx = (((pt[1] - self.y_min) * self.inv_slab_height).floor() as isize)
             .clamp(0, max_slab) as usize;
         let mut total_winding = 0i32;
-        for &(a, b) in &self.slabs[slab_idx] {
-            if a[1] <= pt[1] {
-                if b[1] > pt[1] {
+        let mut node = self.tree_base + slab_idx;
+        while node >= 1 {
+            let bucket = &self.tree[node];
+            let start = if bucket.len() >= 32 {
+                bucket.partition_point(|&idx| {
+                    let (a, b) = self.edges[idx as usize];
+                    a[0].max(b[0]) < pt[0]
+                })
+            } else {
+                0
+            };
+            for &edge_idx in &bucket[start..] {
+                let (a, b) = self.edges[edge_idx as usize];
+                if a[1] <= pt[1] {
+                    if b[1] > pt[1] {
+                        let cross = (b[0] - a[0]) * (pt[1] - a[1]) - (pt[0] - a[0]) * (b[1] - a[1]);
+                        if cross > 0.0 {
+                            total_winding += 1;
+                        }
+                    }
+                } else if b[1] <= pt[1] {
                     let cross = (b[0] - a[0]) * (pt[1] - a[1]) - (pt[0] - a[0]) * (b[1] - a[1]);
-                    if cross > 0.0 {
-                        total_winding += 1;
+                    if cross < 0.0 {
+                        total_winding -= 1;
                     }
                 }
-            } else if b[1] <= pt[1] {
-                let cross = (b[0] - a[0]) * (pt[1] - a[1]) - (pt[0] - a[0]) * (b[1] - a[1]);
-                if cross < 0.0 {
-                    total_winding -= 1;
-                }
             }
+            node >>= 1;
         }
         match self.fill_rule {
             FillRule::NonZero => total_winding != 0,

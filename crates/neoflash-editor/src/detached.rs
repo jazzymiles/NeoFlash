@@ -153,6 +153,122 @@ pub(crate) fn scaled_size(size: [f32; 2], zoom: f32) -> [f32; 2] {
     [size[0] * zoom, size[1] * zoom]
 }
 
+/// Native monitor scale factor bridging `zoom`-scaled UI dimensions to global desktop coordinates:
+/// - `1.0` on macOS/Linux (where AppKit/winit desktop coordinates are unified logical points);
+/// - `native_pixels_per_point` (`dpi / 96.0`) on Windows (`PerMonitorV2`), where global desktop
+///   coordinates (`GetCursorPos`, `GetWindowRect`, `rc_work`) are physical screen pixels.
+pub(crate) fn viewport_native_desktop_scale(ctx: &egui::Context) -> f32 {
+    #[cfg(target_os = "windows")]
+    {
+        let zoom = ctx.zoom_factor().max(1e-3);
+        ctx.input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or_else(|| ctx.pixels_per_point() / zoom)
+            .clamp(0.25, 16.0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ctx;
+        1.0
+    }
+}
+
+pub(crate) fn viewport_desktop_scale(ctx: &egui::Context) -> f32 {
+    ctx.zoom_factor() * viewport_native_desktop_scale(ctx)
+}
+
+pub(crate) fn native_desktop_scale_for_viewport(ctx: &egui::Context, id: egui::ViewportId) -> f32 {
+    #[cfg(target_os = "windows")]
+    {
+        ctx.input(|i| {
+            i.raw
+                .viewports
+                .get(&id)
+                .and_then(|v| v.native_pixels_per_point)
+        })
+        .unwrap_or_else(|| viewport_native_desktop_scale(ctx))
+        .clamp(0.25, 16.0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (ctx, id);
+        1.0
+    }
+}
+
+pub(crate) fn outer_desktop_to_viewport_points(
+    outer_desktop: [f32; 2],
+    zoom: f32,
+    target_native_scale: f32,
+) -> egui::Pos2 {
+    let denom = (zoom.max(1e-3) * target_native_scale.max(0.25)).max(1e-3);
+    egui::pos2(outer_desktop[0] / denom, outer_desktop[1] / denom)
+}
+
+pub(crate) fn compute_mixed_dpi_window_drag_outer_px(
+    pointer_desktop: egui::Pos2,
+    grab_offset_ui: egui::Vec2,
+    target_native_scale: f32,
+) -> egui::Pos2 {
+    pointer_desktop - grab_offset_ui * target_native_scale.max(0.25)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_mixed_dpi_window_resize(
+    start_geometry: WindowGeometry,
+    start_pointer_desktop: egui::Pos2,
+    pointer_desktop: egui::Pos2,
+    edges: (bool, bool, bool, bool),
+    minimum_ui: [f32; 2],
+    maximum_ui: [f32; 2],
+    target_native_scale: f32,
+) -> WindowGeometry {
+    let scale = target_native_scale.max(0.25);
+    let (left, right, top, bottom) = edges;
+    let delta = pointer_desktop - start_pointer_desktop;
+    let min_w_px = minimum_ui[0] * scale;
+    let min_h_px = minimum_ui[1] * scale;
+    let max_w_px = maximum_ui[0].max(minimum_ui[0]) * scale;
+    let max_h_px = maximum_ui[1].max(minimum_ui[1]) * scale;
+
+    let mut left_px = start_geometry.outer_position[0];
+    let mut top_px = start_geometry.outer_position[1];
+    let mut width_px = start_geometry.inner_size[0] * scale;
+    let mut height_px = start_geometry.inner_size[1] * scale;
+    let right_px = left_px + width_px;
+    let bottom_px = top_px + height_px;
+
+    if left {
+        width_px = (right_px - (left_px + delta.x)).clamp(min_w_px, max_w_px);
+        left_px = right_px - width_px;
+    } else if right {
+        width_px = (width_px + delta.x).clamp(min_w_px, max_w_px);
+    }
+    if top {
+        height_px = (bottom_px - (top_px + delta.y)).clamp(min_h_px, max_h_px);
+        top_px = bottom_px - height_px;
+    } else if bottom {
+        height_px = (height_px + delta.y).clamp(min_h_px, max_h_px);
+    }
+
+    WindowGeometry {
+        outer_position: [left_px, top_px],
+        inner_size: [width_px / scale, height_px / scale],
+    }
+}
+
+struct Win32PhysicalDockScope;
+impl Win32PhysicalDockScope {
+    fn enter() -> Self {
+        crate::native_screens::set_win32_physical_dock_query(true);
+        Self
+    }
+}
+impl Drop for Win32PhysicalDockScope {
+    fn drop(&mut self) {
+        crate::native_screens::set_win32_physical_dock_query(false);
+    }
+}
+
 fn anchor_position(
     anchor: ToolsStageAnchor,
     stage: egui::Rect,
@@ -722,10 +838,21 @@ impl Editor {
         zoom: f32,
         extra_modifiers: egui::Modifiers,
     ) -> Option<WindowGeometry> {
+        self.live_dragged_floating_window_geometry_scaled(window_id, zoom, 1.0, extra_modifiers)
+    }
+
+    pub(crate) fn live_dragged_floating_window_geometry_scaled(
+        &self,
+        window_id: PanelId,
+        zoom: f32,
+        target_native_scale: f32,
+        extra_modifiers: egui::Modifiers,
+    ) -> Option<WindowGeometry> {
         let drag = self.detached.drag?;
         if self.dragged_whole_floating_window() != Some(window_id) {
             return None;
         }
+        let target_scale = target_native_scale.max(0.25);
         let collapsed = self.workspace.is_floating_window_collapsed(window_id);
         let stored_size = self
             .workspace
@@ -736,18 +863,27 @@ impl Editor {
                     .dock_viewports
                     .iter()
                     .find(|target| target.surface == DockSurface::Floating(window_id))
-                    .map(|target| [target.inner.width(), target.inner.height()])
+                    .map(|target| {
+                        [
+                            target.inner.width() / target_scale,
+                            target.inner.height() / target_scale,
+                        ]
+                    })
             })
             .unwrap_or_else(|| scaled_size(crate::workspace::default_window_size(window_id), zoom));
         let visible_size = [
-            stored_size[0],
+            stored_size[0] * target_scale,
             if collapsed {
-                neoflash_ui::metrics::panel_tab() * zoom
+                neoflash_ui::metrics::panel_tab() * zoom * target_scale
             } else {
-                stored_size[1]
+                stored_size[1] * target_scale
             },
         ];
-        let raw_pos = drag.pointer - drag.window_grab_offset;
+        let raw_pos = compute_mixed_dpi_window_drag_outer_px(
+            drag.pointer,
+            drag.window_grab_offset,
+            target_scale,
+        );
         let mut geometry = WindowGeometry {
             outer_position: [raw_pos.x, raw_pos.y],
             inner_size: visible_size,
@@ -761,16 +897,17 @@ impl Editor {
                 .find(|w| w.id == window_id)
                 .map(|w| w.panels())
                 .unwrap_or_else(|| vec![window_id]);
+            let dscale = zoom * target_scale;
             if !collapsed
                 && panels == [PanelId::Tools]
-                && let Some(stage) = self.tools_anchor_stage_rect(zoom)
-                && let Some((anchor, _)) = snap_tools_stage_anchor(stage, geometry, zoom)
+                && let Some(stage) = self.tools_anchor_stage_rect(dscale)
+                && let Some((anchor, _)) = snap_tools_stage_anchor(stage, geometry, dscale)
             {
                 let pos = anchor_position(
                     anchor,
                     stage,
                     geometry.inner_size,
-                    TOOLS_ANCHOR_MARGIN * zoom,
+                    TOOLS_ANCHOR_MARGIN * dscale,
                 );
                 geometry.outer_position = [pos.x, pos.y];
             } else {
@@ -778,11 +915,15 @@ impl Editor {
                     Some(window_id),
                     false,
                     geometry,
-                    zoom,
+                    dscale,
                     false,
                 );
             }
         }
+        geometry.inner_size = [
+            geometry.inner_size[0] / target_scale,
+            geometry.inner_size[1] / target_scale,
+        ];
         Some(geometry)
     }
 
@@ -816,17 +957,36 @@ impl Editor {
         let ctx = ui.ctx();
         let source = surface_viewport(self.workspace.panel_surface(panel));
         let zoom = ctx.zoom_factor();
+        let native_scale = viewport_native_desktop_scale(ctx);
+        let dscale = viewport_desktop_scale(ctx);
         let inner = ctx
             .input(|i| i.viewport().inner_rect)
             .unwrap_or_else(|| ctx.viewport_rect());
         if source == egui::ViewportId::ROOT {
-            let current = inner * zoom;
+            let current = inner * dscale;
             if let Some(view) = self
                 .detached
                 .dock_viewports
                 .iter_mut()
                 .find(|v| v.surface == DockSurface::Main)
             {
+                if (view.zoom - dscale).abs() > 1e-3 && native_scale != 1.0 {
+                    view.inner = view.inner * native_scale;
+                    view.content = view.content * native_scale;
+                    view.zoom = dscale;
+                    for target in self
+                        .detached
+                        .dock_groups
+                        .iter_mut()
+                        .filter(|g| g.surface == DockSurface::Main)
+                    {
+                        target.rect = target.rect * native_scale;
+                        target.header = target.header * native_scale;
+                        for (_, tab) in &mut target.tabs {
+                            *tab = *tab * native_scale;
+                        }
+                    }
+                }
                 let delta = current.min - view.inner.min;
                 view.inner = current;
                 view.content = view.content.translate(delta);
@@ -870,7 +1030,7 @@ impl Editor {
                     )
             })
         {
-            let global = (inner.min + pos.to_vec2()) * zoom;
+            let global = (inner.min + pos.to_vec2()) * dscale;
             let origin = anchor_min.unwrap_or(response.rect.min);
             let modifiers = ctx.input(effective_modifiers);
             self.detached.command_held = modifiers_suppress_dock(modifiers);
@@ -996,11 +1156,13 @@ impl Editor {
                     .and_then(|w| w.geometry)
             {
                 let zoom = ctx.zoom_factor();
+                let target_scale = native_desktop_scale_for_viewport(ctx, viewport(window_id));
                 ctx.send_viewport_cmd_to(
                     viewport(window_id),
-                    egui::ViewportCommand::OuterPosition(egui::pos2(
-                        saved.outer_position[0] / zoom,
-                        saved.outer_position[1] / zoom,
+                    egui::ViewportCommand::OuterPosition(outer_desktop_to_viewport_points(
+                        saved.outer_position,
+                        zoom,
+                        target_scale,
                     )),
                 );
             }
@@ -1012,6 +1174,7 @@ impl Editor {
             return;
         }
         let zoom = ctx.zoom_factor();
+        let dscale = viewport_desktop_scale(ctx);
         let inner = ctx
             .input(|i| i.viewport().inner_rect)
             .unwrap_or_else(|| ctx.viewport_rect());
@@ -1035,7 +1198,7 @@ impl Editor {
                 }
             }
             (
-                pointer.map(|pos| (inner.min + pos.to_vec2()) * zoom),
+                pointer.map(|pos| (inner.min + pos.to_vec2()) * dscale),
                 released,
             )
         });
@@ -1069,23 +1232,29 @@ impl Editor {
             self.detached.drag_preview = None;
             return;
         }
-        drag.moved |= drag.pointer.distance(drag.started) >= 8. * zoom;
+        drag.moved |= drag.pointer.distance(drag.started) >= 8. * dscale;
         self.detached.drag = Some(drag);
         if drag.moved
             && !drag.released
             && let Some(window_id) = self.dragged_whole_floating_window()
-            && let Some(snapped) =
-                self.live_dragged_floating_window_geometry(window_id, zoom, frame_mods)
         {
-            let logical_pos =
-                egui::pos2(snapped.outer_position[0], snapped.outer_position[1]) / zoom;
-            if drag.last_sent_outer_pos != Some(logical_pos) {
-                drag.last_sent_outer_pos = Some(logical_pos);
-                self.detached.drag = Some(drag);
-                ctx.send_viewport_cmd_to(
-                    viewport(window_id),
-                    egui::ViewportCommand::OuterPosition(logical_pos),
-                );
+            let target_scale = native_desktop_scale_for_viewport(ctx, viewport(window_id));
+            if let Some(snapped) = self.live_dragged_floating_window_geometry_scaled(
+                window_id,
+                zoom,
+                target_scale,
+                frame_mods,
+            ) {
+                let logical_pos =
+                    outer_desktop_to_viewport_points(snapped.outer_position, zoom, target_scale);
+                if drag.last_sent_outer_pos != Some(logical_pos) {
+                    drag.last_sent_outer_pos = Some(logical_pos);
+                    self.detached.drag = Some(drag);
+                    ctx.send_viewport_cmd_to(
+                        viewport(window_id),
+                        egui::ViewportCommand::OuterPosition(logical_pos),
+                    );
+                }
             }
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -1109,7 +1278,10 @@ impl Editor {
         let suppress_dock = modifiers_suppress_dock(effective_mods) || self.detached.command_held;
         let suppress_snap = modifiers_suppress_snap(effective_mods);
         let hit = (drag.moved && !suppress_dock)
-            .then(|| self.dock_hit(drag.pointer, ctx.zoom_factor()))
+            .then(|| {
+                let _phys = Win32PhysicalDockScope::enter();
+                self.dock_hit(drag.pointer, viewport_desktop_scale(ctx))
+            })
             .flatten();
         self.detached.drag = None;
         let preview = self.detached.drag_preview.take();
@@ -1181,34 +1353,50 @@ impl Editor {
                     ),
                 })
             };
+            let target_scale = whole_window
+                .map(|w| native_desktop_scale_for_viewport(ctx, viewport(w)))
+                .unwrap_or_else(|| viewport_native_desktop_scale(ctx));
             let grab_offset = if whole_floating {
-                drag.window_grab_offset
+                drag.window_grab_offset * target_scale
             } else if let Some(preview) = preview {
                 geometry.inner_size = preview.size.into();
-                preview.grab_offset
+                preview.grab_offset * target_scale
             } else {
-                drag.grab_offset
+                drag.grab_offset * target_scale
             };
             let position = drag.pointer - grab_offset;
             geometry.outer_position = [position.x, position.y];
             let mut anchor = None;
             if !suppress_snap {
+                let dscale = zoom * target_scale;
+                let mut snap_geom = WindowGeometry {
+                    outer_position: geometry.outer_position,
+                    inner_size: [
+                        geometry.inner_size[0] * target_scale,
+                        geometry.inner_size[1] * target_scale,
+                    ],
+                };
                 if !collapsed_whole
                     && panels == [PanelId::Tools]
-                    && let Some(stage) = self.tools_anchor_stage_rect(zoom)
+                    && let Some(stage) = self.tools_anchor_stage_rect(dscale)
                     && let Some((snapped, snapped_geometry)) =
-                        snap_tools_stage_anchor(stage, geometry, zoom)
+                        snap_tools_stage_anchor(stage, snap_geom, dscale)
                 {
                     anchor = Some(snapped);
-                    geometry = snapped_geometry;
+                    geometry.outer_position = snapped_geometry.outer_position;
+                    geometry.inner_size = [
+                        snapped_geometry.inner_size[0] / target_scale,
+                        snapped_geometry.inner_size[1] / target_scale,
+                    ];
                 } else {
-                    geometry = self.snap_floating_geometry_for_window(
+                    snap_geom = self.snap_floating_geometry_for_window(
                         whole_window,
                         collapsed_whole,
-                        geometry,
-                        zoom,
+                        snap_geom,
+                        dscale,
                         false,
                     );
+                    geometry.outer_position = snap_geom.outer_position;
                 }
             }
             let window = if let Some(window) = whole_window {
@@ -1227,6 +1415,7 @@ impl Editor {
             self.detached
                 .pending_outer_positions
                 .insert(window, (snapped_outer, 2));
+            let win_target_scale = native_desktop_scale_for_viewport(ctx, viewport(window));
             let live_height = if self.workspace.is_floating_window_collapsed(window) {
                 neoflash_ui::metrics::panel_tab()
             } else {
@@ -1234,7 +1423,11 @@ impl Editor {
             };
             ctx.send_viewport_cmd_to(
                 viewport(window),
-                egui::ViewportCommand::OuterPosition(snapped_outer / zoom),
+                egui::ViewportCommand::OuterPosition(outer_desktop_to_viewport_points(
+                    geometry.outer_position,
+                    zoom,
+                    win_target_scale,
+                )),
             );
             ctx.send_viewport_cmd_to(
                 viewport(window),
@@ -1392,12 +1585,13 @@ impl Editor {
         let suppress_snap = modifiers_suppress_snap(effective_mods);
         let whole_window = self.dragged_whole_floating_window();
         let whole_floating = whole_window.is_some();
+        let _phys = Win32PhysicalDockScope::enter();
         if matches!(surface, DockSurface::Floating(id) if whole_window == Some(id)) {
             if !suppress_dock
                 && crate::native_screens::pointer_state().is_some()
                 && let Some(hit) = self.dock_hit(drag.pointer, view.zoom)
             {
-                let pointer = (drag.window_grab_offset / view.zoom).to_pos2();
+                let pointer = (drag.window_grab_offset / ctx.zoom_factor()).to_pos2();
                 neoflash_ui::components::drag_ghost_at(
                     &painter,
                     ctx,
@@ -1616,18 +1810,45 @@ impl Editor {
 
     pub(crate) fn detached_panels(&mut self, ctx: &egui::Context) {
         let zoom = ctx.zoom_factor();
+        let root_native_scale = viewport_native_desktop_scale(ctx);
+        let root_dscale = viewport_desktop_scale(ctx);
         let root_rect = ctx.viewport_rect();
-        self.detached.root_inner =
-            Some(ctx.input(|i| i.viewport().inner_rect).unwrap_or(root_rect) * zoom);
+        let root_inner_desktop =
+            ctx.input(|i| i.viewport().inner_rect).unwrap_or(root_rect) * root_dscale;
+        self.detached.root_inner = Some(root_inner_desktop);
+        if root_native_scale != 1.0
+            && let Some(view) = self
+                .detached
+                .dock_viewports
+                .iter_mut()
+                .find(|v| v.surface == DockSurface::Main)
+            && (view.zoom - root_dscale).abs() > 1e-3
+        {
+            view.inner = view.inner * root_native_scale;
+            view.content = view.content * root_native_scale;
+            view.zoom = root_dscale;
+            for target in self
+                .detached
+                .dock_groups
+                .iter_mut()
+                .filter(|g| g.surface == DockSurface::Main)
+            {
+                target.rect = target.rect * root_native_scale;
+                target.header = target.header * root_native_scale;
+                for (_, tab) in &mut target.tabs {
+                    *tab = *tab * root_native_scale;
+                }
+            }
+        }
         self.continue_panel_drag(ctx);
         let fallback = ctx.input(|i| {
             let rect = i.viewport().outer_rect.unwrap_or(root_rect);
             ScreenRect {
-                origin: [rect.min.x * zoom, rect.min.y * zoom],
-                size: [rect.width() * zoom, rect.height() * zoom],
+                origin: [rect.min.x * root_dscale, rect.min.y * root_dscale],
+                size: [rect.width() * root_dscale, rect.height() * root_dscale],
             }
         });
-        let tools_stage = self.tools_anchor_stage_rect(zoom);
+        let tools_stage = self.tools_anchor_stage_rect(root_dscale);
         let mut topology_changed = false;
         if self
             .detached
@@ -1746,6 +1967,7 @@ impl Editor {
                 ],
                 zoom,
             );
+            let win_native_scale = native_desktop_scale_for_viewport(ctx, id);
             let saved = window.geometry;
             let mut desired = saved.unwrap_or(WindowGeometry {
                 outer_position: [fallback.origin[0] + 40., fallback.origin[1] + 40.],
@@ -1759,16 +1981,51 @@ impl Editor {
                 && panels == [PanelId::Tools]
                 && let (Some(anchor), Some(stage)) = (window.tools_anchor, tools_stage)
             {
-                desired = apply_tools_stage_anchor(anchor, stage, desired, zoom);
+                let mut desktop_desired = WindowGeometry {
+                    outer_position: desired.outer_position,
+                    inner_size: [
+                        desired.inner_size[0] * win_native_scale,
+                        desired.inner_size[1] * win_native_scale,
+                    ],
+                };
+                desktop_desired = apply_tools_stage_anchor(
+                    anchor,
+                    stage,
+                    desktop_desired,
+                    zoom * win_native_scale,
+                );
+                desired = WindowGeometry {
+                    outer_position: desktop_desired.outer_position,
+                    inner_size: [
+                        desktop_desired.inner_size[0] / win_native_scale,
+                        desktop_desired.inner_size[1] / win_native_scale,
+                    ],
+                };
             }
-            let geometry = recover_geometry_with_bounds(
+            let recovered_desktop = recover_geometry_with_bounds(
                 panel,
-                Some(desired),
-                minimum,
-                root_maximum,
+                Some(WindowGeometry {
+                    outer_position: desired.outer_position,
+                    inner_size: [
+                        desired.inner_size[0] * win_native_scale,
+                        desired.inner_size[1] * win_native_scale,
+                    ],
+                }),
+                [minimum[0] * win_native_scale, minimum[1] * win_native_scale],
+                [
+                    root_maximum[0] * win_native_scale,
+                    root_maximum[1] * win_native_scale,
+                ],
                 &self.detached.monitors,
                 fallback,
             );
+            let geometry = WindowGeometry {
+                outer_position: recovered_desktop.outer_position,
+                inner_size: [
+                    recovered_desktop.inner_size[0] / win_native_scale,
+                    recovered_desktop.inner_size[1] / win_native_scale,
+                ],
+            };
             let anchored =
                 !active_resize_or_drag && window.tools_anchor.is_some() && saved != Some(geometry);
             let recovering =
@@ -1789,13 +2046,13 @@ impl Editor {
                     .join(" + ")
             );
             let win_height_px = if collapsed {
-                neoflash_ui::metrics::panel_tab() * zoom
+                neoflash_ui::metrics::panel_tab() * zoom * win_native_scale
             } else {
-                geometry.inner_size[1]
+                geometry.inner_size[1] * win_native_scale
             };
             let win_screen_rect = egui::Rect::from_min_size(
                 egui::pos2(geometry.outer_position[0], geometry.outer_position[1]),
-                egui::vec2(geometry.inner_size[0], win_height_px),
+                egui::vec2(geometry.inner_size[0] * win_native_scale, win_height_px),
             );
             if !visible_panels.is_empty() {
                 floating_windows.push((window_id, title.clone(), win_screen_rect));
@@ -1847,11 +2104,13 @@ impl Editor {
                 } else {
                     geometry.inner_size[1] / zoom
                 };
+                let init_pos = outer_desktop_to_viewport_points(
+                    geometry.outer_position,
+                    zoom,
+                    win_native_scale,
+                );
                 builder = builder
-                    .with_position([
-                        geometry.outer_position[0] / zoom,
-                        geometry.outer_position[1] / zoom,
-                    ])
+                    .with_position([init_pos.x, init_pos.y])
                     .with_inner_size([geometry.inner_size[0] / zoom, initial_height]);
                 if self
                     .workspace
@@ -1863,9 +2122,10 @@ impl Editor {
                 if recovering {
                     ctx.send_viewport_cmd_to(
                         id,
-                        egui::ViewportCommand::OuterPosition(egui::pos2(
-                            geometry.outer_position[0] / zoom,
-                            geometry.outer_position[1] / zoom,
+                        egui::ViewportCommand::OuterPosition(outer_desktop_to_viewport_points(
+                            geometry.outer_position,
+                            zoom,
+                            win_native_scale,
                         )),
                     );
                 }
@@ -1920,15 +2180,18 @@ impl Editor {
                     self.detached.rendering_floating_window = prev_floating;
                     return;
                 }
+                let live_native_scale = viewport_native_desktop_scale(ctx);
+                let live_dscale = viewport_desktop_scale(ctx);
                 let awaiting_outer_sync = if ctx.input(|i| i.viewport().close_requested()) {
                     self.detached.pending_outer_positions.remove(&window_id);
                     false
                 } else if let Some((expected_outer, remaining)) =
                     self.detached.pending_outer_positions.get_mut(&window_id)
                 {
+                    let expected_pos = *expected_outer;
                     let caught_up = ctx.input(|i| {
                         i.viewport().outer_rect.is_some_and(|outer| {
-                            (outer.min * zoom).distance(*expected_outer) <= 1.0
+                            (outer.min * live_dscale).distance(expected_pos) <= 1.5
                         })
                     });
                     if caught_up || *remaining == 0 {
@@ -1936,6 +2199,13 @@ impl Editor {
                         false
                     } else {
                         *remaining -= 1;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                            outer_desktop_to_viewport_points(
+                                [expected_pos.x, expected_pos.y],
+                                zoom,
+                                live_native_scale,
+                            ),
+                        ));
                         true
                     }
                 } else {
@@ -1960,7 +2230,7 @@ impl Editor {
                         .find(|w| w.id == window_id)
                         .and_then(|w| w.geometry)
                 {
-                    prev.outer_position = [outer.min.x * zoom, outer.min.y * zoom];
+                    prev.outer_position = [outer.min.x * live_dscale, outer.min.y * live_dscale];
                     if self.workspace.remember_floating_geometry(window_id, prev) {
                         self.persist_workspace_requested = true;
                     }
@@ -1992,7 +2262,10 @@ impl Editor {
                             raw_w,
                             raw_h,
                             WindowGeometry {
-                                outer_position: [outer.min.x * zoom, outer.min.y * zoom],
+                                outer_position: [
+                                    outer.min.x * live_dscale,
+                                    outer.min.y * live_dscale,
+                                ],
                                 inner_size: [
                                     raw_w.clamp(minimum[0], root_maximum[0]),
                                     raw_h.clamp(minimum[1], root_maximum[1]),
@@ -2033,14 +2306,33 @@ impl Editor {
                             geometry.inner_size[1] / zoom,
                         )));
                     }
-                    geometry = recover_geometry_with_bounds(
+                    let recovered_live = recover_geometry_with_bounds(
                         panel,
-                        Some(geometry),
-                        minimum,
-                        root_maximum,
+                        Some(WindowGeometry {
+                            outer_position: geometry.outer_position,
+                            inner_size: [
+                                geometry.inner_size[0] * live_native_scale,
+                                geometry.inner_size[1] * live_native_scale,
+                            ],
+                        }),
+                        [
+                            minimum[0] * live_native_scale,
+                            minimum[1] * live_native_scale,
+                        ],
+                        [
+                            root_maximum[0] * live_native_scale,
+                            root_maximum[1] * live_native_scale,
+                        ],
                         &self.detached.monitors,
                         fallback,
                     );
+                    geometry = WindowGeometry {
+                        outer_position: recovered_live.outer_position,
+                        inner_size: [
+                            recovered_live.inner_size[0] / live_native_scale,
+                            recovered_live.inner_size[1] / live_native_scale,
+                        ],
+                    };
                     if self
                         .workspace
                         .remember_floating_geometry(window_id, geometry)
@@ -2117,6 +2409,32 @@ impl Editor {
                                 zoom,
                             );
                         });
+                    if live_native_scale != 1.0 {
+                        let float_surface = DockSurface::Floating(window_id);
+                        if let Some(view) = self
+                            .detached
+                            .dock_viewports
+                            .iter_mut()
+                            .find(|v| v.surface == float_surface)
+                            && (view.zoom - live_dscale).abs() > 1e-3
+                        {
+                            view.inner = view.inner * live_native_scale;
+                            view.content = view.content * live_native_scale;
+                            view.zoom = live_dscale;
+                            for target in self
+                                .detached
+                                .dock_groups
+                                .iter_mut()
+                                .filter(|g| g.surface == float_surface)
+                            {
+                                target.rect = target.rect * live_native_scale;
+                                target.header = target.header * live_native_scale;
+                                for (_, tab) in &mut target.tabs {
+                                    *tab = *tab * live_native_scale;
+                                }
+                            }
+                        }
+                    }
                     if !open {
                         self.consume_unhandled_floating_file_drop(ctx);
                         self.close_floating_window(window_id);
@@ -3108,6 +3426,8 @@ impl Editor {
             return;
         }
         let is_tools_only = panels == [PanelId::Tools];
+        let win_native_scale = viewport_native_desktop_scale(ctx);
+        let dscale = viewport_desktop_scale(ctx);
         if let Some(resize) = self
             .detached
             .resize
@@ -3116,10 +3436,13 @@ impl Editor {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.workspace
                     .remember_floating_geometry(window_id, resize.start_geometry);
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                    resize.start_geometry.outer_position[0] / zoom,
-                    resize.start_geometry.outer_position[1] / zoom,
-                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    outer_desktop_to_viewport_points(
+                        resize.start_geometry.outer_position,
+                        zoom,
+                        win_native_scale,
+                    ),
+                ));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                     resize.start_geometry.inner_size[0] / zoom,
                     resize.start_geometry.inner_size[1] / zoom,
@@ -3149,7 +3472,7 @@ impl Editor {
                         _ => {}
                     }
                 }
-                (ptr.map(|p| (inner.min + p.to_vec2()) * zoom), rel)
+                (ptr.map(|p| (inner.min + p.to_vec2()) * dscale), rel)
             });
             let (pointer, down) = if let Some((pos, down)) = crate::native_screens::pointer_state()
             {
@@ -3160,48 +3483,36 @@ impl Editor {
                     !local_released && ctx.input(|i| i.pointer.primary_down()),
                 )
             };
-            let delta = pointer - resize.start_pointer;
-            let mut left_px = resize.start_geometry.outer_position[0];
-            let mut top_px = resize.start_geometry.outer_position[1];
-            let right_px = left_px + resize.start_geometry.inner_size[0];
-            let bottom_px = top_px + resize.start_geometry.inner_size[1];
-            let mut width_px = resize.start_geometry.inner_size[0];
-            let mut height_px = resize.start_geometry.inner_size[1];
-            let max_w = maximum[0].max(minimum[0]);
-            let max_h = maximum[1].max(minimum[1]);
-            if resize.left {
-                width_px = (right_px - (left_px + delta.x)).clamp(minimum[0], max_w);
-                left_px = right_px - width_px;
-            } else if resize.right {
-                width_px = (width_px + delta.x).clamp(minimum[0], max_w);
+            let mut geometry = compute_mixed_dpi_window_resize(
+                resize.start_geometry,
+                resize.start_pointer,
+                pointer,
+                (
+                    resize.left,
+                    resize.right,
+                    !is_tools_only && resize.top,
+                    !is_tools_only && resize.bottom,
+                ),
+                minimum,
+                maximum,
+                win_native_scale,
+            );
+            if is_tools_only && let Some(desired_h) = self.detached.tools_desired_inner_height {
+                geometry.inner_size[1] =
+                    (desired_h * zoom).clamp(minimum[1], maximum[1].max(minimum[1]));
             }
-            if !is_tools_only {
-                if resize.top {
-                    height_px = (bottom_px - (top_px + delta.y)).clamp(minimum[1], max_h);
-                    top_px = bottom_px - height_px;
-                } else if resize.bottom {
-                    height_px = (height_px + delta.y).clamp(minimum[1], max_h);
-                }
-            } else if let Some(desired_h) = self.detached.tools_desired_inner_height {
-                height_px = (desired_h * zoom).clamp(minimum[1], max_h);
-            }
-            let geometry = WindowGeometry {
-                outer_position: [left_px, top_px],
-                inner_size: [width_px, height_px],
-            };
             if self
                 .workspace
                 .remember_floating_geometry(window_id, geometry)
             {
                 self.persist_workspace_requested = true;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                left_px / zoom,
-                top_px / zoom,
-            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                outer_desktop_to_viewport_points(geometry.outer_position, zoom, win_native_scale),
+            ));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                width_px / zoom,
-                height_px / zoom,
+                geometry.inner_size[0] / zoom,
+                geometry.inner_size[1] / zoom,
             )));
             if !down {
                 self.detached.resize = None;
@@ -3282,7 +3593,7 @@ impl Editor {
                 .unwrap_or(viewport_rect);
             let start_pointer = crate::native_screens::pointer_state()
                 .map(|(p, _)| p)
-                .unwrap_or_else(|| (inner.min + pos.to_vec2()) * zoom);
+                .unwrap_or_else(|| (inner.min + pos.to_vec2()) * dscale);
             self.detached.resize = Some(FloatingResize {
                 window_id,
                 left,

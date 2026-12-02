@@ -19,6 +19,9 @@ The patch is deliberately local to `src/lib.rs`:
    instead of leaving `egui::PointerState` stuck down (`T-505`), and synchronize `egui_input.focused`
    from `window.has_focus()` in `take_egui_input` so hidden-at-creation windows and multi-viewport
    focus transitions never leave an active window marked unfocused (`T-505`).
+3. Match `TouchPhase::{Moved, Ended, Cancelled}` strictly against `Some(touch.id)` and release the
+   emulated primary pointer offscreen on `TouchPhase::Cancelled` so cancelled touches neither leave
+   `primary_down` stuck nor synthesize a click (`T-511`).
 
 The existing clipboard read, CRLF normalization, empty/error behavior, shortcut
 recognition, key-repeat policy and all other event translation remain unchanged.

@@ -580,46 +580,25 @@ impl WorkspacePrefs {
     /// Replace the layout with a built-in template, keeping theme and remembered window geometry.
     pub fn apply_template(&mut self, template: WorkspaceTemplate) {
         let (dock, panels, active_bottom) = template.layout();
-        *self = Self {
-            theme: self.theme,
-            density: self.density,
-            stage_toolbar: self.stage_toolbar,
-            color_picker_expanded: self.color_picker_expanded,
-            ui_scale: self.ui_scale,
-            undo_levels: self.undo_levels,
-            shift_select: self.shift_select,
-            onion_range: self.onion_range,
-            default_ease: self.default_ease,
-            text_font: std::mem::take(&mut self.text_font),
-            text_size: self.text_size,
-            paste_in_place: self.paste_in_place,
-            general: std::mem::take(&mut self.general),
-            code_editor: CodeEditorPrefs {
-                actions_sidebar: true,
-                ..std::mem::take(&mut self.code_editor)
-            },
-            timeline_prefs: std::mem::take(&mut self.timeline_prefs),
-            drawing: std::mem::take(&mut self.drawing),
-            tools: std::mem::take(&mut self.tools),
-            text_prefs: std::mem::take(&mut self.text_prefs),
-            clipboard_prefs: std::mem::take(&mut self.clipboard_prefs),
-            publish: std::mem::take(&mut self.publish),
-            shortcuts: std::mem::take(&mut self.shortcuts),
-            view_defaults: self.view_defaults.take(),
-            recent_colors: std::mem::take(&mut self.recent_colors),
-            custom_swatches: std::mem::take(&mut self.custom_swatches),
-            used_colors_only_on_stage: self.used_colors_only_on_stage,
-            document_defaults: self.document_defaults.take(),
-            named_presets: std::mem::take(&mut self.named_presets),
-            dock,
-            panels,
-            active_bottom,
-            template,
-            ..Self::default()
+        self.dock = dock;
+        self.panels = panels;
+        self.active_bottom = active_bottom;
+        self.template = template;
+        self.sizes = PanelSizes::default();
+        self.detached = DetachedPanels::default();
+        self.floating.clear();
+        self.collapsed_floating.clear();
+        self.active_named_preset = None;
+        self.unsaved_layout = false;
+        self.code_editor.actions_sidebar = true;
+        self.timeline = if template == WorkspaceTemplate::VideoEdit {
+            TimelineView {
+                preview: FramePreview::Layer,
+                ..TimelineView::default()
+            }
+        } else {
+            TimelineView::default()
         };
-        if template == WorkspaceTemplate::VideoEdit {
-            self.timeline.preview = FramePreview::Layer;
-        }
         self.sanitize();
     }
 }

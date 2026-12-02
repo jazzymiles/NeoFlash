@@ -46,6 +46,12 @@ if [ -n "$(/usr/bin/git status --porcelain=v1 --untracked-files=all)" ]; then
   printf '%s\n' 'Refusing to notarize source files that do not exactly match HEAD.' >&2
   exit 1
 fi
+if [ "$(/usr/bin/git rev-parse --is-shallow-repository)" = "true" ]; then
+  printf '%s\n' 'Refusing to notarize a shallow checkout: the real build number is unavailable.' >&2
+  exit 1
+fi
+head_commit="$(/usr/bin/git rev-parse --verify HEAD)"
+head_build_number="$(/usr/bin/git rev-list --count HEAD)"
 
 tool_overrides_active=0
 for override_var in \
@@ -265,8 +271,73 @@ else:
 PY
 }
 
-# Fail closed before staging if the existing 5-artifact release set in dist/ is inconsistent.
+verify_app_matches_checkout_head() {
+  "$python3_bin" - \
+    "$app_dir/Contents/Info.plist" \
+    "$app_dir/Contents/MacOS/neoflash-editor" \
+    "$version" \
+    "$head_commit" \
+    "$head_build_number" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+editor_bin = Path(sys.argv[2])
+expected_version = sys.argv[3]
+expected_commit = sys.argv[4]
+expected_build = sys.argv[5]
+
+try:
+    plist = plistlib.loads(plist_path.read_bytes())
+except Exception as exc:
+    sys.stderr.write(f"Error: could not parse {plist_path}: {exc}\n")
+    sys.exit(1)
+
+if not isinstance(plist, dict):
+    sys.stderr.write(f"Error: {plist_path} root must be a dictionary.\n")
+    sys.exit(1)
+
+checks = (
+    ("CFBundleShortVersionString", expected_version),
+    ("CFBundleVersion", expected_build),
+    ("NeoFlashGitCommit", expected_commit),
+    ("NeoFlashBuildProfile", "release"),
+)
+for key, expected in checks:
+    actual = plist.get(key)
+    if actual != expected:
+        sys.stderr.write(
+            f"Error: {plist_path} {key}={actual!r} does not match checkout HEAD ({expected!r}). "
+            "Rebuild with ./scripts/package-macos.sh release --beta-release at HEAD first.\n"
+        )
+        sys.exit(1)
+
+bin_bytes = editor_bin.read_bytes()
+marker_prefix = b"__NEOFLASH_BUILD_IDENTITY__:v1:"
+expected_marker = (
+    f"__NEOFLASH_BUILD_IDENTITY__:v1:version={expected_version}:"
+    f"commit={expected_commit}:build={expected_build}\n"
+).encode("utf-8")
+if marker_prefix in bin_bytes:
+    if expected_marker not in bin_bytes:
+        sys.stderr.write(
+            f"Error: {editor_bin} embedded build identity marker does not match HEAD "
+            f"(version={expected_version}, commit={expected_commit}, build={expected_build}).\n"
+        )
+        sys.exit(1)
+elif expected_commit.encode("utf-8") not in bin_bytes:
+    sys.stderr.write(
+        f"Error: {editor_bin} does not embed current HEAD commit {expected_commit}.\n"
+    )
+    sys.exit(1)
+PY
+}
+
+# Fail closed before staging if the existing 5-artifact release set in dist/ is inconsistent
+# or was built from a different Git revision than HEAD.
 verify_manifest_exact "$dist_dir" "$sums_path"
+verify_app_matches_checkout_head
 
 work_parent="${NEOFLASH_NOTARIZE_WORK_PARENT:-$project_root/target/notarize-macos-beta}"
 work_parent_created=0

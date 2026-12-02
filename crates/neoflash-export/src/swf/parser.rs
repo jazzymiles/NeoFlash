@@ -101,6 +101,8 @@ pub(super) enum SwfExpr {
     Function {
         name: Option<String>,
         params: Vec<String>,
+        param_types: Vec<Option<String>>,
+        return_type: Option<String>,
         opt_defaults: Vec<AbcOptDefault>,
         rest_param: Option<String>,
         body: Vec<SwfStmt>,
@@ -353,6 +355,7 @@ pub(super) fn swf_expr_exceeds_depth(root: &SwfExpr, max_depth: usize) -> bool {
 pub(super) enum SwfStmt {
     VarDecl {
         name: String,
+        type_ann: Option<String>,
         init: Option<SwfExpr>,
     },
     Assign {
@@ -404,6 +407,8 @@ pub(super) enum SwfStmt {
     FunctionDecl {
         name: String,
         params: Vec<String>,
+        param_types: Vec<Option<String>>,
+        return_type: Option<String>,
         opt_defaults: Vec<AbcOptDefault>,
         rest_param: Option<String>,
         body: Vec<SwfStmt>,
@@ -483,7 +488,12 @@ pub(super) fn tokenize_swf_script(source: &str) -> Result<Vec<SwfToken>, String>
 }
 
 pub(super) type TokenizedSwfScript = (Vec<SwfToken>, Vec<(usize, usize)>);
-pub(super) type ParsedFnParams = (Vec<String>, Vec<AbcOptDefault>, Option<String>);
+pub(super) type ParsedFnParams = (
+    Vec<String>,
+    Vec<Option<String>>,
+    Vec<AbcOptDefault>,
+    Option<String>,
+);
 
 pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSwfScript, String> {
     if source.len() > 1_048_576 {
@@ -1525,13 +1535,17 @@ impl SwfParser {
                     self.pos += 1;
                     loop {
                         let name = self.expect_ident()?;
-                        self.skip_type_annotation()?;
+                        let type_ann = self.parse_optional_type_name()?;
                         let init = if self.eat(&SwfToken::Assign) {
                             Some(self.parse_expr()?)
                         } else {
                             None
                         };
-                        out.push(SwfStmt::VarDecl { name, init });
+                        out.push(SwfStmt::VarDecl {
+                            name,
+                            type_ann,
+                            init,
+                        });
                         if !self.eat(&SwfToken::Comma) {
                             break;
                         }
@@ -1652,7 +1666,7 @@ impl SwfParser {
                         {
                             self.pos += 1;
                             let name = self.expect_ident()?;
-                            self.skip_type_annotation()?;
+                            let type_ann = self.parse_optional_type_name()?;
                             if self.peek() == Some(&SwfToken::Ident("in".to_owned())) {
                                 self.pos += 1;
                                 self.allow_in = saved_allow_in;
@@ -1675,6 +1689,7 @@ impl SwfParser {
                             };
                             init_stmts.push(SwfStmt::VarDecl {
                                 name,
+                                type_ann,
                                 init: init_val,
                             });
                         } else {
@@ -1732,9 +1747,9 @@ impl SwfParser {
                 "function" => {
                     self.pos += 1;
                     let name = self.expect_ident()?;
-                    let (params, opt_defaults, rest_param) =
+                    let (params, param_types, opt_defaults, rest_param) =
                         self.parse_fn_params_with_defaults()?;
-                    self.skip_type_annotation()?;
+                    let return_type = self.parse_optional_type_name()?;
                     self.expect(&SwfToken::LBrace)?;
                     self.function_depth += 1;
                     let body = self.parse_stmt_list(true)?;
@@ -1749,6 +1764,8 @@ impl SwfParser {
                     out.push(SwfStmt::FunctionDecl {
                         name,
                         params,
+                        param_types,
+                        return_type,
                         opt_defaults,
                         rest_param,
                         body,
@@ -2003,6 +2020,7 @@ impl SwfParser {
     pub(super) fn parse_fn_params_with_defaults(&mut self) -> Result<ParsedFnParams, String> {
         self.expect(&SwfToken::LParen)?;
         let mut params = Vec::new();
+        let mut param_types = Vec::new();
         let mut opt_defaults = Vec::new();
         let mut rest_param = None;
         if !self.eat(&SwfToken::RParen) {
@@ -2018,7 +2036,7 @@ impl SwfParser {
                 let param_tok_pos = self.pos;
                 let (line, col) = self.span_at(param_tok_pos);
                 let pname = self.expect_ident()?;
-                self.skip_type_annotation()?;
+                let ptype = self.parse_optional_type_name()?;
                 if self.eat(&SwfToken::Assign) {
                     let def_expr = self.parse_expr()?;
                     if self.is_avm2 {
@@ -2032,6 +2050,7 @@ impl SwfParser {
                     ));
                 }
                 params.push(pname);
+                param_types.push(ptype);
                 if self.eat(&SwfToken::Comma) {
                     continue;
                 }
@@ -2039,7 +2058,7 @@ impl SwfParser {
                 break;
             }
         }
-        Ok((params, opt_defaults, rest_param))
+        Ok((params, param_types, opt_defaults, rest_param))
     }
 
     pub(super) fn parse_simple_assign_or_expr_stmt(&mut self) -> Result<SwfStmt, String> {
@@ -2573,21 +2592,23 @@ impl SwfParser {
     pub(super) fn try_parse_arrow_after_lparen(&mut self) -> Result<Option<SwfExpr>, String> {
         let saved_pos = self.pos;
         let mut params = Vec::new();
+        let mut param_types = Vec::new();
         if !self.eat(&SwfToken::RParen) {
             loop {
                 let Some(SwfToken::Ident(pname)) = self.next() else {
                     self.pos = saved_pos;
                     return Ok(None);
                 };
-                if self.skip_type_annotation().is_err() {
+                let Ok(ptype) = self.parse_optional_type_name() else {
                     self.pos = saved_pos;
                     return Ok(None);
-                }
+                };
                 if self.eat(&SwfToken::Assign) && self.parse_expr().is_err() {
                     self.pos = saved_pos;
                     return Ok(None);
                 }
                 params.push(pname);
+                param_types.push(ptype);
                 if self.eat(&SwfToken::Comma) {
                     continue;
                 }
@@ -2598,10 +2619,15 @@ impl SwfParser {
                 break;
             }
         }
-        if self.peek() == Some(&SwfToken::Colon) && self.skip_type_annotation().is_err() {
-            self.pos = saved_pos;
-            return Ok(None);
-        }
+        let return_type = if self.peek() == Some(&SwfToken::Colon) {
+            let Ok(rt) = self.parse_optional_type_name() else {
+                self.pos = saved_pos;
+                return Ok(None);
+            };
+            rt
+        } else {
+            None
+        };
         if !self.eat(&SwfToken::FatArrow) {
             self.pos = saved_pos;
             return Ok(None);
@@ -2610,6 +2636,8 @@ impl SwfParser {
         Ok(Some(SwfExpr::Function {
             name: None,
             params,
+            param_types,
+            return_type,
             opt_defaults: Vec::new(),
             rest_param: None,
             body,
@@ -2657,9 +2685,9 @@ impl SwfParser {
                     } else {
                         None
                     };
-                    let (params, opt_defaults, rest_param) =
+                    let (params, param_types, opt_defaults, rest_param) =
                         self.parse_fn_params_with_defaults()?;
-                    self.skip_type_annotation()?;
+                    let return_type = self.parse_optional_type_name()?;
                     self.expect(&SwfToken::LBrace)?;
                     let prev_in_fn_expr = self.in_function_expression;
                     self.function_depth += 1;
@@ -2678,6 +2706,8 @@ impl SwfParser {
                     Ok(SwfExpr::Function {
                         name: fn_name,
                         params,
+                        param_types,
+                        return_type,
                         opt_defaults,
                         rest_param,
                         body,
@@ -2689,6 +2719,8 @@ impl SwfParser {
                         Ok(SwfExpr::Function {
                             name: None,
                             params: vec![s],
+                            param_types: vec![None],
+                            return_type: None,
                             opt_defaults: Vec::new(),
                             rest_param: None,
                             body,

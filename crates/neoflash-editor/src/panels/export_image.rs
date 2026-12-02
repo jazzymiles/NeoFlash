@@ -87,17 +87,12 @@ pub(crate) fn sync_image_output_path_extension(path: &mut PathBuf, format: Image
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("untitled.png");
-    let mut stem = raw_name;
-    for ext in [
-        ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".bmp", ".psd", ".ai", ".pdf",
-    ] {
-        if raw_name.len() > ext.len()
-            && raw_name[raw_name.len() - ext.len()..].eq_ignore_ascii_case(ext)
-        {
-            stem = &raw_name[..raw_name.len() - ext.len()];
-            break;
-        }
-    }
+    let stem = crate::output_paths::strip_known_ascii_suffix(
+        raw_name,
+        &[
+            ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".bmp", ".psd", ".ai", ".pdf",
+        ],
+    );
     let stem = if stem.trim().is_empty() {
         "untitled".to_owned()
     } else {

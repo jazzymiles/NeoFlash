@@ -1053,3 +1053,550 @@ console.log(clip.ptSum);
     ));
     assert_eq!(ts_out, "7");
 }
+
+#[test]
+fn es_modules_live_bindings_circular_functions_hoisting_star_precedence_and_publication_isolation_rt03_rt35_rt36()
+ {
+    // 1. RT-03 + RT-36: Live bindings, shorthand `{ count }`, `typeof`, shadowing,
+    //    circular hoisted functions (`even` <-> `odd` & top-level circular call),
+    //    hoisted static imports, and `export *` explicit precedence.
+    let mut live_proj = Project::blank();
+    live_proj.sources = vec![
+        source_unit(
+            "counter.ts",
+            ScriptLanguage::TypeScript,
+            r#"
+export let count: number = 0;
+export function increment(step: number): number {
+    // Strict-mode `this` must be `undefined` when called via live binding `increment(3)`, never `__nfMod_N`!
+    const receiverIsUndefined: boolean = (this === undefined);
+    count += step + (receiverIsUndefined ? 0 : 1000);
+    return count;
+}
+export { count as aliasedCount };
+export default function currentDefault(): number {
+    return count * 10;
+}
+"#,
+        ),
+        source_unit(
+            "even.ts",
+            ScriptLanguage::TypeScript,
+            r#"
+import { isOdd } from "./odd";
+export function isEven(n: number): boolean {
+    return n === 0 ? true : isOdd(n - 1);
+}
+"#,
+        ),
+        source_unit(
+            "odd.ts",
+            ScriptLanguage::TypeScript,
+            r#"
+import { isEven } from "./even";
+export function isOdd(n: number): boolean {
+    return n === 0 ? false : isEven(n - 1);
+}
+"#,
+        ),
+        source_unit(
+            "wildcard_source.js",
+            ScriptLanguage::JavaScript,
+            r#"
+export const earlyExplicit = "from-star-wrong";
+export const lateExplicit = "from-star-wrong";
+export const onlyFromStar = "from-star-ok";
+"#,
+        ),
+        source_unit(
+            "barrel.js",
+            ScriptLanguage::JavaScript,
+            r#"
+export const earlyExplicit = "explicit-early";
+export * from "./wildcard_source";
+export const lateExplicit = "explicit-late";
+"#,
+        ),
+        source_unit(
+            "types_only.ts",
+            ScriptLanguage::TypeScript,
+            r#"
+export interface PureConfig {
+    label: string;
+}
+export type PureId = string;
+export const RUNTIME_TAG: string = "live";
+"#,
+        ),
+        source_unit(
+            "consumer.ts",
+            ScriptLanguage::TypeScript,
+            r#"
+// RT-36: Use imported function BEFORE its textual `import` statement AND import TS-only `PureConfig` for type annotation!
+const hoistedBoot: boolean = isEven(4);
+
+import currentDefault, { count, aliasedCount, increment } from "./counter";
+import * as counterNs from "./counter";
+import { isEven } from "./even";
+import { isOdd } from "./odd";
+import { earlyExplicit, lateExplicit, onlyFromStar } from "./barrel";
+import { PureConfig, RUNTIME_TAG } from "./types_only";
+
+export function runLiveSuite(): string {
+    const cfg: PureConfig = { label: RUNTIME_TAG };
+    const beforeSnap = { count, aliased: aliasedCount, ns: counterNs.count, def: currentDefault(), ty: typeof count };
+    increment(3);
+    const afterSnap = { count, aliased: aliasedCount, ns: counterNs.count, def: currentDefault() };
+    const shadowed = (function(count: number): number { return count + 1; })(99);
+    const propKeyUnchanged = { count: "literal-key", nested: { count } };
+    return JSON.stringify({
+        hoistedBoot,
+        cfg: cfg.label,
+        beforeSnap,
+        afterSnap,
+        shadowed,
+        propKey: propKeyUnchanged.count,
+        propShorthand: propKeyUnchanged.nested.count,
+        parity: [isEven(6), isOdd(5)],
+        barrel: [earlyExplicit, lateExplicit, onlyFromStar],
+    });
+}
+"#,
+        ),
+    ];
+
+    let live_prog =
+        compile_project(&live_proj).expect("live-binding & circular-fn project compiles");
+    let live_handler = script(
+        ScriptLanguage::TypeScript,
+        "import { runLiveSuite } from './consumer';\nthis.json = runLiveSuite();\n",
+    );
+    let live_handler_js =
+        compile_with_program(&live_handler, &live_prog).expect("live handler compiles");
+    let live_stdout = eval_js(&format!(
+        r#"
+const __nfBuiltins = {{ __nfTrace: () => {{}} }};
+const __nfProgram = (function(__nfBuiltins) {{
+{}
+}})(__nfBuiltins);
+const clip = {{}};
+(function(__nfProgram) {{
+{}
+}}).call(clip, __nfProgram);
+console.log(clip.json);
+"#,
+        live_prog.code, live_handler_js
+    ));
+    let parsed: serde_json::Value = serde_json::from_str(&live_stdout).unwrap();
+    assert_eq!(parsed["hoistedBoot"], true);
+    assert_eq!(parsed["cfg"], "live");
+    assert_eq!(
+        parsed["beforeSnap"],
+        serde_json::json!({ "count": 0, "aliased": 0, "ns": 0, "def": 0, "ty": "number" })
+    );
+    assert_eq!(
+        parsed["afterSnap"],
+        serde_json::json!({ "count": 3, "aliased": 3, "ns": 3, "def": 30 })
+    );
+    assert_eq!(parsed["shadowed"], 100);
+    assert_eq!(parsed["propKey"], "literal-key");
+    assert_eq!(parsed["propShorthand"], 3);
+    assert_eq!(parsed["parity"], serde_json::json!([true, true]));
+    assert_eq!(
+        parsed["barrel"],
+        serde_json::json!(["explicit-early", "explicit-late", "from-star-ok"])
+    );
+
+    // 2. RT-03: Illegal write to imported binding is rejected at compile time.
+    for bad_write in [
+        "import { count } from './counter';\ncount = 5;\n",
+        "import { count } from './counter';\ncount++;\n",
+        "import * as ns from './counter';\nns = null;\n",
+    ] {
+        let mut p = Project::blank();
+        p.sources = vec![
+            source_unit(
+                "counter.js",
+                ScriptLanguage::JavaScript,
+                "export let count = 0;\n",
+            ),
+            source_unit("bad.js", ScriptLanguage::JavaScript, bad_write),
+        ];
+        let errs = compile_project(&p).expect_err("assigning to ES import must fail");
+        assert!(
+            errs.iter().any(|e| e.message.contains("read-only")),
+            "expected read-only import diagnostic for `{bad_write}`, got {errs:?}"
+        );
+    }
+
+    // 3. RT-36: JS importing a TS-only interface AND TS using a TS-only interface as a runtime value both fail cleanly.
+    let mut js_import_type_proj = Project::blank();
+    js_import_type_proj.sources = vec![
+        source_unit(
+            "defs.ts",
+            ScriptLanguage::TypeScript,
+            "export interface OnlyType { id: number; }\n",
+        ),
+        source_unit(
+            "bad.js",
+            ScriptLanguage::JavaScript,
+            "import { OnlyType } from './defs';\nexport const v = OnlyType;\n",
+        ),
+    ];
+    let errs = compile_project(&js_import_type_proj)
+        .expect_err("JS importing TS interface must fail at compile time");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("TypeScript type or interface")),
+        "unexpected diagnostics: {errs:?}"
+    );
+
+    let mut ts_runtime_type_proj = Project::blank();
+    ts_runtime_type_proj.sources = vec![
+        source_unit(
+            "defs.ts",
+            ScriptLanguage::TypeScript,
+            "export interface OnlyType { id: number; }\n",
+        ),
+        source_unit(
+            "bad.ts",
+            ScriptLanguage::TypeScript,
+            "import { OnlyType } from './defs';\nexport const v: any = OnlyType;\n",
+        ),
+    ];
+    let ts_errs = compile_project(&ts_runtime_type_proj)
+        .expect_err("TS referencing interface as runtime value must fail");
+    assert!(!ts_errs.is_empty());
+
+    // 4. RT-35: Concurrent publications with identical module paths (`config.ts`) never clobber each other's handlers.
+    let make_pub = |label: &str| {
+        let mut p = Project::blank();
+        p.sources = vec![source_unit(
+            "shared/config.ts",
+            ScriptLanguage::TypeScript,
+            &format!(
+                "export let label: string = {label:?};\nexport function step(): string {{ label = label + '+'; return label; }}\n"
+            ),
+        )];
+        let prog = compile_project(&p).expect("publication compiles");
+        let h = compile_with_program(
+            &script(
+                ScriptLanguage::TypeScript,
+                "import { step } from './shared/config';\nthis.val = step();\n",
+            ),
+            &prog,
+        )
+        .expect("handler compiles");
+        (prog.code, h)
+    };
+    let (prog_a_code, handler_a_code) = make_pub("PUB_A");
+    let (prog_b_code, handler_b_code) = make_pub("PUB_B");
+
+    let isolation_out = eval_js(&format!(
+        r#"
+const builtins = {{ __nfTrace: () => {{}} }};
+const makeProgA = new Function("__nfBuiltins", {a_prog});
+const makeProgB = new Function("__nfBuiltins", {b_prog});
+const runHandlerA = new Function("__nfProgram", {a_h});
+const runHandlerB = new Function("__nfProgram", {b_h});
+
+const progA = makeProgA(builtins);
+const clipA = {{}};
+runHandlerA.call(clipA, progA);
+const aBeforeB = clipA.val;
+
+// Mount Publication B on the same page / JS realm, then interleave frames of B and A!
+const progB = makeProgB(builtins);
+const clipB = {{}};
+runHandlerB.call(clipB, progB);
+runHandlerA.call(clipA, progA);
+runHandlerB.call(clipB, progB);
+
+// Simulate restarting Publication A (fresh program instance) without affecting Publication B!
+const progARestarted = makeProgA(builtins);
+const clipARestarted = {{}};
+runHandlerA.call(clipARestarted, progARestarted);
+runHandlerB.call(clipB, progB);
+
+console.log(JSON.stringify({{
+    aBeforeB,
+    aAfterB: clipA.val,
+    aRestarted: clipARestarted.val,
+    bFinal: clipB.val,
+    globalRequireUntouched: typeof globalThis.__nfRequire === "undefined",
+}}));
+"#,
+        a_prog = serde_json::to_string(&prog_a_code).unwrap(),
+        b_prog = serde_json::to_string(&prog_b_code).unwrap(),
+        a_h = serde_json::to_string(&handler_a_code).unwrap(),
+        b_h = serde_json::to_string(&handler_b_code).unwrap(),
+    ));
+    let iso: serde_json::Value = serde_json::from_str(&isolation_out).unwrap();
+    assert_eq!(iso["aBeforeB"], "PUB_A+");
+    assert_eq!(iso["aAfterB"], "PUB_A++");
+    assert_eq!(iso["aRestarted"], "PUB_A+");
+    assert_eq!(iso["bFinal"], "PUB_B+++");
+    assert_eq!(iso["globalRequireUntouched"], true);
+}
+
+#[test]
+fn rt51_forward_declarations_generic_fn_types_tuples_rest_params_and_generic_heritage() {
+    // 1. Forward-referenced type aliases, interfaces, enums, classes, and functions
+    //    plus generic function type `<T>(x: T) => T`, optional/rest tuples, and rest params.
+    let valid_ts = r#"
+function buildSummary(): string {
+    const startState: Mode = Mode.Ready;
+    const rootNode: TreeNode = { id: 1, child: { id: 2, status: startState }, status: startState };
+    const derivedBox: SubBox<number> = new SubBox<number>(42);
+    const baseBox: BaseBox<number> = derivedBox;
+    const idFn: <T>(x: T) => T = <U,>(v: U): U => v;
+    const echoed: string = idFn("hello");
+    const pairOpt: [string, number?] = ["age"];
+    const pairFull: [string, number?] = ["age", 9];
+    const variadicTuple: [string, ...number[]] = ["scores", 10, 20, 30];
+    const sumAll = (...nums: number[]): number => computeTotal(nums[0], startState);
+    return `${echoed}:${baseBox.value}:${rootNode.id}:${pairOpt.length}:${pairFull.length}:${variadicTuple.length}:${sumAll(5, 6)}`;
+}
+
+type TreeNode = BaseEntity & {
+    child?: TreeNode;
+    status: Mode;
+};
+
+interface BaseEntity extends NamedEntity {
+    id: number;
+}
+
+interface NamedEntity {
+    tag?: string;
+}
+
+enum Mode {
+    Ready = 1,
+    Paused = 2,
+}
+
+class BaseBox<U> {
+    value: U;
+    constructor(v: U) {
+        this.value = v;
+    }
+}
+
+class SubBox<T> extends BaseBox<T> {
+    constructor(v: T) {
+        super(v);
+    }
+}
+
+function computeTotal(n: number, m: Mode): number {
+    const bonus: number = m;
+    return n + bonus;
+}
+
+this.summary = buildSummary();
+"#;
+    let compiled = compile(&script(ScriptLanguage::TypeScript, valid_ts)).expect(
+        "RT-51 valid forward declarations, generic fn types, tuples, and rest params must compile",
+    );
+    let out = eval_js(&format!(
+        "const ctx = {{}}; (function() {{ {compiled} }}).call(ctx); console.log(ctx.summary);"
+    ));
+    assert_eq!(out, "hello:42:1:1:2:4:6");
+
+    // 2. Reject invalid rest parameter element type (`...nums: number[]` called with string)
+    let bad_rest = r#"
+function sum(...nums: number[]): number { return nums.length; }
+sum(1, 2, "oops");
+"#;
+    let rest_errs = compile(&script(ScriptLanguage::TypeScript, bad_rest))
+        .expect_err("RT-51 rest parameter type mismatch must fail");
+    assert!(!rest_errs.is_empty());
+
+    // 3. Reject optional property assigned to required non-undefined property
+    let bad_opt_prop = r#"
+interface PartialUser { name?: string; }
+interface StrictUser { name: string; }
+const p: PartialUser = {};
+const s: StrictUser = p;
+"#;
+    let opt_errs = compile(&script(ScriptLanguage::TypeScript, bad_opt_prop))
+        .expect_err("RT-51 optional property assigned to required property must fail");
+    assert!(!opt_errs.is_empty());
+
+    // 4. Reject mismatched generic subclass type argument (`Sub<string>` -> `Base<number>`)
+    let bad_generic_heritage = r#"
+class Base<T> { val: T; constructor(v: T) { this.val = v; } }
+class Sub<T> extends Base<T> { constructor(v: T) { super(v); } }
+const b: Base<number> = new Sub<string>("bad");
+"#;
+    let gen_errs = compile(&script(ScriptLanguage::TypeScript, bad_generic_heritage))
+        .expect_err("RT-51 Sub<string> must not be assignable to Base<number>");
+    assert!(!gen_errs.is_empty());
+
+    // 5. Reject optional tuple assigned to required tuple `[string, number?]` -> `[string, number]`
+    let bad_tuple = r#"
+const opt: [string, number?] = ["only"];
+const req: [string, number] = opt;
+"#;
+    let tup_errs = compile(&script(ScriptLanguage::TypeScript, bad_tuple))
+        .expect_err("RT-51 optional tuple element assigned to required slot must fail");
+    assert!(!tup_errs.is_empty());
+}
+
+#[test]
+fn rt52_spreads_for_in_labeled_statements_short_circuit_operators_and_array_push() {
+    // 1. Valid tuple/object/array spreads, `for...in`, labeled loop, `&&`, and `??`
+    let valid_src = r#"
+interface Config { host: string; port: number; tls: boolean; }
+const defaults = { host: "localhost", port: 8080 };
+const cfg: Config = { ...defaults, tls: true };
+const pair: [number, string] = [7, "px"];
+function fmt(n: number, unit: string): string { return `${n}${unit}`; }
+const merged: number[] = [...[1, 2], 3];
+merged.push(4, 5);
+const maybeCount: number | null = null;
+const resolvedCount: number = maybeCount ?? 99;
+const gate: boolean | string = (merged.length > 0) && fmt(...pair);
+let keys: string = "";
+outer: for (const k in cfg) {
+    const copy: string = k;
+    keys = keys + copy + ",";
+    if (copy === "tls") break outer;
+}
+this.ok = `${cfg.host}:${cfg.port}:${gate}:${resolvedCount}:${merged.length}`;
+"#;
+    let compiled = compile(&script(ScriptLanguage::TypeScript, valid_src))
+        .expect("RT-52 valid spreads, for..in, label, &&, and ?? must compile");
+    let out = eval_js(&format!(
+        "const ctx = {{}}; (function() {{ {compiled} }}).call(ctx); console.log(ctx.ok);"
+    ));
+    assert_eq!(out, "localhost:8080:7px:99:5");
+
+    // 2. Reject invalid spread call arguments (`fmt(...badPair)`)
+    let bad_call_spread = r#"
+function fmt(n: number, unit: string): string { return `${n}${unit}`; }
+const badPair: [string, string] = ["not-a-num", "px"];
+fmt(...badPair);
+"#;
+    assert!(compile(&script(ScriptLanguage::TypeScript, bad_call_spread)).is_err());
+
+    // 3. Reject type error inside `for...in` body and inside `label:` statement body
+    let bad_for_in = r#"
+const obj = { a: 1, b: 2 };
+for (const k in obj) {
+    const bad: number = k;
+}
+"#;
+    assert!(compile(&script(ScriptLanguage::TypeScript, bad_for_in)).is_err());
+
+    let bad_label = r#"
+block: {
+    const wrong: number = "str";
+}
+"#;
+    assert!(compile(&script(ScriptLanguage::TypeScript, bad_label)).is_err());
+
+    // 4. Reject `boolean && number` assigned to `number` (falsy `false` remains possible!)
+    let bad_and = r#"
+function check(flag: boolean): number {
+    return flag && 42;
+}
+"#;
+    assert!(compile(&script(ScriptLanguage::TypeScript, bad_and)).is_err());
+
+    // 5. Reject type error in RHS of `??` and trailing argument of `Array.push`
+    let bad_coalesce_rhs = r#"
+const base: number | undefined = 10;
+const out: number = base ?? "bad-fallback";
+"#;
+    assert!(compile(&script(ScriptLanguage::TypeScript, bad_coalesce_rhs)).is_err());
+
+    let bad_push = r#"
+const nums: number[] = [1];
+nums.push(2, "three");
+"#;
+    assert!(compile(&script(ScriptLanguage::TypeScript, bad_push)).is_err());
+}
+
+#[test]
+fn rt53_unused_variable_semantic_resolution_and_safe_multi_declarator_quick_fixes() {
+    // 1. Spread args, member receivers, computed keys, shorthand props, and shadowed scopes:
+    //    NONE of `args`, `obj`, `key`, `shortVal`, or outer `shadowed` are unused;
+    //    ONLY inner `shadowed` and middle declarator `deadMid` are unused!
+    let js_src = r#"const args = [2, 3];
+const obj = { count: 0 };
+const key = "count";
+const shortVal = 10;
+let shadowed = 5;
+function add(a, b) { return a + b; }
+function run() {
+    let shadowed = 999;
+    let keepFirst = add(...args), deadMid = 42, keepLast = shortVal;
+    obj.count = keepFirst + keepLast;
+    obj[key]++;
+    const packet = { [key]: obj.count, shortVal, ...obj };
+    return packet.count;
+}
+this.total = shadowed + run();
+"#;
+    let warnings = check_warnings(&script(ScriptLanguage::JavaScript, js_src));
+    let unused: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.code == "unused-variable")
+        .collect();
+    let unused_msgs: Vec<&str> = unused.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(
+        unused.len(),
+        2,
+        "expected exactly inner 'shadowed' and 'deadMid' unused, got: {unused_msgs:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|w| w.message.contains("'shadowed'") && w.line == 8),
+        "expected inner shadowed on line 8, got: {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|w| w.message.contains("'deadMid'") && w.line == 9),
+        "expected deadMid on line 9, got: {unused:?}"
+    );
+
+    // Apply the quick fix on `deadMid` inside `let keepFirst = ..., deadMid = 42, keepLast = ...;`
+    // and verify the resulting JS compiles, suppresses the warning, and runs with identical behavior!
+    let dead_mid_w = unused
+        .iter()
+        .find(|w| w.message.contains("'deadMid'"))
+        .unwrap();
+    assert_eq!(dead_mid_w.quick_fixes.len(), 1);
+    let prefix_fix = &dead_mid_w.quick_fixes[0];
+    assert_eq!(prefix_fix.replacement, "_deadMid");
+    let fixed_js = apply_quick_fix(js_src, prefix_fix);
+    assert!(
+        fixed_js.contains("let keepFirst = add(...args), _deadMid = 42, keepLast = shortVal;"),
+        "fixed_js:\n{fixed_js}"
+    );
+
+    let compiled_fixed = compile(&script(ScriptLanguage::JavaScript, &fixed_js))
+        .expect("JS after applying unused-variable quick fix must compile cleanly");
+    let out = eval_js(&format!(
+        "const ctx = {{}}; (function() {{ {compiled_fixed} }}).call(ctx); console.log(ctx.total);"
+    ));
+    // shadowed (5) + packet.count ((2 + 3 + 10) + 1 = 16) = 21
+    assert_eq!(out, "21");
+
+    // Destructured shorthand `{ unusedDestruct } = obj` must NOT offer an unsafe rename fix
+    // that would silently change which property key is read!
+    let destruct_js = "function f(o) {\n    const { unusedDestruct } = o;\n    return 1;\n}\nf({ unusedDestruct: 9 });\n";
+    let destruct_ws = check_warnings(&script(ScriptLanguage::JavaScript, destruct_js));
+    let destruct_w = destruct_ws
+        .iter()
+        .find(|w| w.code == "unused-variable" && w.message.contains("'unusedDestruct'"))
+        .expect("unused destructured binding should still warn");
+    assert!(
+        destruct_w.quick_fixes.is_empty(),
+        "shorthand destructuring must not emit property-corrupting rename fix: {destruct_w:?}"
+    );
+}

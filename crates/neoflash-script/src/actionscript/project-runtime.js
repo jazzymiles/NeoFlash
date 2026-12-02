@@ -1,13 +1,17 @@
 // Per-publication class registry. No ambient language switch or global patches.
 function __nfCreateProjectRuntime(__nfBuiltins) {
     const definitions = new Map(), interfaces = new Map(), identities = new WeakMap(), fieldStates = new WeakMap();
-    const accessorStates = new WeakMap(), slots = new WeakMap(), classFacades = new WeakMap();
+    const accessorStates = new WeakMap(), slots = new WeakMap(), slotsByName = new WeakMap(), classFacades = new WeakMap();
     const elementDescriptors = new Map();
-    const initialized = new WeakMap(), superMethods = new WeakMap(), failed = new WeakMap();
+    const initialized = new WeakMap(), superCalled = new WeakMap(), fieldsInitialized = new WeakMap();
+    const superMethods = new WeakMap(), failed = new WeakMap();
     const reflectionInterfaces = new Map();
     const intrinsics = new Set();
     const initClips = [];
     const prototypeOwners = new WeakMap();
+    let staticsInstalled = false;
+    const staticInitState = new Map(), staticInitErrors = new Map();
+    let webRuntime = null;
     const objectDefaults = {toString:Object.prototype.toString,toLocaleString:Object.prototype.toLocaleString};
     const classDefaultString = Function.prototype.toString;
     let nativeTypeNames = typeof __nfDefaultNativeTypes !== 'undefined' ? __nfDefaultNativeTypes : [];
@@ -35,8 +39,32 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
         }
         return cur !== undefined ? cur : __nfLegacy?.[name];
     }
+    function ensureClassInitialized(name) {
+        if (!staticsInstalled || !definitions.has(name)) return;
+        const state = staticInitState.get(name);
+        if (state === 'initialized' || state === 'initializing') return;
+        if (state === 'failed') throw staticInitErrors.get(name);
+        const definition = definitions.get(name);
+        staticInitState.set(name, 'initializing');
+        try {
+            if (definition.base && definitions.has(definition.base)) {
+                ensureClassInitialized(definition.base);
+            }
+            initializeFields(name, definition.facade, true);
+            if (definition.dialect === 'as3') Object.preventExtensions(definition.facade);
+            staticInitState.set(name, 'initialized');
+        } catch (error) {
+            staticInitState.set(name, 'failed');
+            staticInitErrors.set(name, error);
+            throw error;
+        }
+    }
     function type(name) {
-        let value = definitions.get(name)?.facade ?? interfaces.get(name) ?? builtins[name];
+        if (definitions.has(name)) {
+            ensureClassInitialized(name);
+            return definitions.get(name).facade;
+        }
+        let value = interfaces.get(name) ?? builtins[name];
         if (value === undefined && intrinsics.has(name)) value = resolveIntrinsic(name);
         if (value === undefined) throw new Error(`Project type ${name} has no runtime implementation.`);
         return value;
@@ -154,19 +182,38 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
         // A lexical declaration resolves its own namespace before any unrelated
         // same-spelled trait. Virtual overrides share that namespace slot.
         if(cls)for(const definition of chain(cls).reverse()){
-            for(const member of [...definition.fields,...definition.methods,...definition.accessors]){
-                if(member.name===name&&eligible(member,caller)&&map.has(member.slot))return map.get(member.slot);
+            const byName=definition.membersByName.get(name);
+            if(!byName)continue;
+            for(const member of byName){
+                if(eligible(member,caller)&&map.has(member.slot))return map.get(member.slot);
             }
         }
-        const matches=[...map.values()].filter(slot=>slot.member.name===name&&eligible(slot.member,caller));
-        if(matches.length>1)throw new ReferenceError(`Ambiguous project property ${name}; qualify the declaration or use a public accessor.`);
-        if(matches.length===1)return matches[0];
+        const bucket=slotsByName.get(raw)?.get(name);
+        if(bucket){
+            let matched=null,count=0;
+            for(const slot of bucket.values()){
+                if(eligible(slot.member,caller)){
+                    matched=slot;
+                    if(++count>1)throw new ReferenceError(`Ambiguous project property ${name}; qualify the declaration or use a public accessor.`);
+                }
+            }
+            if(count===1)return matched;
+        }
         return resolveOpenNamespaceSlot(receiver,name,caller,cls);
     }
-    function publicSlot(receiver,name){return [...(slots.get(unwrapProxy(receiver))?.values()||[])].find(slot=>slot.member.name===name&&slot.member.access==='public')||null;}
+    function publicSlot(receiver,name){
+        const bucket=slotsByName.get(unwrapProxy(receiver))?.get(name);
+        if(!bucket)return null;
+        for(const slot of bucket.values())if(slot.member.access==='public')return slot;
+        return null;
+    }
     function namespaceSlot(receiver,name,uri){
         if(!uri)return null;
-        return [...(slots.get(unwrapProxy(receiver))?.values()||[])].find(slot=>slot.member.name===name&&slot.member.access==='namespace'&&slot.member.namespace===uri)||nativeNamespaceSlot(receiver,name,uri);
+        const bucket=slotsByName.get(unwrapProxy(receiver))?.get(name);
+        if(bucket)for(const slot of bucket.values()){
+            if(slot.member.access==='namespace'&&slot.member.namespace===uri)return slot;
+        }
+        return nativeNamespaceSlot(receiver,name,uri);
     }
     function resolveQualifiedSlot(receiver,name,caller,uri=null){
         if(uri){
@@ -190,7 +237,6 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
     function hasTrait(receiver,name,caller){
         if(isProxyBypassProp(name)||hasNativeObjectProxyTrait(receiver,name))return true;
         const effectiveCaller=callerClass(caller)?caller:(caller?{class:ownerName(receiver),ns:callerNamespaces(caller)}:ownerName(receiver));
-        if(!classDefinition(receiver))return Boolean(resolveSlot(receiver,name,effectiveCaller));
         return Boolean(resolveSlot(receiver,name,effectiveCaller));
     }
     function invokeProxy(receiver,trap,args){
@@ -293,7 +339,14 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
         return [...keys];
     }
     function installSlot(receiver,member,kind,get,set,readable=true) {
-        slotMap(receiver).set(member.slot,{member,kind,get,set,readable});
+        const entry={member,kind,get,set,readable};
+        slotMap(receiver).set(member.slot,entry);
+        const raw=unwrapProxy(receiver);
+        let byName=slotsByName.get(raw);
+        if(!byName)slotsByName.set(raw,byName=new Map());
+        let bucket=byName.get(member.name);
+        if(!bucket)byName.set(member.name,bucket=new Map());
+        bucket.set(member.slot,entry);
         if(member.access==='public')Object.defineProperty(receiver,member.name,{configurable:true,enumerable:kind==='field',get,set});
         else if(member.access==='namespace'&&member.namespace){
             Object.defineProperty(receiver,Symbol.for('neoflash.ns.'+member.namespace+'::'+member.name),{configurable:true,enumerable:false,get,set});
@@ -316,15 +369,24 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
             if (states.has(field.slot)) throw new Error(`Duplicate inherited field ${field.name}.`);
             const state = { value: field.defaultValue, field };
             states.set(field.slot, state);
-            installSlot(raw,field,'field',()=>state.value,value=>{
-                    if (field.constant) throw new TypeError(`AS3 const ${field.name} is read-only.`);
-                    state.value = field.coerce(value);
-            });
+            const get = isStatic ? () => { ensureClassInitialized(definition.name); return state.value; } : () => state.value;
+            const set = value => {
+                if (isStatic) ensureClassInitialized(definition.name);
+                if (field.constant) throw new TypeError(`AS3 const ${field.name} is read-only.`);
+                state.value = field.coerce(value);
+            };
+            installSlot(raw,field,'field',get,set);
         }
     }
     function initializeFields(name, receiver, isStatic = false) {
         const definition = definitions.get(name);
         const raw = unwrapProxy(receiver);
+        if (!isStatic) {
+            let done = fieldsInitialized.get(raw);
+            if (!done) fieldsInitialized.set(raw, done = new Set());
+            if (done.has(name)) return;
+            done.add(name);
+        }
         if (definition.dialect === 'as2') {
             for (const field of definition.fields.filter(field => field.static === isStatic)) {
                 if (!field.init) continue;
@@ -365,17 +427,20 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
                     });
                 }
                 const value=__nfBindFunction(method.fn,selfReceiver);
-                installSlot(raw,method,'method',()=>value,()=>{throw new TypeError(`AS3 method ${method.name} is read-only.`);});
+                const get=isStatic?()=>{ensureClassInitialized(definition.name);return value;}:()=>value;
+                installSlot(raw,method,'method',get,()=>{throw new TypeError(`AS3 method ${method.name} is read-only.`);});
             }
         }
     }
-    function accessorDescriptor(name, pair, receiver, ownerFacadeFn = null, isStatic = false) {
+    function accessorDescriptor(name, pair, receiver, ownerFacadeFn = null, isStatic = false, ownerClassName = null) {
         return { configurable: true, enumerable: false,
             get: pair.get ? () => {
+                if (isStatic && ownerClassName) ensureClassInitialized(ownerClassName);
                 builtins.__nfSampler?.onGet?.(ownerFacadeFn ? ownerFacadeFn() : null, receiver, name, isStatic);
                 return Reflect.apply(pair.get, receiver, []);
             } : () => { throw new TypeError(`AS3 property ${name} is write-only.`); },
             set: pair.set ? value => {
+                if (isStatic && ownerClassName) ensureClassInitialized(ownerClassName);
                 builtins.__nfSampler?.onSet?.(ownerFacadeFn ? ownerFacadeFn() : null, receiver, name, isStatic);
                 return Reflect.apply(pair.set, receiver, [value]);
             } : () => { throw new TypeError(`AS3 property ${name} is read-only.`); } };
@@ -391,8 +456,8 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
                 while(owner&&!(inherited=Object.getOwnPropertyDescriptor(owner,accessor.name)))owner=Object.getPrototypeOf(owner);
                 const read=accessor.get,write=accessor.set;
                 Object.defineProperty(raw,accessor.name,{configurable:true,enumerable:false,
-                    get:read?function(){return Reflect.apply(read,this,[]);}:inherited?.get||function(){throw new TypeError(`AS2 property ${accessor.name} is write-only.`);},
-                    set:write?function(value){Reflect.apply(write,this,[value]);}:inherited?.set||function(){throw new TypeError(`AS2 property ${accessor.name} is read-only.`);},
+                    get:read?function(){if(isStatic)ensureClassInitialized(definition.name);return Reflect.apply(read,this,[]);}:inherited?.get||function(){throw new TypeError(`AS2 property ${accessor.name} is write-only.`);},
+                    set:write?function(value){if(isStatic)ensureClassInitialized(definition.name);Reflect.apply(write,this,[value]);}:inherited?.set||function(){throw new TypeError(`AS2 property ${accessor.name} is read-only.`);},
                 });
             }
             return;
@@ -403,7 +468,7 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
             const inherited = slots.get(accessor.slot);
             const pair = { get: accessor.get || inherited?.get, set: accessor.set || inherited?.set };
             slots.set(accessor.slot, pair);
-            const descriptor=accessorDescriptor(accessor.name,pair,selfReceiver,()=>definition.facade,isStatic);
+            const descriptor=accessorDescriptor(accessor.name,pair,selfReceiver,()=>definition.facade,isStatic,definition.name);
             installSlot(raw,accessor,'accessor',descriptor.get,descriptor.set,Boolean(pair.get));
         }
     }
@@ -415,20 +480,34 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
         seen.add(name);
         const definition = definitions.get(name);
         if (definition.dialect === 'as3') builtins.__nfSampler?.onCall?.(definition.facade, raw, null, false);
-        if (definition.ctor) return Reflect.apply(definition.ctor, receiver, args);
+        if (definition.ctor) {
+            const out = Reflect.apply(definition.ctor, receiver, args);
+            initializeFields(name, receiver);
+            return out;
+        }
         if (args.length && definition.dialect !== 'as2') throw new TypeError(`${name} default constructor expects no arguments.`);
         superConstruct(name, receiver, []);
-        initializeFields(name, receiver);
     }
     function superConstruct(name, receiver, args) {
-        const base = definitions.get(name).base;
-        if (!base) { if (args.length) throw new TypeError('Object base constructor expects no arguments.'); return; }
-        if (definitions.has(base)) return invokeConstructor(base, receiver, args);
         const raw = unwrapProxy(receiver);
-        const ctor = type(base);
-        if (typeof ctor.__nfInitialize === 'function') return ctor.__nfInitialize(raw, args);
-        const value = Reflect.construct(ctor, args);
-        Object.defineProperties(raw, Object.getOwnPropertyDescriptors(value));
+        let supers = superCalled.get(raw);
+        if (!supers) superCalled.set(raw, supers = new Set());
+        if (supers.has(name)) throw new Error(`Base constructor for ${name} was invoked more than once on this object.`);
+        supers.add(name);
+        const base = definitions.get(name).base;
+        if (!base) {
+            if (args.length) throw new TypeError('Object base constructor expects no arguments.');
+        } else if (definitions.has(base)) {
+            invokeConstructor(base, receiver, args);
+        } else {
+            const ctor = type(base);
+            if (typeof ctor.__nfInitialize === 'function') ctor.__nfInitialize(raw, args);
+            else {
+                const value = Reflect.construct(ctor, args);
+                Object.defineProperties(raw, Object.getOwnPropertyDescriptors(value));
+            }
+        }
+        initializeFields(name, receiver);
     }
     function superView(name, receiver) {
         const raw = unwrapProxy(receiver);
@@ -475,7 +554,7 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
                 if (typeof prop === 'symbol' || prop === 'constructor' || Object.hasOwn(target, prop)) {
                     return Reflect.get(target, prop, recv);
                 }
-                const hasProjectSlot = [...(slots.get(raw)?.values() || [])].some(s => s.member.name === prop);
+                const hasProjectSlot = Boolean(slotsByName.get(raw)?.has(prop));
                 if (!hasProjectSlot && receiver != null && prop in Object(receiver)) {
                     const val = receiver[prop];
                     return typeof val === 'function' ? __nfBindFunction(val, receiver) : val;
@@ -485,7 +564,7 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
             has(target, prop) {
                 if (typeof prop === 'symbol') return Reflect.has(target, prop);
                 if (Object.hasOwn(target, prop)) return true;
-                const hasProjectSlot = [...(slots.get(raw)?.values() || [])].some(s => s.member.name === prop);
+                const hasProjectSlot = Boolean(slotsByName.get(raw)?.has(prop));
                 if (!hasProjectSlot && receiver != null && prop in Object(receiver)) return true;
                 return Reflect.has(target, prop);
             },
@@ -493,7 +572,7 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
                 if (typeof prop === 'symbol' || Object.hasOwn(target, prop)) {
                     return Reflect.set(target, prop, value, recv);
                 }
-                const hasProjectSlot = [...(slots.get(raw)?.values() || [])].some(s => s.member.name === prop);
+                const hasProjectSlot = Boolean(slotsByName.get(raw)?.has(prop));
                 if (!hasProjectSlot && receiver != null && prop in Object(receiver)) {
                     receiver[prop] = value;
                     return true;
@@ -506,6 +585,7 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
     }
     function attach(name, receiver, args = []) {
         if (!definitions.has(name)) throw new Error(`Linked class ${name} is not a project class.`);
+        ensureClassInitialized(name);
         if (receiver == null || (typeof receiver !== 'object' && typeof receiver !== 'function')) throw new TypeError('A linked class needs an object receiver.');
         const raw = unwrapProxy(receiver);
         if (failed.has(raw)) throw failed.get(raw);
@@ -570,18 +650,28 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
             builtins.__nfSampler?.onAlloc?.(inst, ctor, name);
             return inst;
         }
+        ensureClassInitialized(name);
         const parents = chain(name), nativeBase = parents[0].base;
         const nativeType = nativeBase ? type(nativeBase) : null;
         // Display subclasses need their authoritative runtime identity before
         // fields, listeners or constructor code can observe the receiver.
         // Value classes keep their ordinary prototype/initialization path.
-        const receiver = typeof nativeType?.__nfAllocate === 'function'
+        const allocatedNative = typeof nativeType?.__nfAllocate === 'function';
+        const receiver = allocatedNative
             ? nativeType.__nfAllocate({ className: name, args })
             : Object.create(definitions.get(name).ordinary ? type(name).prototype : nativeType?.prototype || Object.prototype);
         if (receiver === null || (typeof receiver !== 'object' && typeof receiver !== 'function')) {
             throw new TypeError(`Native allocation for ${name} did not return an object.`);
         }
-        const inst = attach(name, receiver, args);
+        let inst;
+        try {
+            inst = attach(name, receiver, args);
+        } catch (error) {
+            if (allocatedNative) {
+                nativeType.__nfDiscardProvisional?.(receiver);
+            }
+            throw error;
+        }
         builtins.__nfSampler?.onAlloc?.(inst, type(name), name);
         return inst;
     }
@@ -617,9 +707,15 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
             return {...value,access,owner:name,namespace,slot};
         }
         fields=fields.map(member);methods=methods.map(member);accessors=accessors.map(member);
+        const membersByName=new Map();
+        for(const item of [...fields,...methods,...accessors]){
+            let list=membersByName.get(item.name);
+            if(!list)membersByName.set(item.name,list=[]);
+            list.push(item);
+        }
         const ordinary=dialect==='as3'&&(!base||base==='Object'||base==='flash.utils.Proxy'||base==='mx.utils.ObjectProxy'||definitions.get(base)?.ordinary===true);
         const openNamespaces=Array.isArray(options.openNamespaces)?options.openNamespaces:[];
-        const definition = { name, base, fields, methods, ctor, facade, dialect, accessors, interfaces:implemented,package:packageName,openNamespaces,dynamic:Boolean(options.dynamic),final:Boolean(options.final),reflection:options.reflection,ordinary };
+        const definition = { name, base, fields, methods, ctor, facade, dialect, accessors, membersByName, interfaces:implemented,package:packageName,openNamespaces,dynamic:Boolean(options.dynamic),final:Boolean(options.final),reflection:options.reflection,ordinary };
         classFacades.set(facade,name);
         definitions.set(name, definition);
         if(ordinary){
@@ -657,8 +753,8 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
             installMethods(definition.facade, definition, true);
             installAccessors(definition.facade, definition, true);
         }
-        for (const definition of definitions.values()) initializeFields(definition.name, definition.facade, true);
-        for(const definition of definitions.values())if(definition.dialect==='as3')Object.preventExtensions(definition.facade);
+        staticsInstalled = true;
+        for (const name of definitions.keys()) ensureClassInitialized(name);
     }
     // Host objects stay in JavaScript. Only class identities, compiler-emitted
     // metadata and descriptor facts cross into the Rust reflection policy.
@@ -820,19 +916,53 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
         if(Ctor.prototype&&Ctor.prototype!==Object.prototype&&Ctor.prototype!==Function.prototype)scan(Ctor.prototype,false);
         return {name:qname,base:null,public:true,dynamic:false,final:false,interface:Boolean(__nfBuiltins.__nfIsNativeInterface?.(qname)),interfaces:[],members,constructor:[]};
     }
+    function singleReflectionDescriptor(qname) {
+        if (!qname) return null;
+        const def = definitions.get(qname);
+        if (def) return def.dialect === 'as3' && def.reflection ? def.reflection : null;
+        return reflectionInterfaces.get(qname) || null;
+    }
+    function closureReflectionDescriptors(rootName) {
+        if (!rootName) return [];
+        const out = [], visited = new Set(), queue = [rootName];
+        while (queue.length > 0) {
+            const cur = queue.shift();
+            if (!cur || visited.has(cur)) continue;
+            visited.add(cur);
+            const desc = singleReflectionDescriptor(cur);
+            if (!desc) continue;
+            out.push(desc);
+            if (desc.base && !visited.has(desc.base)) queue.push(desc.base);
+            if (Array.isArray(desc.interfaces)) {
+                for (const iface of desc.interfaces) {
+                    if (iface && !visited.has(iface)) queue.push(iface);
+                }
+            }
+        }
+        return out;
+    }
     function reflect(operation,args) {
         if(args.length!==1)throw new TypeError(`${operation} expects exactly one argument in the source reflection profile.`);
         if(typeof __nfBuiltins.__nfObjectExecute!=='function')throw new TypeError('Rust Object reflection is unavailable; rebuild and re-export this project.');
-        const metadata=[...definitions.values()].filter(definition=>definition.dialect==='as3').map(definition=>definition.reflection).filter(Boolean);
-        metadata.push(...reflectionInterfaces.values());
-        const request={op:operation,classes:metadata};
+        const request={op:operation,classes:[]};
         if(operation==='getDefinitionByName') {
             if(typeof args[0]!=='string')throw new TypeError('getDefinitionByName currently requires a primitive String name.');
+            const rawCanonical=args[0].replaceAll('::','.');
+            const canonical=rawCanonical.startsWith('__AS3__.vec.')?rawCanonical.slice(12):rawCanonical;
+            const single=singleReflectionDescriptor(canonical);
+            if(single)request.classes=[single];
             const hostDefs=Object.keys(builtins).filter(k=>!k.startsWith('__nf')&&typeof builtins[k]==='function'&&Boolean(__nfBuiltins.__nfNativeClassName?.(builtins[k])));
             request.name=args[0];
             request.definitions=[...new Set([...nativeTypeNames.filter(name=>builtins[name]!==undefined),...hostDefs,'Object','Number','int','uint','Boolean','String','Array','Date','RegExp','Math','JSON','Class','Function','XML','XMLList','Namespace','QName','flash.utils.Dictionary','flash.utils.Proxy','mx.utils.ObjectProxy',...Object.keys(__nfErrorTypes)])];
         } else {
             request.value=reflectionValue(args[0]);
+            const targetName=(request.value?.kind==='project'||request.value?.kind==='class')?request.value.name:null;
+            if(operation==='getQualifiedClassName') {
+                const single=singleReflectionDescriptor(targetName);
+                if(single)request.classes=[single];
+            } else if(targetName) {
+                request.classes=closureReflectionDescriptors(targetName);
+            }
             if(operation==='describeType'&&request.value?.name){
                 const desc=harvestNativeClassDescriptor(request.value.name);
                 if(desc)request.native_classes=[desc];
@@ -981,7 +1111,14 @@ function __nfCreateProjectRuntime(__nfBuiltins) {
         }
         return out;
     }
-    return Object.freeze({ type, is, cast, as2Cast, define, defineInterface, defineNamespace, declareIntrinsic, registerInitClip, runInitClips, attach, construct, superConstruct, superView, initializeFields, initializeStatics, jsonKeys, elementDescriptor, enumerationKeys, hasFixedProperty, isDynamic: dynamicAllowed, ref, assertDynamicWrite, objectDescriptor, isClass, isInterface, constructClass, className, resolveClass: reflectionClass, reflect, defaultObjectMethod, isProxy, hasTrait, invokeProxy, resolveQualifiedSlot, traceObjectInfo, samplerTraits,
+    return Object.freeze({ type, is, cast, as2Cast, define, defineInterface, defineNamespace, declareIntrinsic, registerInitClip, runInitClips, attach, construct, superConstruct, superView, initializeFields, initializeStatics, ensureClassInitialized, jsonKeys, elementDescriptor, enumerationKeys, hasFixedProperty, isDynamic: dynamicAllowed, ref, assertDynamicWrite, objectDescriptor, isClass, isInterface, constructClass, className, resolveClass: reflectionClass, reflect, defaultObjectMethod, isProxy, hasTrait, invokeProxy, resolveQualifiedSlot, traceObjectInfo, samplerTraits,
+        attachWebRuntime(rt) { if (!webRuntime && rt && typeof rt === 'object') webRuntime = rt; },
+        get modules() { return webRuntime ? webRuntime.modules : undefined; },
+        get requireModule() { return webRuntime ? webRuntime.requireModule : undefined; },
+        get jsx() { return webRuntime ? webRuntime.jsx : undefined; },
+        get Fragment() { return webRuntime ? webRuntime.Fragment : undefined; },
+        get debug() { return webRuntime ? webRuntime.debug : undefined; },
+        get builtins() { return __nfBuiltins; },
         listDefinitions:()=>[...definitions.keys()],
         instanceClassName:value=>identities.get(value)||null,
         setNativeTypes:names=>{nativeTypeNames=names;},
@@ -995,8 +1132,9 @@ function __nfWireBuiltinVectors(__nfBuiltins, __nfProgram) {
     if(typeof __nfBuiltins.__nfBitmapHistogramVector==='function')__nfBuiltins.__nfBitmapHistogramVector(channels=>__nfVectorType(__nfVectorDescriptor(__nfPrimitiveDescriptor('Number')))(channels.map(ch=>__nfVectorType(__nfPrimitiveDescriptor('Number'))(ch))));
     if(typeof __nfBuiltins.__nfGraphicsVectors==='function')__nfBuiltins.__nfGraphicsVectors({intVector:values=>__nfVectorType(__nfPrimitiveDescriptor('int'))(values),numberVector:values=>__nfVectorType(__nfPrimitiveDescriptor('Number'))(values),dataVector:values=>__nfVectorType(__nfProgram.elementDescriptor('flash.display.IGraphicsData'))(values)});
     if(typeof __nfBuiltins.__nfMouseCursorVector==='function')__nfBuiltins.__nfMouseCursorVector(values=>__nfVectorType(__nfProgram.elementDescriptor('flash.display.BitmapData'))(values));
-    if(typeof __nfBuiltins.__nfAirVectorFactory==='function')__nfBuiltins.__nfAirVectorFactory((typeName,values)=>__nfVectorType(['Number','String','Boolean','int','uint','Object','*'].includes(typeName)?__nfPrimitiveDescriptor(typeName):__nfProgram.elementDescriptor(typeName))(values));
-    if(typeof __nfBuiltins.__nfAs3NetSysVectorFactory==='function')__nfBuiltins.__nfAs3NetSysVectorFactory((typeName,values)=>__nfVectorType(['Number','String','Boolean','int','uint','Object','*'].includes(typeName)?__nfPrimitiveDescriptor(typeName):__nfProgram.elementDescriptor(typeName))(values));
-    if(typeof __nfBuiltins.__nfFte3dVectorFactory==='function')__nfBuiltins.__nfFte3dVectorFactory((typeName,values)=>__nfVectorType(['Number','String','Boolean','int','uint','Object','*'].includes(typeName)?__nfPrimitiveDescriptor(typeName):__nfProgram.elementDescriptor(typeName))(values));
-    if(typeof __nfBuiltins.__nfMediaEventsVectorFactory==='function')__nfBuiltins.__nfMediaEventsVectorFactory((typeName,values)=>__nfVectorType(['Number','String','Boolean','int','uint','Object','*'].includes(typeName)?__nfPrimitiveDescriptor(typeName):__nfProgram.elementDescriptor(typeName))(values));
+    const hostVectorFactory=(typeName,values)=>__nfVectorType(['Number','String','Boolean','int','uint','Object','*'].includes(typeName)?__nfPrimitiveDescriptor(typeName):__nfProgram.elementDescriptor(typeName))(values);
+    if(typeof __nfBuiltins.__nfAirVectorFactory==='function')__nfBuiltins.__nfAirVectorFactory(hostVectorFactory);
+    if(typeof __nfBuiltins.__nfAs3NetSysVectorFactory==='function')__nfBuiltins.__nfAs3NetSysVectorFactory(hostVectorFactory);
+    if(typeof __nfBuiltins.__nfFte3dVectorFactory==='function')__nfBuiltins.__nfFte3dVectorFactory(hostVectorFactory);
+    if(typeof __nfBuiltins.__nfMediaEventsVectorFactory==='function')__nfBuiltins.__nfMediaEventsVectorFactory(hostVectorFactory);
 }

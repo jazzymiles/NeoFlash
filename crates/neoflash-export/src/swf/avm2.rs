@@ -263,6 +263,8 @@ pub(super) struct AbcMethodMeta {
     pub(super) min_arity: usize,
     pub(super) max_arity: Option<usize>,
     pub(super) rest_param: Option<String>,
+    pub(super) param_types: Vec<Option<String>>,
+    pub(super) return_type: Option<String>,
     pub(super) opt_defaults: Vec<AbcOptDefault>,
 }
 
@@ -276,6 +278,7 @@ pub(super) struct AbcClassSpec {
     pub(super) interfaces: Vec<(String, String)>,
     pub(super) interface_methods: Vec<(String, Vec<String>, AbcMethodMeta)>,
     pub(super) method_meta: HashMap<String, AbcMethodMeta>,
+    pub(super) ctor_param_types: Vec<Option<String>>,
     pub(super) ctor_rest_param: Option<String>,
     pub(super) ctor_opt_defaults: Vec<AbcOptDefault>,
     pub(super) static_method_meta: HashMap<String, AbcMethodMeta>,
@@ -285,9 +288,9 @@ pub(super) struct AbcClassSpec {
     pub(super) has_explicit_ctor: bool,
     pub(super) has_explicit_super: bool,
     pub(super) ctor_statements: Vec<SwfStmt>,
-    pub(super) instance_fields: Vec<(String, Option<SwfExpr>)>,
-    pub(super) static_fields: Vec<(String, Option<SwfExpr>)>,
-    pub(super) static_consts: Vec<(String, bool, Option<SwfExpr>)>,
+    pub(super) instance_fields: Vec<(String, Option<String>, Option<SwfExpr>)>,
+    pub(super) static_fields: Vec<(String, Option<String>, Option<SwfExpr>)>,
+    pub(super) static_consts: Vec<(String, Option<String>, bool, Option<SwfExpr>)>,
     pub(super) static_methods: Vec<(String, Vec<String>, Vec<SwfStmt>)>,
     pub(super) frame_scripts: Vec<(u32, String)>,
     pub(super) extra_methods: Vec<(String, Vec<String>, Vec<SwfStmt>)>,
@@ -349,18 +352,148 @@ pub(super) fn stmts_contain_super_ctor(stmts: &[SwfStmt]) -> bool {
     })
 }
 
+pub(super) fn ecma_f64_to_u32_swf(n: f64) -> u32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let trunc = n.trunc();
+    let rem = trunc % 4_294_967_296.0;
+    let pos = if rem < 0.0 {
+        rem + 4_294_967_296.0
+    } else {
+        rem
+    };
+    pos as u32
+}
+
+pub(super) fn ecma_f64_to_i32_swf(n: f64) -> i32 {
+    ecma_f64_to_u32_swf(n) as i32
+}
+
+pub(super) fn abc_primitive_type_multiname(
+    pool: &mut AbcPoolBuilder,
+    type_ann: Option<&str>,
+    allow_void: bool,
+) -> u32 {
+    match type_ann {
+        Some("int") => pool.add_qname("", "int"),
+        Some("uint") => pool.add_qname("", "uint"),
+        Some("Number") => pool.add_qname("", "Number"),
+        Some("Boolean") => pool.add_qname("", "Boolean"),
+        Some("String") => pool.add_qname("", "String"),
+        Some("Object") => pool.add_qname("", "Object"),
+        Some("void") if allow_void => pool.add_qname("", "void"),
+        _ => 0,
+    }
+}
+
+pub(super) fn emit_avm2_type_coercion(
+    code: &mut SwfBitWriter,
+    type_ann: Option<&str>,
+    coerce_any_fallback: bool,
+) {
+    match type_ann {
+        Some("int") => code.u8(0x73),     // convert_i
+        Some("uint") => code.u8(0x74),    // convert_u
+        Some("Number") => code.u8(0x75),  // convert_d
+        Some("Boolean") => code.u8(0x76), // convert_b
+        Some("String") => code.u8(0x85),  // coerce_s
+        _ => {
+            if coerce_any_fallback {
+                code.u8(0x82); // coerce_a
+            }
+        }
+    }
+}
+
+pub(super) fn default_expr_for_as3_type(type_ann: Option<&str>) -> Option<SwfExpr> {
+    match type_ann {
+        Some("int") | Some("uint") => Some(SwfExpr::Int(0)),
+        Some("Number") => Some(SwfExpr::Float(f64::NAN)),
+        Some("Boolean") => Some(SwfExpr::Bool(false)),
+        Some("*") | None => None,
+        Some(_) => Some(SwfExpr::Null),
+    }
+}
+
+pub(super) fn collect_direct_var_types_in_stmts(
+    stmts: &[SwfStmt],
+    out: &mut HashMap<String, String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            SwfStmt::VarDecl {
+                name,
+                type_ann: Some(ty),
+                ..
+            } => {
+                out.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+            SwfStmt::Block(inner) | SwfStmt::While { body: inner, .. } => {
+                collect_direct_var_types_in_stmts(inner, out);
+            }
+            SwfStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_direct_var_types_in_stmts(then_branch, out);
+                if let Some(eb) = else_branch {
+                    collect_direct_var_types_in_stmts(eb, out);
+                }
+            }
+            SwfStmt::For {
+                init, update, body, ..
+            } => {
+                if let Some(i) = init {
+                    collect_direct_var_types_in_stmts(std::slice::from_ref(i.as_ref()), out);
+                }
+                if let Some(u) = update {
+                    collect_direct_var_types_in_stmts(std::slice::from_ref(u.as_ref()), out);
+                }
+                collect_direct_var_types_in_stmts(body, out);
+            }
+            SwfStmt::ForIn { body, .. } => {
+                collect_direct_var_types_in_stmts(body, out);
+            }
+            SwfStmt::Switch { cases, .. } => {
+                for (_, cbody) in cases {
+                    collect_direct_var_types_in_stmts(cbody, out);
+                }
+            }
+            SwfStmt::Try {
+                try_body,
+                catches,
+                finally_body,
+            } => {
+                collect_direct_var_types_in_stmts(try_body, out);
+                for (_, _, cbody) in catches {
+                    collect_direct_var_types_in_stmts(cbody, out);
+                }
+                if let Some(fbody) = finally_body {
+                    collect_direct_var_types_in_stmts(fbody, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn build_instance_field_assigns(cls: &AbcClassSpec) -> Vec<SwfStmt> {
     cls.instance_fields
         .iter()
-        .filter_map(|(fname, init_opt)| {
-            init_opt.as_ref().map(|init_expr| SwfStmt::Assign {
-                target: SwfLValue::Member(
-                    Box::new(SwfExpr::Ident("this".to_owned())),
-                    fname.clone(),
-                ),
-                op: SwfAssignOp::Assign,
-                value: init_expr.clone(),
-            })
+        .filter_map(|(fname, ftype, init_opt)| {
+            init_opt
+                .clone()
+                .or_else(|| default_expr_for_as3_type(ftype.as_deref()))
+                .map(|value| SwfStmt::Assign {
+                    target: SwfLValue::Member(
+                        Box::new(SwfExpr::Ident("this".to_owned())),
+                        fname.clone(),
+                    ),
+                    op: SwfAssignOp::Assign,
+                    value,
+                })
         })
         .collect()
 }
@@ -589,6 +722,7 @@ pub(super) fn parse_abc_opt_default_or_const_ref(
 fn parse_as3_param_list(parser: &mut SwfParser) -> Result<(Vec<String>, AbcMethodMeta), String> {
     parser.expect(&SwfToken::LParen)?;
     let mut params = Vec::new();
+    let mut param_types = Vec::new();
     let mut min_arity = 0usize;
     let mut opt_defaults = Vec::new();
     let mut rest_param = None;
@@ -605,7 +739,7 @@ fn parse_as3_param_list(parser: &mut SwfParser) -> Result<(Vec<String>, AbcMetho
             let param_tok_pos = parser.pos;
             let (line, col) = parser.span_at(param_tok_pos);
             let pname = parser.expect_ident()?;
-            parser.skip_type_annotation()?;
+            let ptype = parser.parse_optional_type_name()?;
             if parser.eat(&SwfToken::Assign) {
                 let def_expr = parser.parse_expr()?;
                 opt_defaults.push(parse_abc_opt_default_or_const_ref(
@@ -619,6 +753,7 @@ fn parse_as3_param_list(parser: &mut SwfParser) -> Result<(Vec<String>, AbcMetho
                 min_arity += 1;
             }
             params.push(pname);
+            param_types.push(ptype);
             if parser.eat(&SwfToken::Comma) {
                 continue;
             }
@@ -626,7 +761,7 @@ fn parse_as3_param_list(parser: &mut SwfParser) -> Result<(Vec<String>, AbcMetho
             break;
         }
     }
-    parser.skip_type_annotation()?;
+    let return_type = parser.parse_optional_type_name()?;
     let max_arity = if rest_param.is_some() {
         None
     } else {
@@ -640,6 +775,8 @@ fn parse_as3_param_list(parser: &mut SwfParser) -> Result<(Vec<String>, AbcMetho
             min_arity,
             max_arity,
             rest_param,
+            param_types,
+            return_type,
             opt_defaults,
         },
     ))
@@ -857,6 +994,7 @@ pub(super) fn parse_as3_source_to_spec_strict(
     parser.expect(&SwfToken::LBrace)?;
 
     let mut ctor_params = Vec::new();
+    let mut ctor_param_types = Vec::new();
     let mut ctor_rest_param = None;
     let mut ctor_opt_defaults = Vec::new();
     let mut has_explicit_ctor = false;
@@ -924,6 +1062,7 @@ pub(super) fn parse_as3_source_to_spec_strict(
             }
             if fn_name == class_name && !is_static {
                 ctor_params = params;
+                ctor_param_types = parsed_meta.param_types;
                 ctor_rest_param = parsed_meta.rest_param;
                 ctor_opt_defaults = parsed_meta.opt_defaults;
                 has_explicit_ctor = true;
@@ -946,14 +1085,24 @@ pub(super) fn parse_as3_source_to_spec_strict(
             let mut tmp = Vec::new();
             parser.parse_stmt_into(&mut tmp)?;
             for s in tmp {
-                if let SwfStmt::VarDecl { name, init } = s {
+                if let SwfStmt::VarDecl {
+                    name,
+                    type_ann,
+                    init,
+                } = s
+                {
                     if is_static {
                         if is_const_decl {
-                            static_consts.push((name.clone(), is_private, init.clone()));
+                            static_consts.push((
+                                name.clone(),
+                                type_ann.clone(),
+                                is_private,
+                                init.clone(),
+                            ));
                         }
-                        static_fields.push((name, init));
+                        static_fields.push((name, type_ann, init));
                     } else {
-                        instance_fields.push((name, init));
+                        instance_fields.push((name, type_ann, init));
                     }
                 } else {
                     ctor_statements.push(s);
@@ -990,6 +1139,7 @@ pub(super) fn parse_as3_source_to_spec_strict(
         interfaces,
         interface_methods: Vec::new(),
         method_meta,
+        ctor_param_types,
         ctor_rest_param,
         ctor_opt_defaults,
         static_method_meta,
@@ -1010,6 +1160,10 @@ pub(super) fn parse_as3_source_to_spec_strict(
 
 pub(super) struct AbcMethodSpec {
     pub(super) param_names: Vec<u32>,
+    pub(super) param_types: Vec<u32>,
+    pub(super) return_type: u32,
+    pub(super) param_type_names: Vec<Option<String>>,
+    pub(super) return_type_name: Option<String>,
     pub(super) opt_defaults: Vec<(u32, u8)>,
     pub(super) needs_activation: bool,
     pub(super) uses_dxns: bool,
@@ -1033,7 +1187,7 @@ pub(super) struct AbcMethodBodySpec {
     pub(super) max_scope_depth: u32,
     pub(super) code: Vec<u8>,
     pub(super) exceptions: Vec<AbcExceptionSpec>,
-    pub(super) activation_traits: Vec<(u32, u32)>,
+    pub(super) activation_traits: Vec<(u32, u32, u32)>,
 }
 
 #[derive(Default)]
@@ -1053,9 +1207,46 @@ impl Avm2CompilerState {
         opt_defaults: Vec<(u32, u8)>,
         rest_param: Option<String>,
     ) -> u32 {
+        let p_len = param_names.len();
         let idx = self.methods.len() as u32;
         self.methods.push(AbcMethodSpec {
             param_names,
+            param_types: vec![0; p_len],
+            return_type: 0,
+            param_type_names: vec![None; p_len],
+            return_type_name: None,
+            opt_defaults,
+            needs_activation: false,
+            uses_dxns: false,
+            rest_param,
+        });
+        idx
+    }
+
+    pub(super) fn alloc_method_typed_sig(
+        &mut self,
+        pool: &mut AbcPoolBuilder,
+        param_names: Vec<u32>,
+        param_type_names: &[Option<String>],
+        return_type_name: Option<&str>,
+        opt_defaults: Vec<(u32, u8)>,
+        rest_param: Option<String>,
+    ) -> u32 {
+        let mut param_types = Vec::with_capacity(param_names.len());
+        let mut norm_ptypes = Vec::with_capacity(param_names.len());
+        for i in 0..param_names.len() {
+            let pty = param_type_names.get(i).and_then(Option::as_deref);
+            param_types.push(abc_primitive_type_multiname(pool, pty, false));
+            norm_ptypes.push(pty.map(str::to_owned));
+        }
+        let return_type = abc_primitive_type_multiname(pool, return_type_name, true);
+        let idx = self.methods.len() as u32;
+        self.methods.push(AbcMethodSpec {
+            param_names,
+            param_types,
+            return_type,
+            param_type_names: norm_ptypes,
+            return_type_name: return_type_name.map(str::to_owned),
             opt_defaults,
             needs_activation: false,
             uses_dxns: false,
@@ -1108,10 +1299,13 @@ pub(super) struct Avm2PostSuperInit {
 #[derive(Clone, Default)]
 pub(super) struct Avm2ImportCtx {
     pub(super) current_pkg: String,
+    pub(super) current_class: String,
     pub(super) imported_classes: HashMap<String, String>,
     pub(super) wildcard_packages: Vec<String>,
     pub(super) private_ns_name: String,
     pub(super) private_methods: HashSet<String>,
+    pub(super) member_types: HashMap<String, String>,
+    pub(super) static_field_types: HashMap<(String, String), String>,
 }
 
 pub(super) struct Avm2LexicalEnv {
@@ -1126,8 +1320,10 @@ pub(super) struct Avm2LexicalEnv {
     pub(super) declared_names: HashSet<String>,
     pub(super) local_regs: HashMap<String, u32>,
     pub(super) own_slots: HashMap<String, u32>,
-    pub(super) outer_slots: HashMap<String, (u32, u32)>,
-    pub(super) activation_traits: Vec<(u32, u32)>,
+    pub(super) outer_slots: HashMap<String, (u32, u32, Option<String>)>,
+    pub(super) var_types: HashMap<String, String>,
+    pub(super) return_type: Option<String>,
+    pub(super) activation_traits: Vec<(u32, u32, u32)>,
     pub(super) exceptions: Vec<AbcExceptionSpec>,
     pub(super) flow_stack: Vec<Avm2ControlFrame>,
     pub(super) finally_stack: Vec<Avm2FinallyFrame>,
@@ -1225,6 +1421,50 @@ impl Avm2LexicalEnv {
             return pool.add_multiname(type_name, ns_set);
         }
         pool.add_qname("", type_name)
+    }
+
+    pub(super) fn resolve_static_field_type(&self, cls_ident: &str, prop: &str) -> Option<&str> {
+        if cls_ident.contains('.') {
+            return self
+                .imports
+                .static_field_types
+                .get(&(cls_ident.to_owned(), prop.to_owned()))
+                .map(String::as_str);
+        }
+        if cls_ident == self.imports.current_class {
+            let cur_qname = if self.imports.current_pkg.is_empty() {
+                cls_ident.to_owned()
+            } else {
+                format!("{}.{cls_ident}", self.imports.current_pkg)
+            };
+            if let Some(t) = self
+                .imports
+                .static_field_types
+                .get(&(cur_qname, prop.to_owned()))
+            {
+                return Some(t.as_str());
+            }
+        }
+        if let Some(imp_pkg) = self.imports.imported_classes.get(cls_ident) {
+            let qn = if imp_pkg.is_empty() {
+                cls_ident.to_owned()
+            } else {
+                format!("{imp_pkg}.{cls_ident}")
+            };
+            if let Some(t) = self.imports.static_field_types.get(&(qn, prop.to_owned())) {
+                return Some(t.as_str());
+            }
+        }
+        if !self.imports.current_pkg.is_empty() {
+            let qn = format!("{}.{cls_ident}", self.imports.current_pkg);
+            if let Some(t) = self.imports.static_field_types.get(&(qn, prop.to_owned())) {
+                return Some(t.as_str());
+            }
+        }
+        self.imports
+            .static_field_types
+            .get(&(cls_ident.to_owned(), prop.to_owned()))
+            .map(String::as_str)
     }
 }
 
@@ -1509,7 +1749,7 @@ pub(super) fn compile_avm2_scoped_unit<F>(
     method_idx: u32,
     params: &[String],
     stmts: &[SwfStmt],
-    outer_slots: &HashMap<String, (u32, u32)>,
+    outer_slots: &HashMap<String, (u32, u32, Option<String>)>,
     init_scope_depth: u32,
     is_function_scope: bool,
     imports: &Avm2ImportCtx,
@@ -1522,6 +1762,8 @@ where
     let mut own_vars = Vec::new();
     let mut own_funcs = Vec::new();
     collect_direct_decls_in_stmts(stmts, &mut own_vars, &mut own_funcs);
+    let mut own_var_types = HashMap::new();
+    collect_direct_var_types_in_stmts(stmts, &mut own_var_types);
     let mut direct_refs = HashSet::new();
     let mut child_free = HashSet::new();
     collect_refs_and_child_free_in_stmts(stmts, &mut direct_refs, &mut child_free);
@@ -1531,24 +1773,46 @@ where
 
     let mut local_regs = HashMap::new();
     let mut own_slots = HashMap::new();
+    let mut var_types = HashMap::new();
+    for (k, (_, _, o_ty)) in outer_slots {
+        if let Some(ty) = o_ty {
+            var_types.insert(k.clone(), ty.clone());
+        }
+    }
     let mut activation_traits = Vec::new();
     let mut captured_param_copies: Vec<(u32, u32)> = Vec::new();
-    let rest_param_opt = state
+    let (rest_param_opt, param_type_names, return_type) = state
         .methods
         .get(method_idx as usize)
-        .and_then(|m| m.rest_param.clone());
+        .map(|m| {
+            (
+                m.rest_param.clone(),
+                m.param_type_names.clone(),
+                m.return_type_name.clone(),
+            )
+        })
+        .unwrap_or_default();
     let mut next_reg = (params.len() as u32) + 1;
     let mut seen_decls = HashSet::new();
+    let mut param_entry_coercions: Vec<(u32, String)> = Vec::new();
 
     for (idx, pname) in params.iter().enumerate() {
         let p_reg = (idx + 1) as u32;
         if !seen_decls.insert(pname.clone()) {
             continue;
         }
+        let ptype = param_type_names.get(idx).and_then(Option::as_deref);
+        if let Some(ty) = ptype {
+            var_types.insert(pname.clone(), ty.to_owned());
+            if matches!(ty, "int" | "uint" | "Number" | "Boolean" | "String") {
+                param_entry_coercions.push((p_reg, ty.to_owned()));
+            }
+        }
         if child_free.contains(pname) {
             let slot_id = (activation_traits.len() + 1) as u32;
             let qn = pool.add_qname("", pname);
-            activation_traits.push((qn, slot_id));
+            let t_mn = abc_primitive_type_multiname(pool, ptype, false);
+            activation_traits.push((qn, slot_id, t_mn));
             own_slots.insert(pname.clone(), slot_id);
             captured_param_copies.push((p_reg, slot_id));
         } else {
@@ -1562,7 +1826,7 @@ where
             if child_free.contains(rname) {
                 let slot_id = (activation_traits.len() + 1) as u32;
                 let qn = pool.add_qname("", rname);
-                activation_traits.push((qn, slot_id));
+                activation_traits.push((qn, slot_id, 0));
                 own_slots.insert(rname.clone(), slot_id);
                 captured_param_copies.push((r_reg, slot_id));
             } else {
@@ -1583,10 +1847,15 @@ where
             if !seen_decls.insert(decl_name.clone()) {
                 continue;
             }
+            let decl_ty = own_var_types.get(&decl_name).cloned();
+            if let Some(ref ty) = decl_ty {
+                var_types.insert(decl_name.clone(), ty.clone());
+            }
             if child_free.contains(&decl_name) {
                 let slot_id = (activation_traits.len() + 1) as u32;
                 let qn = pool.add_qname("", &decl_name);
-                activation_traits.push((qn, slot_id));
+                let t_mn = abc_primitive_type_multiname(pool, decl_ty.as_deref(), false);
+                activation_traits.push((qn, slot_id, t_mn));
                 own_slots.insert(decl_name, slot_id);
             } else {
                 let reg = next_reg;
@@ -1597,6 +1866,9 @@ where
     } else {
         for k in outer_slots.keys() {
             declared_names.insert(k.clone());
+        }
+        for (vname, vty) in own_var_types {
+            var_types.entry(vname).or_insert(vty);
         }
     }
 
@@ -1610,6 +1882,11 @@ where
     code.u8(0xD0); // getlocal_0
     code.u8(0x30); // pushscope (local scope 0 = this)
     emit_after_this_scope(pool, &mut code)?;
+    for (p_reg, p_ty) in param_entry_coercions {
+        emit_avm2_getlocal(&mut code, p_reg);
+        emit_avm2_type_coercion(&mut code, Some(p_ty.as_str()), false);
+        emit_avm2_setlocal(&mut code, p_reg);
+    }
 
     let act_reg = if needs_activation {
         let r = next_reg;
@@ -1647,6 +1924,8 @@ where
         local_regs,
         own_slots,
         outer_slots: outer_slots.clone(),
+        var_types,
+        return_type,
         activation_traits,
         exceptions: Vec::new(),
         flow_stack: Vec::new(),
@@ -1703,9 +1982,10 @@ pub(super) fn build_abc_const_table(classes: &[AbcClassSpec]) -> AbcConstTable {
             return None;
         }
         let spec = classes.iter().find(|c| spec_qname(c) == owner_qname)?;
-        let (_, is_priv, init_opt) = spec.static_consts.iter().find(|(n, _, _)| n == cname)?;
+        let (_, const_ty, is_priv, init_opt) =
+            spec.static_consts.iter().find(|(n, _, _, _)| n == cname)?;
         let expr = init_opt.as_ref()?;
-        let val = if let Ok(lit) = expr_to_abc_opt_default(expr, cname) {
+        let raw_val = if let Ok(lit) = expr_to_abc_opt_default(expr, cname) {
             Some(lit)
         } else if let Some(raw) = swf_dotted_const_chain(expr) {
             if let Some(b) = builtin_abc_opt_default(&raw) {
@@ -1737,6 +2017,7 @@ pub(super) fn build_abc_const_table(classes: &[AbcClassSpec]) -> AbcConstTable {
         } else {
             None
         };
+        let val = raw_val.map(|v| coerce_abc_opt_default(v, const_ty.as_deref()));
         visiting.remove(&key);
         let resolved = (*is_priv, spec.pkg.clone(), val?);
         cache.insert(key, resolved.clone());
@@ -1747,7 +2028,7 @@ pub(super) fn build_abc_const_table(classes: &[AbcClassSpec]) -> AbcConstTable {
     let mut visiting = HashSet::new();
     for cls in classes {
         let qn = spec_qname(cls);
-        for (cname, _, _) in &cls.static_consts {
+        for (cname, _, _, _) in &cls.static_consts {
             let _ = resolve_one(&qn, cname, classes, &mut table, &mut visiting);
         }
     }
@@ -2375,7 +2656,7 @@ pub(super) fn resolve_abc_opt_defaults_on_spec(
             const_table,
         )?;
     }
-    for (_, finit) in &mut spec.instance_fields {
+    for (_, _, finit) in &mut spec.instance_fields {
         if let Some(e) = finit {
             resolve_abc_opt_defaults_in_expr(
                 e,
@@ -2388,7 +2669,7 @@ pub(super) fn resolve_abc_opt_defaults_on_spec(
             )?;
         }
     }
-    for (_, sfinit) in &mut spec.static_fields {
+    for (_, _, sfinit) in &mut spec.static_fields {
         if let Some(e) = sfinit {
             resolve_abc_opt_defaults_in_expr(
                 e,
@@ -2404,6 +2685,239 @@ pub(super) fn resolve_abc_opt_defaults_on_spec(
     Ok(())
 }
 
+fn coerce_abc_opt_default(val: AbcOptDefault, type_ann: Option<&str>) -> AbcOptDefault {
+    let as_num = |v: &AbcOptDefault| -> f64 {
+        match v {
+            AbcOptDefault::Undefined => f64::NAN,
+            AbcOptDefault::Null | AbcOptDefault::Bool(false) => 0.0,
+            AbcOptDefault::Bool(true) => 1.0,
+            AbcOptDefault::Int(i) => f64::from(*i),
+            AbcOptDefault::Float(f) => *f,
+            AbcOptDefault::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
+            AbcOptDefault::ConstRef { .. } => f64::NAN,
+        }
+    };
+    match type_ann {
+        Some("int") => AbcOptDefault::Int(ecma_f64_to_i32_swf(as_num(&val))),
+        Some("uint") => {
+            let u = ecma_f64_to_u32_swf(as_num(&val));
+            if let Ok(i) = i32::try_from(u) {
+                AbcOptDefault::Int(i)
+            } else {
+                AbcOptDefault::Float(f64::from(u))
+            }
+        }
+        Some("Number") => AbcOptDefault::Float(as_num(&val)),
+        Some("Boolean") => {
+            let b = match &val {
+                AbcOptDefault::Undefined | AbcOptDefault::Null => false,
+                AbcOptDefault::Bool(b) => *b,
+                AbcOptDefault::Int(i) => *i != 0,
+                AbcOptDefault::Float(f) => !f.is_nan() && *f != 0.0,
+                AbcOptDefault::Str(s) => !s.is_empty(),
+                AbcOptDefault::ConstRef { .. } => false,
+            };
+            AbcOptDefault::Bool(b)
+        }
+        Some("String") => match val {
+            AbcOptDefault::Undefined | AbcOptDefault::Null => AbcOptDefault::Null,
+            AbcOptDefault::Str(s) => AbcOptDefault::Str(s),
+            AbcOptDefault::Bool(b) => AbcOptDefault::Str(b.to_string()),
+            AbcOptDefault::Int(i) => AbcOptDefault::Str(i.to_string()),
+            AbcOptDefault::Float(f) => AbcOptDefault::Str(f.to_string()),
+            other => other,
+        },
+        _ => val,
+    }
+}
+
+pub(super) fn collect_static_field_types(
+    classes: &[AbcClassSpec],
+) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    for cls in classes {
+        let qn = spec_qname(cls);
+        for (sf_name, sf_type, _) in &cls.static_fields {
+            if let Some(ty) = sf_type {
+                map.insert((qn.clone(), sf_name.clone()), ty.clone());
+            }
+        }
+    }
+    map
+}
+
+pub(super) fn collect_instance_member_types(
+    cls: &AbcClassSpec,
+    ancestor_chain: &[(String, String)],
+    all_classes: &[AbcClassSpec],
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (apkg, aname) in ancestor_chain {
+        if let Some(anc) = all_classes
+            .iter()
+            .find(|c| !c.is_interface && &c.pkg == apkg && &c.class_name == aname)
+        {
+            for (fname, ftype, _) in &anc.instance_fields {
+                if let Some(ty) = ftype {
+                    map.insert(fname.clone(), ty.clone());
+                }
+            }
+        }
+    }
+    for (fname, ftype, _) in &cls.instance_fields {
+        if let Some(ty) = ftype {
+            map.insert(fname.clone(), ty.clone());
+        } else {
+            map.remove(fname);
+        }
+    }
+    map
+}
+
+pub(super) struct PreparedAs3Source {
+    pub(super) is_included_snippet: bool,
+    pub(super) expanded: Result<String, String>,
+    pub(super) parsed_spec: Option<Result<AbcClassSpec, String>>,
+}
+
+pub(super) struct PreparedSwfProjectScripts {
+    pub(super) include_map: BTreeMap<String, Result<String, String>>,
+    pub(super) included_source_paths: BTreeSet<String>,
+    pub(super) as3_sources_by_idx: HashMap<usize, PreparedAs3Source>,
+    pub(super) ordered_known: Vec<AbcClassSpec>,
+    pub(super) const_table: AbcConstTable,
+    pub(super) static_field_types: HashMap<(String, String), String>,
+}
+
+impl PreparedSwfProjectScripts {
+    pub(super) fn prepare(project: &Project) -> Self {
+        let include_map = swf_collect_include_map(project);
+        let included_source_paths =
+            swf_collect_included_source_paths_with_map(project, &include_map);
+        let mut as3_sources_by_idx = HashMap::new();
+        let mut seen_qnames = BTreeSet::new();
+        let mut raw_external_specs = Vec::new();
+
+        for (idx, src) in project.sources.iter().enumerate() {
+            if src.language != ScriptLanguage::ActionScript3 {
+                continue;
+            }
+            let norm_lower = src
+                .path
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            let expanded =
+                expand_swf_includes_with_map(&include_map, src.language, &src.path, &src.source);
+            let is_included_snippet = included_source_paths.contains(&norm_lower)
+                && expanded
+                    .as_ref()
+                    .is_ok_and(|exp| !as3_source_declares_package_or_class(exp));
+            let parsed_spec = match &expanded {
+                Ok(exp) => {
+                    let fallback = if is_included_snippet {
+                        "Main"
+                    } else {
+                        strip_as_extension_ci(src.path.rsplit('/').next().unwrap_or("Main"))
+                    };
+                    let res = parse_as3_source_to_spec_strict(exp, fallback, !is_included_snippet);
+                    if !is_included_snippet
+                        && let Ok(ref spec) = res
+                        && seen_qnames.insert(spec_qname(spec))
+                    {
+                        raw_external_specs.push(spec.clone());
+                    }
+                    Some(res)
+                }
+                Err(_) => None,
+            };
+            as3_sources_by_idx.insert(
+                idx,
+                PreparedAs3Source {
+                    is_included_snippet,
+                    expanded,
+                    parsed_spec,
+                },
+            );
+        }
+
+        let ordered_known = order_and_resolve_abc_classes(&raw_external_specs);
+        let const_table = build_abc_const_table(&ordered_known);
+        let static_field_types = collect_static_field_types(&ordered_known);
+        Self {
+            include_map,
+            included_source_paths,
+            as3_sources_by_idx,
+            ordered_known,
+            const_table,
+            static_field_types,
+        }
+    }
+
+    pub(super) fn validate_spec(&self, raw_spec: &AbcClassSpec) -> Result<AbcClassSpec, String> {
+        validate_avm2_spec_against_graph(
+            raw_spec.clone(),
+            &self.ordered_known,
+            &self.const_table,
+            &self.static_field_types,
+        )
+    }
+
+    pub(super) fn validate_script_source(
+        &self,
+        language: ScriptLanguage,
+        base_path: &str,
+        source: &str,
+        external_source: bool,
+        is_object_script: bool,
+    ) -> Option<String> {
+        match language {
+            ScriptLanguage::JavaScript | ScriptLanguage::TypeScript => {
+                Some(format!("{language:?} is not supported by the SWF compiler"))
+            }
+            ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
+                let expanded = match expand_swf_includes_with_map(
+                    &self.include_map,
+                    language,
+                    base_path,
+                    source,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => return Some(err),
+                };
+                compile_avm1_actions_mode(&expanded, is_object_script).err()
+            }
+            ScriptLanguage::ActionScript3 => {
+                if is_object_script {
+                    return Some(
+                        "AS3 does not allow inline object scripts on symbol/button instances"
+                            .to_owned(),
+                    );
+                }
+                let expanded = match expand_swf_includes_with_map(
+                    &self.include_map,
+                    language,
+                    base_path,
+                    source,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => return Some(err),
+                };
+                let fallback = if external_source {
+                    strip_as_extension_ci(base_path.rsplit('/').next().unwrap_or("Main"))
+                } else {
+                    "Main"
+                };
+                match parse_as3_source_to_spec_strict(&expanded, fallback, external_source) {
+                    Ok(spec) => self.validate_spec(&spec).err(),
+                    Err(err) => Some(err),
+                }
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub(super) fn try_compile_avm2_source(
     source: &str,
@@ -2417,46 +2931,45 @@ pub(super) fn try_compile_avm2_source_in_project(
     source: &str,
     external_source: bool,
 ) -> Result<AbcClassSpec, String> {
-    let mut spec = parse_as3_source_to_spec_strict(source, "Main", external_source)?;
+    let spec = parse_as3_source_to_spec_strict(source, "Main", external_source)?;
     let mut all_specs = Vec::new();
     if let Some(proj) = project {
-        let included = swf_collect_included_source_paths(proj);
-        for src in &proj.sources {
-            if src.language != ScriptLanguage::ActionScript3 {
-                continue;
-            }
-            let norm_lower = src
-                .path
-                .trim()
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_ascii_lowercase();
-            let Ok(expanded) = expand_swf_includes(proj, src.language, &src.path, &src.source)
-            else {
-                continue;
-            };
-            if included.contains(&norm_lower) && !as3_source_declares_package_or_class(&expanded) {
-                continue;
-            }
-            let fallback = strip_as_extension_ci(src.path.rsplit('/').next().unwrap_or("Main"));
-            if let Ok(other_spec) = parse_as3_source_to_spec_strict(&expanded, fallback, true)
-                && (!external_source || spec_qname(&other_spec) != spec_qname(&spec))
-            {
-                all_specs.push(other_spec);
+        let prepared = PreparedSwfProjectScripts::prepare(proj);
+        for other_spec in &prepared.ordered_known {
+            if !external_source || spec_qname(other_spec) != spec_qname(&spec) {
+                all_specs.push(other_spec.clone());
             }
         }
     }
     all_specs.push(spec.clone());
     let ordered_known = order_and_resolve_abc_classes(&all_specs);
     let const_table = build_abc_const_table(&ordered_known);
-    resolve_abc_opt_defaults_on_spec(&mut spec, &ordered_known, &const_table)?;
+    let static_field_types = collect_static_field_types(&ordered_known);
+    validate_avm2_spec_against_graph(spec, &ordered_known, &const_table, &static_field_types)
+}
+
+fn validate_avm2_spec_against_graph(
+    mut spec: AbcClassSpec,
+    ordered_known: &[AbcClassSpec],
+    const_table: &AbcConstTable,
+    static_field_types: &HashMap<(String, String), String>,
+) -> Result<AbcClassSpec, String> {
+    if let Some(resolved_self) = ordered_known
+        .iter()
+        .find(|c| spec_qname(c) == spec_qname(&spec))
+    {
+        spec.imported_classes = resolved_self.imported_classes.clone();
+        spec.super_pkg = resolved_self.super_pkg.clone();
+        spec.interfaces = resolved_self.interfaces.clone();
+    }
+    resolve_abc_opt_defaults_on_spec(&mut spec, ordered_known, const_table)?;
     if spec.is_interface {
         return Ok(spec);
     }
     let mut pool = AbcPoolBuilder::default();
     let mut state = Avm2CompilerState::default();
     let empty_outer = HashMap::new();
-    let chain = resolve_abc_ancestor_chain(&spec, std::slice::from_ref(&spec));
+    let chain = resolve_abc_ancestor_chain(&spec, ordered_known);
     let chain_len = chain.len() as u32;
     let cinit_scope_depth = 2 + chain_len;
     let method_scope_depth = 3 + chain_len;
@@ -2471,24 +2984,47 @@ pub(super) fn try_compile_avm2_source_in_project(
     } else {
         format!("{}:{}", spec.pkg, spec.class_name)
     };
+    let mut static_member_types = HashMap::new();
+    for (sf_name, sf_ty, _) in &spec.static_fields {
+        if let Some(ty) = sf_ty {
+            static_member_types.insert(sf_name.clone(), ty.clone());
+        }
+    }
+    let instance_member_types = collect_instance_member_types(&spec, &chain, ordered_known);
+    let static_imports = Avm2ImportCtx {
+        current_pkg: spec.pkg.clone(),
+        current_class: spec.class_name.clone(),
+        imported_classes: spec.imported_classes.clone(),
+        wildcard_packages: spec.wildcard_packages.clone(),
+        private_ns_name: private_ns_name.clone(),
+        private_methods: private_methods.clone(),
+        member_types: static_member_types,
+        static_field_types: static_field_types.clone(),
+    };
     let imports = Avm2ImportCtx {
         current_pkg: spec.pkg.clone(),
+        current_class: spec.class_name.clone(),
         imported_classes: spec.imported_classes.clone(),
         wildcard_packages: spec.wildcard_packages.clone(),
         private_ns_name,
         private_methods,
+        member_types: instance_member_types,
+        static_field_types: static_field_types.clone(),
     };
 
     let mut cinit_stmts = Vec::new();
-    for (sf_name, sf_init) in &spec.static_fields {
-        if let Some(expr) = sf_init {
+    for (sf_name, sf_type, sf_init) in &spec.static_fields {
+        if let Some(expr) = sf_init
+            .clone()
+            .or_else(|| default_expr_for_as3_type(sf_type.as_deref()))
+        {
             cinit_stmts.push(SwfStmt::Assign {
                 target: SwfLValue::Member(
                     Box::new(SwfExpr::Ident("this".to_owned())),
                     sf_name.clone(),
                 ),
                 op: SwfAssignOp::Assign,
-                value: expr.clone(),
+                value: expr,
             });
         }
     }
@@ -2503,7 +3039,7 @@ pub(super) fn try_compile_avm2_source_in_project(
             &empty_outer,
             cinit_scope_depth,
             false,
-            &imports,
+            &static_imports,
             None,
             |_, _| Ok(()),
         )?;
@@ -2519,7 +3055,14 @@ pub(super) fn try_compile_avm2_source_in_project(
         .iter()
         .map(|d| d.encode(&mut pool))
         .collect();
-    let ctor_m = state.alloc_method_sig(ctor_p_indices, ctor_opts, spec.ctor_rest_param.clone());
+    let ctor_m = state.alloc_method_typed_sig(
+        &mut pool,
+        ctor_p_indices,
+        &spec.ctor_param_types,
+        None,
+        ctor_opts,
+        spec.ctor_rest_param.clone(),
+    );
     let effective_ctor = build_effective_ctor_stmts(&spec);
     let post_super = spec.has_explicit_super.then(|| Avm2PostSuperInit {
         frame_bindings: Vec::new(),
@@ -2552,7 +3095,14 @@ pub(super) fn try_compile_avm2_source_in_project(
             .iter()
             .map(|d| d.encode(&mut pool))
             .collect();
-        let m_idx = state.alloc_method_sig(p_indices, sm_opts, sm_meta.rest_param);
+        let m_idx = state.alloc_method_typed_sig(
+            &mut pool,
+            p_indices,
+            &sm_meta.param_types,
+            sm_meta.return_type.as_deref(),
+            sm_opts,
+            sm_meta.rest_param,
+        );
         compile_avm2_scoped_unit(
             &mut pool,
             &mut state,
@@ -2562,7 +3112,7 @@ pub(super) fn try_compile_avm2_source_in_project(
             &empty_outer,
             method_scope_depth,
             true,
-            &imports,
+            &static_imports,
             None,
             |_, _| Ok(()),
         )?;
@@ -2575,7 +3125,14 @@ pub(super) fn try_compile_avm2_source_in_project(
             .iter()
             .map(|d| d.encode(&mut pool))
             .collect();
-        let m_idx = state.alloc_method_sig(p_indices, m_opts, m_meta.rest_param);
+        let m_idx = state.alloc_method_typed_sig(
+            &mut pool,
+            p_indices,
+            &m_meta.param_types,
+            m_meta.return_type.as_deref(),
+            m_opts,
+            m_meta.rest_param,
+        );
         compile_avm2_scoped_unit(
             &mut pool,
             &mut state,

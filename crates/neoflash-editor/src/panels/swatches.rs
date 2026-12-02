@@ -697,14 +697,16 @@ impl Editor {
             PanelId::Swatches,
             "swatches-panel-scroll",
             |ui| {
-                let pop_out = c::SwatchesPopover {
-                    color: &mut color,
-                    recent: &recent,
-                    document: &document,
-                    palette: &palette,
-                    gradients: &gradients,
-                }
-                .show(ui);
+                let pop_out = crate::paint_controls::show_safe_swatches_popover(
+                    ui,
+                    c::SwatchesPopover {
+                        color: &mut color,
+                        recent: &recent,
+                        document: &document,
+                        palette: &palette,
+                        gradients: &gradients,
+                    },
+                );
                 ui.add_space(neoflash_ui::tokens::space::s2());
                 self.used_colours_section_ui(ui, true);
                 pop_out
@@ -1519,7 +1521,7 @@ fn hex_alpha_field(ui: &mut Ui, width: f32, name: &str, value: &mut Color) -> Op
     );
     if hex.lost_focus() {
         if !ui.input(|i| i.key_pressed(egui::Key::Escape))
-            && let Some(rgb) = c::field::parse_hex(&text)
+            && let Some(rgb) = crate::paint_controls::parse_ascii_hex_rgb(&text)
             && rgb[..] != value[..3]
         {
             value[..3].copy_from_slice(&rgb);

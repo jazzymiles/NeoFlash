@@ -1,5 +1,6 @@
 //! Strict, read-only legacy inspection and deliberately bounded XFL conversion.
 pub mod figma;
+mod filter_interp;
 mod legacy;
 pub mod legacy_interchange;
 mod motion_xml;
@@ -178,16 +179,27 @@ impl ImportReport {
     }
 }
 
-pub fn inspect(path: &Path) -> Result<ImportReport, ImportError> {
-    Ok(analyze(path)?.0)
+pub(crate) fn timeline_has_single_pristine_blank_layer(timeline: &neoflash_core::Timeline) -> bool {
+    if timeline.layers.len() != 1 {
+        return false;
+    }
+    let layer = &timeline.layers[0];
+    if layer.name != "Layer 1" || !layer.visible || layer.locked || !layer.properties.is_default() {
+        return false;
+    }
+    if timeline
+        .scripts
+        .iter()
+        .any(|s| s.layer.is_none() || s.layer.as_deref() == Some(layer.id.as_str()))
+    {
+        return false;
+    }
+    layer.keyframes.is_empty()
+        || (layer.keyframes.len() == 1 && layer.keyframes[0] == neoflash_core::Keyframe::default())
 }
 
-pub fn import_project(path: &Path) -> Result<Project, ImportError> {
-    let (report, project) = analyze(path)?;
-    if report.can_import {
-        return project.ok_or_else(|| ImportError::Blocked("no converted document".into()));
-    }
-    Err(ImportError::Blocked(
+fn blocked_error_from_report(report: &ImportReport) -> ImportError {
+    ImportError::Blocked(
         report
             .diagnostics
             .iter()
@@ -195,7 +207,31 @@ pub fn import_project(path: &Path) -> Result<Project, ImportError> {
             .map(|d| format!("{} [{}]: {}", d.location, d.code, d.message))
             .collect::<Vec<_>>()
             .join("; "),
-    ))
+    )
+}
+
+pub fn analyze_path(path: &Path) -> Result<(ImportReport, Option<Project>), ImportError> {
+    let (report, project) = analyze(path)?;
+    let valid_project = if report.can_import { project } else { None };
+    Ok((report, valid_project))
+}
+
+pub fn import_project_with_report(path: &Path) -> Result<(Project, ImportReport), ImportError> {
+    let (report, project) = analyze_path(path)?;
+    if report.can_import {
+        let project =
+            project.ok_or_else(|| ImportError::Blocked("no converted document".into()))?;
+        return Ok((project, report));
+    }
+    Err(blocked_error_from_report(&report))
+}
+
+pub fn inspect(path: &Path) -> Result<ImportReport, ImportError> {
+    Ok(analyze_path(path)?.0)
+}
+
+pub fn import_project(path: &Path) -> Result<Project, ImportError> {
+    Ok(import_project_with_report(path)?.0)
 }
 
 fn analyze(path: &Path) -> Result<(ImportReport, Option<Project>), ImportError> {
@@ -212,9 +248,12 @@ fn analyze(path: &Path) -> Result<(ImportReport, Option<Project>), ImportError> 
         swc: None,
     };
     let project = match source.format {
-        ImportFormat::XflDirectory | ImportFormat::XflArchive => {
-            xfl::convert(&source.files, &source.binary_files, &mut report)
-        }
+        ImportFormat::XflDirectory | ImportFormat::XflArchive => xfl::convert_with_script_warnings(
+            &source.files,
+            &source.binary_files,
+            &source.script_warnings,
+            &mut report,
+        ),
         ImportFormat::LegacyBinaryFla => source
             .binary
             .as_ref()
@@ -239,7 +278,12 @@ fn analyze(path: &Path) -> Result<(ImportReport, Option<Project>), ImportError> 
         ImportFormat::Figma => {
             match figma::import_figma_path(path, &figma::FigmaImportOptions::default()) {
                 Ok((proj, fig_report)) => {
-                    return Ok((fig_report, Some(proj)));
+                    let valid = if fig_report.can_import {
+                        Some(proj)
+                    } else {
+                        None
+                    };
+                    return Ok((fig_report, valid));
                 }
                 Err(err) => {
                     report.error(

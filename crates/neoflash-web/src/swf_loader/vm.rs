@@ -631,7 +631,7 @@ while (__pc < ",
             0x06 => js.push_str("      if (__curTarget !== __baseTarget && __curTarget) __nfSwfCall(__curTarget, 'play', []); else if (typeof play === 'function') play();\n"),
             0x07 => js.push_str("      if (__curTarget !== __baseTarget && __curTarget) __nfSwfCall(__curTarget, 'stop', []); else if (typeof stop === 'function') stop();\n"),
             0x08 => {} // ActionToggleQuality
-            0x09 => {} // ActionStopSounds
+            0x09 => js.push_str("      if (__nfLegacy && typeof __nfLegacy.stopAllSounds === 'function') __nfLegacy.stopAllSounds();\n"),
             0x13 => js.push_str("      { const __b = String(__st.pop() ?? ''), __a = String(__st.pop() ?? ''); __st.push(__a === __b); }\n"),
             0x14 | 0x31 => js.push_str("      __st.push(String(__st.pop() ?? '').length);\n"),
             0x15 | 0x35 => js.push_str("      { const __cnt = Number(__st.pop()) | 0, __idx = Math.max(0, (Number(__st.pop()) | 0) - 1), __s = String(__st.pop() ?? ''); __st.push(__cnt < 0 ? __s.slice(__idx) : __s.slice(__idx, __idx + __cnt)); }\n"),
@@ -856,7 +856,7 @@ while (__pc < ",
             0x46 => js.push_str("      { const __k = String(__st.pop() ?? ''), __obj = __readVar(__k); __st.push(null); if (__obj != null && (typeof __obj === 'object' || typeof __obj === 'function')) { const __eks = __nfSwfKeys(__obj); for (let __ei = __eks.length - 1; __ei >= 0; __ei--) __st.push(__eks[__ei]); } }\n"),
             0x55 => js.push_str("      { const __obj = __st.pop(); __st.push(null); if (__obj != null && (typeof __obj === 'object' || typeof __obj === 'function')) { const __eks = __nfSwfKeys(__obj); for (let __ei = __eks.length - 1; __ei >= 0; __ei--) __st.push(__eks[__ei]); } }\n"),
             0x69 => js.push_str("      { const __sup = __st.pop(), __sub = __st.pop(); __nfSwfExtends(__sub, __sup); }\n"),
-            0x3D => js.push_str("      { const __fnName = String(__st.pop() ?? ''), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); if (__fnName === 'fscommand') { __nfSwfGetURL(__curThis ?? __baseTarget, 'FSCommand:' + String(__args[0] ?? ''), String(__args[1] ?? ''), 0); __st.push(undefined); } else if (__fnName === 'getURL') { __nfSwfGetURL(__curThis ?? __baseTarget, __args[0], __args[1], 0); __st.push(undefined); } else if (__fnName === 'attachMovie' && __avm1) { __st.push(__avm1.attachMovie(__curTarget ?? __curThis ?? __baseTarget, __args)); } else { const __fn = __fnName === 'stop' ? stop : __fnName === 'play' ? play : __fnName === 'gotoAndStop' ? gotoAndStop : __fnName === 'gotoAndPlay' ? gotoAndPlay : __fnName === 'nextFrame' ? nextFrame : __fnName === 'prevFrame' ? prevFrame : __fnName === 'trace' ? trace : __fnName === 'Number' ? (v => Number(v)) : __fnName === 'String' ? (v => String(v ?? '')) : __fnName === 'Boolean' ? (v => Boolean(v)) : __fnName === 'int' ? (v => Number(v) | 0) : __fnName === 'parseInt' ? parseInt : __fnName === 'parseFloat' ? parseFloat : __fnName === 'isNaN' ? isNaN : __fnName === 'isFinite' ? isFinite : __readVar(__fnName); __st.push((__fn === parseInt || __fn === parseFloat || __fn === isNaN || __fn === isFinite) ? __fn(...__args) : __nfSwfApply(__fn, __curThis ?? __baseTarget, __args)); } }\n"),
+            0x3D => js.push_str("      { const __fnName = String(__st.pop() ?? ''), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); if (__fnName === 'fscommand') { __nfSwfGetURL(__curThis ?? __baseTarget, 'FSCommand:' + String(__args[0] ?? ''), String(__args[1] ?? ''), 0); __st.push(undefined); } else if (__fnName === 'getURL') { __nfSwfGetURL(__curThis ?? __baseTarget, __args[0], __args[1], 0); __st.push(undefined); } else if (__fnName === 'stopAllSounds') { if (__nfLegacy && typeof __nfLegacy.stopAllSounds === 'function') __nfLegacy.stopAllSounds(); __st.push(undefined); } else if (__fnName === 'attachMovie' && __avm1) { __st.push(__avm1.attachMovie(__curTarget ?? __curThis ?? __baseTarget, __args)); } else { const __fn = __fnName === 'stop' ? stop : __fnName === 'play' ? play : __fnName === 'gotoAndStop' ? gotoAndStop : __fnName === 'gotoAndPlay' ? gotoAndPlay : __fnName === 'nextFrame' ? nextFrame : __fnName === 'prevFrame' ? prevFrame : __fnName === 'trace' ? trace : __fnName === 'Number' ? (v => Number(v)) : __fnName === 'String' ? (v => String(v ?? '')) : __fnName === 'Boolean' ? (v => Boolean(v)) : __fnName === 'int' ? (v => Number(v) | 0) : __fnName === 'parseInt' ? parseInt : __fnName === 'parseFloat' ? parseFloat : __fnName === 'isNaN' ? isNaN : __fnName === 'isFinite' ? isFinite : __readVar(__fnName); __st.push((__fn === parseInt || __fn === parseFloat || __fn === isNaN || __fn === isFinite) ? __fn(...__args) : __nfSwfApply(__fn, __curThis ?? __baseTarget, __args)); } }\n"),
             0x52 => js.push_str("      { const __mRaw = __st.pop(), __obj = __st.pop(), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); if (__mRaw === undefined || __mRaw === null || __mRaw === '') { __st.push(__nfSwfApply(__obj, __curThis ?? __baseTarget, __args)); } else { const __mStr = String(__mRaw); if (__obj === 'String' && __mStr === 'fromCharCode') { __st.push(String.fromCharCode(...__args.map(__c => Number(__c) & 0xffff))); } else if (__obj === 'Object' && __mStr === 'registerClass') { __st.push(__avm1 ? __avm1.registerClass(__args[0], __args[1]) : false); } else if (__mStr === 'attachMovie' && __avm1) { const __tMc = (typeof __obj === 'string' && !__builtinCtors.has(__obj)) ? __obj : (__obj ?? __curThis ?? __baseTarget); __st.push(__avm1.attachMovie(__tMc, __args)); } else { const __tObj = (typeof __obj === 'string' && !__builtinCtors.has(__obj)) ? __obj : (__obj ?? __curThis ?? __baseTarget); __st.push(__nfSwfCall(__tObj, __mStr, __args)); } } }\n"),
             0x9B | 0x8E => {
                 emit_avm1_define_function(ctx, &mut js, inst, in_fn, depth);
@@ -1739,38 +1739,101 @@ fn resolve_trait_slot_id(raw_slot: u32, next_auto: &mut u32) -> u32 {
     }
 }
 
-fn find_abc_class<'a>(abc: &'a AbcFile, target: &str) -> Option<(usize, &'a AbcInstanceInfo)> {
-    abc.instances
-        .iter()
-        .enumerate()
-        .find(|(_, i)| i.name == target)
-        .or_else(|| {
-            let short = short_multiname(target);
-            abc.instances
-                .iter()
-                .enumerate()
-                .find(|(_, i)| short_multiname(&i.name) == short)
-        })
+fn normalize_abc_qname(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains("::") {
+        std::borrow::Cow::Owned(name.replace("::", "."))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
-fn scan_static_frame_script_indices(abc: &AbcFile, leaf_idx: usize) -> Vec<u32> {
+fn find_abc_class<'a>(abc: &'a AbcFile, target: &str) -> Option<(usize, &'a AbcInstanceInfo)> {
+    let norm = normalize_abc_qname(target);
+    if let Some(exact) = abc
+        .instances
+        .iter()
+        .enumerate()
+        .find(|(_, i)| normalize_abc_qname(&i.name) == norm)
+    {
+        return Some(exact);
+    }
+    let has_pkg = norm.contains('.');
+    let short = short_multiname(&norm);
+    let mut matches = abc.instances.iter().enumerate().filter(|(_, i)| {
+        let inst_norm = normalize_abc_qname(&i.name);
+        if has_pkg {
+            !inst_norm.contains('.') && inst_norm == short
+        } else {
+            short_multiname(&inst_norm) == short
+        }
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+fn find_abc_class_across_blocks(abc_list: &[AbcFile], target: &str) -> Option<(usize, usize)> {
+    let norm = normalize_abc_qname(target);
+    for (ai, abc) in abc_list.iter().enumerate() {
+        if let Some((ci, _)) = abc
+            .instances
+            .iter()
+            .enumerate()
+            .find(|(_, i)| normalize_abc_qname(&i.name) == norm)
+        {
+            return Some((ai, ci));
+        }
+    }
+    let has_pkg = norm.contains('.');
+    let short = short_multiname(&norm);
+    let mut fallback: Option<(usize, usize)> = None;
+    for (ai, abc) in abc_list.iter().enumerate() {
+        for (ci, inst) in abc.instances.iter().enumerate() {
+            let inst_norm = normalize_abc_qname(&inst.name);
+            let is_short_match = if has_pkg {
+                !inst_norm.contains('.') && inst_norm == short
+            } else {
+                short_multiname(&inst_norm) == short
+            };
+            if is_short_match {
+                if fallback.is_some() {
+                    return None;
+                }
+                fallback = Some((ai, ci));
+            }
+        }
+    }
+    fallback
+}
+
+fn scan_static_frame_script_indices(
+    abc_list: &[AbcFile],
+    leaf_abc_idx: usize,
+    leaf_idx: usize,
+) -> Vec<u32> {
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
-    let mut cur_opt = Some(leaf_idx);
-    while let Some(ci) = cur_opt {
-        if !visited.insert(ci) {
+    let mut cur_opt = Some((leaf_abc_idx, leaf_idx));
+    while let Some((ai, ci)) = cur_opt {
+        if !visited.insert((ai, ci)) {
             break;
         }
-        chain.push(ci);
-        let sup = &abc.instances[ci].super_name;
+        chain.push((ai, ci));
+        let sup = &abc_list[ai].instances[ci].super_name;
         if sup.is_empty() || short_multiname(sup) == "Object" {
             break;
         }
-        cur_opt = find_abc_class(abc, sup).map(|(pi, _)| pi);
+        cur_opt = find_abc_class(&abc_list[ai], sup)
+            .map(|(pi, _)| (ai, pi))
+            .or_else(|| find_abc_class_across_blocks(abc_list, sup));
     }
     chain.reverse();
     let mut frames = Vec::new();
-    for ci in chain {
+    for (ai, ci) in chain {
+        let abc = &abc_list[ai];
         if let Some(body) = abc.bodies.get(&abc.instances[ci].iinit) {
             let Ok(insts) = decode_avm2_instructions(&body.code) else {
                 continue;
@@ -1837,10 +1900,7 @@ pub(super) fn apply_abc_scripts(
     non_root_bindings.sort_by_key(|&(cid, _)| cid);
 
     for (cid, cls_name) in non_root_bindings {
-        let found_abc = abc_list
-            .iter()
-            .enumerate()
-            .find_map(|(ai, abc)| find_abc_class(abc, &cls_name).map(|(ci, _)| (ai, ci)));
+        let found_abc = find_abc_class_across_blocks(&abc_list, &cls_name);
         let sym_id_opt = ctx.char_symbols.get(&cid).cloned();
         let valid_sym = sym_id_opt
             .as_ref()
@@ -1850,18 +1910,23 @@ pub(super) fn apply_abc_scripts(
         if let (Some((abc_idx, cls_idx)), Some(sym_id)) = (found_abc, sym_id_opt)
             && valid_sym
         {
+            let resolved_qname = abc_list[abc_idx].instances[cls_idx].name.clone();
             bound_classes_by_abc[abc_idx].insert(cls_idx);
-            valid_char_classes.insert(cid, cls_name.clone());
-            let static_frames = scan_static_frame_script_indices(&abc_list[abc_idx], cls_idx);
+            valid_char_classes.insert(cid, resolved_qname.clone());
+            let static_frames = scan_static_frame_script_indices(&abc_list, abc_idx, cls_idx);
             if let Some(sym) = ctx.symbols.iter_mut().find(|s| s.id == sym_id) {
-                sym.class_name = Some(cls_name.clone());
+                sym.class_name = Some(resolved_qname.clone());
                 if sym.linkage_id.is_none() {
                     sym.linkage_id = Some(cls_name.clone());
                 }
                 let sym_fc = sym.timeline.frame_count;
                 for f_idx in static_frames {
                     if f_idx < sym_fc {
-                        sprite_frame_attachments.push((sym_id.clone(), f_idx, cls_name.clone()));
+                        sprite_frame_attachments.push((
+                            sym_id.clone(),
+                            f_idx,
+                            resolved_qname.clone(),
+                        ));
                     }
                 }
             }
@@ -1880,21 +1945,22 @@ pub(super) fn apply_abc_scripts(
 
     // 2. Identify root Document Class (cid == 0, or primary ABC instance ONLY when SymbolClass is empty)
     let mut root_doc_target: Option<(usize, String)> = None;
-    for (abc_idx, abc) in abc_list.iter().enumerate() {
-        let chosen = if let Some(dc) = &doc_class {
-            find_abc_class(abc, dc).map(|(ci, _)| ci)
-        } else if ctx.symbol_classes.is_empty()
-            && root_doc_target.is_none()
-            && !abc.instances.is_empty()
-            && !bound_classes_by_abc[abc_idx].contains(&0)
-        {
-            Some(0)
-        } else {
-            None
-        };
-        if let Some(ci) = chosen {
+    if let Some(dc) = &doc_class {
+        if let Some((abc_idx, ci)) = find_abc_class_across_blocks(&abc_list, dc) {
             bound_classes_by_abc[abc_idx].insert(ci);
-            root_doc_target = Some((abc_idx, abc.instances[ci].name.clone()));
+            root_doc_target = Some((abc_idx, abc_list[abc_idx].instances[ci].name.clone()));
+        } else {
+            ctx.warn(format!(
+                "SWF AVM2 Document Class '{dc}' (character 0) was not found cleanly in DoABC blocks."
+            ));
+        }
+    } else if ctx.symbol_classes.is_empty() {
+        for (abc_idx, abc) in abc_list.iter().enumerate() {
+            if !abc.instances.is_empty() && !bound_classes_by_abc[abc_idx].contains(&0) {
+                bound_classes_by_abc[abc_idx].insert(0);
+                root_doc_target = Some((abc_idx, abc.instances[0].name.clone()));
+                break;
+            }
         }
     }
 
@@ -2095,6 +2161,7 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
         "if (!__nfSwfEnv.abcs) {\n\
   __nfSwfEnv.abcs = Object.create(null);\n\
   __nfSwfEnv.classes = Object.create(null);\n\
+  __nfSwfEnv.ambiguousShorts = new Set();\n\
   __nfSwfEnv.globals = Object.create(null);\n\
   __nfSwfEnv.symTable = Object.create(null);\n\
   __nfSwfEnv.charTable = Object.create(null);\n\
@@ -2190,11 +2257,53 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
     fscommand: __nfSwfFn((c, a) => __nfSwfGetURL(this, 'FSCommand:' + String(c ?? ''), String(a ?? ''), 0)),\n\
     navigateToURL: __nfSwfFn((req, tgt) => { const u = req && typeof req === 'object' ? __nfSwfGet(req, 'url') : req; __nfSwfGetURL(this, u, tgt, 0); }),\n\
   });\n\
+  __nfSwfEnv.lookupClassEntry = rawName => {\n\
+    const s = String(rawName || '').replace(/::/g, '.');\n\
+    if (!s || !__nfSwfEnv.abcs) return null;\n\
+    if (Object.hasOwn(__nfSwfEnv.classes, s) && __nfSwfEnv.classes[s]?.spec?.qname === s) {\n\
+      return __nfSwfEnv.classes[s];\n\
+    }\n\
+    const abcKeys = Object.keys(__nfSwfEnv.abcs);\n\
+    for (const abcKey of abcKeys) {\n\
+      const abcObj = __nfSwfEnv.abcs[abcKey];\n\
+      if (!abcObj || !abcObj.specs) continue;\n\
+      for (const sk of Object.keys(abcObj.specs)) {\n\
+        const sp = abcObj.specs[sk];\n\
+        if (sp && sp.qname === s) {\n\
+          abcObj.buildClass(Number(sk), [__nfSwfEnv.globals], null);\n\
+          if (abcObj.built[Number(sk)]) return abcObj.built[Number(sk)];\n\
+        }\n\
+      }\n\
+    }\n\
+    const hasPkg = s.includes('.');\n\
+    const shortC = s.split('.').pop();\n\
+    if (!shortC) return null;\n\
+    let fallbackMatch = null;\n\
+    for (const abcKey of abcKeys) {\n\
+      const abcObj = __nfSwfEnv.abcs[abcKey];\n\
+      if (!abcObj || !abcObj.specs) continue;\n\
+      for (const sk of Object.keys(abcObj.specs)) {\n\
+        const sp = abcObj.specs[sk];\n\
+        if (!sp) continue;\n\
+        const ok = hasPkg ? (!sp.qname.includes('.') && sp.qname === shortC) : (sp.shortName === shortC);\n\
+        if (ok) {\n\
+          if (fallbackMatch) return null;\n\
+          fallbackMatch = [abcObj, Number(sk)];\n\
+        }\n\
+      }\n\
+    }\n\
+    if (fallbackMatch) {\n\
+      const [abcObj, skNum] = fallbackMatch;\n\
+      abcObj.buildClass(skNum, [__nfSwfEnv.globals], null);\n\
+      if (abcObj.built[skNum]) return abcObj.built[skNum];\n\
+    }\n\
+    return (!hasPkg && Object.hasOwn(__nfSwfEnv.classes, shortC) && !__nfSwfEnv.ambiguousShorts.has(shortC)) ? __nfSwfEnv.classes[shortC] : null;\n\
+  };\n\
   __nfSwfEnv.resolveDomainDef = (qname, sname) => {\n\
     const dom = __nfSwfEnv.applicationDomain;\n\
     if (!dom || typeof dom.hasDefinition !== 'function') return undefined;\n\
     if (qname && dom.hasDefinition(qname)) return dom.getDefinition(qname);\n\
-    if (sname && dom.hasDefinition(sname)) return dom.getDefinition(sname);\n\
+    if (sname && (!qname || !qname.includes('.')) && dom.hasDefinition(sname)) return dom.getDefinition(sname);\n\
     return undefined;\n\
   };\n\
   __nfSwfEnv.resolveTypeEntry = (tp, qnameHint) => {\n\
@@ -2206,21 +2315,8 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
     if (qnameHint) candidates.push(String(qnameHint));\n\
     if (typeof tp === 'string' && tp && tp !== qnameHint) candidates.push(tp);\n\
     for (const cand of candidates) {\n\
-      const hasPkg = cand.includes('.');\n\
-      const shortC = cand.split('.').pop();\n\
-      const direct = __nfSwfEnv.classes[cand] || (!hasPkg && shortC ? __nfSwfEnv.classes[shortC] : null);\n\
-      if (direct) return direct;\n\
-      for (const abcKey of Object.keys(__nfSwfEnv.abcs)) {\n\
-        const abcObj = __nfSwfEnv.abcs[abcKey];\n\
-        if (!abcObj || !abcObj.specs) continue;\n\
-        for (const sk of Object.keys(abcObj.specs)) {\n\
-          const sp = abcObj.specs[sk];\n\
-          if (sp && (sp.qname === cand || (!hasPkg && (sp.shortName === cand || (shortC && sp.shortName === shortC))))) {\n\
-            abcObj.buildClass(Number(sk), [__nfSwfEnv.globals], null);\n\
-            if (abcObj.built[Number(sk)]) return abcObj.built[Number(sk)];\n\
-          }\n\
-        }\n\
-      }\n\
+      const found = __nfSwfEnv.lookupClassEntry(cand);\n\
+      if (found) return found;\n\
     }\n\
     return null;\n\
   };\n\
@@ -2362,6 +2458,13 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
       if (__nfDisplay && v === (typeof __nfDisplay.stageContainer === 'function' ? __nfDisplay.stageContainer() : __nfDisplay.stageContainer)) return '[object Stage]';\n\
     }\n\
     return String(v);\n\
+  };\n\
+  __nfSwfEnv.avm2Has = (obj, prop) => {\n\
+    if (obj == null || (typeof obj !== 'object' && typeof obj !== 'function')) return false;\n\
+    const k = String(prop);\n\
+    const ent = __nfSwfEnv.entryOf.get(obj);\n\
+    if (ent && (typeof ent.getters[k] === 'function' || typeof ent.setters[k] === 'function')) return true;\n\
+    return __nfSwfHas(obj, k);\n\
   };\n\
   __nfSwfEnv.avm2Get = (obj, prop, isAttr = false, ns = undefined) => {\n\
     if (obj == null) return undefined;\n\
@@ -2817,8 +2920,7 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
   };\n\
   __nfSwfEnv.hasClass = clsName => {\n\
     if (!clsName || !__nfSwfEnv.classes) return false;\n\
-    const s = String(clsName), short = s.split('.').pop();\n\
-    return Boolean(__nfSwfEnv.classes[s] || (short && __nfSwfEnv.classes[short]));\n\
+    return Boolean(__nfSwfEnv.lookupClassEntry(clsName));\n\
   };\n\
   __nfSwfEnv.onSpriteFrameEntry = (target, fIdx) => {\n\
     if (!target || __nfSwfEnv.internalDepth > 0 || !__nfDisplay?.alive?.(target)) return;\n\
@@ -2830,8 +2932,7 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
   };\n\
   __nfSwfEnv.attachClassToInstance = (clsName, target, args) => {\n\
     if (!target || __nfSwfEnv.inHostNav || __nfSwfEnv.internalDepth === 0 || __nfSwfEnv.docAttached.has(target) || __nfSwfEnv.constructedDisplay.has(target)) return;\n\
-    const s = String(clsName || ''), short = s.split('.').pop();\n\
-    const entry = __nfSwfEnv.classes[s] || (short ? __nfSwfEnv.classes[short] : null);\n\
+    const entry = __nfSwfEnv.lookupClassEntry(clsName);\n\
     if (!entry) return;\n\
     __nfSwfEnv.docAttached.add(target);\n\
     entry.bindToDisplay(target, Array.isArray(args) ? args : []);\n\
@@ -2988,11 +3089,11 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
     }\n\
   }\n\
   if (!superEntry && spec.superQname && spec.superShort !== 'Object') {\n\
-    superEntry = __abc.classesByName[spec.superQname] || __abc.classesByName[spec.superShort] || __nfSwfEnv.classes[spec.superQname] || __nfSwfEnv.classes[spec.superShort] || null;\n\
+    superEntry = __abc.classesByName[spec.superQname] || (!spec.superQname.includes('.') ? __abc.classesByName[spec.superShort] : null) || __nfSwfEnv.lookupClassEntry(spec.superQname) || null;\n\
     if (!superEntry) {\n\
       for (const sk of Object.keys(__abc.specs)) {\n\
         const cand = __abc.specs[sk];\n\
-        if (cand && (cand.qname === spec.superQname || cand.shortName === spec.superShort) && Number(sk) !== cIdx) {\n\
+        if (cand && Number(sk) !== cIdx && (cand.qname === spec.superQname || (!spec.superQname.includes('.') && cand.shortName === spec.superShort))) {\n\
           __abc.buildClass(Number(sk), baseScopes, null);\n\
           superEntry = __abc.built[Number(sk)] || null;\n\
           break;\n\
@@ -3065,14 +3166,25 @@ fn compile_abc_module_js(ctx: &mut SwfDecodeCtx, abc_idx: usize, abc: &AbcFile) 
   entry.methodScopes = [...scopes, ctor, entry.proto];\n\
   __abc.built[cIdx] = entry;\n\
   __abc.classesByName[spec.qname] = entry;\n\
-  __abc.classesByName[spec.shortName] = entry;\n\
+  if (spec.shortName === spec.qname || !Object.hasOwn(__abc.classesByName, spec.shortName)) {\n\
+    __abc.classesByName[spec.shortName] = entry;\n\
+  }\n\
   __nfSwfEnv.classes[spec.qname] = entry;\n\
-  __nfSwfEnv.classes[spec.shortName] = entry;\n\
   const existingDomCtor = (spec.qname && (!__nfSwfEnv.rootDocTarget || __nfSwfEnv.rootDocTarget.clsName !== spec.qname)) ? __nfSwfEnv.resolveDomainDef(spec.qname, null) : undefined;\n\
   const effectiveCtor = typeof existingDomCtor === 'function' ? existingDomCtor : ctor;\n\
   if (effectiveCtor !== ctor) __nfSwfEnv.ctorEntries.set(effectiveCtor, entry);\n\
   __nfSwfEnv.globals[spec.qname] = effectiveCtor;\n\
-  __nfSwfEnv.globals[spec.shortName] = effectiveCtor;\n\
+  if (spec.shortName === spec.qname) {\n\
+    __nfSwfEnv.classes[spec.shortName] = entry;\n\
+    __nfSwfEnv.globals[spec.shortName] = effectiveCtor;\n\
+  } else if (Object.hasOwn(__nfSwfEnv.classes, spec.shortName) && __nfSwfEnv.classes[spec.shortName] !== entry && __nfSwfEnv.classes[spec.shortName]?.spec?.qname !== spec.shortName) {\n\
+    __nfSwfEnv.ambiguousShorts.add(spec.shortName);\n\
+    delete __nfSwfEnv.classes[spec.shortName];\n\
+    delete __nfSwfEnv.globals[spec.shortName];\n\
+  } else if (!__nfSwfEnv.ambiguousShorts.has(spec.shortName) && !Object.hasOwn(__nfSwfEnv.classes, spec.shortName)) {\n\
+    __nfSwfEnv.classes[spec.shortName] = entry;\n\
+    __nfSwfEnv.globals[spec.shortName] = effectiveCtor;\n\
+  }\n\
   for (const [mn, mid] of spec.instMethods) {\n\
     if (mn === 'valueOf') entry.hasCustomValueOf = true;\n\
     if (mn === 'toString') entry.hasCustomToString = true;\n\
@@ -3328,13 +3440,13 @@ fn compile_avm2_method_factory(
             if (__nfXML.ref(__s, __sel, true).has()) return __s;\n\
             continue;\n\
           }}\n\
-          if (__nfSwfHas(__s, sname)) return __s;\n\
+          if (__nfSwfEnv.avm2Has(__s, sname)) return __s;\n\
         }}\n\
         for (let __i = __outerSc.length - 1; __i >= 0; __i--) {{\n\
           const __s = __outerSc[__i];\n\
           if (__s != null && (typeof __s === 'object' || typeof __s === 'function')) {{\n\
-            if (qname && __nfSwfHas(__s, qname)) return __s;\n\
-            if (__nfSwfHas(__s, sname)) return __s;\n\
+            if (qname && __nfSwfEnv.avm2Has(__s, qname)) return __s;\n\
+            if (__nfSwfEnv.avm2Has(__s, sname)) return __s;\n\
           }}\n\
         }}\n\
         if (qname && Object.hasOwn(__nfSwfEnv.globals, qname)) return __nfSwfEnv.globals;\n\
@@ -3624,9 +3736,15 @@ fn compile_avm2_method_factory(
                 let attr_lit = is_attr.to_string();
                 let qlit = js_string_literal(&qname);
                 let slit = js_string_literal(&sname);
-                js.push_str(&format!(
-                    "      {{ const __so = __findScope({qlit}, {slit}, {attr_lit}, undefined); const __v = ({qlit} && !{attr_lit} && __nfSwfEnv.avm2Get(__so, {qlit}, false, undefined) !== undefined) ? __nfSwfEnv.avm2Get(__so, {qlit}, false, undefined) : __nfSwfEnv.avm2Get(__so, {slit}, {attr_lit}, undefined); __st.push(typeof __v === 'function' && __so && __so !== __nfSwfEnv.globals && __so !== __nfSwfEnv.builtins && __so !== __nfSwfEnv.mathObj ? __nfSwfFn(function(...__ba) {{ return __nfSwfApply(__v, __so, __ba); }}) : __v); }}\n"
-                ));
+                if qname.is_empty() || qname == sname || is_attr {
+                    js.push_str(&format!(
+                        "      {{ const __so = __findScope({qlit}, {slit}, {attr_lit}, undefined); const __v = __nfSwfEnv.avm2Get(__so, {slit}, {attr_lit}, undefined); __st.push(typeof __v === 'function' && __so && __so !== __nfSwfEnv.globals && __so !== __nfSwfEnv.builtins && __so !== __nfSwfEnv.mathObj ? __nfSwfFn(function(...__ba) {{ return __nfSwfApply(__v, __so, __ba); }}) : __v); }}\n"
+                    ));
+                } else {
+                    js.push_str(&format!(
+                        "      {{ const __so = __findScope({qlit}, {slit}, false, undefined); const __useQ = __nfSwfEnv.avm2Has(__so, {qlit}) || (__so === __nfSwfEnv.globals && __nfSwfEnv.resolveDomainDef({qlit}, '') !== undefined); const __v = __useQ ? __nfSwfEnv.avm2Get(__so, {qlit}, false, undefined) : __nfSwfEnv.avm2Get(__so, {slit}, false, undefined); __st.push(typeof __v === 'function' && __so && __so !== __nfSwfEnv.globals && __so !== __nfSwfEnv.builtins && __so !== __nfSwfEnv.mathObj ? __nfSwfFn(function(...__ba) {{ return __nfSwfApply(__v, __so, __ba); }}) : __v); }}\n"
+                    ));
+                }
             }
             0x66 => {
                 let (_, sname, rt, rt_ns, is_attr) = mn_info(0);

@@ -3,7 +3,7 @@
 use super::{Parser, child, elements};
 use neoflash_core::{
     ClassicRotateDirection, ColorTransform, Easing, Element, ElementKind, InstancePlayback,
-    Keyframe, Layer, LayerProperties, SymbolKind, TweenKind, TweenProperty, easing, sample_layer,
+    Keyframe, Layer, SymbolKind, TweenKind, TweenProperty, easing,
 };
 use roxmltree::Node;
 use std::collections::{BTreeMap, HashMap};
@@ -116,12 +116,11 @@ impl Parser<'_> {
         fallback_ease: Easing,
         file: &str,
     ) -> (Option<Easing>, Option<PendingXflCustomEase>) {
-        let loc = self.location(frame_node, file);
         let Some(tweens) = child(frame_node, "tweens") else {
             if has_custom_ease {
                 self.report.error(
                     "custom_ease_not_supported",
-                    &loc,
+                    self.location(frame_node, file),
                     "hasCustomEase is true, but no <tweens> CustomEase curve was supplied.",
                 );
             }
@@ -536,36 +535,8 @@ fn interpolate_element_with_eases(
             .clamp(-255.0, 255.0)
         }),
     };
-    el.filters = if a_el.filters == b_el.filters {
-        a_el.filters.clone()
-    } else {
-        let probe_frame = (v_flt.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
-        let probe_layer = Layer {
-            id: "probe".into(),
-            name: String::new(),
-            visible: true,
-            locked: false,
-            keyframes: vec![
-                Keyframe {
-                    frame: 0,
-                    elements: vec![a_el.clone()],
-                    tween: Some(Easing::Linear),
-                    tween_kind: TweenKind::Classic,
-                    ..Default::default()
-                },
-                Keyframe {
-                    frame: 1_000_000,
-                    elements: vec![b_el.clone()],
-                    ..Default::default()
-                },
-            ],
-            properties: LayerProperties::default(),
-        };
-        sample_layer(&probe_layer, probe_frame)
-            .into_iter()
-            .next()
-            .map_or_else(|| a_el.filters.clone(), |sampled| sampled.filters)
-    };
+    el.filters =
+        crate::filter_interp::interpolate_element_filters(&a_el.filters, &b_el.filters, v_flt);
     // Cloned elements preserve `a_el.id` and `a_el.kind` (`InstancePlayback`), so
     // `neoflash_core::placement_start` tracks continuous placement age (`frame - start_frame`)
     // without inflating `firstFrame`.

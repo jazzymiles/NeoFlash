@@ -337,6 +337,11 @@ impl SourceMap {
     }
 
     pub fn runtime_locations(&self) -> Vec<RuntimeSourceLocation> {
+        let line_indices: Vec<crate::LogicalLineIndex> = self
+            .sources_content
+            .iter()
+            .map(|text| crate::LogicalLineIndex::new(text))
+            .collect();
         self.decode_segments()
             .into_iter()
             .filter_map(|segment| {
@@ -344,7 +349,11 @@ impl SourceMap {
                 let text = self
                     .sources_content
                     .get(segment.source_index)
-                    .and_then(|text| text.lines().nth(segment.original_line))
+                    .and_then(|src| {
+                        line_indices
+                            .get(segment.source_index)
+                            .and_then(|idx| idx.line_slice(src, segment.original_line))
+                    })
                     .unwrap_or("");
                 let mut units = 0;
                 let column = text
@@ -565,8 +574,14 @@ pub fn build_source_map(
     original_source: &str,
     compiled_code: &str,
 ) -> SourceMap {
-    let orig_lines: Vec<&str> = original_source.split('\n').collect();
-    let gen_lines: Vec<&str> = compiled_code.split('\n').collect();
+    let orig_index = crate::LogicalLineIndex::new(original_source);
+    let orig_lines: Vec<&str> = (0..orig_index.line_count())
+        .filter_map(|i| orig_index.line_slice(original_source, i))
+        .collect();
+    let gen_index = crate::LogicalLineIndex::new(compiled_code);
+    let gen_lines: Vec<&str> = (0..gen_index.line_count())
+        .filter_map(|i| gen_index.line_slice(compiled_code, i))
+        .collect();
 
     let mut names: Vec<String> = Vec::new();
     let mut name_indices: BTreeMap<String, usize> = BTreeMap::new();
@@ -743,13 +758,17 @@ pub(crate) fn strip_and_map_marked_project(
     code: &str,
     units: &[(&str, &str, &str)],
 ) -> (String, BTreeMap<String, SourceMap>) {
+    let unit_indices: Vec<crate::LogicalLineIndex> = units
+        .iter()
+        .map(|&(_, source, _)| crate::LogicalLineIndex::new(source))
+        .collect();
+    let code_index = crate::LogicalLineIndex::new(code);
     let mut segments_by_unit: Vec<Vec<SourceMappingSegment>> = vec![Vec::new(); units.len()];
     let mut clean_code = String::with_capacity(code.len());
 
-    for (line_idx, text) in code.split('\n').enumerate() {
-        if line_idx > 0 {
-            clean_code.push('\n');
-        }
+    for (line_idx, b) in code_index.bounds().iter().enumerate() {
+        let text = &code[b.start..b.end];
+        let ending = &code[b.end..b.next_start];
         let mut cursor = 0usize;
         let mut clean_utf16_col = 0usize;
         while cursor < text.len() {
@@ -778,14 +797,9 @@ pub(crate) fn strip_and_map_marked_project(
                 clean_code.push_str(chunk);
                 clean_utf16_col += chunk.encode_utf16().count();
                 let (_, source, _) = units[u_idx];
-                if let Some(before) = source.get(..src_offset) {
-                    let original_line = before.bytes().filter(|&c| c == b'\n').count();
-                    let original_column = before
-                        .rsplit('\n')
-                        .next()
-                        .unwrap_or("")
-                        .encode_utf16()
-                        .count();
+                if src_offset <= source.len() && source.is_char_boundary(src_offset) {
+                    let (original_line, original_column) =
+                        unit_indices[u_idx].offset_to_line_utf16_col(source, src_offset);
                     segments_by_unit[u_idx].push(SourceMappingSegment {
                         generated_line: line_idx,
                         generated_column: clean_utf16_col,
@@ -801,6 +815,7 @@ pub(crate) fn strip_and_map_marked_project(
                 break;
             }
         }
+        clean_code.push_str(ending);
     }
 
     let mut maps = BTreeMap::new();
@@ -823,8 +838,11 @@ pub(crate) fn strip_and_map_marked_project(
 /// Offsets in marker comments are byte offsets in the original source; v3 columns are UTF-16.
 #[allow(dead_code)]
 pub(crate) fn map_marked_source(name: &str, source: &str, code: &str, prefix: &str) -> SourceMap {
+    let src_index = crate::LogicalLineIndex::new(source);
+    let code_index = crate::LogicalLineIndex::new(code);
     let mut segments = Vec::new();
-    for (line, text) in code.lines().enumerate() {
+    for (line, b) in code_index.bounds().iter().enumerate() {
+        let text = &code[b.start..b.end];
         for (start, _) in text.match_indices(prefix) {
             let rest = &text[start + prefix.len()..];
             let Some((offset, _)) = rest.split_once("*/") else {
@@ -833,16 +851,11 @@ pub(crate) fn map_marked_source(name: &str, source: &str, code: &str, prefix: &s
             let Ok(offset) = offset.parse::<usize>() else {
                 continue;
             };
-            let Some(before) = source.get(..offset) else {
+            if offset > source.len() || !source.is_char_boundary(offset) {
                 continue;
-            };
-            let original_line = before.bytes().filter(|c| *c == b'\n').count();
-            let original_column = before
-                .rsplit('\n')
-                .next()
-                .unwrap_or("")
-                .encode_utf16()
-                .count();
+            }
+            let (original_line, original_column) =
+                src_index.offset_to_line_utf16_col(source, offset);
             let end = start + prefix.len() + rest.find("*/").unwrap() + 2;
             segments.push(SourceMappingSegment {
                 generated_line: line,
@@ -864,30 +877,23 @@ pub(crate) fn map_marked_source(name: &str, source: &str, code: &str, prefix: &s
 }
 
 pub(crate) fn identity_source_map(name: &str, source: &str) -> SourceMap {
+    let src_index = crate::LogicalLineIndex::new(source);
     let mut offsets: Vec<usize> = crate::warnings::scan_word_tokens(source)
         .into_iter()
         .map(|(_, start, _)| start)
         .collect();
-    let mut start = 0;
-    for text in source.split_inclusive('\n') {
+    for b in src_index.bounds() {
+        let text = &source[b.start..b.end];
         if let Some(first) = text.find(|c: char| !c.is_whitespace()) {
-            offsets.push(start + first);
+            offsets.push(b.start + first);
         }
-        start += text.len();
     }
     offsets.sort_unstable();
     offsets.dedup();
     let segments = offsets
         .into_iter()
         .map(|offset| {
-            let before = &source[..offset];
-            let line = before.bytes().filter(|c| *c == b'\n').count();
-            let column = before
-                .rsplit('\n')
-                .next()
-                .unwrap_or("")
-                .encode_utf16()
-                .count();
+            let (line, column) = src_index.offset_to_line_utf16_col(source, offset);
             SourceMappingSegment {
                 generated_line: line,
                 generated_column: column,
@@ -962,23 +968,25 @@ pub(crate) fn relocate_map(
     after: &str,
     ranges: &[(usize, usize, usize)],
 ) -> SourceMap {
+    let before_idx = crate::LogicalLineIndex::new(before);
+    let after_idx = crate::LogicalLineIndex::new(after);
     let mut segments = Vec::new();
     for mut segment in map.decode_segments() {
-        let mut line_start = 0;
+        let Some(b) = before_idx.bounds().get(segment.generated_line) else {
+            continue;
+        };
+        let text = &before[b.start..b.end];
+        let mut units = 0usize;
         let mut offset = None;
-        for (line, text) in before.split_inclusive('\n').enumerate() {
-            if line == segment.generated_line {
-                let mut units = 0;
-                for (byte, ch) in text.char_indices() {
-                    if units == segment.generated_column {
-                        offset = Some(line_start + byte);
-                        break;
-                    }
-                    units += ch.len_utf16();
-                }
+        for (byte, ch) in text.char_indices() {
+            if units == segment.generated_column {
+                offset = Some(b.start + byte);
                 break;
             }
-            line_start += text.len();
+            units += ch.len_utf16();
+        }
+        if offset.is_none() && units == segment.generated_column {
+            offset = Some(b.end);
         }
         let Some(offset) = offset else {
             continue;
@@ -989,14 +997,9 @@ pub(crate) fn relocate_map(
         else {
             continue;
         };
-        let prefix = &after[..dest + offset - start];
-        segment.generated_line = prefix.bytes().filter(|c| *c == b'\n').count();
-        segment.generated_column = prefix
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .encode_utf16()
-            .count();
+        let (gen_line, gen_col) = after_idx.offset_to_line_utf16_col(after, dest + offset - start);
+        segment.generated_line = gen_line;
+        segment.generated_column = gen_col;
         segments.push(segment);
     }
     SourceMap::from_segments(
@@ -1180,23 +1183,502 @@ pub fn debug_runtime_js() -> &'static str {
 const __nfDebugStep = (source, line, locals) => __nfDebug.step(source, line, locals);"#
 }
 
+fn collect_pattern_symbol_ids(
+    pattern: &oxc_ast::ast::BindingPatternKind<'_>,
+    out: &mut Vec<oxc_semantic::SymbolId>,
+) {
+    match pattern {
+        oxc_ast::ast::BindingPatternKind::BindingIdentifier(ident) => {
+            out.push(ident.symbol_id());
+        }
+        oxc_ast::ast::BindingPatternKind::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_pattern_symbol_ids(&prop.value.kind, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_pattern_symbol_ids(&rest.argument.kind, out);
+            }
+        }
+        oxc_ast::ast::BindingPatternKind::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_pattern_symbol_ids(&elem.kind, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_pattern_symbol_ids(&rest.argument.kind, out);
+            }
+        }
+        oxc_ast::ast::BindingPatternKind::AssignmentPattern(assign) => {
+            collect_pattern_symbol_ids(&assign.left.kind, out);
+        }
+    }
+}
+
+type InstrumentedDebugOutput = (Script, Vec<usize>, BTreeMap<usize, Vec<String>>);
+
+fn instrument_js_ts_for_debug(
+    script: &Script,
+    source_name: &str,
+) -> Option<InstrumentedDebugOutput> {
+    use oxc_allocator::Allocator;
+    use oxc_ast::{
+        AstKind,
+        ast::{Declaration, ExportDefaultDeclarationKind, Statement},
+    };
+    use oxc_parser::Parser;
+    use oxc_semantic::{ScopeId, SemanticBuilder, SymbolId};
+    use oxc_span::GetSpan;
+
+    if script.source.len() > 1_048_576 || crate::check_web_nesting_bounds(&script.source).is_err() {
+        return None;
+    }
+
+    const PREFIX: &str = "function __nf_dbg_wrap__(){\n";
+    let wrapped_src = format!("{PREFIX}{}\n}}", script.source);
+    let allocator = Allocator::default();
+    let fn_st = crate::modules::source_type_for(script.language, None, false);
+    let parsed_fn = Parser::new(&allocator, &wrapped_src, fn_st).parse();
+
+    let (program, prefix_len) = if parsed_fn.errors.is_empty() && parsed_fn.program.body.len() == 1
+    {
+        (parsed_fn.program, PREFIX.len())
+    } else {
+        let mod_st = crate::modules::source_type_for(script.language, None, true);
+        let parsed_mod = Parser::new(&allocator, &script.source, mod_st).parse();
+        if !parsed_mod.errors.is_empty() {
+            return None;
+        }
+        (parsed_mod.program, 0usize)
+    };
+
+    if crate::oxc_program_exceeds_depth(&program, crate::MAX_WEB_AST_DEPTH).is_some() {
+        return None;
+    }
+
+    let semantic_ret = SemanticBuilder::new().build(&program);
+    if !semantic_ret.errors.is_empty() {
+        return None;
+    }
+    let semantic = &semantic_ret.semantic;
+    let scoping = semantic.scoping();
+
+    let mut node_scopes: BTreeMap<(u32, u32), ScopeId> = BTreeMap::new();
+    let mut tdz_ready_after: BTreeMap<SymbolId, u32> = BTreeMap::new();
+
+    for node in semantic.nodes().iter() {
+        let sp = node.span();
+        node_scopes.insert((sp.start, sp.end), node.scope_id());
+        match node.kind() {
+            AstKind::VariableDeclarator(decl) if decl.kind.is_lexical() => {
+                let mut ids = Vec::new();
+                collect_pattern_symbol_ids(&decl.id.kind, &mut ids);
+                for sym_id in ids {
+                    tdz_ready_after.insert(sym_id, decl.span.end);
+                }
+            }
+            AstKind::Class(cls) => {
+                if let Some(id) = &cls.id {
+                    tdz_ready_after.insert(id.symbol_id(), cls.span.end);
+                }
+            }
+            AstKind::TSEnumDeclaration(en) => {
+                tdz_ready_after.insert(en.id.symbol_id(), en.span.end);
+            }
+            _ => {}
+        }
+    }
+
+    let line_index = crate::LogicalLineIndex::new(&script.source);
+    let edits: Vec<(usize, u8, String)> = Vec::new();
+    let breakable_set: BTreeSet<usize> = BTreeSet::new();
+    let locals_by_line: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+
+    let visible_locals_at = |scope_id: ScopeId, wrapped_offset: u32| -> Vec<String> {
+        let mut seen_names = BTreeSet::new();
+        let mut ready = Vec::new();
+        for anc_scope in scoping.scope_ancestors(scope_id) {
+            let mut bindings: Vec<(&str, SymbolId)> = scoping
+                .get_bindings(anc_scope)
+                .iter()
+                .map(|(name, &sym_id)| (*name, sym_id))
+                .collect();
+            bindings.sort_by_key(|(_, sym_id)| scoping.symbol_span(*sym_id).start);
+            for (name, sym_id) in bindings {
+                if name == "__nf_dbg_wrap__" {
+                    continue;
+                }
+                let flags = scoping.symbol_flags(sym_id);
+                if !flags.is_value() {
+                    continue;
+                }
+                if !seen_names.insert(name.to_owned()) {
+                    continue;
+                }
+                if !flags.is_variable() {
+                    continue;
+                }
+                if let Some(&ready_end) = tdz_ready_after.get(&sym_id)
+                    && wrapped_offset < ready_end
+                {
+                    continue;
+                }
+                ready.push(name.to_owned());
+            }
+        }
+        ready
+    };
+
+    struct DbgCtx<'s, 'f> {
+        prefix_len: usize,
+        source: &'s str,
+        source_name: &'s str,
+        line_index: &'f crate::LogicalLineIndex,
+        node_scopes: &'f BTreeMap<(u32, u32), ScopeId>,
+        visible_locals_at: &'f dyn Fn(ScopeId, u32) -> Vec<String>,
+        edits: Vec<(usize, u8, String)>,
+        breakable_set: BTreeSet<usize>,
+        locals_by_line: BTreeMap<usize, Vec<String>>,
+    }
+
+    impl<'s, 'f> DbgCtx<'s, 'f> {
+        fn emit_self_hook(
+            &mut self,
+            scope_id: ScopeId,
+            wrapped_start: u32,
+            suppress: bool,
+        ) -> bool {
+            if suppress {
+                return false;
+            }
+            let Some(src_offset) = (wrapped_start as usize).checked_sub(self.prefix_len) else {
+                return false;
+            };
+            if src_offset > self.source.len() || !self.source.is_char_boundary(src_offset) {
+                return false;
+            }
+            let (zero_line, _) = self
+                .line_index
+                .offset_to_line_utf16_col(self.source, src_offset);
+            let line_no = zero_line + 1;
+            let locals = (self.visible_locals_at)(scope_id, wrapped_start);
+            self.breakable_set.insert(line_no);
+            let entry = self.locals_by_line.entry(line_no).or_default();
+            for loc in &locals {
+                if !entry.contains(loc) {
+                    entry.push(loc.clone());
+                }
+            }
+            let locals_obj = if locals.is_empty() {
+                "{}".to_owned()
+            } else {
+                let pairs: Vec<String> = locals
+                    .iter()
+                    .map(|n| format!("{n}: (typeof {n} !== \"undefined\" ? {n} : undefined)"))
+                    .collect();
+                format!("{{ {} }}", pairs.join(", "))
+            };
+            let source_name = self.source_name;
+            self.edits.push((
+                src_offset,
+                1,
+                format!("__nfDebugStep({source_name:?}, {line_no}, {locals_obj}); "),
+            ));
+            true
+        }
+
+        fn walk_wrapped_child(&mut self, child: &Statement<'_>, child_scope: ScopeId) -> bool {
+            let is_block = matches!(child, Statement::BlockStatement(_));
+            let before_len = self.edits.len();
+            let touched = self.walk_stmt(child, child_scope, false);
+            if touched && !is_block && self.edits.len() > before_len {
+                let csp = child.span();
+                if let (Some(c_start), Some(c_end)) = (
+                    (csp.start as usize).checked_sub(self.prefix_len),
+                    (csp.end as usize).checked_sub(self.prefix_len),
+                ) && c_end <= self.source.len()
+                    && self.source.is_char_boundary(c_start)
+                    && self.source.is_char_boundary(c_end)
+                {
+                    self.edits.push((c_start, 0, "{ ".to_owned()));
+                    self.edits.push((c_end, 2, " }".to_owned()));
+                }
+            }
+            touched
+        }
+
+        fn walk_stmt(
+            &mut self,
+            stmt: &Statement<'_>,
+            fallback_scope: ScopeId,
+            suppress_self_hook: bool,
+        ) -> bool {
+            let sp = stmt.span();
+            let scope_id = self
+                .node_scopes
+                .get(&(sp.start, sp.end))
+                .copied()
+                .unwrap_or(fallback_scope);
+
+            match stmt {
+                Statement::EmptyStatement(_)
+                | Statement::DebuggerStatement(_)
+                | Statement::ImportDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::TSInterfaceDeclaration(_)
+                | Statement::TSTypeAliasDeclaration(_)
+                | Statement::TSModuleDeclaration(_)
+                | Statement::TSImportEqualsDeclaration(_)
+                | Statement::TSExportAssignment(_)
+                | Statement::TSNamespaceExportDeclaration(_)
+                | Statement::FunctionDeclaration(_)
+                | Statement::ClassDeclaration(_) => false,
+
+                Statement::BlockStatement(b) => {
+                    let mut any = false;
+                    for child in &b.body {
+                        any |= self.walk_stmt(child, scope_id, false);
+                    }
+                    any
+                }
+
+                Statement::VariableDeclaration(v) => {
+                    if v.declare {
+                        false
+                    } else {
+                        self.emit_self_hook(scope_id, sp.start, suppress_self_hook)
+                    }
+                }
+
+                Statement::TSEnumDeclaration(en) => {
+                    if en.declare {
+                        false
+                    } else {
+                        self.emit_self_hook(scope_id, sp.start, suppress_self_hook)
+                    }
+                }
+
+                Statement::ExportNamedDeclaration(exp) => {
+                    if exp.export_kind.is_type() || exp.source.is_some() {
+                        return false;
+                    }
+                    match &exp.declaration {
+                        Some(Declaration::VariableDeclaration(v)) if !v.declare => {
+                            self.emit_self_hook(scope_id, sp.start, suppress_self_hook)
+                        }
+                        Some(Declaration::TSEnumDeclaration(en)) if !en.declare => {
+                            self.emit_self_hook(scope_id, sp.start, suppress_self_hook)
+                        }
+                        _ => false,
+                    }
+                }
+
+                Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                    | ExportDefaultDeclarationKind::FunctionDeclaration(_)
+                    | ExportDefaultDeclarationKind::ClassDeclaration(_) => false,
+                    _ => self.emit_self_hook(scope_id, sp.start, suppress_self_hook),
+                },
+
+                Statement::IfStatement(i) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&i.consequent, scope_id);
+                    if let Some(alt) = &i.alternate {
+                        any |= self.walk_wrapped_child(alt, scope_id);
+                    }
+                    any
+                }
+
+                Statement::WhileStatement(w) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&w.body, scope_id);
+                    any
+                }
+
+                Statement::DoWhileStatement(d) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&d.body, scope_id);
+                    any
+                }
+
+                Statement::ForStatement(f) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&f.body, scope_id);
+                    any
+                }
+
+                Statement::ForInStatement(f) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&f.body, scope_id);
+                    any
+                }
+
+                Statement::ForOfStatement(f) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&f.body, scope_id);
+                    any
+                }
+
+                Statement::WithStatement(w) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_wrapped_child(&w.body, scope_id);
+                    any
+                }
+
+                Statement::SwitchStatement(s) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    for case in &s.cases {
+                        for cs in &case.consequent {
+                            any |= self.walk_stmt(cs, scope_id, false);
+                        }
+                    }
+                    any
+                }
+
+                Statement::TryStatement(t) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    let b_scope = self
+                        .node_scopes
+                        .get(&(t.block.span.start, t.block.span.end))
+                        .copied()
+                        .unwrap_or(scope_id);
+                    for cs in &t.block.body {
+                        any |= self.walk_stmt(cs, b_scope, false);
+                    }
+                    if let Some(handler) = &t.handler {
+                        let h_scope = self
+                            .node_scopes
+                            .get(&(handler.body.span.start, handler.body.span.end))
+                            .copied()
+                            .unwrap_or(scope_id);
+                        for cs in &handler.body.body {
+                            any |= self.walk_stmt(cs, h_scope, false);
+                        }
+                    }
+                    if let Some(fin) = &t.finalizer {
+                        let f_scope = self
+                            .node_scopes
+                            .get(&(fin.span.start, fin.span.end))
+                            .copied()
+                            .unwrap_or(scope_id);
+                        for cs in &fin.body {
+                            any |= self.walk_stmt(cs, f_scope, false);
+                        }
+                    }
+                    any
+                }
+
+                Statement::LabeledStatement(l) => {
+                    let mut any = self.emit_self_hook(scope_id, sp.start, suppress_self_hook);
+                    any |= self.walk_stmt(&l.body, scope_id, true);
+                    any
+                }
+
+                Statement::ExpressionStatement(_)
+                | Statement::ReturnStatement(_)
+                | Statement::ThrowStatement(_)
+                | Statement::BreakStatement(_)
+                | Statement::ContinueStatement(_) => {
+                    self.emit_self_hook(scope_id, sp.start, suppress_self_hook)
+                }
+            }
+        }
+    }
+
+    let mut ctx = DbgCtx {
+        prefix_len,
+        source: &script.source,
+        source_name,
+        line_index: &line_index,
+        node_scopes: &node_scopes,
+        visible_locals_at: &visible_locals_at,
+        edits,
+        breakable_set,
+        locals_by_line,
+    };
+
+    if prefix_len == 0 {
+        let root_scope = scoping.root_scope_id();
+        for stmt in &program.body {
+            ctx.walk_stmt(stmt, root_scope, false);
+        }
+    }
+
+    for node in semantic.nodes().iter() {
+        match node.kind() {
+            AstKind::FunctionBody(fb) => {
+                if let Some(AstKind::ArrowFunctionExpression(arrow)) =
+                    semantic.nodes().parent_kind(node.id())
+                    && arrow.expression
+                {
+                    continue;
+                }
+                let fb_scope = node.scope_id();
+                for stmt in &fb.statements {
+                    ctx.walk_stmt(stmt, fb_scope, false);
+                }
+            }
+            AstKind::StaticBlock(sb) => {
+                let sb_scope = node.scope_id();
+                for stmt in &sb.body {
+                    ctx.walk_stmt(stmt, sb_scope, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let DbgCtx {
+        mut edits,
+        breakable_set,
+        locals_by_line,
+        ..
+    } = ctx;
+
+    edits.sort_by_key(|(offset, priority, _)| (*offset, *priority));
+    let mut out = String::with_capacity(script.source.len() + edits.len() * 48);
+    let mut cursor = 0usize;
+    for (offset, _, text) in edits {
+        if offset >= cursor && offset <= script.source.len() {
+            out.push_str(&script.source[cursor..offset]);
+            out.push_str(&text);
+            cursor = offset;
+        }
+    }
+    out.push_str(&script.source[cursor..]);
+
+    Some((
+        Script {
+            language: script.language,
+            source: out,
+        },
+        breakable_set.into_iter().collect(),
+        locals_by_line,
+    ))
+}
+
 /// Instrument a user script with `__nfDebugStep(source_name, line, { ...locals })` hooks
 /// before compiling so every statement line is steppable and local variables are inspectable.
 pub fn instrument_script_for_debug(
     script: &Script,
     source_name: &str,
 ) -> (Script, Vec<usize>, BTreeMap<usize, Vec<String>>) {
-    let lines: Vec<&str> = script.source.split('\n').collect();
-    let mut out_lines = Vec::with_capacity(lines.len());
+    if matches!(
+        script.language,
+        ScriptLanguage::JavaScript | ScriptLanguage::TypeScript
+    ) {
+        return instrument_js_ts_for_debug(script, source_name)
+            .unwrap_or_else(|| (script.clone(), Vec::new(), BTreeMap::new()));
+    }
+
+    let line_index = crate::LogicalLineIndex::new(&script.source);
     let mut breakable_lines = Vec::new();
     let mut locals_by_line = BTreeMap::new();
     let mut known_locals: Vec<String> = Vec::new();
 
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, b) in line_index.bounds().iter().enumerate() {
         let line_no = idx + 1;
+        let line = &script.source[b.start..b.end];
         let trimmed = line.trim();
 
-        // Discover newly declared variables on this line (`var x`, `let x`, `const x`).
         for kw in ["var ", "let ", "const "] {
             if let Some(rest) = trimmed.strip_prefix(kw).or_else(|| {
                 trimmed
@@ -1233,49 +1715,13 @@ pub fn instrument_script_for_debug(
             && !trimmed.starts_with("catch")
             && !trimmed.starts_with("finally");
 
-        if is_executable
-            && matches!(
-                script.language,
-                ScriptLanguage::JavaScript | ScriptLanguage::TypeScript
-            )
-        {
+        if is_executable {
             breakable_lines.push(line_no);
             locals_by_line.insert(line_no, known_locals.clone());
-            let locals_obj = if known_locals.is_empty() {
-                "{}".to_owned()
-            } else {
-                let pairs: Vec<String> = known_locals
-                    .iter()
-                    .map(|n| format!("{n}: (typeof {n} !== \"undefined\" ? {n} : undefined)"))
-                    .collect();
-                format!("{{ {} }}", pairs.join(", "))
-            };
-            if trimmed.starts_with("return") || trimmed.starts_with("throw") {
-                out_lines.push(format!(
-                    "__nfDebugStep({source_name:?}, {line_no}, {locals_obj}); {line}"
-                ));
-            } else {
-                out_lines.push(format!(
-                    "{line} __nfDebugStep({source_name:?}, {line_no}, {locals_obj});"
-                ));
-            }
-        } else {
-            if is_executable {
-                breakable_lines.push(line_no);
-                locals_by_line.insert(line_no, known_locals.clone());
-            }
-            out_lines.push((*line).to_owned());
         }
     }
 
-    (
-        Script {
-            language: script.language,
-            source: out_lines.join("\n"),
-        },
-        breakable_lines,
-        locals_by_line,
-    )
+    (script.clone(), breakable_lines, locals_by_line)
 }
 
 /// Host/editor debugger session for managing breakpoints, stepping, and inspecting locals.

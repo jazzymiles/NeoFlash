@@ -3579,6 +3579,7 @@
     // ---- Interactive HTML5 DOM ContextMenu Overlay ----
     let activeMenuElement = null;
     let clipboardTextBuffer = '';
+    let textUndoStacks = new WeakMap();
 
     function closeContextMenu() {
       if (activeMenuElement) {
@@ -3596,10 +3597,119 @@
       copy: BaseEvent.COPY || 'copy',
       paste: BaseEvent.PASTE || 'paste',
       clear: BaseEvent.CLEAR || 'clear',
+      delete: BaseEvent.CLEAR || 'clear',
       selectAll: BaseEvent.SELECT_ALL || 'selectAll',
     });
 
+    function isEditableTextTarget(target) {
+      if (!target || typeof target !== 'object') return false;
+      return typeof target.type === 'string' ? target.type === 'input' : target.readOnly !== true;
+    }
+
+    function isSelectableTextTarget(target) {
+      if (!target || typeof target !== 'object') return false;
+      return target.selectable !== false;
+    }
+
+    function isPasswordTextTarget(target) {
+      return Boolean(target && (target.displayAsPassword || target.password));
+    }
+
+    function pushTextUndo(target, prevText, prevBegin, prevEnd) {
+      let stack = textUndoStacks.get(target);
+      if (!stack) {
+        stack = [];
+        textUndoStacks.set(target, stack);
+      }
+      if (stack.length >= 64) stack.shift();
+      stack.push({ text: prevText, begin: prevBegin, end: prevEnd });
+    }
+
+    function applyRangeEditToTextTarget(textTarget, prevText, begin, end, rawInsert) {
+      let insertText = String(rawInsert ?? '');
+      if (textTarget.multiline === false) {
+        insertText = insertText.replace(/\r\n?|\n/g, '');
+      }
+      if (typeof options.editTextTarget === 'function') {
+        const nativeResult = options.editTextTarget(textTarget, begin, end, insertText, null);
+        if (nativeResult !== null) {
+          if (nativeResult && textTarget.text !== prevText) {
+            pushTextUndo(textTarget, prevText, begin, end);
+          }
+          return Boolean(nativeResult);
+        }
+      }
+      const TextEventCtor = events.TextEvent || null;
+      if (insertText.length > 0 && TextEventCtor) {
+        const te = new TextEventCtor(TextEventCtor.TEXT_INPUT || 'textInput', true, true, insertText);
+        const res = dispatchOnTarget(textTarget, te);
+        if (te.defaultPrevented || res === false) return false;
+        insertText = String(te.text ?? '');
+      }
+      if (typeof textTarget.maxChars === 'number' && textTarget.maxChars > 0) {
+        const remaining = Math.max(0, (textTarget.maxChars | 0) - (prevText.length - (end - begin)));
+        if (insertText.length > remaining) insertText = insertText.slice(0, remaining);
+      }
+      const nextText = prevText.slice(0, begin) + insertText + prevText.slice(end);
+      const nextCaret = begin + insertText.length;
+      if (typeof textTarget.replaceText === 'function') {
+        textTarget.replaceText(begin, end, insertText);
+      } else {
+        textTarget.text = nextText;
+      }
+      if (typeof textTarget.setSelection === 'function') {
+        textTarget.setSelection(nextCaret, nextCaret);
+      } else {
+        textTarget.selectionBeginIndex = nextCaret;
+        textTarget.selectionEndIndex = nextCaret;
+      }
+      if (textTarget.text !== prevText) {
+        pushTextUndo(textTarget, prevText, begin, end);
+        dispatchOnTarget(textTarget, new BaseEvent(BaseEvent.CHANGE || 'change', true, false));
+        return true;
+      }
+      return false;
+    }
+
+    function undoTextEdit(targetOverride = null) {
+      const stg = typeof options.getStage === 'function' ? options.getStage() : null;
+      const candidate = targetOverride || stg?.focus || null;
+      const textTarget = candidate && typeof candidate.text === 'string' ? candidate : null;
+      if (!textTarget || !isEditableTextTarget(textTarget)) return false;
+      const stack = textUndoStacks.get(textTarget);
+      if (!stack || stack.length === 0) return false;
+      const snap = stack.pop();
+      if (typeof options.editTextTarget === 'function') {
+        const nativeResult = options.editTextTarget(textTarget, 0, textTarget.text.length, snap.text, {
+          isUndo: true,
+          restoreBegin: snap.begin,
+          restoreEnd: snap.end,
+        });
+        if (nativeResult !== null) {
+          options.afterEvent?.();
+          return Boolean(nativeResult);
+        }
+      }
+      const prevText = textTarget.text;
+      textTarget.text = snap.text;
+      if (typeof textTarget.setSelection === 'function') {
+        textTarget.setSelection(snap.begin, snap.end);
+      } else {
+        textTarget.selectionBeginIndex = snap.begin;
+        textTarget.selectionEndIndex = snap.end;
+      }
+      if (snap.text !== prevText) {
+        dispatchOnTarget(textTarget, new BaseEvent(BaseEvent.CHANGE || 'change', true, false));
+      }
+      options.afterEvent?.();
+      return true;
+    }
+
     function executeClipboardMenuAction(action, mouseTarget, contextMenuOwner = null) {
+      if (action === 'undo') {
+        const stg = typeof options.getStage === 'function' ? options.getStage() : null;
+        return undoTextEdit(stg?.focus || mouseTarget || contextMenuOwner);
+      }
       const stg = typeof options.getStage === 'function' ? options.getStage() : null;
       const eventTarget = stg?.focus || mouseTarget || contextMenuOwner;
       const evType = CLIPBOARD_EVENT_TYPES[action];
@@ -3611,7 +3721,7 @@
       }
       if (defaultPrevented) {
         options.afterEvent?.();
-        return;
+        return false;
       }
       const textTarget =
         eventTarget && typeof eventTarget.text === 'string'
@@ -3621,29 +3731,48 @@
             : null;
       if (!textTarget) {
         options.afterEvent?.();
-        return;
+        return false;
       }
       const text = textTarget.text;
-      const begin = Math.max(0, Math.min(text.length, Number(textTarget.selectionBeginIndex ?? 0) | 0));
-      const end = Math.max(begin, Math.min(text.length, Number(textTarget.selectionEndIndex ?? text.length) | 0));
+      const rawBegin = textTarget.selectionBeginIndex;
+      const begin = Math.max(0, Math.min(text.length, Number.isFinite(Number(rawBegin)) ? (Number(rawBegin) | 0) : 0));
+      const rawEnd = textTarget.selectionEndIndex;
+      const end = Math.max(begin, Math.min(text.length, Number.isFinite(Number(rawEnd)) ? (Number(rawEnd) | 0) : begin));
+      const isEditable = isEditableTextTarget(textTarget);
+      const isSelectable = isSelectableTextTarget(textTarget);
+      const isPassword = isPasswordTextTarget(textTarget);
+      let didAct = false;
       if (action === 'selectAll') {
-        if (typeof textTarget.setSelection === 'function') {
-          textTarget.setSelection(0, text.length);
-        } else {
-          textTarget.selectionBeginIndex = 0;
-          textTarget.selectionEndIndex = text.length;
+        if (isSelectable) {
+          if (typeof textTarget.setSelection === 'function') {
+            textTarget.setSelection(0, text.length);
+          } else {
+            textTarget.selectionBeginIndex = 0;
+            textTarget.selectionEndIndex = text.length;
+          }
+          didAct = true;
         }
       } else if (action === 'copy') {
-        clipboardTextBuffer = begin < end ? text.slice(begin, end) : text;
+        if (isSelectable && !isPassword && begin < end) {
+          clipboardTextBuffer = text.slice(begin, end);
+          didAct = true;
+        }
       } else if (action === 'cut') {
-        clipboardTextBuffer = begin < end ? text.slice(begin, end) : text;
-        textTarget.text = begin < end ? text.slice(0, begin) + text.slice(end) : '';
+        if (isEditable && isSelectable && !isPassword && begin < end) {
+          clipboardTextBuffer = text.slice(begin, end);
+          didAct = applyRangeEditToTextTarget(textTarget, text, begin, end, '');
+        }
       } else if (action === 'paste') {
-        textTarget.text = text.slice(0, begin) + clipboardTextBuffer + text.slice(end);
-      } else if (action === 'clear') {
-        textTarget.text = begin < end ? text.slice(0, begin) + text.slice(end) : '';
+        if (isEditable && clipboardTextBuffer.length > 0) {
+          didAct = applyRangeEditToTextTarget(textTarget, text, begin, end, clipboardTextBuffer);
+        }
+      } else if (action === 'clear' || action === 'delete') {
+        if (isEditable && begin < end) {
+          didAct = applyRangeEditToTextTarget(textTarget, text, begin, end, '');
+        }
       }
       options.afterEvent?.();
+      return didAct;
     }
 
     function findContextMenuOwner(mouseTarget) {
@@ -3829,6 +3958,16 @@
         clip.clear;
       if (anyClipEnabled && clip) {
         if (renderedCustomCount > 0) appendSeparator();
+        const stg = typeof options.getStage === 'function' ? options.getStage() : null;
+        const focusCand = stg?.focus || mouseTarget || contextMenuOwner;
+        const undoTarget = focusCand && typeof focusCand.text === 'string'
+          ? focusCand
+          : (mouseTarget && typeof mouseTarget.text === 'string' ? mouseTarget : null);
+        if (undoTarget && isEditableTextTarget(undoTarget) && (textUndoStacks.get(undoTarget)?.length > 0)) {
+          appendButton('Undo', true, 'clipboard', { 'data-action': 'undo' }, () => {
+            executeClipboardMenuAction('undo', mouseTarget, contextMenuOwner);
+          });
+        }
         for (const [key, label] of clipSpecs) {
           if (!menu.clipboardMenu && !clip[key]) continue;
           appendButton(label, Boolean(clip[key]), 'clipboard', { 'data-action': key }, () => {
@@ -4700,6 +4839,23 @@
       }
     };
 
+    const undoKeyTarget = options.document || canvasEl || null;
+    const onUndoKeyDown = ev => {
+      if (disposed || !ev) return;
+      if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey) return;
+      if (String(ev.key || '').toLowerCase() !== 'z') return;
+      const stg = typeof options.getStage === 'function' ? options.getStage() : null;
+      const focusTarget = stg?.focus || null;
+      if (!focusTarget || !(textUndoStacks.get(focusTarget)?.length > 0)) return;
+      try {
+        if (undoTextEdit(focusTarget)) {
+          ev.preventDefault?.();
+        }
+      } catch (err) {
+        options.onError?.(err);
+      }
+    };
+
     if (canvasEl && typeof canvasEl.addEventListener === 'function') {
       try { canvasEl.__nfHasAs3ContextMenu = true; } catch (_) {}
       canvasEl.addEventListener('contextmenu', onCanvasContextMenu);
@@ -4707,10 +4863,14 @@
       canvasEl.addEventListener('pointermove', onCanvasPointerMove);
       canvasEl.addEventListener('pointerup', onCanvasPointerUp);
     }
+    if (undoKeyTarget && typeof undoKeyTarget.addEventListener === 'function') {
+      undoKeyTarget.addEventListener('keydown', onUndoKeyDown);
+    }
 
     function reset() {
       if (disposed) return;
       closeContextMenu();
+      textUndoStacks = new WeakMap();
       for (const h of activeAvFetches) {
         try { h.abort(); } catch (_) {}
       }
@@ -4744,6 +4904,10 @@
         canvasEl.removeEventListener('pointermove', onCanvasPointerMove);
         canvasEl.removeEventListener('pointerup', onCanvasPointerUp);
       }
+      if (undoKeyTarget && typeof undoKeyTarget.removeEventListener === 'function') {
+        undoKeyTarget.removeEventListener('keydown', onUndoKeyDown);
+      }
+      textUndoStacks = new WeakMap();
       activeTouches.clear();
       primaryTouchId = null;
       activeGestureState = null;
@@ -4839,6 +5003,8 @@
       openContextMenu,
       closeContextMenu,
       getActiveContextMenu,
+      executeClipboardMenuAction,
+      undoTextEdit,
       syncGamepads,
       removeGamepad,
       pollNavigatorGamepads,

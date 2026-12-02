@@ -2,9 +2,10 @@
 
 use super::hir::{
     AccessorKind, HirType, LiftedObjectHandler, LiftedTriggerKind, MemberAccess, ParsedClass,
-    ParsedScript, ProjectStageIndex, TypeEnv, decode_string_literal, extract_numeric_literal,
-    fold_100_to_01, format_clean_number, is_atomic_expr, key_press_spec_to_code,
-    map_as2_direct_prop_to_modern, map_as2_key_constant, map_as2_percent_prop_to_modern,
+    ParsedScript, ProjectStageIndex, TypeEnv, decode_string_literal, extract_as2_callback_target,
+    extract_numeric_literal, fold_100_to_01, format_clean_number, is_as2_drawing_method,
+    is_atomic_expr, key_press_spec_to_code, listener_target_key, map_as2_direct_prop_to_modern,
+    map_as2_key_constant, map_as2_percent_prop_to_modern, match_clip_factory,
     rewrite_this_receiver_stmts, sanitize_as_class_ident, short_type_name, stmts_use_key_is_down,
 };
 use super::{ConversionIssue, ConversionIssueKind};
@@ -26,17 +27,26 @@ pub(crate) struct As3EmitOutput {
     pub(crate) synthesized_linkages: Vec<SynthesizedLinkage>,
 }
 
+enum FactoryTarget<'a> {
+    VarDecl(&'a str),
+    AssignExpr(&'a Expr),
+}
+
 struct As3Emitter<'a> {
     location: &'a str,
     raw_source: &'a str,
     stage: &'a ProjectStageIndex,
+    current_package: String,
+    script_imports: Vec<String>,
     env: TypeEnv,
     imports: BTreeSet<String>,
     issues: Vec<ConversionIssue>,
     synthesized_linkages: BTreeMap<String, SynthesizedLinkage>,
     declared_in_scope: Vec<BTreeSet<String>>,
+    local_fn_scopes: Vec<BTreeSet<String>>,
     in_key_handler_event: Option<String>,
     use_key_down_shim: bool,
+    needs_as2_color_shim: bool,
     helper_counter: usize,
     indent: usize,
     /// Map from listener variable/this key (`"this"` or var name) -> generated AS3 handler function names
@@ -55,6 +65,8 @@ impl<'a> As3Emitter<'a> {
         location: &'a str,
         raw_source: &'a str,
         stage: &'a ProjectStageIndex,
+        current_package: String,
+        script_imports: Vec<String>,
         symbol_id: Option<String>,
         class_name: Option<String>,
     ) -> Self {
@@ -62,13 +74,17 @@ impl<'a> As3Emitter<'a> {
             location,
             raw_source,
             stage,
+            current_package,
+            script_imports,
             env: TypeEnv::new(symbol_id, class_name),
             imports: BTreeSet::new(),
             issues: Vec::new(),
             synthesized_linkages: BTreeMap::new(),
             declared_in_scope: vec![BTreeSet::new()],
+            local_fn_scopes: vec![BTreeSet::new()],
             in_key_handler_event: None,
             use_key_down_shim: false,
+            needs_as2_color_shim: false,
             helper_counter: 0,
             indent: 0,
             key_down_handlers: BTreeMap::new(),
@@ -97,6 +113,7 @@ impl<'a> As3Emitter<'a> {
     fn push_fn_scope(&mut self) {
         self.env.push_scope();
         self.declared_in_scope.push(BTreeSet::new());
+        self.local_fn_scopes.push(BTreeSet::new());
     }
 
     fn pop_fn_scope(&mut self) {
@@ -104,6 +121,22 @@ impl<'a> As3Emitter<'a> {
         if self.declared_in_scope.len() > 1 {
             self.declared_in_scope.pop();
         }
+        if self.local_fn_scopes.len() > 1 {
+            self.local_fn_scopes.pop();
+        }
+    }
+
+    fn is_declared_in_current_fn(&self, name: &str) -> bool {
+        self.declared_in_scope
+            .last()
+            .is_some_and(|set| set.contains(name))
+    }
+
+    fn is_shadowed_by_local(&self, name: &str) -> bool {
+        self.declared_in_scope.iter().any(|s| s.contains(name))
+            || self.local_fn_scopes.iter().any(|s| s.contains(name))
+            || self.env.lookup(name).is_some()
+            || self.env.functions.contains_key(name)
     }
 
     fn mark_declared(&mut self, name: &str) -> bool {
@@ -305,14 +338,183 @@ impl<'a> As3Emitter<'a> {
         }
     }
 
-    fn emit_add_child_on(&self, parent_expr: &Expr, child_ident: &str) -> String {
+    fn emit_add_child_on(
+        &mut self,
+        parent_expr: &Expr,
+        child_ident: &str,
+        out_lines: &mut Vec<String>,
+    ) {
         let pad = self.pad();
         if matches!(parent_expr, Expr::Name(n) if n == "this") {
-            format!("{pad}addChild({child_ident});")
+            out_lines.push(format!("{pad}addChild({child_ident});"));
+        } else if matches!(parent_expr, Expr::Name(_)) {
+            let recv = self.emit_expr(parent_expr);
+            out_lines.push(format!("{pad}{recv}.addChild({child_ident});"));
         } else {
-            let recv = self.emit_expr_immut(parent_expr);
-            format!("{pad}{recv}.addChild({child_ident});")
+            let recv_var = self.next_helper("parent");
+            let _ = self.mark_declared(&recv_var);
+            let recv = self.emit_expr(parent_expr);
+            out_lines.push(format!("{pad}var {recv_var}:Object = {recv};"));
+            out_lines.push(format!("{pad}{recv_var}.addChild({child_ident});"));
         }
+    }
+
+    fn record_assigned_hir_type(&mut self, lhs: &Expr, ty: HirType) {
+        match lhs {
+            Expr::Name(n) => self.env.define(n.clone(), ty),
+            Expr::Member(b, p) if matches!(b.as_ref(), Expr::Name(n) if n == "this") => {
+                self.env.define(p.clone(), ty);
+            }
+            _ => {}
+        }
+    }
+
+    /// Unified lowering for `createEmptyMovieClip`, `attachMovie`, and `createTextField` across
+    /// `Stmt::Var` and `Expr::Assign`, evaluating non-simple receivers/targets once and recording
+    /// sparse-depth `Approximated` issues consistently (Converter Refactoring #7).
+    fn try_emit_factory_binding(
+        &mut self,
+        target: FactoryTarget<'_>,
+        callee: &Expr,
+        args: &[Expr],
+        call_off: usize,
+    ) -> Option<Vec<String>> {
+        let pad = self.pad();
+        let bind_instance = |emitter: &mut Self,
+                             target: FactoryTarget<'_>,
+                             as3_ty: &str,
+                             ctor_expr: &str,
+                             hir_ty: HirType,
+                             lines: &mut Vec<String>|
+         -> (String, Option<String>) {
+            match target {
+                FactoryTarget::VarDecl(vname) => {
+                    let first_decl = emitter.mark_declared(vname);
+                    emitter.env.define(vname.to_owned(), hir_ty);
+                    if first_decl {
+                        lines.push(format!("{pad}var {vname}:{as3_ty} = {ctor_expr};"));
+                    } else {
+                        lines.push(format!("{pad}{vname} = {ctor_expr};"));
+                    }
+                    (vname.to_owned(), None)
+                }
+                FactoryTarget::AssignExpr(lhs) => {
+                    emitter.record_assigned_hir_type(lhs, hir_ty);
+                    let lhs_code = emitter.emit_assign_target(lhs);
+                    let is_simple_lhs = matches!(lhs, Expr::Name(_))
+                        || matches!(lhs, Expr::Member(b, _) if matches!(b.as_ref(), Expr::Name(_)));
+                    if is_simple_lhs {
+                        lines.push(format!("{pad}{lhs_code} = {ctor_expr};"));
+                        (lhs_code, None)
+                    } else {
+                        let tmp = emitter.next_helper("inst");
+                        let _ = emitter.mark_declared(&tmp);
+                        lines.push(format!("{pad}var {tmp}:{as3_ty} = {ctor_expr};"));
+                        (tmp.clone(), Some(format!("{pad}{lhs_code} = {tmp};")))
+                    }
+                }
+            }
+        };
+
+        if let Some(parent_expr) = match_clip_factory(callee, "createEmptyMovieClip")
+            && !args.is_empty()
+        {
+            self.imports.insert("flash.display.Sprite".into());
+            let name_code = self.emit_expr(&args[0]);
+            if args.len() >= 2 {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    call_off,
+                    "Converted createEmptyMovieClip to new Sprite() + addChild(), ignoring legacy sparse depth.",
+                );
+            }
+            let mut lines = Vec::new();
+            let (work_ident, flush_lhs) = bind_instance(
+                self,
+                target,
+                "Sprite",
+                "new Sprite()",
+                HirType::Sprite,
+                &mut lines,
+            );
+            lines.push(format!("{pad}{work_ident}.name = {name_code};"));
+            self.emit_add_child_on(&parent_expr, &work_ident, &mut lines);
+            if let Some(flush) = flush_lhs {
+                lines.push(flush);
+            }
+            return Some(lines);
+        }
+
+        if let Some(parent_expr) = match_clip_factory(callee, "attachMovie")
+            && args.len() >= 2
+            && let Some(linkage_str) = decode_string_literal(&args[0])
+        {
+            let cls_short = self.resolve_linkage_class(&linkage_str);
+            let name_code = self.emit_expr(&args[1]);
+            if args.len() >= 3 {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    call_off,
+                    "Converted attachMovie to linkage class instantiation + addChild(), ignoring legacy sparse depth.",
+                );
+            }
+            let mut lines = Vec::new();
+            let ctor_call = format!("new {cls_short}()");
+            let (work_ident, flush_lhs) = bind_instance(
+                self,
+                target,
+                &cls_short,
+                &ctor_call,
+                HirType::Class(cls_short.clone()),
+                &mut lines,
+            );
+            lines.push(format!("{pad}{work_ident}.name = {name_code};"));
+            if let Some(init_obj) = args.get(3) {
+                self.emit_init_object_assignments(&work_ident, init_obj, &mut lines);
+            }
+            self.emit_add_child_on(&parent_expr, &work_ident, &mut lines);
+            if let Some(flush) = flush_lhs {
+                lines.push(flush);
+            }
+            return Some(lines);
+        }
+
+        if let Some(parent_expr) = match_clip_factory(callee, "createTextField")
+            && !args.is_empty()
+        {
+            self.imports.insert("flash.text.TextField".into());
+            let name_code = self.emit_expr(&args[0]);
+            if args.len() >= 2 {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    call_off,
+                    "Converted createTextField to new TextField() + addChild(), ignoring legacy sparse depth.",
+                );
+            }
+            let mut lines = Vec::new();
+            let (work_ident, flush_lhs) = bind_instance(
+                self,
+                target,
+                "TextField",
+                "new TextField()",
+                HirType::TextField,
+                &mut lines,
+            );
+            lines.push(format!("{pad}{work_ident}.name = {name_code};"));
+            for (arg_idx, prop) in [(2usize, "x"), (3, "y"), (4, "width"), (5, "height")] {
+                if let Some(arg_expr) = args.get(arg_idx) {
+                    let val_code = self.emit_expr(arg_expr);
+                    lines.push(format!("{pad}{work_ident}.{prop} = {val_code};"));
+                }
+            }
+            self.emit_add_child_on(&parent_expr, &work_ident, &mut lines);
+            if let Some(flush) = flush_lhs {
+                lines.push(flush);
+            }
+            return Some(lines);
+        }
+
+        None
     }
 
     fn emit_init_object_assignments(
@@ -343,6 +545,14 @@ impl<'a> As3Emitter<'a> {
     }
 
     fn emit_stmt_list(&mut self, stmts: &[Stmt]) -> String {
+        for stmt in stmts {
+            if let Stmt::Function(f) = stmt.unlocated()
+                && let Some(fname) = &f.name
+                && let Some(top_fns) = self.local_fn_scopes.last_mut()
+            {
+                top_fns.insert(fname.clone());
+            }
+        }
         let mut lines = Vec::new();
         for stmt in stmts {
             let rendered = self.emit_stmt(stmt);
@@ -351,6 +561,68 @@ impl<'a> As3Emitter<'a> {
             }
         }
         lines.join("\n")
+    }
+
+    fn emit_for_var_init(
+        &mut self,
+        vars: &[(String, Option<String>, Option<Expr>)],
+    ) -> (Vec<String>, String) {
+        let pad = self.pad();
+        let flags: Vec<bool> = vars
+            .iter()
+            .map(|(n, _, _)| self.is_declared_in_current_fn(n))
+            .collect();
+        let none_declared = flags.iter().all(|&b| !b);
+        let all_declared = flags.iter().all(|&b| b);
+
+        let mut pre_lines = Vec::new();
+        let mut parts = Vec::new();
+
+        for (idx, (name, ty_opt, val_opt)) in vars.iter().enumerate() {
+            let inferred = val_opt
+                .as_ref()
+                .map(|e| self.env.infer_expr(e, self.stage))
+                .unwrap_or(HirType::Unknown);
+            let hir_ty = if let Some(raw_ty) = ty_opt {
+                HirType::from_annotation(raw_ty)
+            } else {
+                inferred
+            };
+            let as3_ty = if let Some(raw_ty) = ty_opt {
+                self.map_type_annotation(raw_ty, false)
+            } else if hir_ty == HirType::Unknown {
+                "Object".into()
+            } else {
+                let mapped = hir_ty.to_as3_annotation();
+                self.map_type_annotation(&mapped, false)
+            };
+            let _ = self.mark_declared(name);
+            self.env.define(name.clone(), hir_ty);
+
+            if none_declared {
+                if let Some(val) = val_opt {
+                    let vc = self.emit_expr(val);
+                    parts.push(format!("{name}:{as3_ty} = {vc}"));
+                } else {
+                    parts.push(format!("{name}:{as3_ty}"));
+                }
+            } else {
+                if !all_declared && !flags[idx] {
+                    pre_lines.push(format!("{pad}var {name}:{as3_ty};"));
+                }
+                if let Some(val) = val_opt {
+                    let vc = self.emit_expr(val);
+                    parts.push(format!("{name} = {vc}"));
+                }
+            }
+        }
+
+        let header = if none_declared {
+            format!("var {}", parts.join(", "))
+        } else {
+            parts.join(", ")
+        };
+        (pre_lines, header)
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> String {
@@ -413,87 +685,15 @@ impl<'a> As3Emitter<'a> {
                         }
                     }
 
-                    // 2. Check `var x = parent.createEmptyMovieClip(name, depth)`
+                    // 2. Unified `createEmptyMovieClip`, `attachMovie`, `createTextField` lowering
                     if let Some(Expr::Call(callee, args, call_off)) = val_opt {
-                        if let Some(parent_expr) =
-                            match_clip_factory(callee, "createEmptyMovieClip")
-                            && !args.is_empty()
-                        {
-                            self.imports.insert("flash.display.Sprite".into());
-                            let name_code = self.emit_expr(&args[0]);
-                            if args.len() >= 2 {
-                                self.record_issue(
-                                    ConversionIssueKind::Approximated,
-                                    *call_off,
-                                    "Converted createEmptyMovieClip to new Sprite() + addChild(), ignoring legacy sparse depth.",
-                                );
-                            }
-                            let first_decl = self.mark_declared(name);
-                            self.env.define(name.clone(), HirType::Sprite);
-                            if first_decl {
-                                out_lines.push(format!("{pad}var {name}:Sprite = new Sprite();"));
-                            } else {
-                                out_lines.push(format!("{pad}{name} = new Sprite();"));
-                            }
-                            out_lines.push(format!("{pad}{name}.name = {name_code};"));
-                            out_lines.push(self.emit_add_child_on(&parent_expr, name));
-                            continue;
-                        }
-                        // 3. Check `var x = parent.attachMovie("linkage", name, depth, initObj)`
-                        if let Some(parent_expr) = match_clip_factory(callee, "attachMovie")
-                            && args.len() >= 2
-                            && let Some(linkage_str) = decode_string_literal(&args[0])
-                        {
-                            let cls_short = self.resolve_linkage_class(&linkage_str);
-                            let name_code = self.emit_expr(&args[1]);
-                            let first_decl = self.mark_declared(name);
-                            self.env
-                                .define(name.clone(), HirType::Class(cls_short.clone()));
-                            if first_decl {
-                                out_lines.push(format!(
-                                    "{pad}var {name}:{cls_short} = new {cls_short}();"
-                                ));
-                            } else {
-                                out_lines.push(format!("{pad}{name} = new {cls_short}();"));
-                            }
-                            out_lines.push(format!("{pad}{name}.name = {name_code};"));
-                            if let Some(init_obj) = args.get(3) {
-                                self.emit_init_object_assignments(name, init_obj, &mut out_lines);
-                            }
-                            out_lines.push(self.emit_add_child_on(&parent_expr, name));
-                            continue;
-                        }
-                        // 3b. Check `var tf = parent.createTextField(name, depth, x, y, w, h)`
-                        if let Some(parent_expr) = match_clip_factory(callee, "createTextField")
-                            && !args.is_empty()
-                        {
-                            self.imports.insert("flash.text.TextField".into());
-                            let name_code = self.emit_expr(&args[0]);
-                            if args.len() >= 2 {
-                                self.record_issue(
-                                    ConversionIssueKind::Approximated,
-                                    *call_off,
-                                    "Converted createTextField to new TextField() + addChild(), ignoring legacy sparse depth.",
-                                );
-                            }
-                            let first_decl = self.mark_declared(name);
-                            self.env.define(name.clone(), HirType::TextField);
-                            if first_decl {
-                                out_lines
-                                    .push(format!("{pad}var {name}:TextField = new TextField();"));
-                            } else {
-                                out_lines.push(format!("{pad}{name} = new TextField();"));
-                            }
-                            out_lines.push(format!("{pad}{name}.name = {name_code};"));
-                            for (arg_idx, prop) in
-                                [(2usize, "x"), (3, "y"), (4, "width"), (5, "height")]
-                            {
-                                if let Some(arg_expr) = args.get(arg_idx) {
-                                    let val_code = self.emit_expr(arg_expr);
-                                    out_lines.push(format!("{pad}{name}.{prop} = {val_code};"));
-                                }
-                            }
-                            out_lines.push(self.emit_add_child_on(&parent_expr, name));
+                        if let Some(factory_lines) = self.try_emit_factory_binding(
+                            FactoryTarget::VarDecl(name),
+                            callee,
+                            args,
+                            *call_off,
+                        ) {
+                            out_lines.extend(factory_lines);
                             continue;
                         }
                         // 3c. AS2 `var cssOk:Boolean = sheet.parseCSS(css)` -> `sheet.parseCSS(css); var cssOk:Boolean = (sheet.styleNames.length > 0);`
@@ -535,20 +735,20 @@ impl<'a> As3Emitter<'a> {
                         continue;
                     }
 
-                    // Ordinary variable declaration
+                    // Ordinary variable declaration: store `HirType::Unknown` for unannotated vars without inferred type (`RT-60`)
                     let inferred = val_opt
                         .as_ref()
                         .map(|e| self.env.infer_expr(e, self.stage))
                         .unwrap_or(HirType::Unknown);
                     let hir_ty = if let Some(raw_ty) = ty_opt {
                         HirType::from_annotation(raw_ty)
-                    } else if inferred != HirType::Unknown {
-                        inferred
                     } else {
-                        HirType::Object
+                        inferred
                     };
                     let as3_ty = if let Some(raw_ty) = ty_opt {
                         self.map_type_annotation(raw_ty, false)
+                    } else if hir_ty == HirType::Unknown {
+                        "Object".into()
                     } else {
                         let mapped = hir_ty.to_as3_annotation();
                         self.map_type_annotation(&mapped, false)
@@ -588,16 +788,17 @@ impl<'a> As3Emitter<'a> {
                 format!("{pad}do {b} while ({c});")
             }
             Stmt::For(init, cond, upd, body) => {
-                let init_str = match init.unlocated() {
-                    Stmt::Empty => String::new(),
-                    Stmt::Var(_) => self.emit_stmt(init).trim().trim_end_matches(';').to_owned(),
-                    Stmt::Expr(e) => self.emit_expr(e),
-                    _ => String::new(),
+                let (mut pre_lines, init_str) = match init.unlocated() {
+                    Stmt::Empty => (Vec::new(), String::new()),
+                    Stmt::Var(vars) => self.emit_for_var_init(vars),
+                    Stmt::Expr(e) => (Vec::new(), self.emit_expr(e)),
+                    _ => (Vec::new(), String::new()),
                 };
                 let cond_str = cond.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
                 let upd_str = upd.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
                 let b = self.emit_LoopOrBranchBody(body);
-                format!("{pad}for ({init_str}; {cond_str}; {upd_str}) {b}")
+                pre_lines.push(format!("{pad}for ({init_str}; {cond_str}; {upd_str}) {b}"));
+                pre_lines.join("\n")
             }
             Stmt::ForIn(init, coll, each, body) => {
                 let kw = if *each { "for each" } else { "for" };
@@ -711,6 +912,7 @@ impl<'a> As3Emitter<'a> {
                         let handler = LiftedObjectHandler {
                             instance_name: None,
                             parent_is_this: true,
+                            is_as1: false,
                             trigger: kind,
                             body: func.body.clone(),
                         };
@@ -824,68 +1026,39 @@ impl<'a> As3Emitter<'a> {
     fn emit_expr_stmt(&mut self, expr: &Expr, offset: usize) -> String {
         let pad = self.pad();
 
+        // 0. Statement-level `++`/`--` on AS2 percentage properties (`mc._alpha++`, `--mc._xscale`) (`RT-62`)
+        if let Expr::Update(op, inner, _) = expr
+            && let Some((recv_code, modern_pct)) = self.extract_percent_member(inner)
+        {
+            let sign = if op == "++" { "+" } else { "-" };
+            let is_simple_recv = recv_code == "this"
+                || matches!(inner.as_ref(), Expr::Member(b, _) if matches!(b.as_ref(), Expr::Name(_)));
+            if is_simple_recv {
+                return format!(
+                    "{pad}{recv_code}.{modern_pct} = ({recv_code}.{modern_pct} * 100 {sign} 1) / 100;"
+                );
+            }
+            let tmp = self.next_helper("pct");
+            let _ = self.mark_declared(&tmp);
+            return format!(
+                "{pad}var {tmp}:Object = {recv_code};\n{pad}{tmp}.{modern_pct} = ({tmp}.{modern_pct} * 100 {sign} 1) / 100;"
+            );
+        }
+
         // 1. Callback assignments: `this.onEnterFrame = fn`, `this.onKeyDown = fn`, `this.onResize = fn`, `mc.onRelease = fn`
         if let Expr::Assign(op, lhs, rhs) = expr
             && op == "="
         {
-            // Assignment from `createEmptyMovieClip` or `attachMovie`
-            if let Expr::Call(callee, args, call_off) = rhs.as_ref() {
-                if let Some(parent_expr) = match_clip_factory(callee, "createEmptyMovieClip")
-                    && !args.is_empty()
-                {
-                    self.imports.insert("flash.display.Sprite".into());
-                    let target_code = self.emit_expr(lhs);
-                    let name_code = self.emit_expr(&args[0]);
-                    if args.len() >= 2 {
-                        self.record_issue(
-                            ConversionIssueKind::Approximated,
-                            *call_off,
-                            "Converted createEmptyMovieClip to new Sprite() + addChild(), ignoring legacy sparse depth.",
-                        );
-                    }
-                    let lines = [
-                        format!("{pad}{target_code} = new Sprite();"),
-                        format!("{pad}{target_code}.name = {name_code};"),
-                        self.emit_add_child_on(&parent_expr, &target_code),
-                    ];
-                    return lines.join("\n");
-                }
-                if let Some(parent_expr) = match_clip_factory(callee, "attachMovie")
-                    && args.len() >= 2
-                    && let Some(linkage_str) = decode_string_literal(&args[0])
-                {
-                    let cls_short = self.resolve_linkage_class(&linkage_str);
-                    let target_code = self.emit_expr(lhs);
-                    let name_code = self.emit_expr(&args[1]);
-                    let mut lines = vec![
-                        format!("{pad}{target_code} = new {cls_short}();"),
-                        format!("{pad}{target_code}.name = {name_code};"),
-                    ];
-                    if let Some(init_obj) = args.get(3) {
-                        self.emit_init_object_assignments(&target_code, init_obj, &mut lines);
-                    }
-                    lines.push(self.emit_add_child_on(&parent_expr, &target_code));
-                    return lines.join("\n");
-                }
-                if let Some(parent_expr) = match_clip_factory(callee, "createTextField")
-                    && !args.is_empty()
-                {
-                    self.imports.insert("flash.text.TextField".into());
-                    let target_code = self.emit_expr(lhs);
-                    let name_code = self.emit_expr(&args[0]);
-                    let mut lines = vec![
-                        format!("{pad}{target_code} = new TextField();"),
-                        format!("{pad}{target_code}.name = {name_code};"),
-                    ];
-                    for (arg_idx, prop) in [(2usize, "x"), (3, "y"), (4, "width"), (5, "height")] {
-                        if let Some(arg_expr) = args.get(arg_idx) {
-                            let val_code = self.emit_expr(arg_expr);
-                            lines.push(format!("{pad}{target_code}.{prop} = {val_code};"));
-                        }
-                    }
-                    lines.push(self.emit_add_child_on(&parent_expr, &target_code));
-                    return lines.join("\n");
-                }
+            // Unified assignment from `createEmptyMovieClip`, `attachMovie`, `createTextField`
+            if let Expr::Call(callee, args, call_off) = rhs.as_ref()
+                && let Some(factory_lines) = self.try_emit_factory_binding(
+                    FactoryTarget::AssignExpr(lhs),
+                    callee,
+                    args,
+                    *call_off,
+                )
+            {
+                return factory_lines.join("\n");
             }
 
             // AS2 `tf.html = true` -> omit in AS3 (`TextField` renders HTML directly via `htmlText`)
@@ -907,7 +1080,7 @@ impl<'a> As3Emitter<'a> {
                 );
             }
 
-            if let Some((owner_expr, cb_prop)) = extract_callback_target(lhs) {
+            if let Some((owner_expr, cb_prop)) = extract_as2_callback_target(lhs) {
                 match cb_prop {
                     "onEnterFrame" => {
                         self.imports.insert("flash.events.Event".into());
@@ -1114,27 +1287,12 @@ impl<'a> As3Emitter<'a> {
         out
     }
 
-    fn emit_function_decl(&mut self, f: &Function) -> String {
-        let pad = self.pad();
-        let name = f.name.as_deref().unwrap_or("__anon");
-        let ret_as3 = match &f.returns {
-            Some(r) => self.map_type_annotation(r, true),
-            None => {
-                if function_has_value_return(&f.body) {
-                    "*".into()
-                } else {
-                    "void".into()
-                }
-            }
-        };
-        let fixed_body = ensure_as3_return_completeness(&f.body, &ret_as3);
-
-        self.push_fn_scope();
+    fn emit_fn_params(&mut self, f: &Function) -> Vec<String> {
         let mut params_out = Vec::new();
         for (i, (pname, pty)) in f.params.iter().enumerate() {
             let hir_ty = pty
                 .as_deref()
-                .map_or(HirType::Object, HirType::from_annotation);
+                .map_or(HirType::Unknown, HirType::from_annotation);
             let mapped = pty
                 .as_deref()
                 .map(|t| self.map_type_annotation(t, false))
@@ -1153,6 +1311,26 @@ impl<'a> As3Emitter<'a> {
             self.env.define(rest.clone(), HirType::Array);
             params_out.push(format!("...{rest}:Array"));
         }
+        params_out
+    }
+
+    fn emit_function_decl(&mut self, f: &Function) -> String {
+        let pad = self.pad();
+        let name = f.name.as_deref().unwrap_or("__anon");
+        let ret_as3 = match &f.returns {
+            Some(r) => self.map_type_annotation(r, true),
+            None => {
+                if function_has_value_return(&f.body) {
+                    "*".into()
+                } else {
+                    "void".into()
+                }
+            }
+        };
+        let fixed_body = ensure_as3_return_completeness(&f.body, &ret_as3);
+
+        self.push_fn_scope();
+        let params_out = self.emit_fn_params(f);
 
         self.indent += 1;
         let body_str = self.emit_stmt_list(&fixed_body);
@@ -1289,15 +1467,6 @@ impl<'a> As3Emitter<'a> {
         }
     }
 
-    fn emit_expr_immut(&self, expr: &Expr) -> String {
-        match expr {
-            Expr::Name(n) => n.clone(),
-            Expr::Literal(l) => l.clone(),
-            Expr::Member(b, p) => format!("{}.{}", self.emit_expr_immut(b), p),
-            _ => "this".into(),
-        }
-    }
-
     fn emit_expr(&mut self, expr: &Expr) -> String {
         match expr {
             Expr::Literal(raw) => raw.clone(),
@@ -1378,8 +1547,18 @@ impl<'a> As3Emitter<'a> {
             }
             Expr::Update(op, inner, prefix) => {
                 if let Some((recv_code, modern_pct)) = self.extract_percent_member(inner) {
-                    let step = if op == "++" { "0.01" } else { "-0.01" };
-                    return format!("({recv_code}.{modern_pct} += {step})");
+                    let sign = if op == "++" { "+" } else { "-" };
+                    let ret_var = if *prefix { "__next" } else { "__old" };
+                    let is_simple_recv = recv_code == "this"
+                        || matches!(inner.as_ref(), Expr::Member(b, _) if matches!(b.as_ref(), Expr::Name(_)));
+                    if is_simple_recv {
+                        return format!(
+                            "(function():Number {{ var __old:Number = {recv_code}.{modern_pct} * 100; var __next:Number = __old {sign} 1; {recv_code}.{modern_pct} = __next / 100; return {ret_var}; }})()"
+                        );
+                    }
+                    return format!(
+                        "(function(__t:Object):Number {{ var __old:Number = __t.{modern_pct} * 100; var __next:Number = __old {sign} 1; __t.{modern_pct} = __next / 100; return {ret_var}; }})({recv_code})"
+                    );
                 }
                 let ic = self.emit_assign_target(inner);
                 if *prefix {
@@ -1481,17 +1660,7 @@ impl<'a> As3Emitter<'a> {
                 };
                 let fixed_body = ensure_as3_return_completeness(&f.body, &ret_as3);
                 self.push_fn_scope();
-                let mut params_out = Vec::new();
-                for (pname, pty) in &f.params {
-                    let mapped = pty
-                        .as_deref()
-                        .map(|t| self.map_type_annotation(t, false))
-                        .unwrap_or_else(|| "*".into());
-                    self.mark_declared(pname);
-                    self.env
-                        .define(pname.clone(), HirType::from_annotation(&mapped));
-                    params_out.push(format!("{pname}:{mapped}"));
-                }
+                let params_out = self.emit_fn_params(f);
                 self.indent += 1;
                 let body_str = self.emit_stmt_list(&fixed_body);
                 self.indent -= 1;
@@ -1507,6 +1676,12 @@ impl<'a> As3Emitter<'a> {
             | Expr::NewClass(ty, args, _)
             | Expr::NewValue(ty, args, _)
             | Expr::NewError(ty, args, _) => {
+                if ty.trim() == "Color" {
+                    self.needs_as2_color_shim = true;
+                    self.imports.insert("flash.geom.ColorTransform".into());
+                    let ac = self.emit_args(args);
+                    return format!("__as2Color({ac})");
+                }
                 let mapped = self.map_type_annotation(ty, false);
                 // AS2 `new Sound(targetClip)` -> AS3 `new Sound()` when arg is not a URLRequest
                 if mapped == "Sound" && args.len() == 1 && !is_url_request_expr(&args[0]) {
@@ -1558,16 +1733,24 @@ impl<'a> As3Emitter<'a> {
                 }
             }
 
-            // 2. Drawing API on MovieClip/Sprite: `mc.clear()`, `mc.beginFill(c, a100)`, `mc.lineStyle(w, c, a100)`, `mc.moveTo`, `mc.lineTo`, `mc.curveTo`, `mc.endFill`
-            if !matches!(base.as_ref(), Expr::Member(_, g) if g == "graphics")
-                && is_as2_drawing_method(method)
+            // 2. Drawing API on confirmed MovieClip/Sprite receivers ONLY (`RT-60`)
+            if is_as2_drawing_method(method)
+                && !(matches!(base.as_ref(), Expr::Name(n) if n == "this")
+                    && self.local_fn_scopes.iter().any(|s| s.contains(method)))
+                && self.stage.is_as2_drawing_receiver(
+                    base,
+                    &self.env,
+                    &self.current_package,
+                    &self.script_imports,
+                    method,
+                )
             {
                 let recv = self.emit_expr(base);
                 let converted_args = self.emit_drawing_args_to_as3(method, args);
                 return format!("{recv}.graphics.{method}({converted_args})");
             }
 
-            // 3. Expression-context `createEmptyMovieClip` fallback
+            // 3. Expression-context `createEmptyMovieClip`, `attachMovie`, `createTextField` fallback
             if method == "createEmptyMovieClip" && !args.is_empty() {
                 self.imports.insert("flash.display.Sprite".into());
                 self.record_issue(
@@ -1578,7 +1761,36 @@ impl<'a> As3Emitter<'a> {
                 let recv = self.emit_expr(base);
                 let name_code = self.emit_expr(&args[0]);
                 return format!(
-                    "(function():Sprite {{ var _s:Sprite = new Sprite(); _s.name = {name_code}; {recv}.addChild(_s); return _s; }})()"
+                    "(function(__p:Object):Sprite {{ var _s:Sprite = new Sprite(); _s.name = {name_code}; __p.addChild(_s); return _s; }})({recv})"
+                );
+            }
+            if method == "attachMovie"
+                && args.len() >= 2
+                && let Some(linkage_str) = decode_string_literal(&args[0])
+            {
+                let cls_short = self.resolve_linkage_class(&linkage_str);
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    call_off,
+                    "Converted attachMovie expression to linkage class instantiation + addChild().",
+                );
+                let recv = self.emit_expr(base);
+                let name_code = self.emit_expr(&args[1]);
+                return format!(
+                    "(function(__p:Object):{cls_short} {{ var _s:{cls_short} = new {cls_short}(); _s.name = {name_code}; __p.addChild(_s); return _s; }})({recv})"
+                );
+            }
+            if method == "createTextField" && !args.is_empty() {
+                self.imports.insert("flash.text.TextField".into());
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    call_off,
+                    "Converted createTextField expression to new TextField() + addChild().",
+                );
+                let recv = self.emit_expr(base);
+                let name_code = self.emit_expr(&args[0]);
+                return format!(
+                    "(function(__p:Object):TextField {{ var _t:TextField = new TextField(); _t.name = {name_code}; __p.addChild(_t); return _t; }})({recv})"
                 );
             }
 
@@ -1678,9 +1890,25 @@ impl<'a> As3Emitter<'a> {
                 let drag_args = self.emit_as2_5arg_start_drag(args);
                 return format!("this.startDrag({drag_args})");
             }
-            if is_as2_drawing_method(fn_name) {
-                let converted_args = self.emit_drawing_args_to_as3(fn_name, args);
-                return format!("this.graphics.{fn_name}({converted_args})");
+            if is_as2_drawing_method(fn_name) && !self.is_shadowed_by_local(fn_name) {
+                let can_draw_on_this = if let Some(cls_qname) = &self.env.class_name {
+                    self.stage.class_extends_display_container(
+                        cls_qname,
+                        &self.current_package,
+                        &self.script_imports,
+                    ) && !self.stage.class_defines_method(
+                        cls_qname,
+                        &self.current_package,
+                        &self.script_imports,
+                        fn_name,
+                    )
+                } else {
+                    true
+                };
+                if can_draw_on_this {
+                    let converted_args = self.emit_drawing_args_to_as3(fn_name, args);
+                    return format!("this.graphics.{fn_name}({converted_args})");
+                }
             }
             if fn_name == "random" && args.len() == 1 {
                 let n = self.emit_expr(&args[0]);
@@ -1781,7 +2009,7 @@ impl<'a> As3Emitter<'a> {
                 let recv = self.emit_expr(base);
                 Some((recv, modern))
             }
-            Expr::Name(prop) => {
+            Expr::Name(prop) if !self.is_shadowed_by_local(prop) => {
                 let modern = map_as2_percent_prop_to_modern(prop)?;
                 Some(("this".into(), modern))
             }
@@ -1881,6 +2109,8 @@ pub(crate) fn emit_as3_timeline_script(
         location,
         &parsed.expanded_source,
         stage,
+        String::new(),
+        parsed.imports.clone(),
         Some(symbol_id.to_owned()),
         None,
     );
@@ -1913,6 +2143,15 @@ pub(crate) fn emit_as3_timeline_script(
         }
     }
 
+    if emitter.needs_as2_color_shim {
+        emitter.record_issue(
+            ConversionIssueKind::ShimInjected,
+            0,
+            "Injected ColorTransform wrapper shim for AS2 Color.",
+        );
+        sections.insert(0, as2_color_shim_as3_block(false));
+    }
+
     let combined_body = sections.join("\n\n");
     let import_lines = emitter.format_imports(&combined_body);
 
@@ -1940,6 +2179,8 @@ pub(crate) fn emit_as3_class(
         location,
         &parsed.source,
         stage,
+        parsed.package.clone(),
+        parsed.imports.clone(),
         None,
         Some(parsed.qualified_name.clone()),
     );
@@ -1949,7 +2190,7 @@ pub(crate) fn emit_as3_class(
         if !f.is_static {
             let ty =
                 f.ty.as_deref()
-                    .map_or(HirType::Object, HirType::from_annotation);
+                    .map_or(HirType::Unknown, HirType::from_annotation);
             emitter.env.define(f.name.clone(), ty);
         }
     }
@@ -2009,28 +2250,7 @@ pub(crate) fn emit_as3_class(
         };
 
         emitter.push_fn_scope();
-        let mut params_out = Vec::new();
-        for (i, (pname, pty)) in m.function.params.iter().enumerate() {
-            let mapped = pty
-                .as_deref()
-                .map(|t| emitter.map_type_annotation(t, false))
-                .unwrap_or_else(|| "*".into());
-            emitter.mark_declared(pname);
-            emitter
-                .env
-                .define(pname.clone(), HirType::from_annotation(&mapped));
-            if let Some(Some(def)) = m.function.defaults.get(i) {
-                let dc = emitter.emit_expr(def);
-                params_out.push(format!("{pname}:{mapped} = {dc}"));
-            } else {
-                params_out.push(format!("{pname}:{mapped}"));
-            }
-        }
-        if let Some(rest) = &m.function.rest {
-            emitter.mark_declared(rest);
-            emitter.env.define(rest.clone(), HirType::Array);
-            params_out.push(format!("...{rest}:Array"));
-        }
+        let params_out = emitter.emit_fn_params(&m.function);
 
         let ret_part = if is_ctor {
             String::new()
@@ -2117,6 +2337,15 @@ pub(crate) fn emit_as3_class(
         "class"
     };
 
+    if emitter.needs_as2_color_shim && !parsed.is_interface {
+        emitter.record_issue(
+            ConversionIssueKind::ShimInjected,
+            0,
+            "Injected ColorTransform wrapper shim for AS2 Color.",
+        );
+        member_blocks.push(as2_color_shim_as3_block(true));
+    }
+
     let class_decl = format!(
         "    {vis}{dyn_kw}{kind_kw} {}{extends_clause}{implements_clause} {{\n{}\n    }}",
         parsed.short_name,
@@ -2187,54 +2416,6 @@ fn method_needs_as3_override(
         }
     }
     false
-}
-
-fn match_clip_factory(callee: &Expr, method_name: &str) -> Option<Expr> {
-    match callee {
-        Expr::Member(base, m) if m == method_name => Some((**base).clone()),
-        Expr::Name(m) if m == method_name => Some(Expr::Name("this".into())),
-        _ => None,
-    }
-}
-
-fn listener_target_key(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Name(n) => Some(n.clone()),
-        Expr::Member(b, p) if matches!(b.as_ref(), Expr::Name(n) if n == "this") => {
-            Some(format!("this.{p}"))
-        }
-        _ => None,
-    }
-}
-
-fn extract_callback_target(lhs: &Expr) -> Option<(Expr, &str)> {
-    match lhs {
-        Expr::Member(base, prop) => Some(((**base).clone(), prop.as_str())),
-        Expr::Name(prop)
-            if matches!(
-                prop.as_str(),
-                "onEnterFrame" | "onKeyDown" | "onKeyUp" | "onResize" | "onRelease" | "onPress"
-            ) =>
-        {
-            Some((Expr::Name("this".into()), prop.as_str()))
-        }
-        _ => None,
-    }
-}
-
-fn is_as2_drawing_method(name: &str) -> bool {
-    matches!(
-        name,
-        "clear"
-            | "beginFill"
-            | "beginGradientFill"
-            | "beginBitmapFill"
-            | "lineStyle"
-            | "moveTo"
-            | "lineTo"
-            | "curveTo"
-            | "endFill"
-    )
 }
 
 fn is_url_request_expr(expr: &Expr) -> bool {
@@ -2382,4 +2563,63 @@ pub(crate) fn op_prec(op: &str) -> u8 {
         "*" | "/" | "%" => 13,
         _ => 20,
     }
+}
+
+fn as2_color_shim_as3_block(in_class: bool) -> String {
+    let raw = "\
+function __as2Color(_target:*):Object {
+    var _api:Object = {};
+    _api.setTransform = function(t:Object):void {
+        if (_target == null || t == null || _target.transform == null) { return; }
+        _target.transform.colorTransform = new ColorTransform(
+            (t.ra !== undefined ? Number(t.ra) : 100) / 100,
+            (t.ga !== undefined ? Number(t.ga) : 100) / 100,
+            (t.ba !== undefined ? Number(t.ba) : 100) / 100,
+            (t.aa !== undefined ? Number(t.aa) : 100) / 100,
+            t.rb !== undefined ? Number(t.rb) : 0,
+            t.gb !== undefined ? Number(t.gb) : 0,
+            t.bb !== undefined ? Number(t.bb) : 0,
+            t.ab !== undefined ? Number(t.ab) : 0
+        );
+    };
+    _api.getTransform = function():Object {
+        if (_target == null || _target.transform == null || _target.transform.colorTransform == null) {
+            return {ra: 100, rb: 0, ga: 100, gb: 0, ba: 100, bb: 0, aa: 100, ab: 0};
+        }
+        var ct:ColorTransform = _target.transform.colorTransform;
+        return {
+            ra: ct.redMultiplier * 100,
+            rb: ct.redOffset,
+            ga: ct.greenMultiplier * 100,
+            gb: ct.greenOffset,
+            ba: ct.blueMultiplier * 100,
+            bb: ct.blueOffset,
+            aa: ct.alphaMultiplier * 100,
+            ab: ct.alphaOffset
+        };
+    };
+    _api.setRGB = function(rgb:Number):void {
+        var n:uint = uint(rgb);
+        _api.setTransform({ra: 0, ga: 0, ba: 0, aa: 100, rb: (n >> 16) & 255, gb: (n >> 8) & 255, bb: n & 255, ab: 0});
+    };
+    _api.getRGB = function():Number {
+        var t:Object = _api.getTransform();
+        return ((int(t.rb) & 255) << 16) | ((int(t.gb) & 255) << 8) | (int(t.bb) & 255);
+    };
+    return _api;
+}";
+    if !in_class {
+        return raw.to_owned();
+    }
+    raw.lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx == 0 {
+                format!("        private static {line}")
+            } else {
+                format!("        {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

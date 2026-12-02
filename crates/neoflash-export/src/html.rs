@@ -342,12 +342,22 @@ pub fn resolve_published_accessibility_overlay_nodes(
 
     let mut out = Vec::with_capacity(candidates.len());
     let mut active_order = 0u32;
+    let mut next_auto_ti = 0u32;
     for c in candidates {
         let (reading_order, tab_index) = if c.aria_hidden || c.aria_disabled {
             (0, -1)
         } else {
             active_order += 1;
-            let ti = c.explicit_tab_index.unwrap_or(active_order) as i32;
+            let ti = match c.explicit_tab_index {
+                Some(explicit) => {
+                    next_auto_ti = next_auto_ti.max(explicit);
+                    explicit
+                }
+                None => {
+                    next_auto_ti = next_auto_ti.saturating_add(1).max(active_order);
+                    next_auto_ti
+                }
+            } as i32;
             (active_order, ti)
         };
         let dom_id = format!("nf-a11y-{}", c.element_id);

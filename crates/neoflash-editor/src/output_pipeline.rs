@@ -24,6 +24,9 @@ pub const MAX_OUTPUT_EVENTS: usize = 8_192;
 /// Maximum UTF-8 byte budget retained per single Output event message.
 pub const MAX_OUTPUT_EVENT_BYTES: usize = 64 * 1024;
 
+/// Maximum aggregate UTF-8 message byte budget retained across a single [`OutputPipeline`].
+pub const MAX_OUTPUT_PIPELINE_BYTES: usize = 16 * 1024 * 1024;
+
 static NEXT_PIPELINE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_pipeline_instance_id() -> u64 {
@@ -38,6 +41,9 @@ fn unix_now_ms() -> u64 {
 
 fn clamp_utf8_bytes(mut text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
+        if text.capacity() > text.len().saturating_mul(2).max(256) {
+            text.shrink_to_fit();
+        }
         return text;
     }
     const ELLIPSIS: &str = "…";
@@ -50,9 +56,10 @@ fn clamp_utf8_bytes(mut text: String, max_bytes: usize) -> String {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text.truncate(end);
-    text.push_str(suffix);
-    text
+    let mut compact = String::with_capacity(end + suffix.len());
+    compact.push_str(&text[..end]);
+    compact.push_str(suffix);
+    compact
 }
 
 /// Structured Output message severity.
@@ -189,6 +196,7 @@ pub struct OutputLocation {
     pub source_id: Option<Id>,
     pub symbol_id: Option<Id>,
     pub symbol_name: Option<String>,
+    pub layer_id: Option<Id>,
     pub layer_index: Option<usize>,
     pub frame_index: Option<u32>,
     pub element_id: Option<Id>,
@@ -255,6 +263,11 @@ impl OutputLocation {
 
     pub fn with_document(mut self, document_id: impl Into<String>) -> Self {
         self.document_id = Some(document_id.into());
+        self
+    }
+
+    pub fn with_layer_id(mut self, layer_id: Option<Id>) -> Self {
+        self.layer_id = layer_id;
         self
     }
 
@@ -682,6 +695,9 @@ pub struct OutputPipeline {
     next_event_id: u64,
     last_timestamp_ms: u64,
     capacity: usize,
+    max_bytes: usize,
+    retained_bytes: usize,
+    dirty_slot: Option<(usize, usize)>,
     evicted_count: u64,
     events: Vec<OutputEvent>,
     head: usize,
@@ -700,6 +716,15 @@ impl Default for OutputPipeline {
 
 impl Clone for OutputPipeline {
     fn clone(&self) -> Self {
+        let mut events = self.events().to_vec();
+        if let Some((raw_idx, _)) = self.dirty_slot
+            && let Some(rel) = raw_idx.checked_sub(self.head)
+            && let Some(slot) = events.get_mut(rel)
+        {
+            slot.message =
+                clamp_utf8_bytes(std::mem::take(&mut slot.message), MAX_OUTPUT_EVENT_BYTES);
+        }
+        let retained_bytes = events.iter().map(|e| e.message.len()).sum();
         Self {
             instance_id: next_pipeline_instance_id(),
             document: self.document.clone(),
@@ -707,8 +732,11 @@ impl Clone for OutputPipeline {
             next_event_id: self.next_event_id,
             last_timestamp_ms: self.last_timestamp_ms,
             capacity: self.capacity,
+            max_bytes: self.max_bytes,
+            retained_bytes,
+            dirty_slot: None,
             evicted_count: self.evicted_count,
-            events: self.events().to_vec(),
+            events,
             head: 0,
         }
     }
@@ -722,6 +750,8 @@ impl fmt::Debug for OutputPipeline {
             .field("revision", &self.revision)
             .field("len", &self.len())
             .field("capacity", &self.capacity)
+            .field("max_bytes", &self.max_bytes)
+            .field("retained_bytes", &self.retained_bytes())
             .field("evicted_count", &self.evicted_count)
             .field("events", &self.events())
             .finish()
@@ -742,6 +772,9 @@ impl OutputPipeline {
             next_event_id: 1,
             last_timestamp_ms: 0,
             capacity: capacity.max(1),
+            max_bytes: MAX_OUTPUT_PIPELINE_BYTES,
+            retained_bytes: 0,
+            dirty_slot: None,
             evicted_count: 0,
             events: Vec::new(),
             head: 0,
@@ -771,6 +804,7 @@ impl OutputPipeline {
 
     /// Synchronize the owning document-session identifier without mutating stored events if unchanged.
     pub fn set_document_id(&mut self, document: impl Into<String>) {
+        self.reconcile_dirty_slot();
         let next = document.into();
         if self.document != next {
             self.document = next;
@@ -794,11 +828,43 @@ impl OutputPipeline {
         self.capacity
     }
 
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        if let Some((raw_idx, old_len)) = self.dirty_slot
+            && raw_idx >= self.head
+            && let Some(slot) = self.events.get(raw_idx)
+        {
+            self.retained_bytes
+                .saturating_sub(old_len)
+                .saturating_add(slot.message.len())
+        } else {
+            self.retained_bytes
+        }
+    }
+
     pub fn set_capacity(&mut self, capacity: usize) {
+        self.reconcile_dirty_slot();
         let cap = capacity.max(1);
         self.capacity = cap;
         let mut evicted_any = false;
         while self.len() > cap {
+            self.evict_oldest_one();
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.bump_revision();
+        }
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.reconcile_dirty_slot();
+        let cap_bytes = max_bytes.max(MAX_OUTPUT_EVENT_BYTES);
+        self.max_bytes = cap_bytes;
+        let mut evicted_any = false;
+        while self.len() > 1 && self.retained_bytes > cap_bytes {
             self.evict_oldest_one();
             evicted_any = true;
         }
@@ -874,8 +940,38 @@ impl OutputPipeline {
         now
     }
 
+    pub fn reconcile_dirty_slot(&mut self) {
+        let Some((raw_idx, old_len)) = self.dirty_slot.take() else {
+            return;
+        };
+        if raw_idx >= self.head
+            && let Some(slot) = self.events.get_mut(raw_idx)
+        {
+            let clamped =
+                clamp_utf8_bytes(std::mem::take(&mut slot.message), MAX_OUTPUT_EVENT_BYTES);
+            let new_len = clamped.len();
+            slot.message = clamped;
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
+            while self.len() > 1 && self.retained_bytes > self.max_bytes {
+                self.evict_oldest_one();
+            }
+        }
+    }
+
     fn evict_oldest_one(&mut self) {
         if self.head < self.events.len() {
+            let removed_len = if let Some((raw_idx, old_len)) = self.dirty_slot
+                && raw_idx == self.head
+            {
+                self.dirty_slot = None;
+                old_len
+            } else {
+                self.events[self.head].message.len()
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(removed_len);
             // Release heap allocations on the evicted slot immediately; compact amortizing O(1).
             self.events[self.head] = OutputEvent {
                 id: 0,
@@ -889,9 +985,13 @@ impl OutputPipeline {
             };
             self.head += 1;
             self.evicted_count = self.evicted_count.saturating_add(1);
-            if self.head >= self.capacity {
-                self.events.drain(..self.head);
+            if self.head >= self.capacity || (self.head >= 512 && self.head >= self.len()) {
+                let drained = self.head;
+                self.events.drain(..drained);
                 self.head = 0;
+                if let Some((raw_idx, old_len)) = self.dirty_slot {
+                    self.dirty_slot = raw_idx.checked_sub(drained).map(|idx| (idx, old_len));
+                }
             }
         }
     }
@@ -927,13 +1027,19 @@ impl OutputPipeline {
         ))
     }
 
-    /// Append a structured [`OutputEvent`], evicting the oldest entry in amortized `O(1)` if full.
+    /// Append a structured [`OutputEvent`], evicting oldest entries to stay within event & byte caps.
     pub fn push_event(&mut self, event: OutputEvent) -> u64 {
-        if self.len() >= self.capacity {
+        self.reconcile_dirty_slot();
+        let stamped = self.stamp_event(event);
+        let incoming_len = stamped.message.len();
+        while self.len() >= self.capacity
+            || (!self.is_empty()
+                && self.retained_bytes.saturating_add(incoming_len) > self.max_bytes)
+        {
             self.evict_oldest_one();
         }
-        let stamped = self.stamp_event(event);
         let id = stamped.id;
+        self.retained_bytes = self.retained_bytes.saturating_add(incoming_len);
         self.events.push(stamped);
         self.bump_revision();
         id
@@ -942,6 +1048,7 @@ impl OutputPipeline {
     /// Coalesce consecutive identical `(severity, source, message, location)` events by bumping
     /// `repeat_count` on the tail entry instead of appending a duplicate row. Always bumps `revision`.
     pub fn push_coalesced(&mut self, mut event: OutputEvent) -> u64 {
+        self.reconcile_dirty_slot();
         event.message = clamp_utf8_bytes(event.message, MAX_OUTPUT_EVENT_BYTES);
         if event.document.is_empty() {
             event.document = self.document.clone();
@@ -975,6 +1082,7 @@ impl OutputPipeline {
     /// the trailing `batch.len()` events in this document pipeline so repeated checks never append
     /// duplicate diagnostic sequences.
     pub fn push_coalesced_batch(&mut self, batch: Vec<OutputEvent>) {
+        self.reconcile_dirty_slot();
         if batch.is_empty() {
             return;
         }
@@ -1024,6 +1132,7 @@ impl OutputPipeline {
     /// Append `event` only if no live entry in this document pipeline already carries the same
     /// message text. Returns `Some(id)` when inserted, or `None` when suppressed as a duplicate.
     pub fn push_unique(&mut self, mut event: OutputEvent) -> Option<u64> {
+        self.reconcile_dirty_slot();
         let clamped = clamp_utf8_bytes(event.message, MAX_OUTPUT_EVENT_BYTES);
         if self.contains(&clamped) {
             return None;
@@ -1032,15 +1141,51 @@ impl OutputPipeline {
         Some(self.push_event(event))
     }
 
+    /// Replace the message text at `index`, enforcing `MAX_OUTPUT_EVENT_BYTES`, allocation compaction,
+    /// and pipeline byte-budget accounting.
+    pub fn set_message(&mut self, index: usize, message: impl Into<String>) {
+        self.reconcile_dirty_slot();
+        let len = self.len();
+        assert!(
+            index < len,
+            "OutputPipeline index {index} out of bounds (len {len})"
+        );
+        let raw_idx = self.head + index;
+        let old_len = self.events[raw_idx].message.len();
+        let clamped = clamp_utf8_bytes(message.into(), MAX_OUTPUT_EVENT_BYTES);
+        let new_len = clamped.len();
+        self.events[raw_idx].message = clamped;
+        self.events[raw_idx].repeat_count = 1;
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(old_len)
+            .saturating_add(new_len);
+        while self.len() > 1 && self.retained_bytes > self.max_bytes {
+            self.evict_oldest_one();
+        }
+        self.bump_revision();
+    }
+
     /// Replace an existing event at `index` and bump `revision`.
     pub fn replace(&mut self, index: usize, event: OutputEvent) {
+        self.reconcile_dirty_slot();
         let len = self.len();
         assert!(
             index < len,
             "OutputPipeline index {index} out of bounds (len {len})"
         );
         let stamped = self.stamp_event(event);
-        self.events[self.head + index] = stamped;
+        let raw_idx = self.head + index;
+        let old_len = self.events[raw_idx].message.len();
+        let new_len = stamped.message.len();
+        self.events[raw_idx] = stamped;
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(old_len)
+            .saturating_add(new_len);
+        while self.len() > 1 && self.retained_bytes > self.max_bytes {
+            self.evict_oldest_one();
+        }
         self.bump_revision();
     }
 
@@ -1049,6 +1194,8 @@ impl OutputPipeline {
         self.events.clear();
         self.events.shrink_to(64);
         self.head = 0;
+        self.retained_bytes = 0;
+        self.dirty_slot = None;
         self.evicted_count = 0;
         self.bump_revision();
     }
@@ -1165,13 +1312,17 @@ impl Index<usize> for OutputPipeline {
 
 impl IndexMut<usize> for OutputPipeline {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.reconcile_dirty_slot();
         let len = self.len();
         assert!(
             index < len,
             "OutputPipeline index {index} out of bounds (len {len})"
         );
         self.bump_revision();
-        let slot = &mut self.events[self.head + index];
+        let raw_idx = self.head + index;
+        let old_len = self.events[raw_idx].message.len();
+        self.dirty_slot = Some((raw_idx, old_len));
+        let slot = &mut self.events[raw_idx];
         slot.repeat_count = 1;
         &mut slot.message
     }
@@ -1380,67 +1531,29 @@ impl Editor {
         diagnostic: Option<&Diagnostic>,
     ) -> Option<OutputLocation> {
         let mut loc = if let Some(path) = diagnostic.and_then(|d| d.path.as_deref()) {
-            if let Some(unit) = self.project.sources.iter().find(|u| u.path == path) {
-                OutputLocation::for_source(unit.id.clone(), PathBuf::from(&unit.path))
-            } else if let Some(disk_path) =
-                self.resolve_external_as_path_for_navigation(None, Path::new(path))
-            {
-                OutputLocation::for_file(disk_path)
-            } else {
-                OutputLocation::for_file(PathBuf::from(path))
-            }
+            let mut file_loc =
+                if let Some(unit) = self.project.sources.iter().find(|u| u.path == path) {
+                    OutputLocation::for_source(unit.id.clone(), PathBuf::from(&unit.path))
+                } else if let Some(disk_path) =
+                    self.resolve_external_as_path_for_navigation(None, Path::new(path))
+                {
+                    OutputLocation::for_file(disk_path)
+                } else {
+                    OutputLocation::for_file(PathBuf::from(path))
+                };
+            file_loc.document_id = Some(self.clipboard.session.clone());
+            file_loc
         } else {
-            match self.current_script_location()? {
-                ScriptLocation::Source(source_id) => {
-                    let path = self
-                        .project
-                        .sources
-                        .iter()
-                        .find(|u| u.id == source_id)
-                        .map_or_else(|| PathBuf::from(&source_id), |u| PathBuf::from(&u.path));
-                    OutputLocation::for_source(source_id, path)
-                }
-                ScriptLocation::Frame {
-                    symbol,
-                    layer,
-                    frame,
-                } => {
-                    let sym_name = self.project.symbol(&symbol).map(|s| s.name.clone());
-                    let layer_idx = self.project.symbol(&symbol).and_then(|sym| {
-                        layer
-                            .as_deref()
-                            .and_then(|id| sym.timeline.layers.iter().position(|l| l.id == id))
-                            .or_else(|| {
-                                sym.timeline
-                                    .layers
-                                    .iter()
-                                    .position(|l| l.name.eq_ignore_ascii_case("actions"))
-                            })
-                            .or_else(|| {
-                                (self.layer < sym.timeline.layers.len()).then_some(self.layer)
-                            })
-                    });
-                    OutputLocation::for_frame(symbol, sym_name, layer_idx, frame)
-                }
-                ScriptLocation::Object {
-                    symbol,
-                    frame,
-                    element,
-                    event,
-                } => {
-                    let sym_name = self.project.symbol(&symbol).map(|s| s.name.clone());
-                    let layer_idx = self.project.symbol(&symbol).and_then(|sym| {
-                        sym.timeline.layers.iter().position(|layer| {
-                            layer
-                                .key_at(frame)
-                                .is_some_and(|k| k.elements.iter().any(|el| el.id == element))
-                        })
-                    });
-                    OutputLocation::for_object(symbol, sym_name, layer_idx, frame, element, event)
-                }
-            }
+            let script_loc = self.current_script_location()?;
+            output_location_for_project_script_with_fallback(
+                &self.project,
+                &self.clipboard.session,
+                &script_loc,
+                None,
+                None,
+                Some(self.layer),
+            )
         };
-        loc.document_id = Some(self.clipboard.session.clone());
         if let Some(d) = diagnostic {
             loc = loc.with_span(d.line, d.column, d.end_line, d.end_column);
         }
@@ -1454,59 +1567,14 @@ impl Editor {
         line: Option<usize>,
         column: Option<usize>,
     ) -> OutputLocation {
-        let mut loc = match script {
-            ScriptLocation::Source(id) => {
-                let path = self
-                    .project
-                    .sources
-                    .iter()
-                    .find(|u| &u.id == id)
-                    .map_or_else(|| PathBuf::from(id), |u| PathBuf::from(&u.path));
-                OutputLocation::for_source(id.clone(), path)
-            }
-            ScriptLocation::Frame {
-                symbol,
-                layer,
-                frame,
-            } => {
-                let sym_name = self.project.symbol(symbol).map(|s| s.name.clone());
-                let layer_idx = self.project.symbol(symbol).and_then(|sym| {
-                    layer
-                        .as_deref()
-                        .and_then(|id| sym.timeline.layers.iter().position(|item| item.id == id))
-                        .or_else(|| sym.timeline.action_layer_for_frame(*frame))
-                });
-                OutputLocation::for_frame(symbol.clone(), sym_name, layer_idx, *frame)
-            }
-            ScriptLocation::Object {
-                symbol,
-                frame,
-                element,
-                event,
-            } => {
-                let sym_name = self.project.symbol(symbol).map(|s| s.name.clone());
-                let layer_idx = self.project.symbol(symbol).and_then(|sym| {
-                    sym.timeline.layers.iter().position(|layer| {
-                        layer
-                            .key_at(*frame)
-                            .is_some_and(|k| k.elements.iter().any(|el| &el.id == element))
-                    })
-                });
-                OutputLocation::for_object(
-                    symbol.clone(),
-                    sym_name,
-                    layer_idx,
-                    *frame,
-                    element.clone(),
-                    *event,
-                )
-            }
-        };
-        loc.document_id = Some(self.clipboard.session.clone());
-        if let Some(l) = line {
-            loc = loc.with_line_col(l, column.unwrap_or(1));
-        }
-        loc
+        output_location_for_project_script_with_fallback(
+            &self.project,
+            &self.clipboard.session,
+            script,
+            line,
+            column,
+            None,
+        )
     }
 
     /// Navigate the editor to an [`OutputLocation`] when a user clicks a located `LogLine` in Output.
@@ -1618,13 +1686,18 @@ impl Editor {
             let script_loc = ScriptLocation::Object {
                 symbol: symbol.clone(),
                 frame,
-                element: element_id,
+                element: element_id.clone(),
                 event,
             };
             let source = self.script_source_for(&script_loc).unwrap_or_default();
             self.open_script_location(script_loc);
-            if let Some(layer_idx) = loc.layer_index
-                && layer_idx < self.symbol().timeline.layers.len()
+            let element_layer = self.symbol().timeline.layers.iter().position(|layer| {
+                layer
+                    .key_at(self.frame)
+                    .is_some_and(|k| k.elements.iter().any(|el| el.id == element_id))
+            });
+            if let Some(layer_idx) =
+                element_layer.or_else(|| resolve_output_layer_index(self.symbol(), loc))
             {
                 self.layer = layer_idx;
             }
@@ -1654,19 +1727,24 @@ impl Editor {
                 .symbol(&symbol)
                 .map_or(0, |s| s.timeline.frame_count.saturating_sub(1));
             let frame = loc.frame_index.unwrap_or(self.frame).min(max_frame);
+            let resolved_layer_idx = self
+                .project
+                .symbol(&symbol)
+                .and_then(|sym| resolve_output_layer_index(sym, loc));
+            let resolved_layer_id = resolved_layer_idx.and_then(|index| {
+                self.project
+                    .symbol(&symbol)
+                    .and_then(|sym| sym.timeline.layers.get(index))
+                    .map(|layer| layer.id.clone())
+            });
             let script_loc = ScriptLocation::Frame {
                 symbol: symbol.clone(),
-                layer: loc.layer_index.and_then(|index| {
-                    self.project
-                        .symbol(&symbol)
-                        .and_then(|sym| sym.timeline.layers.get(index))
-                        .map(|layer| layer.id.clone())
-                }),
+                layer: resolved_layer_id,
                 frame,
             };
             let frame_source = self.script_source_for(&script_loc);
             self.open_script_location(script_loc);
-            if let Some(layer_idx) = loc.layer_index
+            if let Some(layer_idx) = resolved_layer_idx
                 && layer_idx < self.symbol().timeline.layers.len()
             {
                 self.layer = layer_idx;
@@ -1889,6 +1967,15 @@ pub(crate) fn resolve_script_location_in_project_with_hint(
     None
 }
 
+fn resolve_output_layer_index(sym: &neoflash_core::Symbol, loc: &OutputLocation) -> Option<usize> {
+    if let Some(id) = loc.layer_id.as_deref() {
+        sym.timeline.layers.iter().position(|l| l.id == id)
+    } else {
+        loc.layer_index
+            .filter(|&idx| idx < sym.timeline.layers.len())
+    }
+}
+
 /// Convert a [`ScriptLocation`] in `project` into a navigable [`OutputLocation`] stamped with
 /// `document_id` and optional 1-based `(line, column)`.
 pub(crate) fn output_location_for_project_script(
@@ -1897,6 +1984,24 @@ pub(crate) fn output_location_for_project_script(
     script: &ScriptLocation,
     line: Option<usize>,
     column: Option<usize>,
+) -> OutputLocation {
+    output_location_for_project_script_with_fallback(
+        project,
+        document_id,
+        script,
+        line,
+        column,
+        None,
+    )
+}
+
+pub(crate) fn output_location_for_project_script_with_fallback(
+    project: &neoflash_core::Project,
+    document_id: &str,
+    script: &ScriptLocation,
+    line: Option<usize>,
+    column: Option<usize>,
+    active_layer_fallback: Option<usize>,
 ) -> OutputLocation {
     let mut loc = match script {
         ScriptLocation::Source(id) => {
@@ -1913,13 +2018,37 @@ pub(crate) fn output_location_for_project_script(
             frame,
         } => {
             let sym_name = project.symbol(symbol).map(|s| s.name.clone());
-            let layer_idx = project.symbol(symbol).and_then(|sym| {
-                layer
-                    .as_deref()
-                    .and_then(|id| sym.timeline.layers.iter().position(|item| item.id == id))
-                    .or_else(|| sym.timeline.action_layer_for_frame(*frame))
-            });
+            let (layer_id, layer_idx) = if let Some(sym) = project.symbol(symbol) {
+                if let Some(explicit_id) = layer.as_deref() {
+                    let idx = sym
+                        .timeline
+                        .layers
+                        .iter()
+                        .position(|item| item.id == explicit_id);
+                    (Some(explicit_id.to_owned()), idx)
+                } else {
+                    let idx = sym
+                        .timeline
+                        .action_layer_for_frame(*frame)
+                        .or_else(|| {
+                            sym.timeline
+                                .layers
+                                .iter()
+                                .position(|l| l.name.eq_ignore_ascii_case("actions"))
+                        })
+                        .or_else(|| {
+                            active_layer_fallback.filter(|&i| i < sym.timeline.layers.len())
+                        });
+                    let lid = idx
+                        .and_then(|i| sym.timeline.layers.get(i))
+                        .map(|l| l.id.clone());
+                    (lid, idx)
+                }
+            } else {
+                (layer.clone(), None)
+            };
             OutputLocation::for_frame(symbol.clone(), sym_name, layer_idx, *frame)
+                .with_layer_id(layer_id)
         }
         ScriptLocation::Object {
             symbol,
@@ -1935,6 +2064,10 @@ pub(crate) fn output_location_for_project_script(
                         .is_some_and(|k| k.elements.iter().any(|el| &el.id == element))
                 })
             });
+            let layer_id = project
+                .symbol(symbol)
+                .and_then(|sym| layer_idx.and_then(|i| sym.timeline.layers.get(i)))
+                .map(|l| l.id.clone());
             OutputLocation::for_object(
                 symbol.clone(),
                 sym_name,
@@ -1943,6 +2076,7 @@ pub(crate) fn output_location_for_project_script(
                 element.clone(),
                 *event,
             )
+            .with_layer_id(layer_id)
         }
     };
     if !document_id.is_empty() {
@@ -2022,12 +2156,16 @@ pub(crate) fn resolve_runtime_output_location_with_snippet(
             let max_frame = sym.timeline.frame_count.saturating_sub(1);
             let frame_idx = (frame_1based - 1).min(max_frame);
             let layer_idx = sym.timeline.action_layer_for_frame(frame_idx);
+            let layer_id = layer_idx
+                .and_then(|i| sym.timeline.layers.get(i))
+                .map(|l| l.id.clone());
             let mut loc = OutputLocation::for_frame(
                 sym.id.clone(),
                 Some(sym.name.clone()),
                 layer_idx,
                 frame_idx,
-            );
+            )
+            .with_layer_id(layer_id);
             if !document_id.is_empty() {
                 loc.document_id = Some(document_id.to_owned());
             }
@@ -2103,8 +2241,7 @@ pub(crate) fn format_authored_output_location(
             })
         {
             let frame_1 = loc.frame_index.unwrap_or(0) + 1;
-            let layer_name = loc
-                .layer_index
+            let layer_name = resolve_output_layer_index(sym, loc)
                 .and_then(|idx| sym.timeline.layers.get(idx))
                 .or_else(|| {
                     sym.timeline
@@ -2195,9 +2332,14 @@ pub(crate) fn source_line_snippet_for_output_location(
                 .map(|os| os.script.source.as_str())?
         } else {
             let layer_id = loc
-                .layer_index
-                .and_then(|idx| sym.timeline.layers.get(idx))
-                .map(|l| l.id.as_str());
+                .layer_id
+                .as_deref()
+                .filter(|id| sym.timeline.layers.iter().any(|l| l.id == *id))
+                .or_else(|| {
+                    loc.layer_index
+                        .and_then(|idx| sym.timeline.layers.get(idx))
+                        .map(|l| l.id.as_str())
+                });
             sym.timeline
                 .scripts
                 .iter()
@@ -2220,51 +2362,6 @@ pub(crate) fn source_line_snippet_for_output_location(
         return None;
     }
     Some(clamp_utf8_bytes(raw_line.to_owned(), 160))
-}
-
-fn snippet_has_length_call(s: &str) -> bool {
-    let mut rest = s;
-    while let Some(idx) = rest.find(".length") {
-        let after = &rest[idx + ".length".len()..];
-        if after.trim_start().starts_with('(') {
-            return true;
-        }
-        rest = after;
-    }
-    false
-}
-
-fn extract_called_member_from_snippet(snippet: &str) -> Option<&str> {
-    let bytes = snippet.as_bytes();
-    let mut last_member: Option<&str> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'.' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'$')
-            {
-                end += 1;
-            }
-            if end > start {
-                let first = bytes[start];
-                if !first.is_ascii_digit() {
-                    let mut p = end;
-                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if p < bytes.len() && bytes[p] == b'(' {
-                        last_member = snippet.get(start..end);
-                    }
-                }
-            }
-            i = end.max(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    last_member
 }
 
 fn replace_remaining_internal_nf_identifiers(input: &str) -> String {
@@ -2310,7 +2407,7 @@ pub(crate) fn humanize_script_error_reason(raw: &str) -> String {
 
 pub(crate) fn humanize_script_error_reason_with_snippet(
     raw: &str,
-    snippet: Option<&str>,
+    _snippet: Option<&str>,
 ) -> String {
     let mut text = raw.trim().to_owned();
     if text.is_empty() {
@@ -2365,41 +2462,43 @@ pub(crate) fn humanize_script_error_reason_with_snippet(
     }
     text = replace_remaining_internal_nf_identifiers(&text);
 
-    let snippet_str = snippet.unwrap_or("");
-    let has_length_call = snippet_has_length_call(snippet_str) || snippet_has_length_call(&text);
     let is_apply_non_function = text
         .contains("Reflect.apply requires the first argument be a function")
         || text.contains("Reflect.apply: target is not callable")
         || (text.contains("Function.prototype.apply was called on ")
             && text.contains("and not a function"));
     if is_apply_non_function {
-        if has_length_call {
-            return "TypeError: 'length' is a property — use '.length' without '()'".to_owned();
-        }
-        if let Some(member) = extract_called_member_from_snippet(snippet_str) {
-            return format!(
-                "TypeError: '{member}' is not a function (attempted to call a non-function value)"
-            );
-        }
         return "TypeError: Attempted to call a non-function value".to_owned();
     }
 
-    if let Some(idx) = text.find("Array/custom member '") {
-        let rest = &text[idx + "Array/custom member '".len()..];
-        if let Some((member, after_quote)) = rest.split_once('\'')
-            && after_quote.starts_with(" is not callable")
-        {
-            return if member == "length" {
-                "TypeError: 'length' is a numeric property, not a method — use '.length' without '()' (Array/custom member 'length' is not callable)."
-                    .to_owned()
-            } else {
-                format!(
-                    "TypeError: Array member '{member}' is not a function (Array/custom member '{member}' is not callable)."
-                )
-            };
+    for kind_label in ["Array/custom", "Array", "String", "Vector"] {
+        let marker = format!("{kind_label} member '");
+        if let Some(idx) = text.find(&marker) {
+            let rest = &text[idx + marker.len()..];
+            if let Some((member, after_quote)) = rest.split_once('\'')
+                && after_quote.starts_with(" is not callable")
+            {
+                let receiver = if kind_label == "Array/custom" {
+                    "Array"
+                } else {
+                    kind_label
+                };
+                return if member == "length" {
+                    format!(
+                        "TypeError: 'length' is a numeric property, not a method — use '.length' without '()' ({kind_label} member 'length' is not callable)."
+                    )
+                } else {
+                    format!(
+                        "TypeError: {receiver} member '{member}' is not a function ({kind_label} member '{member}' is not callable)."
+                    )
+                };
+            }
         }
     }
-    if text.contains(".length is not a function") && !text.contains("without '()'") {
+    if text.contains(".length is not a function")
+        && !text.contains("without '()'")
+        && !text.contains("XML")
+    {
         let prefixed = if text.starts_with("TypeError:") {
             text
         } else {

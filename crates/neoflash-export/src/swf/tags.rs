@@ -352,7 +352,7 @@ pub(super) fn compress_zws_lzma(uncompressed: &[u8]) -> ([u8; 5], Vec<u8>) {
 
 pub(super) fn wrap_swf_container(
     body: &[u8],
-    profile: SwfPublishProfile,
+    swf_version: u8,
     compression: SwfCompression,
 ) -> Result<Vec<u8>, ExportError> {
     let declared_len = body
@@ -370,23 +370,33 @@ pub(super) fn wrap_swf_container(
         SwfCompression::UncompressedFws => {
             let mut out = Vec::with_capacity(8 + body.len());
             out.extend_from_slice(b"FWS");
-            out.push(profile.swf_version());
+            out.push(swf_version);
             out.extend_from_slice(&declared_len.to_le_bytes());
             out.extend_from_slice(body);
             Ok(out)
         }
         SwfCompression::DeflateCws => {
+            if swf_version < 6 {
+                return Err(ExportError::Options(format!(
+                    "Zlib CWS compression requires SWF version >= 6, got SWF version {swf_version}"
+                )));
+            }
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             enc.write_all(body)?;
             let compressed = enc.finish()?;
             let mut out = Vec::with_capacity(8 + compressed.len());
             out.extend_from_slice(b"CWS");
-            out.push(profile.swf_version());
+            out.push(swf_version);
             out.extend_from_slice(&declared_len.to_le_bytes());
             out.extend_from_slice(&compressed);
             Ok(out)
         }
         SwfCompression::LzmaZws => {
+            if swf_version < 13 {
+                return Err(ExportError::Options(format!(
+                    "LZMA ZWS compression requires SWF version >= 13 (Flash Player 11+), got SWF version {swf_version}"
+                )));
+            }
             let (props, compressed) = compress_zws_lzma(body);
             let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
                 ExportError::Options(format!(
@@ -397,8 +407,7 @@ pub(super) fn wrap_swf_container(
             })?;
             let mut out = Vec::with_capacity(17 + compressed.len());
             out.extend_from_slice(b"ZWS");
-            // SWF spec requires SWF version >= 13 for ZWS container.
-            out.push(profile.swf_version().max(13));
+            out.push(swf_version);
             out.extend_from_slice(&declared_len.to_le_bytes());
             out.extend_from_slice(&compressed_len.to_le_bytes());
             out.extend_from_slice(&props);

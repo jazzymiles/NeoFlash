@@ -726,42 +726,47 @@ impl DecodedShaderInput {
     }
 }
 
-fn pbj_mask_indices(mask: u8) -> Vec<usize> {
+#[inline]
+fn pbj_mask_indices(mask: u8) -> ([usize; 4], usize) {
     // Pixel Bender register masks encode components MSB-first: 0x8 = R/X, 0x4 = G/Y, 0x2 = B/Z, 0x1 = A/W.
-    let mut out = Vec::with_capacity(4);
+    let mut out = [0usize; 4];
+    let mut len = 0usize;
     for (bit, comp) in [(0x08u8, 0usize), (0x04, 1), (0x02, 2), (0x01, 3)] {
         if (mask & bit) != 0 {
-            out.push(comp);
+            out[len] = comp;
+            len += 1;
         }
     }
-    if out.is_empty() {
-        vec![0, 1, 2, 3]
+    if len == 0 {
+        ([0, 1, 2, 3], 4)
     } else {
-        out
+        (out, len)
     }
 }
 
+#[inline]
 fn write_pbj_reg(regs: &mut [[f32; 4]], reg: u16, mask: u8, vals: &[f32]) {
     let idx = reg as usize;
     if idx >= regs.len() {
         return;
     }
-    let comps = pbj_mask_indices(mask);
-    for (vi, &c) in comps.iter().enumerate() {
+    let (comps, comp_len) = pbj_mask_indices(mask);
+    for (vi, &c) in comps[..comp_len].iter().enumerate() {
         if let Some(&v) = vals.get(vi).or_else(|| vals.last()) {
             regs[idx][c] = v;
         }
     }
 }
 
+#[inline]
 fn read_pbj_reg_masked(regs: &[[f32; 4]], reg: u16, mask: u8) -> [f32; 4] {
     let idx = reg as usize;
     if idx >= regs.len() {
         return [0.0, 0.0, 0.0, 1.0];
     }
-    let comps = pbj_mask_indices(mask);
+    let (comps, comp_len) = pbj_mask_indices(mask);
     let mut out = [0.0, 0.0, 0.0, 1.0];
-    for (i, &c) in comps.iter().take(4).enumerate() {
+    for (i, &c) in comps[..comp_len].iter().take(4).enumerate() {
         out[i] = regs[idx][c];
     }
     out
@@ -774,10 +779,15 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
             "ShaderJob width and height must be positive.".into(),
         ));
     }
-    let pixel_count = (req.width as usize).saturating_mul(req.height as usize);
-    if pixel_count > MAX_SHADER_PIXELS {
-        return Err(Fte3dError::Argument(
-            "ShaderJob dimensions exceed maximum pixel budget.".into(),
+    let pixel_count = (req.width as usize)
+        .checked_mul(req.height as usize)
+        .filter(|&n| n <= MAX_SHADER_PIXELS)
+        .ok_or_else(|| {
+            Fte3dError::Argument("ShaderJob dimensions exceed maximum pixel budget.".into())
+        })?;
+    if req.bytecode_base64.len() > 16 * 1024 * 1024 {
+        return Err(Fte3dError::Range(
+            "Shader byteCode base64 payload exceeds maximum budget.".into(),
         ));
     }
     let bc = BASE64
@@ -785,7 +795,18 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
         .map_err(|e| Fte3dError::Argument(format!("Invalid base64 Shader byteCode: {e}")))?;
     let parsed = parse_pbj_or_json(&bc)?;
 
-    // Decode and validate required inputs.
+    let ops_per_pixel = parsed.code.len().max(1);
+    let total_ops = pixel_count
+        .checked_mul(ops_per_pixel)
+        .ok_or_else(|| Fte3dError::Range("ShaderJob instruction count overflow.".into()))?;
+    if total_ops > MAX_SHADER_TOTAL_OPS {
+        return Err(Fte3dError::Range(format!(
+            "ShaderJob total operations ({total_ops}) exceed maximum budget ({MAX_SHADER_TOTAL_OPS})."
+        )));
+    }
+
+    // Decode and validate required inputs with checked dimensions and cumulative byte budget.
+    let mut total_input_bytes = 0usize;
     let mut decoded_inputs: Vec<DecodedShaderInput> = Vec::with_capacity(parsed.meta.inputs.len());
     for meta_in in &parsed.meta.inputs {
         let supplied = req
@@ -804,23 +825,62 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
                 meta_in.name
             )));
         }
+        let in_pixels = (supplied.width as usize)
+            .checked_mul(supplied.height as usize)
+            .filter(|&n| n <= MAX_SHADER_PIXELS)
+            .ok_or_else(|| {
+                Fte3dError::Range(format!(
+                    "ShaderInput '{}' dimensions exceed maximum pixel budget.",
+                    meta_in.name
+                ))
+            })?;
         let floats = if let Some(b64) = &supplied.rgba_base64 {
+            let expected = in_pixels.checked_mul(4).ok_or_else(|| {
+                Fte3dError::Range(format!(
+                    "ShaderInput '{}' RGBA size overflow.",
+                    meta_in.name
+                ))
+            })?;
+            let ch = meta_in.channels.clamp(1, 4) as usize;
+            let float_count = in_pixels.checked_mul(ch).ok_or_else(|| {
+                Fte3dError::Range(format!(
+                    "ShaderInput '{}' channel buffer overflow.",
+                    meta_in.name
+                ))
+            })?;
+            let float_bytes = float_count
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| {
+                    Fte3dError::Range(format!(
+                        "ShaderInput '{}' byte budget overflow.",
+                        meta_in.name
+                    ))
+                })?;
+            if b64.len() > MAX_SHADER_INPUT_BYTES.saturating_mul(2) {
+                return Err(Fte3dError::Range(format!(
+                    "ShaderInput '{}' base64 payload exceeds maximum input byte budget.",
+                    meta_in.name
+                )));
+            }
+            total_input_bytes = total_input_bytes
+                .checked_add(float_bytes)
+                .filter(|&b| b <= MAX_SHADER_INPUT_BYTES)
+                .ok_or_else(|| {
+                    Fte3dError::Range("ShaderJob total input bytes exceed maximum budget.".into())
+                })?;
             let bytes = BASE64.decode(b64.as_bytes()).map_err(|e| {
                 Fte3dError::Argument(format!(
                     "Invalid base64 RGBA for ShaderInput '{}': {e}",
                     meta_in.name
                 ))
             })?;
-            let expected = (supplied.width as usize) * (supplied.height as usize) * 4;
             if bytes.len() < expected {
                 return Err(Fte3dError::Argument(format!(
                     "ShaderInput '{}' buffer has insufficient pixel data.",
                     meta_in.name
                 )));
             }
-            let ch = meta_in.channels.clamp(1, 4) as usize;
-            let mut f =
-                Vec::with_capacity((supplied.width as usize) * (supplied.height as usize) * ch);
+            let mut f = Vec::with_capacity(float_count);
             for px in bytes[..expected].chunks_exact(4) {
                 let rgba = [
                     px[0] as f32 / 255.0,
@@ -833,7 +893,26 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
             f
         } else {
             let ch = supplied.channels.max(meta_in.channels).clamp(1, 4) as usize;
-            let needed = (supplied.width as usize) * (supplied.height as usize) * ch;
+            let needed = in_pixels.checked_mul(ch).ok_or_else(|| {
+                Fte3dError::Range(format!(
+                    "ShaderInput '{}' float buffer size overflow.",
+                    meta_in.name
+                ))
+            })?;
+            let float_bytes = needed
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| {
+                    Fte3dError::Range(format!(
+                        "ShaderInput '{}' byte budget overflow.",
+                        meta_in.name
+                    ))
+                })?;
+            total_input_bytes = total_input_bytes
+                .checked_add(float_bytes)
+                .filter(|&b| b <= MAX_SHADER_INPUT_BYTES)
+                .ok_or_else(|| {
+                    Fte3dError::Range("ShaderJob total input bytes exceed maximum budget.".into())
+                })?;
             if supplied.floats.len() < needed {
                 return Err(Fte3dError::Argument(format!(
                     "ShaderInput '{}' float buffer is shorter than width*height*channels ({} < {}).",
@@ -873,8 +952,14 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
     }
 
     let out_ch = parsed.out_channels.clamp(1, 4) as usize;
-    let mut out_floats = Vec::with_capacity(pixel_count * out_ch);
-    let mut out_rgba = Vec::with_capacity(pixel_count * 4);
+    let out_float_len = pixel_count
+        .checked_mul(out_ch)
+        .ok_or_else(|| Fte3dError::Range("ShaderJob output buffer overflow.".into()))?;
+    let out_rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| Fte3dError::Range("ShaderJob output RGBA overflow.".into()))?;
+    let mut out_floats = Vec::with_capacity(out_float_len);
+    let mut out_rgba = Vec::with_capacity(out_rgba_len);
 
     let max_reg = parsed
         .meta
@@ -899,32 +984,36 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
         .clamp(16, 512);
 
     let fast = req.precision_hint == "fast";
+    let mut base_regs = vec![[0.0f32; 4]; max_reg];
+    if !parsed.code.is_empty() {
+        for p in &parsed.meta.parameters {
+            if let Some(vals) = param_map.get(&p.name) {
+                if vals.len() <= 4 {
+                    write_pbj_reg(&mut base_regs, p.reg, p.mask, vals);
+                } else {
+                    for (row, chunk) in vals.chunks(4).enumerate() {
+                        write_pbj_reg(&mut base_regs, p.reg + row as u16, 0x0F, chunk);
+                    }
+                }
+            }
+        }
+    }
+    let mut regs = vec![[0.0f32; 4]; max_reg];
+    let mut cond_stack: Vec<(bool, bool)> = Vec::with_capacity(16);
 
     for y in 0..req.height {
         for x in 0..req.width {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
             let px_out = if !parsed.code.is_empty() {
-                let mut regs = vec![[0.0f32; 4]; max_reg];
+                regs.copy_from_slice(&base_regs);
                 write_pbj_reg(
                     &mut regs,
                     parsed.out_coord_reg,
                     parsed.out_coord_mask,
                     &[fx, fy],
                 );
-                for p in &parsed.meta.parameters {
-                    if let Some(vals) = param_map.get(&p.name) {
-                        if vals.len() <= 4 {
-                            write_pbj_reg(&mut regs, p.reg, p.mask, vals);
-                        } else {
-                            for (row, chunk) in vals.chunks(4).enumerate() {
-                                write_pbj_reg(&mut regs, p.reg + row as u16, 0x0F, chunk);
-                            }
-                        }
-                    }
-                }
-                // Condition stack: (parent_active, branch_cond)
-                let mut cond_stack: Vec<(bool, bool)> = Vec::new();
+                cond_stack.clear();
                 for inst in &parsed.code {
                     let active = cond_stack.last().is_none_or(|&(p, c)| p && c);
                     match *inst {
@@ -980,12 +1069,12 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
                             } else {
                                 [0.0, 0.0, 0.0, 0.0]
                             };
-                            let comps = pbj_mask_indices(dst_mask);
-                            let mut picked = Vec::with_capacity(comps.len());
-                            for (i, _) in comps.iter().enumerate() {
-                                picked.push(sample[i.min(3)]);
+                            let (_, comp_len) = pbj_mask_indices(dst_mask);
+                            let mut picked = [0.0f32; 4];
+                            for i in 0..comp_len {
+                                picked[i] = sample[i.min(3)];
                             }
-                            write_pbj_reg(&mut regs, dst_reg, dst_mask, &picked);
+                            write_pbj_reg(&mut regs, dst_reg, dst_mask, &picked[..comp_len]);
                         }
                         PbjInst::Alu {
                             op,
@@ -1003,7 +1092,7 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
                             if d_idx >= regs.len() || s_idx >= regs.len() {
                                 continue;
                             }
-                            let dst_comps = pbj_mask_indices(dst_mask);
+                            let (dst_comps, dst_comp_len) = pbj_mask_indices(dst_mask);
                             let s_raw = regs[s_idx];
                             let s = [
                                 s_raw[src_swz[0] as usize],
@@ -1011,71 +1100,99 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
                                 s_raw[src_swz[2] as usize],
                                 s_raw[src_swz[3] as usize],
                             ];
-                            let d_cur: Vec<f32> =
-                                dst_comps.iter().map(|&c| regs[d_idx][c]).collect();
-                            let n = (dst_len as usize).min(dst_comps.len()).max(1);
+                            let mut d_cur = [0.0f32; 4];
+                            for (i, &c) in dst_comps[..dst_comp_len].iter().enumerate() {
+                                d_cur[i] = regs[d_idx][c];
+                            }
+                            let n = (dst_len as usize).min(dst_comp_len).max(1);
                             // Vector reduction & cross/normalize opcodes
                             if matches!(op, 0x26 | 0x27 | 0x37..=0x3D) {
                                 let vec_len = (dst_len as usize).clamp(1, 4);
                                 let d_full = regs[d_idx];
-                                let res_vec: Vec<f32> = match op {
+                                let mut res_buf = [0.0f32; 4];
+                                let res_len = match op {
                                     0x26 => {
-                                        // any(src)
                                         let any_true = (0..vec_len).any(|i| s[i].abs() > 1e-6);
-                                        vec![if any_true { 1.0 } else { 0.0 }]
+                                        res_buf[0] = if any_true { 1.0 } else { 0.0 };
+                                        1usize
                                     }
                                     0x27 => {
-                                        // all(src)
                                         let all_true = (0..vec_len).all(|i| s[i].abs() > 1e-6);
-                                        vec![if all_true { 1.0 } else { 0.0 }]
+                                        res_buf[0] = if all_true { 1.0 } else { 0.0 };
+                                        1usize
                                     }
                                     0x38 => {
-                                        // dot(dst, src)
                                         let mut acc = 0.0f32;
                                         for i in 0..vec_len {
-                                            let a = d_cur.get(i).copied().unwrap_or(d_full[i]);
+                                            let a = if i < dst_comp_len {
+                                                d_cur[i]
+                                            } else {
+                                                d_full[i]
+                                            };
                                             acc += a * s[i];
                                         }
-                                        vec![acc]
+                                        res_buf[0] = acc;
+                                        1usize
                                     }
                                     0x39 => {
-                                        // cross(dst, src)
-                                        let a0 = d_cur.first().copied().unwrap_or(d_full[0]);
-                                        let a1 = d_cur.get(1).copied().unwrap_or(d_full[1]);
-                                        let a2 = d_cur.get(2).copied().unwrap_or(d_full[2]);
-                                        vec![
-                                            a1 * s[2] - a2 * s[1],
-                                            a2 * s[0] - a0 * s[2],
-                                            a0 * s[1] - a1 * s[0],
-                                        ]
+                                        let a0 = if dst_comp_len > 0 {
+                                            d_cur[0]
+                                        } else {
+                                            d_full[0]
+                                        };
+                                        let a1 = if dst_comp_len > 1 {
+                                            d_cur[1]
+                                        } else {
+                                            d_full[1]
+                                        };
+                                        let a2 = if dst_comp_len > 2 {
+                                            d_cur[2]
+                                        } else {
+                                            d_full[2]
+                                        };
+                                        res_buf[0] = a1 * s[2] - a2 * s[1];
+                                        res_buf[1] = a2 * s[0] - a0 * s[2];
+                                        res_buf[2] = a0 * s[1] - a1 * s[0];
+                                        3usize
                                     }
                                     0x3A => {
-                                        // length(src)
                                         let sq: f32 = (0..vec_len).map(|i| s[i] * s[i]).sum();
-                                        vec![sq.sqrt()]
+                                        res_buf[0] = sq.sqrt();
+                                        1usize
                                     }
                                     0x3B => {
-                                        // distance(dst, src)
                                         let mut sq = 0.0f32;
                                         for i in 0..vec_len {
-                                            let a = d_cur.get(i).copied().unwrap_or(d_full[i]);
+                                            let a = if i < dst_comp_len {
+                                                d_cur[i]
+                                            } else {
+                                                d_full[i]
+                                            };
                                             let diff = a - s[i];
                                             sq += diff * diff;
                                         }
-                                        vec![sq.sqrt()]
+                                        res_buf[0] = sq.sqrt();
+                                        1usize
                                     }
                                     0x3C => {
-                                        // normalize(src)
                                         let sq: f32 = (0..vec_len).map(|i| s[i] * s[i]).sum();
                                         let len = sq.sqrt().max(1e-12);
-                                        (0..n).map(|i| s[i.min(3)] / len).collect()
+                                        for i in 0..n {
+                                            res_buf[i] = s[i.min(3)] / len;
+                                        }
+                                        n
                                     }
-                                    _ => (0..n).map(|i| s[i.min(3)]).collect(),
+                                    _ => {
+                                        for i in 0..n {
+                                            res_buf[i] = s[i.min(3)];
+                                        }
+                                        n
+                                    }
                                 };
-                                write_pbj_reg(&mut regs, dst_reg, dst_mask, &res_vec);
+                                write_pbj_reg(&mut regs, dst_reg, dst_mask, &res_buf[..res_len]);
                                 continue;
                             }
-                            let mut res = d_cur.clone();
+                            let mut res = d_cur;
                             for i in 0..n {
                                 let a = d_cur[i];
                                 let b = s[i.min(3)];
@@ -1213,7 +1330,7 @@ pub fn evaluate_shader(req: &ShaderEvalRequest) -> Result<ShaderEvalResult, Fte3
                                     _ => b,
                                 };
                             }
-                            write_pbj_reg(&mut regs, dst_reg, dst_mask, &res);
+                            write_pbj_reg(&mut regs, dst_reg, dst_mask, &res[..dst_comp_len]);
                         }
                     }
                 }

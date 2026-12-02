@@ -512,8 +512,60 @@ impl<'tokens, 'context, 'expression> ExprParser<'tokens, 'context, 'expression> 
     }
 }
 
+const SCENE_OFFSET_WRAPPER_PREFIX: &str = "__scene_offset(";
+const MAX_SCENE_OFFSET_NESTING: usize = 8;
+
+/// Wrap a non-empty [`PropertyExpression::expression`] with a flattened scene frame offset (`RT-20`)
+/// so `frame`, `time`, `t`, `wiggle()`, `spring()`, `bounce()`, and `saw()` evaluate against the
+/// scene-local frame/time in flattened timelines and serialized HTML5/WASM bundles.
+pub(crate) fn wrap_property_expression_scene_offset(source: &str, offset: u32) -> String {
+    if offset == 0 || source.trim().is_empty() {
+        return source.to_owned();
+    }
+    if let Ok((existing, inner)) = unwrap_property_expression_scene_offset(source)
+        && existing > 0
+    {
+        let total = existing.saturating_add(offset);
+        return format!("{SCENE_OFFSET_WRAPPER_PREFIX}{total}, {inner})");
+    }
+    format!("{SCENE_OFFSET_WRAPPER_PREFIX}{offset}, {source})")
+}
+
+fn unwrap_property_expression_scene_offset(source: &str) -> Result<(u32, &str), ExprParseError> {
+    let mut total_offset = 0u32;
+    let mut current = source;
+    let mut depth = 0usize;
+    while let Some(rest) = current
+        .trim_start()
+        .strip_prefix(SCENE_OFFSET_WRAPPER_PREFIX)
+    {
+        if depth >= MAX_SCENE_OFFSET_NESTING {
+            return Err(expression_error("scene offset wrapper nesting exceeded"));
+        }
+        let Some(body) = rest.trim_end().strip_suffix(')') else {
+            return Err(expression_error("expected ')'"));
+        };
+        let Some((off_str, inner)) = body.split_once(',') else {
+            return Err(expression_error("expected ',' or ')'"));
+        };
+        let parsed = off_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| expression_error("invalid scene offset"))?;
+        if inner.trim().is_empty() {
+            return Err(expression_error("expected expression"));
+        }
+        total_offset = total_offset.saturating_add(parsed);
+        current = inner.strip_prefix(' ').unwrap_or(inner);
+        depth += 1;
+    }
+    Ok((total_offset, current))
+}
+
 pub(crate) fn validate_property_expression_syntax(source: &str) -> Result<(), String> {
-    let tokens = tokenize_expression(source).map_err(|error| error.to_string())?;
+    let (_, inner) =
+        unwrap_property_expression_scene_offset(source).map_err(|error| error.to_string())?;
+    let tokens = tokenize_expression(inner).map_err(|error| error.to_string())?;
     let mut parser = ExprParser {
         tokens: &tokens,
         pos: 0,
@@ -538,8 +590,25 @@ pub fn evaluate_property_expression(
     if !expr.enabled || expr.expression.trim().is_empty() {
         return base_value;
     }
-    let Ok(tokens) = tokenize_expression(&expr.expression) else {
+    let Ok((scene_offset, inner_source)) =
+        unwrap_property_expression_scene_offset(&expr.expression)
+    else {
         return base_value;
+    };
+    let Ok(tokens) = tokenize_expression(inner_source) else {
+        return base_value;
+    };
+    let eff_fps = fps.max(1.0);
+    let (eff_frame, eff_time_sec) = if scene_offset == 0 {
+        (frame, time_sec)
+    } else {
+        let local_frame = frame.saturating_sub(scene_offset);
+        let local_time = if (time_sec * eff_fps - f64::from(frame)).abs() <= 1e-9 {
+            f64::from(local_frame) / eff_fps
+        } else {
+            (time_sec - f64::from(scene_offset) / eff_fps).max(0.0)
+        };
+        (local_frame, local_time)
     };
     let mentions_value = tokens.iter().any(|t| {
         matches!(
@@ -550,9 +619,9 @@ pub fn evaluate_property_expression(
     let ctx = ExprEvalContext {
         expr,
         base_value,
-        time_sec,
-        frame,
-        fps: fps.max(1.0),
+        time_sec: eff_time_sec,
+        frame: eff_frame,
+        fps: eff_fps,
         index,
         mentions_value,
     };
@@ -972,6 +1041,50 @@ pub struct StageSnapshotAB {
 }
 
 impl Timeline {
+    /// Locate or provision a valid frame-carrying non-`Folder` keyframe for timeline-level
+    /// metadata (`work_area`, `markers`, `perspective_grid`) before clearing existing entries so
+    /// leading `Folder` layers never silently drop metadata (`ED-41`).
+    pub(crate) fn ensure_metadata_host_keyframe_indices(&mut self) -> (usize, usize) {
+        if let Some(l_idx) = self
+            .layers
+            .iter()
+            .position(|l| l.properties.role != crate::LayerRole::Folder && !l.keyframes.is_empty())
+        {
+            return (l_idx, 0);
+        }
+        if let Some(l_idx) = self
+            .layers
+            .iter()
+            .position(|l| l.properties.role != crate::LayerRole::Folder)
+        {
+            self.layers[l_idx]
+                .keyframes
+                .push(crate::Keyframe::default());
+            return (l_idx, 0);
+        }
+        let mut occupied: std::collections::HashSet<&str> =
+            self.layers.iter().map(|l| l.id.as_str()).collect();
+        let mut n = self.layers.len() + 1;
+        let layer_id = loop {
+            let cand = format!("layer-meta-{n}");
+            if !occupied.contains(cand.as_str()) {
+                break cand;
+            }
+            n += 1;
+        };
+        let _ = &mut occupied;
+        let l_idx = self.layers.len();
+        self.layers.push(crate::Layer {
+            id: layer_id,
+            name: "Layer 1".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![crate::Keyframe::default()],
+            properties: crate::LayerProperties::default(),
+        });
+        (l_idx, 0)
+    }
+
     /// Active [`PreviewWorkArea`] stored on this timeline (`T-121`, format 9).
     pub fn work_area(&self) -> Option<PreviewWorkArea> {
         self.layers
@@ -982,16 +1095,21 @@ impl Timeline {
 
     /// Set or clear the [`PreviewWorkArea`] on this timeline (`T-121`, format 9).
     pub fn set_work_area(&mut self, work_area: Option<PreviewWorkArea>) {
+        if work_area.is_none() {
+            for layer in &mut self.layers {
+                for key in &mut layer.keyframes {
+                    key.work_area = None;
+                }
+            }
+            return;
+        }
+        let (host_l, host_k) = self.ensure_metadata_host_keyframe_indices();
         for layer in &mut self.layers {
             for key in &mut layer.keyframes {
                 key.work_area = None;
             }
         }
-        if let Some(first_layer) = self.layers.first_mut()
-            && let Some(first_key) = first_layer.keyframes.first_mut()
-        {
-            first_key.work_area = work_area;
-        }
+        self.layers[host_l].keyframes[host_k].work_area = work_area;
     }
 
     /// Ordered [`TimelineMarker`]s stored on this timeline (`T-121`, format 9).
@@ -1008,17 +1126,22 @@ impl Timeline {
 
     /// Replace all [`TimelineMarker`]s on this timeline (`T-121`, format 9).
     pub fn set_markers(&mut self, mut markers: Vec<TimelineMarker>) {
+        if markers.is_empty() {
+            for layer in &mut self.layers {
+                for key in &mut layer.keyframes {
+                    key.markers.clear();
+                }
+            }
+            return;
+        }
         markers.sort_by_key(|m| m.frame);
+        let (host_l, host_k) = self.ensure_metadata_host_keyframe_indices();
         for layer in &mut self.layers {
             for key in &mut layer.keyframes {
                 key.markers.clear();
             }
         }
-        if let Some(first_layer) = self.layers.first_mut()
-            && let Some(first_key) = first_layer.keyframes.first_mut()
-        {
-            first_key.markers = markers;
-        }
+        self.layers[host_l].keyframes[host_k].markers = markers;
     }
 }
 

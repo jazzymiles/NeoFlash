@@ -270,7 +270,7 @@ pub(super) fn find_package_open_brace(source: &str) -> Option<usize> {
             i = (i + 2).min(len);
             continue;
         }
-        if b == b'"' || b == b'\'' {
+        if matches!(b, b'"' | b'\'' | b'`') {
             let quote = b;
             i += 1;
             while i < len {
@@ -296,22 +296,25 @@ pub(super) fn find_package_open_brace(source: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if depth == 0 && source[i..].starts_with("package") {
+        if depth == 0 && bytes[i..].starts_with(b"package") {
             let prev_ok = i == 0
-                || (!bytes[i - 1].is_ascii_alphanumeric()
+                || (bytes[i - 1] < 0x80
+                    && !bytes[i - 1].is_ascii_alphanumeric()
                     && bytes[i - 1] != b'_'
                     && bytes[i - 1] != b'$'
                     && bytes[i - 1] != b'.');
-            let after_pkg = i + "package".len();
+            let after_pkg = i + b"package".len();
             let next_ok = after_pkg >= len
-                || (!bytes[after_pkg].is_ascii_alphanumeric()
+                || (bytes[after_pkg] < 0x80
+                    && !bytes[after_pkg].is_ascii_alphanumeric()
                     && bytes[after_pkg] != b'_'
                     && bytes[after_pkg] != b'$');
             if prev_ok && next_ok {
                 let mut j = after_pkg;
                 while j < len {
                     let jb = bytes[j];
-                    if jb.is_ascii_whitespace()
+                    if jb >= 0x80
+                        || jb.is_ascii_whitespace()
                         || jb.is_ascii_alphanumeric()
                         || jb == b'_'
                         || jb == b'$'

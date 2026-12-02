@@ -6,7 +6,7 @@ use neoflash_export::release_http::{
     DownloadRequest, ReleaseHttpError, download_verified_file, fetch_text_with_policy,
     validate_release_url,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering as CmpOrdering,
     fmt,
@@ -23,7 +23,18 @@ pub(crate) const GITHUB_REPO: &str = "jazzymiles/NeoFlash";
 pub(crate) const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub(crate) const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
 pub(crate) const DAILY_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+pub(crate) const UPDATE_READY_ENV_VAR: &str = "NEOFLASH_UPDATE_READY_FILE";
+const UPDATE_STATUS_FILENAME: &str = "update-relaunch-status.json";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(60);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UpdateRelaunchStatus {
+    pub failed: bool,
+    pub target_path: String,
+    pub version: Option<String>,
+    pub message: String,
+    pub timestamp_unix: u64,
+}
 
 /// Target platform/architecture pair used to match GitHub Release binary and checksum assets.
 #[allow(dead_code)]
@@ -302,6 +313,14 @@ pub(crate) struct UpdaterConfig {
     pub dry_run_relaunch: bool,
     /// Save verified updates directly into the user's Downloads/cache directory for one-click install.
     pub use_auto_download_cache: bool,
+    /// Optional status file override for persisted relaunch/rollback failure diagnostics (`T-511`).
+    pub status_file_override: Option<PathBuf>,
+    /// Bounded readiness wait window (milliseconds) for relaunched builds before rolling back (`T-511`).
+    pub readiness_timeout_ms: u64,
+    /// Optional artificial staging delay (milliseconds) used in UI tests to verify non-blocking staging (`T-511`).
+    pub stage_delay_ms: u64,
+    /// Maximum GitHub Releases pages (`per_page=20`) scanned when looking for a compatible build (`B-20`).
+    pub max_release_pages: usize,
 }
 
 impl Default for UpdaterConfig {
@@ -320,6 +339,10 @@ impl Default for UpdaterConfig {
             skip_codesign_verify: false,
             dry_run_relaunch: false,
             use_auto_download_cache: true,
+            status_file_override: None,
+            readiness_timeout_ms: 15_000,
+            stage_delay_ms: 0,
+            max_release_pages: 5,
         }
     }
 }
@@ -359,6 +382,18 @@ impl UpdaterConfig {
         )
     }
 
+    pub(crate) fn releases_api_page_url(&self, page: usize) -> String {
+        if page <= 1 {
+            self.releases_api_url()
+        } else {
+            format!(
+                "{}/repos/{}/releases?per_page=20&page={page}",
+                self.effective_api_base(),
+                self.repo
+            )
+        }
+    }
+
     pub(crate) fn default_release_notes_url(&self) -> String {
         format!("{}/{}/releases", self.effective_web_base(), self.repo)
     }
@@ -379,6 +414,11 @@ pub(crate) enum UpdateState {
         latest_version: Option<String>,
         release_notes_url: String,
     },
+    NoReleasesFound {
+        channel: UpdateChannel,
+        message: String,
+        release_notes_url: String,
+    },
     UpdateAvailable {
         channel: UpdateChannel,
         update: AvailableUpdate,
@@ -391,6 +431,13 @@ pub(crate) enum UpdateState {
         total_bytes: Option<u64>,
     },
     VerifiedDownloaded {
+        channel: UpdateChannel,
+        version: String,
+        path: PathBuf,
+        release_notes_url: String,
+        reveal_note: Option<String>,
+    },
+    Staging {
         channel: UpdateChannel,
         version: String,
         path: PathBuf,
@@ -426,12 +473,24 @@ enum WorkerEvent {
         dest_path: PathBuf,
         result: Result<(), ReleaseHttpError>,
     },
+    StageFinished {
+        channel: UpdateChannel,
+        version: String,
+        archive_path: PathBuf,
+        release_notes_url: String,
+        reveal_note: Option<String>,
+        result: Result<PreparedSelfUpdate, String>,
+    },
 }
 
 #[derive(Clone, Debug)]
-enum CheckOutcome {
+pub(crate) enum CheckOutcome {
     UpToDate {
         latest_version: Option<String>,
+        release_notes_url: String,
+    },
+    NoReleasesFound {
+        message: String,
         release_notes_url: String,
     },
     UpdateAvailable(AvailableUpdate),
@@ -499,6 +558,10 @@ impl UpdaterController {
         matches!(self.state, UpdateState::Downloading { .. })
     }
 
+    pub(crate) fn is_staging(&self) -> bool {
+        matches!(self.state, UpdateState::Staging { .. })
+    }
+
     #[allow(dead_code)]
     pub(crate) fn has_active_worker(&self) -> bool {
         self.worker.is_some()
@@ -507,6 +570,9 @@ impl UpdaterController {
     pub(crate) fn release_notes_url(&self) -> &str {
         match &self.state {
             UpdateState::UpToDate {
+                release_notes_url, ..
+            }
+            | UpdateState::NoReleasesFound {
                 release_notes_url, ..
             }
             | UpdateState::UpdateAvailable {
@@ -524,6 +590,9 @@ impl UpdaterController {
                 ..
             }
             | UpdateState::VerifiedDownloaded {
+                release_notes_url, ..
+            }
+            | UpdateState::Staging {
                 release_notes_url, ..
             }
             | UpdateState::RateLimited {
@@ -597,13 +666,19 @@ impl UpdaterController {
             UpdateState::Idle => return,
             UpdateState::Checking { channel: c }
             | UpdateState::UpToDate { channel: c, .. }
+            | UpdateState::NoReleasesFound { channel: c, .. }
             | UpdateState::UpdateAvailable { channel: c, .. }
             | UpdateState::Downloading { channel: c, .. }
             | UpdateState::VerifiedDownloaded { channel: c, .. }
+            | UpdateState::Staging { channel: c, .. }
             | UpdateState::RateLimited { channel: c, .. }
             | UpdateState::Error { channel: c, .. } => *c,
         };
-        if state_channel != channel && !self.is_checking() && !self.is_downloading() {
+        if state_channel != channel
+            && !self.is_checking()
+            && !self.is_downloading()
+            && !self.is_staging()
+        {
             self.state = UpdateState::Idle;
             self.action_error = None;
         }
@@ -628,7 +703,7 @@ impl UpdaterController {
 
     /// Spawn a background thread querying GitHub Releases for `channel`.
     pub(crate) fn start_check(&mut self, channel: UpdateChannel, ctx: &egui::Context) {
-        if self.is_checking() || self.is_downloading() {
+        if self.is_checking() || self.is_downloading() || self.is_staging() {
             return;
         }
         self.cancel_active_worker();
@@ -678,7 +753,7 @@ impl UpdaterController {
         dest_path: PathBuf,
         ctx: &egui::Context,
     ) {
-        if self.is_checking() || self.is_downloading() {
+        if self.is_checking() || self.is_downloading() || self.is_staging() {
             return;
         }
         let target = match &update.download {
@@ -767,25 +842,49 @@ impl UpdaterController {
         }
     }
 
+    pub(crate) fn cancel_staging(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.cancel.store(true, Ordering::Release);
+        }
+        if let UpdateState::Staging {
+            channel,
+            version,
+            path,
+            release_notes_url,
+            reveal_note,
+        } = &self.state
+        {
+            self.state = UpdateState::VerifiedDownloaded {
+                channel: *channel,
+                version: version.clone(),
+                path: path.clone(),
+                release_notes_url: release_notes_url.clone(),
+                reveal_note: reveal_note.clone(),
+            };
+        }
+        self.staged_self_update = None;
+    }
+
     fn cancel_active_worker(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.cancel.store(true, Ordering::Release);
         }
     }
 
-    /// Drain worker events non-blockingly. Returns `(check_completed, newly_verified_download)`.
+    /// Drain worker events non-blockingly. Returns `(check_completed, newly_verified_download, newly_staged_update)`.
     pub(crate) fn poll(
         &mut self,
         ctx: &egui::Context,
         reveal_on_finish: bool,
-    ) -> (bool, Option<PathBuf>) {
+    ) -> (bool, Option<PathBuf>, bool) {
         let mut completed_check = false;
         let mut verified_path = None;
+        let mut completed_stage = false;
         let mut finish_worker = false;
         let mut queued_output = Vec::new();
 
         let Some(worker) = self.worker.as_ref() else {
-            return (false, None);
+            return (false, None, false);
         };
 
         loop {
@@ -801,6 +900,17 @@ impl UpdaterController {
                             self.state = UpdateState::UpToDate {
                                 channel,
                                 latest_version,
+                                release_notes_url,
+                            };
+                        }
+                        Ok(CheckOutcome::NoReleasesFound {
+                            message,
+                            release_notes_url,
+                        }) => {
+                            completed_check = true;
+                            self.state = UpdateState::NoReleasesFound {
+                                channel,
+                                message,
                                 release_notes_url,
                             };
                         }
@@ -939,6 +1049,45 @@ impl UpdaterController {
                     }
                     ctx.request_repaint();
                 }
+                Ok(WorkerEvent::StageFinished {
+                    channel,
+                    version,
+                    archive_path,
+                    release_notes_url,
+                    reveal_note,
+                    result,
+                }) => {
+                    finish_worker = true;
+                    let cancelled = worker.cancel.load(Ordering::Acquire);
+                    self.state = UpdateState::VerifiedDownloaded {
+                        channel,
+                        version,
+                        path: archive_path.clone(),
+                        release_notes_url,
+                        reveal_note,
+                    };
+                    if cancelled {
+                        // Drop any staged directory immediately without entering quit confirmation.
+                        drop(result);
+                    } else {
+                        match result {
+                            Ok(prepared) => {
+                                self.action_error = None;
+                                self.staged_self_update = Some(prepared);
+                                completed_stage = true;
+                            }
+                            Err(err) => {
+                                self.action_error = Some(err.clone());
+                                queued_output.push(UpdaterOutputItem {
+                                    severity: crate::output_pipeline::OutputSeverity::Error,
+                                    message: err,
+                                    path: Some(archive_path),
+                                });
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     finish_worker = true;
@@ -951,7 +1100,7 @@ impl UpdaterController {
         if finish_worker {
             self.worker = None;
         }
-        (completed_check, verified_path)
+        (completed_check, verified_path, completed_stage)
     }
 
     pub(crate) fn choose_download_destination(&self, asset_name: &str) -> Option<PathBuf> {
@@ -985,6 +1134,7 @@ impl UpdaterController {
         self.committed_self_update_count
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stage_self_update(&mut self, archive_path: &Path) -> Result<(), String> {
         match prepare_verified_install_with_config(archive_path, None, &self.config) {
             Ok(prepared) => {
@@ -1002,6 +1152,132 @@ impl UpdaterController {
                 Err(err)
             }
         }
+    }
+
+    /// Stage and verify `archive_path` on a background worker thread without blocking UI painting (`T-511`).
+    pub(crate) fn start_stage_self_update(&mut self, archive_path: PathBuf, ctx: &egui::Context) {
+        if self.is_checking() || self.is_downloading() || self.is_staging() {
+            return;
+        }
+        let (channel, version, release_notes_url, reveal_note) = match &self.state {
+            UpdateState::VerifiedDownloaded {
+                channel,
+                version,
+                release_notes_url,
+                reveal_note,
+                ..
+            } => (
+                *channel,
+                version.clone(),
+                release_notes_url.clone(),
+                reveal_note.clone(),
+            ),
+            _ => (
+                UpdateChannel::Stable,
+                self.config.current_version.clone(),
+                self.config.default_release_notes_url(),
+                None,
+            ),
+        };
+
+        self.cancel_active_worker();
+        self.action_error = None;
+        self.staged_self_update = None;
+        self.state = UpdateState::Staging {
+            channel,
+            version: version.clone(),
+            path: archive_path.clone(),
+            release_notes_url: release_notes_url.clone(),
+            reveal_note: reveal_note.clone(),
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let config = self.config.clone();
+        let ctx_clone = ctx.clone();
+        let worker_archive = archive_path.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("neoflash-update-stage".into())
+            .spawn(move || {
+                if config.stage_delay_ms > 0 {
+                    let deadline = Instant::now() + Duration::from_millis(config.stage_delay_ms);
+                    while Instant::now() < deadline {
+                        if cancel_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let result = if cancel_worker.load(Ordering::Acquire) {
+                    Err("Update staging cancelled.".to_owned())
+                } else {
+                    prepare_verified_install_with_config_cancellable(
+                        &worker_archive,
+                        None,
+                        &config,
+                        Some(&cancel_worker),
+                    )
+                };
+                let _ = tx.send(WorkerEvent::StageFinished {
+                    channel,
+                    version,
+                    archive_path: worker_archive,
+                    release_notes_url,
+                    reveal_note,
+                    result,
+                });
+                ctx_clone.request_repaint();
+            });
+
+        match spawned {
+            Ok(_) => {
+                self.worker = Some(ActiveWorker { cancel, rx });
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                let msg = format!("Could not start update staging thread: {err}");
+                self.action_error = Some(msg.clone());
+                self.pending_output.push(UpdaterOutputItem {
+                    severity: crate::output_pipeline::OutputSeverity::Error,
+                    message: msg,
+                    path: Some(archive_path.clone()),
+                });
+                self.state = UpdateState::VerifiedDownloaded {
+                    channel,
+                    version: self.config.current_version.clone(),
+                    path: archive_path,
+                    release_notes_url: self.config.default_release_notes_url(),
+                    reveal_note: None,
+                };
+            }
+        }
+    }
+
+    pub(crate) fn consume_persisted_relaunch_failure(&mut self) -> Option<String> {
+        let status_path = default_update_status_file_path(&self.config);
+        let raw = std::fs::read_to_string(&status_path).ok()?;
+        let _ = std::fs::remove_file(&status_path);
+        let parsed = serde_json::from_str::<UpdateRelaunchStatus>(&raw).ok();
+        let msg = match parsed {
+            Some(rec) if !rec.failed => return None,
+            Some(rec) => rec.message,
+            None => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                trimmed.to_owned()
+            }
+        };
+        self.action_error = Some(msg.clone());
+        self.pending_output.push(UpdaterOutputItem {
+            severity: crate::output_pipeline::OutputSeverity::Error,
+            message: msg.clone(),
+            path: None,
+        });
+        Some(msg)
     }
 
     pub(crate) fn commit_staged_self_update(&mut self) -> Result<bool, String> {
@@ -1057,6 +1333,52 @@ pub(crate) fn default_downloads_dir() -> Option<PathBuf> {
     }
 }
 
+const RELEASES_PER_PAGE: usize = 20;
+
+fn channel_display_label(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => "Stable",
+        UpdateChannel::Beta => "Beta",
+    }
+}
+
+fn needs_more_release_pages(
+    releases: &[GitHubRelease],
+    current: &ReleaseVersion,
+    channel: UpdateChannel,
+    platform: PlatformTarget,
+    loopback_base: Option<&str>,
+) -> bool {
+    let mut matching: Vec<(ReleaseVersion, &GitHubRelease)> = Vec::new();
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        let Some(ver) = ReleaseVersion::parse(&release.tag_name) else {
+            continue;
+        };
+        if channel == UpdateChannel::Stable && (release.prerelease || !ver.is_stable()) {
+            continue;
+        }
+        matching.push((ver, release));
+    }
+    if matching.is_empty() {
+        return true;
+    }
+    matching.sort_by(|a, b| b.0.cmp(&a.0));
+    if matching[0].0 <= *current {
+        return false;
+    }
+    let has_compatible_newer = matching.iter().any(|(ver, rel)| {
+        *ver > *current && resolve_verified_asset(&rel.assets, platform, loopback_base).is_ok()
+    });
+    if has_compatible_newer {
+        return false;
+    }
+    // Keep paginating only while we haven't yet reached `<= current` on the channel.
+    !matching.iter().any(|(ver, _)| *ver <= *current)
+}
+
 fn run_check_request(
     config: &UpdaterConfig,
     channel: UpdateChannel,
@@ -1068,23 +1390,52 @@ fn run_check_request(
         ))
     })?;
     let loopback = config.loopback_base();
-    let json = fetch_text_with_policy(
-        &config.releases_api_url(),
-        "application/vnd.github+json",
-        &config.user_agent(),
-        config.max_json_bytes,
-        config.check_timeout,
-        loopback.as_deref(),
-    )?;
-    let releases: Vec<GitHubRelease> = serde_json::from_str(&json).map_err(|e| {
-        ReleaseHttpError::OfflineOrNetwork(format!("Malformed GitHub Releases response: {e}"))
-    })?;
-    Ok(select_release_for_channel(
+    let max_pages = config.max_release_pages.max(1);
+    let mut releases: Vec<GitHubRelease> = Vec::new();
+    let mut seen_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut page = 1usize;
+    let mut last_page_full;
+
+    loop {
+        let json = fetch_text_with_policy(
+            &config.releases_api_page_url(page),
+            "application/vnd.github+json",
+            &config.user_agent(),
+            config.max_json_bytes,
+            config.check_timeout,
+            loopback.as_deref(),
+        )?;
+        let page_releases: Vec<GitHubRelease> = serde_json::from_str(&json).map_err(|e| {
+            ReleaseHttpError::OfflineOrNetwork(format!("Malformed GitHub Releases response: {e}"))
+        })?;
+        last_page_full = page_releases.len() >= RELEASES_PER_PAGE;
+        for rel in page_releases {
+            if seen_tags.insert(rel.tag_name.clone()) {
+                releases.push(rel);
+            }
+        }
+        if !last_page_full
+            || page >= max_pages
+            || !needs_more_release_pages(
+                &releases,
+                &current,
+                channel,
+                config.platform,
+                loopback.as_deref(),
+            )
+        {
+            break;
+        }
+        page += 1;
+    }
+
+    Ok(select_release_for_channel_with_completeness(
         &releases,
         &current,
         channel,
         config.platform,
         config,
+        last_page_full,
     ))
 }
 
@@ -1160,15 +1511,36 @@ fn run_verified_download(
     }
 }
 
-fn select_release_for_channel(
+fn release_notes_url_for(
+    release: &GitHubRelease,
+    config: &UpdaterConfig,
+    loopback_base: Option<&str>,
+) -> String {
+    let raw_notes = if release.html_url.trim().is_empty() {
+        format!(
+            "{}/{}/releases/tag/{}",
+            config.effective_web_base(),
+            config.repo,
+            release.tag_name
+        )
+    } else {
+        release.html_url.trim().to_owned()
+    };
+    validate_release_url(&raw_notes, loopback_base)
+        .map(String::from)
+        .unwrap_or_else(|_| config.default_release_notes_url())
+}
+
+fn select_release_for_channel_with_completeness(
     releases: &[GitHubRelease],
     current: &ReleaseVersion,
     channel: UpdateChannel,
     platform: PlatformTarget,
     config: &UpdaterConfig,
+    exhausted_more_pages: bool,
 ) -> CheckOutcome {
     let loopback = config.loopback_base();
-    let mut best: Option<(ReleaseVersion, &GitHubRelease)> = None;
+    let mut candidates: Vec<(ReleaseVersion, &GitHubRelease)> = Vec::new();
     for release in releases {
         if release.draft {
             continue;
@@ -1179,49 +1551,72 @@ fn select_release_for_channel(
         if channel == UpdateChannel::Stable && (release.prerelease || !ver.is_stable()) {
             continue;
         }
-        let replace = match &best {
-            None => true,
-            Some((best_ver, _)) => ver > *best_ver,
-        };
-        if replace {
-            best = Some((ver, release));
+        if !candidates.iter().any(|(existing, _)| *existing == ver) {
+            candidates.push((ver, release));
         }
     }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let Some((best_ver, best_release)) = best else {
-        return CheckOutcome::UpToDate {
-            latest_version: None,
+    let Some((newest_ver, newest_release)) = candidates.first() else {
+        let message = if releases.is_empty() {
+            "No releases published yet".to_owned()
+        } else if exhausted_more_pages {
+            format!(
+                "No {} release found in the latest {} releases; check Release notes",
+                channel_display_label(channel),
+                releases.len()
+            )
+        } else {
+            format!(
+                "No {} releases published yet",
+                channel_display_label(channel)
+            )
+        };
+        return CheckOutcome::NoReleasesFound {
+            message,
             release_notes_url: config.default_release_notes_url(),
         };
     };
 
-    let raw_notes = if best_release.html_url.trim().is_empty() {
-        format!(
-            "{}/{}/releases/tag/{}",
-            config.effective_web_base(),
-            config.repo,
-            best_release.tag_name
-        )
-    } else {
-        best_release.html_url.trim().to_owned()
-    };
-    let release_notes_url = validate_release_url(&raw_notes, loopback.as_deref())
-        .map(String::from)
-        .unwrap_or_else(|_| config.default_release_notes_url());
+    let release_notes_url = release_notes_url_for(newest_release, config, loopback.as_deref());
 
-    if best_ver <= *current {
+    if *newest_ver <= *current {
         return CheckOutcome::UpToDate {
-            latest_version: Some(best_ver.to_string()),
+            latest_version: Some(newest_ver.to_string()),
             release_notes_url,
         };
     }
 
-    let download = resolve_verified_asset(&best_release.assets, platform, loopback.as_deref());
+    let mut newest_err: Option<String> = None;
+    for (ver, release) in &candidates {
+        if *ver <= *current {
+            break;
+        }
+        match resolve_verified_asset(&release.assets, platform, loopback.as_deref()) {
+            Ok(verified) => {
+                return CheckOutcome::UpdateAvailable(AvailableUpdate {
+                    version: ver.to_string(),
+                    release_notes_url,
+                    download: Ok(verified),
+                });
+            }
+            Err(err) => {
+                if newest_err.is_none() {
+                    newest_err = Some(err);
+                }
+            }
+        }
+    }
 
     CheckOutcome::UpdateAvailable(AvailableUpdate {
-        version: best_ver.to_string(),
+        version: newest_ver.to_string(),
         release_notes_url,
-        download,
+        download: Err(newest_err.unwrap_or_else(|| {
+            format!(
+                "No release package is available for {}; check Release notes.",
+                platform.label()
+            )
+        })),
     })
 }
 
@@ -1688,6 +2083,8 @@ pub(crate) struct PreparedSelfUpdate {
     pub bundle_identifier: Option<String>,
     pub bundle_version: Option<String>,
     pub helper_script_path: Option<PathBuf>,
+    pub status_file_path: PathBuf,
+    pub readiness_timeout_ms: u64,
     handed_off_to_helper: bool,
 }
 
@@ -1811,7 +2208,11 @@ pub(crate) fn can_self_install_for_platform(archive_path: &Path, platform: Platf
         }
         PlatformTarget::WindowsX64 => lower.ends_with(".zip"),
         PlatformTarget::LinuxX64 => {
-            lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".appimage")
+            lower.ends_with(".tar.gz")
+                || lower.ends_with(".tgz")
+                || lower.ends_with(".tar.xz")
+                || lower.ends_with(".txz")
+                || lower.ends_with(".appimage")
         }
         PlatformTarget::Unsupported => false,
     }
@@ -1989,6 +2390,241 @@ pub(crate) fn reject_dangerous_install_target(
     Ok(())
 }
 
+const MAX_PORTABLE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+fn canonical_portable_rel_key(rel: &Path, case_insensitive: bool) -> String {
+    let mut out = String::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            let s = seg.to_string_lossy();
+            if case_insensitive {
+                out.push_str(&s.to_ascii_lowercase());
+            } else {
+                out.push_str(&s);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_portable_owned_paths(
+    target_dir: &Path,
+    case_insensitive: bool,
+) -> Result<std::collections::HashSet<String>, String> {
+    let meta_path = target_dir.join("BUILD_METADATA.json");
+    let sums_path = target_dir.join("PACKAGE-SHA256SUMS.txt");
+    let meta_info = std::fs::symlink_metadata(&meta_path).map_err(|_| {
+        format!(
+            "Missing '{}' in portable installation.",
+            meta_path.display()
+        )
+    })?;
+    let sums_info = std::fs::symlink_metadata(&sums_path).map_err(|_| {
+        format!(
+            "Missing '{}' in portable installation.",
+            sums_path.display()
+        )
+    })?;
+    if meta_info.file_type().is_symlink()
+        || !meta_info.is_file()
+        || sums_info.file_type().is_symlink()
+        || !sums_info.is_file()
+    {
+        return Err(format!(
+            "Portable installation markers in '{}' must be regular files.",
+            target_dir.display()
+        ));
+    }
+    if sums_info.len() == 0 || sums_info.len() > MAX_PORTABLE_MANIFEST_BYTES {
+        return Err(format!(
+            "Portable manifest '{}' is empty or exceeds size limit.",
+            sums_path.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(&sums_path)
+        .map_err(|e| format!("Could not read '{}': {e}", sums_path.display()))?;
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut owned = std::collections::HashSet::new();
+    let mut file_entries = 0usize;
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((_hash, rest)) = split_checksum_line(trimmed) else {
+            return Err(format!(
+                "Invalid PACKAGE-SHA256SUMS.txt line {} in '{}'.",
+                idx + 1,
+                target_dir.display()
+            ));
+        };
+        let without_star = rest.trim().strip_prefix('*').unwrap_or(rest.trim());
+        let clean = without_star
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
+        let (rel_path, is_dir) = validate_archive_entry_rel_path(clean)?;
+        if is_dir {
+            return Err(format!(
+                "Unexpected directory entry '{}' in PACKAGE-SHA256SUMS.txt.",
+                rel_path.display()
+            ));
+        }
+        owned.insert(canonical_portable_rel_key(&rel_path, case_insensitive));
+        file_entries += 1;
+    }
+    if file_entries == 0 {
+        return Err(format!(
+            "Portable manifest '{}' contains zero file entries.",
+            sums_path.display()
+        ));
+    }
+    owned.insert(canonical_portable_rel_key(
+        Path::new("BUILD_METADATA.json"),
+        case_insensitive,
+    ));
+    owned.insert(canonical_portable_rel_key(
+        Path::new("PACKAGE-SHA256SUMS.txt"),
+        case_insensitive,
+    ));
+    Ok(owned)
+}
+
+fn collect_unowned_portable_entries(
+    root_dir: &Path,
+    owned_keys: &std::collections::HashSet<String>,
+    owned_dir_prefixes: &std::collections::HashSet<String>,
+    case_insensitive: bool,
+) -> Result<Vec<(PathBuf, bool)>, String> {
+    fn walk(
+        root_dir: &Path,
+        cur_dir: &Path,
+        owned_keys: &std::collections::HashSet<String>,
+        owned_dir_prefixes: &std::collections::HashSet<String>,
+        case_insensitive: bool,
+        out: &mut Vec<(PathBuf, bool)>,
+    ) -> Result<(), String> {
+        let entries = std::fs::read_dir(cur_dir).map_err(|e| {
+            format!(
+                "Could not read installation directory '{}': {e}",
+                cur_dir.display()
+            )
+        })?;
+        let mut child_count = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Directory iteration error: {e}"))?;
+            child_count += 1;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root_dir)
+                .map_err(|_| "Internal error stripping portable root prefix.".to_owned())?
+                .to_path_buf();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("Could not inspect '{}': {e}", path.display()))?;
+            if ft.is_dir() && !ft.is_symlink() {
+                walk(
+                    root_dir,
+                    &path,
+                    owned_keys,
+                    owned_dir_prefixes,
+                    case_insensitive,
+                    out,
+                )?;
+            } else {
+                let key = canonical_portable_rel_key(&rel, case_insensitive);
+                if !owned_keys.contains(&key) {
+                    out.push((rel, false));
+                }
+            }
+        }
+        if cur_dir != root_dir && child_count == 0 {
+            let rel = cur_dir
+                .strip_prefix(root_dir)
+                .map_err(|_| "Internal error stripping portable root prefix.".to_owned())?
+                .to_path_buf();
+            let key = canonical_portable_rel_key(&rel, case_insensitive);
+            if !owned_dir_prefixes.contains(&key) {
+                out.push((rel, true));
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    walk(
+        root_dir,
+        root_dir,
+        owned_keys,
+        owned_dir_prefixes,
+        case_insensitive,
+        &mut out,
+    )?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn verify_portable_unowned_entries_for_swap(
+    target_dir: &Path,
+    staged_payload: &Path,
+    case_insensitive: bool,
+) -> Result<Vec<(PathBuf, bool)>, String> {
+    let has_meta = target_dir.join("BUILD_METADATA.json").exists();
+    let has_sums = target_dir.join("PACKAGE-SHA256SUMS.txt").exists();
+    if !has_meta && !has_sums {
+        return Ok(Vec::new());
+    }
+    let owned_keys = parse_portable_owned_paths(target_dir, case_insensitive)?;
+    let mut owned_dir_prefixes = std::collections::HashSet::new();
+    for key in &owned_keys {
+        let mut rest = key.as_str();
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            owned_dir_prefixes.insert(parent.to_owned());
+            rest = parent;
+        }
+    }
+    let unowned = collect_unowned_portable_entries(
+        target_dir,
+        &owned_keys,
+        &owned_dir_prefixes,
+        case_insensitive,
+    )?;
+    for (rel, is_empty_dir) in &unowned {
+        let staged_candidate = staged_payload.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&staged_candidate) {
+            if *is_empty_dir && meta.is_dir() && !meta.file_type().is_symlink() {
+                continue;
+            }
+            return Err(format!(
+                "Automatic self-update refused: user file '{}' inside '{}' conflicts with an incoming NeoFlash package file; move your file out of the application folder first.",
+                rel.display(),
+                target_dir.display()
+            ));
+        }
+        // Also ensure no ancestor of `rel` is a regular file in `staged_payload`.
+        let mut cur = PathBuf::new();
+        if let Some(parent) = rel.parent() {
+            for comp in parent.components() {
+                cur.push(comp);
+                let cand = staged_payload.join(&cur);
+                if let Ok(meta) = std::fs::symlink_metadata(&cand)
+                    && (!meta.is_dir() || meta.file_type().is_symlink())
+                {
+                    return Err(format!(
+                        "Automatic self-update refused: user path '{}' inside '{}' conflicts with incoming package file '{}'.",
+                        rel.display(),
+                        target_dir.display(),
+                        cur.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(unowned)
+}
+
 pub(crate) fn verify_portable_install_markers(
     target_dir: &Path,
     platform: PlatformTarget,
@@ -2002,6 +2638,8 @@ pub(crate) fn verify_portable_install_markers(
             reveal_action_hint(platform)
         ));
     }
+    let case_insensitive = matches!(platform, PlatformTarget::WindowsX64) || cfg!(windows);
+    parse_portable_owned_paths(target_dir, case_insensitive)?;
     Ok(())
 }
 
@@ -2141,11 +2779,76 @@ pub(crate) fn prepare_verified_install(
     prepare_verified_install_with_config(archive_path, target_install_path, &cfg)
 }
 
+pub(crate) fn default_update_status_file_path(config: &UpdaterConfig) -> PathBuf {
+    if let Some(override_path) = &config.status_file_override {
+        return override_path.clone();
+    }
+    eframe::storage_dir("NeoFlash")
+        .unwrap_or_else(std::env::temp_dir)
+        .join(UPDATE_STATUS_FILENAME)
+}
+
+pub(crate) fn signal_startup_readiness_to_path(ready_path: &Path) -> Result<(), String> {
+    if let Some(parent) = ready_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Could not create update readiness directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let tmp = ready_path.with_extension("ready.tmp");
+    crate::windows_platform::atomic_write_with_staging_path(&tmp, ready_path, b"ready\n")
+}
+
+pub(crate) fn signal_startup_readiness_from_env() -> Result<bool, String> {
+    static SIGNALED: AtomicBool = AtomicBool::new(false);
+    let cli_ready = std::env::args_os().find_map(|arg| {
+        let s = arg.to_string_lossy();
+        s.strip_prefix("--update-ready-file=")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let env_ready = std::env::var_os(UPDATE_READY_ENV_VAR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let Some(ready_path) = cli_ready.or(env_ready) else {
+        return Ok(false);
+    };
+    if SIGNALED.swap(true, Ordering::AcqRel) {
+        return Ok(false);
+    }
+    signal_startup_readiness_to_path(&ready_path)?;
+    Ok(true)
+}
+
 pub(crate) fn prepare_verified_install_with_config(
     archive_path: &Path,
     target_install_path: Option<&Path>,
     config: &UpdaterConfig,
 ) -> Result<PreparedSelfUpdate, String> {
+    prepare_verified_install_with_config_cancellable(
+        archive_path,
+        target_install_path,
+        config,
+        None,
+    )
+}
+
+pub(crate) fn prepare_verified_install_with_config_cancellable(
+    archive_path: &Path,
+    target_install_path: Option<&Path>,
+    config: &UpdaterConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<PreparedSelfUpdate, String> {
+    let check_cancelled = || -> Result<(), String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            Err("Update staging cancelled.".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
     let archive_meta = std::fs::symlink_metadata(archive_path).map_err(|e| {
         format!(
             "Update archive '{}' could not be opened: {e}",
@@ -2172,6 +2875,8 @@ pub(crate) fn prepare_verified_install_with_config(
     )?;
     verify_install_target_writable(&effective_target, config.platform)?;
 
+    let status_file_path = default_update_status_file_path(config);
+    let readiness_timeout_ms = config.readiness_timeout_ms.max(200);
     let staging_guard = StagingDirGuard::new("neoflash-self-update")?;
     let unpacked_dir = staging_guard.path.join("unpacked");
     std::fs::create_dir_all(&unpacked_dir)
@@ -2205,6 +2910,7 @@ pub(crate) fn prepare_verified_install_with_config(
                     archive_path.display()
                 ));
             };
+            check_cancelled()?;
 
             verify_no_symlinks_outside_bundle(&unpacked_dir, &staged_app)?;
             verify_no_escaping_symlinks(&staged_app)?;
@@ -2217,16 +2923,19 @@ pub(crate) fn prepare_verified_install_with_config(
             if !config.skip_codesign_verify {
                 verify_macos_codesign(&staged_app)?;
             }
+            check_cancelled()?;
 
             let helper_path = staging_guard.path.join("swap-and-relaunch.sh");
             write_executable_script(
                 &helper_path,
-                &build_macos_swap_script(
+                &build_macos_swap_script_with_readiness(
                     &staged_app,
                     &effective_target,
                     &staging_guard.path,
                     std::process::id(),
                     true,
+                    &status_file_path,
+                    readiness_timeout_ms,
                 ),
             )?;
 
@@ -2240,6 +2949,8 @@ pub(crate) fn prepare_verified_install_with_config(
                 bundle_identifier: Some(plist_info.bundle_id),
                 bundle_version: plist_info.short_version,
                 helper_script_path: Some(helper_path),
+                status_file_path,
+                readiness_timeout_ms,
                 handed_off_to_helper: false,
             })
         }
@@ -2251,21 +2962,33 @@ pub(crate) fn prepare_verified_install_with_config(
                 ));
             }
             extract_zip_archive_safely(archive_path, &unpacked_dir, false)?;
+            check_cancelled()?;
             let staged_payload =
                 resolve_extracted_payload_dir(&unpacked_dir, "neoflash-editor.exe")?;
             verify_no_escaping_symlinks(&staged_payload)?;
             let staged_exe = staged_payload.join("neoflash-editor.exe");
             verify_windows_pe64_executable(&staged_exe)?;
+            if effective_target.is_dir() {
+                verify_portable_install_markers(&effective_target, config.platform)?;
+                let _ = verify_portable_unowned_entries_for_swap(
+                    &effective_target,
+                    &staged_payload,
+                    true,
+                )?;
+            }
+            check_cancelled()?;
 
             let helper_path = staging_guard.path.join("swap-and-relaunch.ps1");
             std::fs::write(
                 &helper_path,
-                build_windows_swap_script(
+                build_windows_swap_script_with_readiness(
                     &staged_payload,
                     &effective_target,
                     &staging_guard.path,
                     std::process::id(),
                     true,
+                    &status_file_path,
+                    readiness_timeout_ms,
                 ),
             )
             .map_err(|e| format!("Could not write Windows update swap script: {e}"))?;
@@ -2280,6 +3003,8 @@ pub(crate) fn prepare_verified_install_with_config(
                 bundle_identifier: None,
                 bundle_version: None,
                 helper_script_path: Some(helper_path),
+                status_file_path,
+                readiness_timeout_ms,
                 handed_off_to_helper: false,
             })
         }
@@ -2295,9 +3020,35 @@ pub(crate) fn prepare_verified_install_with_config(
                 || archive_name_lower.ends_with(".tgz")
             {
                 extract_tar_gz_safely(archive_path, &unpacked_dir)?;
+                check_cancelled()?;
                 let payload = resolve_extracted_payload_dir(&unpacked_dir, "neoflash-editor")?;
                 verify_no_escaping_symlinks(&payload)?;
                 verify_linux_elf64_executable(&payload.join("neoflash-editor"))?;
+                if effective_target.is_dir() {
+                    verify_portable_install_markers(&effective_target, config.platform)?;
+                    let _ = verify_portable_unowned_entries_for_swap(
+                        &effective_target,
+                        &payload,
+                        false,
+                    )?;
+                }
+                (payload, PathBuf::from("neoflash-editor"), false)
+            } else if archive_name_lower.ends_with(".tar.xz")
+                || archive_name_lower.ends_with(".txz")
+            {
+                extract_tar_xz_safely(archive_path, &unpacked_dir)?;
+                check_cancelled()?;
+                let payload = resolve_extracted_payload_dir(&unpacked_dir, "neoflash-editor")?;
+                verify_no_escaping_symlinks(&payload)?;
+                verify_linux_elf64_executable(&payload.join("neoflash-editor"))?;
+                if effective_target.is_dir() {
+                    verify_portable_install_markers(&effective_target, config.platform)?;
+                    let _ = verify_portable_unowned_entries_for_swap(
+                        &effective_target,
+                        &payload,
+                        false,
+                    )?;
+                }
                 (payload, PathBuf::from("neoflash-editor"), false)
             } else if archive_name_lower.ends_with(".appimage") {
                 let staged_file = unpacked_dir.join("NeoFlash.AppImage");
@@ -2307,10 +3058,11 @@ pub(crate) fn prepare_verified_install_with_config(
                 (staged_file, PathBuf::new(), true)
             } else {
                 return Err(format!(
-                    "Unsupported Linux update package '{}'; expected .tar.gz or .AppImage.",
+                    "Unsupported Linux update package '{}'; expected .tar.gz, .tar.xz, or .AppImage.",
                     archive_path.display()
                 ));
             };
+            check_cancelled()?;
 
             let relaunch_exe = if is_single_file {
                 effective_target.clone()
@@ -2320,13 +3072,15 @@ pub(crate) fn prepare_verified_install_with_config(
             let helper_path = staging_guard.path.join("swap-and-relaunch.sh");
             write_executable_script(
                 &helper_path,
-                &build_linux_swap_script(
+                &build_linux_swap_script_with_readiness(
                     &staged_payload,
                     &effective_target,
                     &relaunch_exe,
                     &staging_guard.path,
                     std::process::id(),
                     true,
+                    &status_file_path,
+                    readiness_timeout_ms,
                 ),
             )?;
 
@@ -2340,6 +3094,8 @@ pub(crate) fn prepare_verified_install_with_config(
                 bundle_identifier: None,
                 bundle_version: None,
                 helper_script_path: Some(helper_path),
+                status_file_path,
+                readiness_timeout_ms,
                 handed_off_to_helper: false,
             })
         }
@@ -2351,15 +3107,9 @@ pub(crate) fn prepare_verified_install_with_config(
 }
 
 fn stage_macos_zip_bundle(archive_path: &Path, unpacked_dir: &Path) -> Result<PathBuf, String> {
-    let raw_zip = std::fs::read(archive_path).map_err(|e| {
-        format!(
-            "Could not read update ZIP '{}': {e}",
-            archive_path.display()
-        )
-    })?;
-    // Pre-scan Central Directory before invoking ditto so zip-slip or escaping symlinks fail
-    // closed before touching the filesystem.
-    let _ = inspect_zip_safety(&raw_zip, true)?;
+    // Stream-scan Central Directory & Local File Headers directly from disk (`B-21`) without
+    // reading the compressed archive into memory, failing closed before invoking `ditto`.
+    let _ = inspect_zip_safety_file(archive_path, true)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -3624,110 +4374,228 @@ fn verify_zip_data_descriptor(
     }
 }
 
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(test)]
 pub(crate) fn inspect_zip_safety(
     bytes: &[u8],
     allow_macos_bundle_symlinks: bool,
 ) -> Result<Vec<ZipEntryRecord>, String> {
-    if bytes.len() < 22 {
+    let mut cursor = std::io::Cursor::new(bytes);
+    inspect_zip_safety_reader(&mut cursor, allow_macos_bundle_symlinks)
+}
+
+pub(crate) fn inspect_zip_safety_file(
+    archive_path: &Path,
+    allow_macos_bundle_symlinks: bool,
+) -> Result<Vec<ZipEntryRecord>, String> {
+    let mut file = std::fs::File::open(archive_path).map_err(|e| {
+        format!(
+            "Could not open ZIP archive '{}': {e}",
+            archive_path.display()
+        )
+    })?;
+    inspect_zip_safety_reader(&mut file, allow_macos_bundle_symlinks)
+}
+
+fn read_exact_at<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    offset: u64,
+    buf: &mut [u8],
+    context: &str,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Failed seeking to {context}: {e}"))?;
+    reader
+        .read_exact(buf)
+        .map_err(|e| format!("Failed reading {context}: {e}"))
+}
+
+fn scan_zip_gap_for_lfh<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> Result<bool, String> {
+    use std::io::SeekFrom;
+    if end <= start {
+        return Ok(false);
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Failed seeking ZIP gap: {e}"))?;
+    let mut rem = end - start;
+    let mut prev_tail = [0u8; 3];
+    let mut prev_len = 0usize;
+    let mut buf = [0u8; 16 * 1024];
+    while rem > 0 {
+        let want = (rem as usize).min(buf.len());
+        let n = reader
+            .read(&mut buf[..want])
+            .map_err(|e| format!("Failed reading ZIP gap: {e}"))?;
+        if n == 0 {
+            return Err("Truncated ZIP archive while scanning entry gap.".to_owned());
+        }
+        rem -= n as u64;
+        if prev_len > 0 {
+            let mut stitch = [0u8; 6];
+            stitch[..prev_len].copy_from_slice(&prev_tail[..prev_len]);
+            let copy_n = n.min(3);
+            stitch[prev_len..prev_len + copy_n].copy_from_slice(&buf[..copy_n]);
+            if stitch[..prev_len + copy_n]
+                .windows(4)
+                .any(|w| w == b"PK\x03\x04")
+            {
+                return Ok(true);
+            }
+        }
+        if buf[..n].windows(4).any(|w| w == b"PK\x03\x04") {
+            return Ok(true);
+        }
+        if n >= 3 {
+            prev_tail.copy_from_slice(&buf[n - 3..n]);
+            prev_len = 3;
+        } else {
+            let mut combined = [0u8; 6];
+            combined[..prev_len].copy_from_slice(&prev_tail[..prev_len]);
+            combined[prev_len..prev_len + n].copy_from_slice(&buf[..n]);
+            let tot = prev_len + n;
+            let keep = tot.min(3);
+            prev_tail[..keep].copy_from_slice(&combined[tot - keep..tot]);
+            prev_len = keep;
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn inspect_zip_safety_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    allow_macos_bundle_symlinks: bool,
+) -> Result<Vec<ZipEntryRecord>, String> {
+    use std::io::SeekFrom;
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Could not determine ZIP archive size: {e}"))?;
+    if total_len < 22 {
         return Err("Archive is too small to be a valid ZIP file.".to_owned());
     }
-    let search_start = bytes.len().saturating_sub(22 + 65_535);
-    let mut eocd_offset = None;
-    for pos in (search_start..=bytes.len() - 22).rev() {
-        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
-            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
-            if pos + 22 + comment_len == bytes.len() {
-                eocd_offset = Some(pos);
+    let tail_len = total_len.min(22 + 65_535 + 20) as usize;
+    let tail_base = total_len - tail_len as u64;
+    let mut tail = vec![0u8; tail_len];
+    read_exact_at(reader, tail_base, &mut tail, "ZIP EOCD tail")?;
+
+    let search_start = tail.len().saturating_sub(22 + 65_535);
+    let mut eocd_rel = None;
+    for pos in (search_start..=tail.len() - 22).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                eocd_rel = Some(pos);
                 break;
             }
         }
     }
-    let eocd = eocd_offset
+    let eocd_pos = eocd_rel
         .ok_or_else(|| "Invalid ZIP archive: End of Central Directory not found.".to_owned())?;
-    let mut total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as u64;
+    let eocd = tail_base + eocd_pos as u64;
+    let mut total_entries = u16::from_le_bytes([tail[eocd_pos + 10], tail[eocd_pos + 11]]) as u64;
     let mut cd_size = u32::from_le_bytes([
-        bytes[eocd + 12],
-        bytes[eocd + 13],
-        bytes[eocd + 14],
-        bytes[eocd + 15],
+        tail[eocd_pos + 12],
+        tail[eocd_pos + 13],
+        tail[eocd_pos + 14],
+        tail[eocd_pos + 15],
     ]) as u64;
     let mut cd_offset = u32::from_le_bytes([
-        bytes[eocd + 16],
-        bytes[eocd + 17],
-        bytes[eocd + 18],
-        bytes[eocd + 19],
+        tail[eocd_pos + 16],
+        tail[eocd_pos + 17],
+        tail[eocd_pos + 18],
+        tail[eocd_pos + 19],
     ]) as u64;
     let mut expected_after_cd = eocd;
 
-    if (total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF)
-        && eocd >= 20
-        && &bytes[eocd - 20..eocd - 16] == b"PK\x06\x07"
+    if (total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd >= 20
     {
-        let locator = eocd - 20;
-        let z64_eocd = u64::from_le_bytes(
-            bytes[locator + 8..locator + 16]
-                .try_into()
-                .map_err(|_| "Corrupt ZIP64 locator.")?,
-        ) as usize;
-        if z64_eocd + 56 > bytes.len() || &bytes[z64_eocd..z64_eocd + 4] != b"PK\x06\x06" {
-            return Err("Corrupt ZIP64 End of Central Directory record.".to_owned());
+        let mut loc_buf = [0u8; 20];
+        read_exact_at(reader, eocd - 20, &mut loc_buf, "ZIP64 EOCD locator")?;
+        if &loc_buf[0..4] == b"PK\x06\x07" {
+            let z64_eocd = u64::from_le_bytes(loc_buf[8..16].try_into().unwrap());
+            if z64_eocd.checked_add(56).is_none_or(|end| end > total_len) {
+                return Err("Corrupt ZIP64 End of Central Directory record.".to_owned());
+            }
+            let mut z64_hdr = [0u8; 56];
+            read_exact_at(reader, z64_eocd, &mut z64_hdr, "ZIP64 EOCD record")?;
+            if &z64_hdr[0..4] != b"PK\x06\x06" {
+                return Err("Corrupt ZIP64 End of Central Directory record.".to_owned());
+            }
+            total_entries = u64::from_le_bytes(z64_hdr[32..40].try_into().unwrap());
+            cd_size = u64::from_le_bytes(z64_hdr[40..48].try_into().unwrap());
+            cd_offset = u64::from_le_bytes(z64_hdr[48..56].try_into().unwrap());
+            expected_after_cd = z64_eocd;
         }
-        total_entries = u64::from_le_bytes(bytes[z64_eocd + 32..z64_eocd + 40].try_into().unwrap());
-        cd_size = u64::from_le_bytes(bytes[z64_eocd + 40..z64_eocd + 48].try_into().unwrap());
-        cd_offset = u64::from_le_bytes(bytes[z64_eocd + 48..z64_eocd + 56].try_into().unwrap());
-        expected_after_cd = z64_eocd;
     }
 
-    if total_entries as usize > MAX_ARCHIVE_ENTRIES {
+    if total_entries > MAX_ARCHIVE_ENTRIES as u64 {
         return Err(format!(
             "Update ZIP contains {total_entries} entries, exceeding safety limit ({MAX_ARCHIVE_ENTRIES})."
+        ));
+    }
+    if cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err(format!(
+            "Update ZIP Central Directory ({cd_size} bytes) exceeds safety limit."
         ));
     }
     let cd_end = cd_offset
         .checked_add(cd_size)
         .ok_or_else(|| "Invalid ZIP central directory bounds.".to_owned())?;
-    if cd_end > bytes.len() as u64 {
+    if cd_end > total_len {
         return Err("Truncated ZIP central directory.".to_owned());
     }
-    if cd_end as usize != expected_after_cd {
+    if cd_end != expected_after_cd {
         return Err(
             "Rejected ZIP archive with unreferenced bytes between Central Directory and EOCD."
                 .to_owned(),
         );
     }
 
+    let mut cd_bytes = vec![0u8; cd_size as usize];
+    read_exact_at(reader, cd_offset, &mut cd_bytes, "ZIP Central Directory")?;
+
     let mut records = Vec::with_capacity(total_entries as usize);
-    let mut lfh_spans: Vec<(usize, usize, u16, u32, u64, u64)> =
+    let mut lfh_spans: Vec<(u64, u64, u16, u32, u64, u64)> =
         Vec::with_capacity(total_entries as usize);
-    let mut cursor = cd_offset as usize;
-    let end_usize = cd_end as usize;
+    let mut cursor = 0usize;
+    let end_usize = cd_bytes.len();
     let mut cumulative_uncompressed: u64 = 0;
+    let mut lfh_var_scratch: Vec<u8> = Vec::new();
 
     for _ in 0..total_entries {
-        if cursor + 46 > end_usize || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+        if cursor + 46 > end_usize || &cd_bytes[cursor..cursor + 4] != b"PK\x01\x02" {
             return Err("Corrupt ZIP central directory entry header.".to_owned());
         }
-        let version_made_by = u16::from_le_bytes([bytes[cursor + 4], bytes[cursor + 5]]);
+        let version_made_by = u16::from_le_bytes([cd_bytes[cursor + 4], cd_bytes[cursor + 5]]);
         let creator_os = version_made_by >> 8;
-        let flags = u16::from_le_bytes([bytes[cursor + 8], bytes[cursor + 9]]);
+        let flags = u16::from_le_bytes([cd_bytes[cursor + 8], cd_bytes[cursor + 9]]);
         if (flags & 0x0001) != 0 {
             return Err("Encrypted ZIP entries are not allowed in NeoFlash updates.".to_owned());
         }
-        let method = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
+        let method = u16::from_le_bytes([cd_bytes[cursor + 10], cd_bytes[cursor + 11]]);
         if method != 0 && method != 8 {
             return Err(format!(
                 "Unsupported ZIP compression method {method} (expected Stored=0 or Deflate=8)."
             ));
         }
-        let crc32 = u32::from_le_bytes(bytes[cursor + 16..cursor + 20].try_into().unwrap());
-        let comp_32 = u32::from_le_bytes(bytes[cursor + 20..cursor + 24].try_into().unwrap());
-        let uncomp_32 = u32::from_le_bytes(bytes[cursor + 24..cursor + 28].try_into().unwrap());
-        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
-        let disk_start = u16::from_le_bytes([bytes[cursor + 34], bytes[cursor + 35]]);
-        let external_attr = u32::from_le_bytes(bytes[cursor + 38..cursor + 42].try_into().unwrap());
-        let lfh_32 = u32::from_le_bytes(bytes[cursor + 42..cursor + 46].try_into().unwrap());
+        let crc32 = u32::from_le_bytes(cd_bytes[cursor + 16..cursor + 20].try_into().unwrap());
+        let comp_32 = u32::from_le_bytes(cd_bytes[cursor + 20..cursor + 24].try_into().unwrap());
+        let uncomp_32 = u32::from_le_bytes(cd_bytes[cursor + 24..cursor + 28].try_into().unwrap());
+        let name_len = u16::from_le_bytes([cd_bytes[cursor + 28], cd_bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd_bytes[cursor + 30], cd_bytes[cursor + 31]]) as usize;
+        let comment_len =
+            u16::from_le_bytes([cd_bytes[cursor + 32], cd_bytes[cursor + 33]]) as usize;
+        let disk_start = u16::from_le_bytes([cd_bytes[cursor + 34], cd_bytes[cursor + 35]]);
+        let external_attr =
+            u32::from_le_bytes(cd_bytes[cursor + 38..cursor + 42].try_into().unwrap());
+        let lfh_32 = u32::from_le_bytes(cd_bytes[cursor + 42..cursor + 46].try_into().unwrap());
 
         let name_start = cursor + 46;
         let extra_start = name_start
@@ -3743,11 +4611,11 @@ pub(crate) fn inspect_zip_safety(
             return Err("Truncated ZIP central directory entry.".to_owned());
         }
 
-        let cd_name_bytes = &bytes[name_start..extra_start];
+        let cd_name_bytes = &cd_bytes[name_start..extra_start];
         let raw_name = std::str::from_utf8(cd_name_bytes)
             .map_err(|_| "ZIP entry filename is not valid UTF-8.".to_owned())?;
         let (rel_path, name_is_dir) = validate_archive_entry_rel_path(raw_name)?;
-        let cd_extra = &bytes[extra_start..comment_start];
+        let cd_extra = &cd_bytes[extra_start..comment_start];
         let _ = validate_zip_extra_fields(cd_extra, "Central Directory")?;
 
         let mut uncompressed_size = u64::from(uncomp_32);
@@ -3771,53 +4639,70 @@ pub(crate) fn inspect_zip_safety(
         }
 
         // Cross-check the corresponding Local File Header (`PK\x03\x04`) against the Central
-        // Directory record so parser differentials between `inspect_zip_safety` and system tools
-        // like `/usr/bin/ditto` fail closed.
-        let lfh = usize::try_from(local_header_offset)
-            .map_err(|_| "ZIP local header offset overflow.".to_owned())?;
-        if lfh + 30 > cd_offset as usize || &bytes[lfh..lfh + 4] != b"PK\x03\x04" {
+        // Directory record by seeking directly in the file (`B-21`).
+        if local_header_offset
+            .checked_add(30)
+            .is_none_or(|end| end > cd_offset)
+        {
             return Err(format!(
                 "Corrupt or out-of-bounds ZIP Local File Header for '{}'.",
                 rel_path.display()
             ));
         }
-        let lfh_flags = u16::from_le_bytes([bytes[lfh + 6], bytes[lfh + 7]]);
-        let lfh_method = u16::from_le_bytes([bytes[lfh + 8], bytes[lfh + 9]]);
+        let mut lfh_hdr = [0u8; 30];
+        read_exact_at(
+            reader,
+            local_header_offset,
+            &mut lfh_hdr,
+            "ZIP Local File Header",
+        )?;
+        if &lfh_hdr[0..4] != b"PK\x03\x04" {
+            return Err(format!(
+                "Corrupt or out-of-bounds ZIP Local File Header for '{}'.",
+                rel_path.display()
+            ));
+        }
+        let lfh_flags = u16::from_le_bytes([lfh_hdr[6], lfh_hdr[7]]);
+        let lfh_method = u16::from_le_bytes([lfh_hdr[8], lfh_hdr[9]]);
         if (lfh_flags & 0x0001) != 0 || lfh_method != method {
             return Err(format!(
                 "Rejected ZIP entry '{}': Local File Header flags/method mismatch.",
                 rel_path.display()
             ));
         }
-        let lfh_name_len = u16::from_le_bytes([bytes[lfh + 26], bytes[lfh + 27]]) as usize;
-        let lfh_extra_len = u16::from_le_bytes([bytes[lfh + 28], bytes[lfh + 29]]) as usize;
-        let lfh_name_end = lfh
-            .checked_add(30)
-            .and_then(|v| v.checked_add(lfh_name_len))
-            .ok_or_else(|| "ZIP LFH name overflow.".to_owned())?;
-        let data_start = lfh_name_end
-            .checked_add(lfh_extra_len)
-            .ok_or_else(|| "ZIP LFH extra overflow.".to_owned())?;
-        let comp_usize = usize::try_from(compressed_size)
-            .map_err(|_| "ZIP compressed size overflow.".to_owned())?;
+        let lfh_name_len = u16::from_le_bytes([lfh_hdr[26], lfh_hdr[27]]) as usize;
+        let lfh_extra_len = u16::from_le_bytes([lfh_hdr[28], lfh_hdr[29]]) as usize;
+        let lfh_var_len = lfh_name_len + lfh_extra_len;
+        let data_start = local_header_offset
+            .checked_add(30 + lfh_var_len as u64)
+            .ok_or_else(|| "ZIP LFH header overflow.".to_owned())?;
         let data_end = data_start
-            .checked_add(comp_usize)
+            .checked_add(compressed_size)
             .ok_or_else(|| "ZIP payload end overflow.".to_owned())?;
-        if data_end > cd_offset as usize {
+        if data_end > cd_offset {
             return Err(format!(
                 "ZIP entry '{}' payload overlaps Central Directory.",
                 rel_path.display()
             ));
         }
-        if &bytes[lfh + 30..lfh_name_end] != cd_name_bytes {
+        lfh_var_scratch.resize(lfh_var_len, 0);
+        if lfh_var_len > 0 {
+            read_exact_at(
+                reader,
+                local_header_offset + 30,
+                &mut lfh_var_scratch,
+                "ZIP Local File Header variable fields",
+            )?;
+        }
+        if &lfh_var_scratch[..lfh_name_len] != cd_name_bytes {
             return Err(format!(
                 "Rejected ZIP archive: Local File Header filename does not match Central Directory filename for '{}'.",
                 rel_path.display()
             ));
         }
-        let _ = validate_zip_extra_fields(&bytes[lfh_name_end..data_start], "Local File Header")?;
+        let _ = validate_zip_extra_fields(&lfh_var_scratch[lfh_name_len..], "Local File Header")?;
         lfh_spans.push((
-            lfh,
+            local_header_offset,
             data_end,
             lfh_flags,
             crc32,
@@ -3875,8 +4760,9 @@ pub(crate) fn inspect_zip_safety(
                 ));
             }
             let mut target_bytes = Vec::with_capacity(uncompressed_size as usize);
-            stream_zip_entry_payload(
-                bytes,
+            stream_zip_entry_payload_reader(
+                reader,
+                total_len,
                 ZipPayloadSlice {
                     method,
                     expected_crc32: crc32,
@@ -3933,25 +4819,49 @@ pub(crate) fn inspect_zip_safety(
             let next_off = if idx + 1 < lfh_spans.len() {
                 lfh_spans[idx + 1].0
             } else {
-                cd_offset as usize
+                cd_offset
             };
             if next_off < data_end {
                 return Err(
                     "Rejected ZIP archive with overlapping Local File Header entries.".to_owned(),
                 );
             }
-            let gap = &bytes[data_end..next_off];
-            if gap.windows(4).any(|w| w == b"PK\x03\x04") {
+            let gap_len = next_off - data_end;
+            if gap_len > 0 {
+                if scan_zip_gap_for_lfh(reader, data_end, next_off)? {
+                    return Err(
+                        "Rejected ZIP archive containing an unreferenced Local File Header."
+                            .to_owned(),
+                    );
+                }
+                if (lfh_flags & 0x0008) != 0 {
+                    if gap_len > 24 {
+                        return Err(format!(
+                            "Invalid or unexpected {gap_len}-byte gap after streaming ZIP entry."
+                        ));
+                    }
+                    let mut gap_buf = [0u8; 24];
+                    read_exact_at(
+                        reader,
+                        data_end,
+                        &mut gap_buf[..gap_len as usize],
+                        "ZIP data descriptor",
+                    )?;
+                    verify_zip_data_descriptor(
+                        &gap_buf[..gap_len as usize],
+                        crc32,
+                        comp_sz,
+                        uncomp_sz,
+                    )?;
+                } else {
+                    return Err(
+                        "Rejected ZIP archive with unreferenced gap bytes between Local File Headers."
+                            .to_owned(),
+                    );
+                }
+            } else if (lfh_flags & 0x0008) != 0 {
                 return Err(
-                    "Rejected ZIP archive containing an unreferenced Local File Header.".to_owned(),
-                );
-            }
-            if (lfh_flags & 0x0008) != 0 {
-                verify_zip_data_descriptor(gap, crc32, comp_sz, uncomp_sz)?;
-            } else if !gap.is_empty() {
-                return Err(
-                    "Rejected ZIP archive with unreferenced gap bytes between Local File Headers."
-                        .to_owned(),
+                    "Invalid or unexpected 0-byte gap after streaming ZIP entry.".to_owned(),
                 );
             }
         }
@@ -4066,12 +4976,13 @@ struct ZipPayloadSlice<'a> {
     rel_path: &'a Path,
 }
 
-fn stream_zip_entry_payload<W: std::io::Write>(
-    archive: &[u8],
+fn stream_zip_entry_payload_reader<R: std::io::Read + std::io::Seek, W: std::io::Write>(
+    archive: &mut R,
+    archive_len: u64,
     spec: ZipPayloadSlice<'_>,
     writer: &mut W,
 ) -> Result<(), String> {
-    use std::io::Read as _;
+    use std::io::{Read as _, SeekFrom};
 
     let ZipPayloadSlice {
         method,
@@ -4088,58 +4999,109 @@ fn stream_zip_entry_payload<W: std::io::Write>(
             rel_path.display()
         ));
     }
-    let lfh = usize::try_from(local_header_offset)
-        .map_err(|_| "ZIP local header offset exceeds addressable size.".to_owned())?;
-    if lfh + 30 > archive.len() || &archive[lfh..lfh + 4] != b"PK\x03\x04" {
+    if local_header_offset
+        .checked_add(30)
+        .is_none_or(|end| end > archive_len)
+    {
         return Err(format!(
             "Corrupt ZIP local file header for '{}'.",
             rel_path.display()
         ));
     }
-    let lfh_name_len = u16::from_le_bytes([archive[lfh + 26], archive[lfh + 27]]) as usize;
-    let lfh_extra_len = u16::from_le_bytes([archive[lfh + 28], archive[lfh + 29]]) as usize;
-    let data_start = lfh
+    let mut lfh_hdr = [0u8; 30];
+    read_exact_at(
+        archive,
+        local_header_offset,
+        &mut lfh_hdr,
+        "ZIP entry local file header",
+    )?;
+    if &lfh_hdr[0..4] != b"PK\x03\x04" {
+        return Err(format!(
+            "Corrupt ZIP local file header for '{}'.",
+            rel_path.display()
+        ));
+    }
+    let lfh_name_len = u16::from_le_bytes([lfh_hdr[26], lfh_hdr[27]]) as u64;
+    let lfh_extra_len = u16::from_le_bytes([lfh_hdr[28], lfh_hdr[29]]) as u64;
+    let data_start = local_header_offset
         .checked_add(30)
         .and_then(|v| v.checked_add(lfh_name_len))
         .and_then(|v| v.checked_add(lfh_extra_len))
         .ok_or_else(|| "ZIP local file header overflow.".to_owned())?;
-    let comp_len =
-        usize::try_from(compressed_size).map_err(|_| "ZIP compressed size overflow.".to_owned())?;
     let data_end = data_start
-        .checked_add(comp_len)
+        .checked_add(compressed_size)
         .ok_or_else(|| "ZIP entry payload overflow.".to_owned())?;
-    if data_end > archive.len() {
+    if data_end > archive_len {
         return Err(format!(
             "Truncated ZIP entry payload for '{}'.",
             rel_path.display()
         ));
     }
-    let comp_slice = &archive[data_start..data_end];
+    archive
+        .seek(SeekFrom::Start(data_start))
+        .map_err(|e| format!("Failed seeking ZIP entry '{}': {e}", rel_path.display()))?;
+
     let mut crc = Crc32Hasher::new();
     let mut written_total: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
 
     match method {
         0 => {
-            if comp_slice.len() as u64 != uncompressed_size {
+            if compressed_size != uncompressed_size {
                 return Err(format!(
-                    "Stored ZIP entry '{}' length mismatch ({} vs {uncompressed_size}).",
-                    rel_path.display(),
-                    comp_slice.len()
+                    "Stored ZIP entry '{}' length mismatch ({compressed_size} vs {uncompressed_size}).",
+                    rel_path.display()
                 ));
             }
-            crc.update(comp_slice);
-            writer
-                .write_all(comp_slice)
-                .map_err(|e| format!("Could not write ZIP entry '{}': {e}", rel_path.display()))?;
-            written_total = comp_slice.len() as u64;
+            let mut rem = compressed_size;
+            while rem > 0 {
+                let want = (rem as usize).min(chunk.len());
+                let n = archive.read(&mut chunk[..want]).map_err(|e| {
+                    format!("Failed reading ZIP entry '{}': {e}", rel_path.display())
+                })?;
+                if n == 0 {
+                    return Err(format!(
+                        "Truncated ZIP entry payload for '{}'.",
+                        rel_path.display()
+                    ));
+                }
+                crc.update(&chunk[..n]);
+                writer.write_all(&chunk[..n]).map_err(|e| {
+                    format!("Could not write ZIP entry '{}': {e}", rel_path.display())
+                })?;
+                written_total += n as u64;
+                rem -= n as u64;
+            }
         }
         8 => {
-            if uncompressed_size == 0 && (comp_slice.is_empty() || comp_slice == [0x03, 0x00]) {
-                written_total = 0;
+            if uncompressed_size == 0 && compressed_size <= 2 {
+                let mut tiny = [0u8; 2];
+                archive
+                    .read_exact(&mut tiny[..compressed_size as usize])
+                    .map_err(|e| {
+                        format!(
+                            "Truncated empty DEFLATE entry '{}': {e}",
+                            rel_path.display()
+                        )
+                    })?;
+                if compressed_size == 0 || tiny == [0x03, 0x00] {
+                    written_total = 0;
+                } else {
+                    let cap = (MAX_ARCHIVE_ENTRY_BYTES as u64).saturating_add(1);
+                    let mut decoder =
+                        DeflateStreamDecoder::new(&tiny[..compressed_size as usize]).take(cap);
+                    let n = decoder.read(&mut chunk).map_err(|e| {
+                        format!(
+                            "Deflate decompression failed for ZIP entry '{}': {e}",
+                            rel_path.display()
+                        )
+                    })?;
+                    written_total += n as u64;
+                }
             } else {
                 let cap = (MAX_ARCHIVE_ENTRY_BYTES as u64).saturating_add(1);
-                let mut decoder = DeflateStreamDecoder::new(comp_slice).take(cap);
-                let mut chunk = [0u8; 64 * 1024];
+                let comp_stream = (&mut *archive).take(compressed_size);
+                let mut decoder = DeflateStreamDecoder::new(comp_stream).take(cap);
                 loop {
                     let n = decoder.read(&mut chunk).map_err(|e| {
                         format!(
@@ -4190,13 +5152,21 @@ pub(crate) fn extract_zip_archive_safely(
     dest_dir: &Path,
     allow_macos_bundle_symlinks: bool,
 ) -> Result<(), String> {
-    let bytes = std::fs::read(archive_path).map_err(|e| {
+    use std::io::{Seek as _, SeekFrom};
+
+    let mut file = std::fs::File::open(archive_path).map_err(|e| {
         format!(
-            "Could not read ZIP archive '{}': {e}",
+            "Could not open ZIP archive '{}': {e}",
             archive_path.display()
         )
     })?;
-    let records = inspect_zip_safety(&bytes, allow_macos_bundle_symlinks)?;
+    let archive_len = file.seek(SeekFrom::End(0)).map_err(|e| {
+        format!(
+            "Could not inspect ZIP archive '{}': {e}",
+            archive_path.display()
+        )
+    })?;
+    let records = inspect_zip_safety_reader(&mut file, allow_macos_bundle_symlinks)?;
     for entry in &records {
         let out_path = dest_dir.join(&entry.rel_path);
         if entry.is_dir {
@@ -4224,7 +5194,12 @@ pub(crate) fn extract_zip_archive_safely(
             #[cfg(unix)]
             {
                 let mut target_bytes = Vec::with_capacity(entry.uncompressed_size as usize);
-                stream_zip_entry_payload(&bytes, payload_spec, &mut target_bytes)?;
+                stream_zip_entry_payload_reader(
+                    &mut file,
+                    archive_len,
+                    payload_spec,
+                    &mut target_bytes,
+                )?;
                 let target_str = std::str::from_utf8(&target_bytes)
                     .map_err(|_| "Invalid symlink UTF-8.".to_owned())?;
                 std::os::unix::fs::symlink(target_str, &out_path).map_err(|e| {
@@ -4249,7 +5224,7 @@ pub(crate) fn extract_zip_archive_safely(
                 out_path.display()
             )
         })?;
-        stream_zip_entry_payload(&bytes, payload_spec, &mut out_file)?;
+        stream_zip_entry_payload_reader(&mut file, archive_len, payload_spec, &mut out_file)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4266,57 +5241,65 @@ pub(crate) fn extract_zip_archive_safely(
     Ok(())
 }
 
-fn parse_gzip_header_offset(gz: &[u8]) -> Result<(usize, u32, u32), String> {
-    if gz.len() < 18 || gz[0] != 0x1f || gz[1] != 0x8b {
+fn skip_gzip_cstr<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    field_name: &str,
+) -> Result<(), String> {
+    let mut byte = [0u8; 1];
+    for _ in 0..max_bytes {
+        reader
+            .read_exact(&mut byte)
+            .map_err(|_| format!("Unterminated GZIP {field_name} header."))?;
+        if byte[0] == 0 {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "GZIP {field_name} header exceeds {max_bytes}-byte limit."
+    ))
+}
+
+fn parse_gzip_header_from_reader<R: std::io::Read>(reader: &mut R) -> Result<(), String> {
+    let mut hdr = [0u8; 10];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|_| "Archive is not a valid GZIP stream (missing 1f 8b magic).".to_owned())?;
+    if hdr[0] != 0x1f || hdr[1] != 0x8b {
         return Err("Archive is not a valid GZIP stream (missing 1f 8b magic).".to_owned());
     }
-    if gz[2] != 8 {
-        return Err(format!("Unsupported GZIP compression method {}.", gz[2]));
+    if hdr[2] != 8 {
+        return Err(format!("Unsupported GZIP compression method {}.", hdr[2]));
     }
-    let flags = gz[3];
+    let flags = hdr[3];
     if (flags & 0b1110_0000) != 0 {
         return Err("Unsupported reserved GZIP header flags.".to_owned());
     }
-    let mut pos = 10usize;
     if (flags & 0x04) != 0 {
-        if pos + 2 > gz.len() {
-            return Err("Truncated GZIP FEXTRA header.".to_owned());
-        }
-        let xlen = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
-        pos = pos
-            .checked_add(2 + xlen)
-            .ok_or_else(|| "GZIP FEXTRA overflow.".to_owned())?;
+        let mut xlen_buf = [0u8; 2];
+        reader
+            .read_exact(&mut xlen_buf)
+            .map_err(|_| "Truncated GZIP FEXTRA header.".to_owned())?;
+        let xlen = u16::from_le_bytes(xlen_buf) as u64;
+        discard_exact(reader, xlen).map_err(|_| "Truncated GZIP FEXTRA payload.".to_owned())?;
     }
     if (flags & 0x08) != 0 {
-        let nul = gz
-            .get(pos..)
-            .and_then(|s| s.iter().position(|&b| b == 0))
-            .ok_or_else(|| "Unterminated GZIP FNAME header.".to_owned())?;
-        pos += nul + 1;
+        skip_gzip_cstr(reader, 4096, "FNAME")?;
     }
     if (flags & 0x10) != 0 {
-        let nul = gz
-            .get(pos..)
-            .and_then(|s| s.iter().position(|&b| b == 0))
-            .ok_or_else(|| "Unterminated GZIP FCOMMENT header.".to_owned())?;
-        pos += nul + 1;
+        skip_gzip_cstr(reader, 16384, "FCOMMENT")?;
     }
     if (flags & 0x02) != 0 {
-        pos = pos
-            .checked_add(2)
-            .ok_or_else(|| "GZIP FHCRC overflow.".to_owned())?;
+        let mut fhcrc = [0u8; 2];
+        reader
+            .read_exact(&mut fhcrc)
+            .map_err(|_| "Truncated GZIP FHCRC header.".to_owned())?;
     }
-    if pos + 8 > gz.len() {
-        return Err("Truncated GZIP payload or trailer.".to_owned());
-    }
-    let trailer_start = gz.len() - 8;
-    let expected_crc = u32::from_le_bytes(gz[trailer_start..trailer_start + 4].try_into().unwrap());
-    let expected_isize = u32::from_le_bytes(gz[trailer_start + 4..].try_into().unwrap());
-    Ok((pos, expected_crc, expected_isize))
+    Ok(())
 }
 
-struct GzipVerifiedReader<'a> {
-    decoder: std::io::Take<DeflateStreamDecoder<&'a [u8]>>,
+struct GzipVerifiedReader<R> {
+    decoder: std::io::Take<DeflateStreamDecoder<std::io::Take<R>>>,
     max_uncompressed: u64,
     crc: Crc32Hasher,
     total_out: u64,
@@ -4325,11 +5308,37 @@ struct GzipVerifiedReader<'a> {
     verified_eof: bool,
 }
 
-impl<'a> GzipVerifiedReader<'a> {
-    fn from_gzip_bytes(gz: &'a [u8], max_uncompressed: u64) -> Result<Self, String> {
-        use std::io::Read as _;
-        let (pos, expected_crc, expected_isize) = parse_gzip_header_offset(gz)?;
-        let deflate_stream = &gz[pos..gz.len() - 8];
+impl<R: std::io::Read + std::io::Seek> GzipVerifiedReader<R> {
+    fn from_seekable(mut source: R, max_uncompressed: u64) -> Result<Self, String> {
+        use std::io::{Read as _, SeekFrom};
+        let total_len = source
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("Could not determine GZIP size: {e}"))?;
+        if total_len < 18 {
+            return Err("Archive is not a valid GZIP stream (missing 1f 8b magic).".to_owned());
+        }
+        let mut trailer = [0u8; 8];
+        source
+            .seek(SeekFrom::Start(total_len - 8))
+            .map_err(|e| format!("Could not seek GZIP trailer: {e}"))?;
+        source
+            .read_exact(&mut trailer)
+            .map_err(|_| "Truncated GZIP trailer.".to_owned())?;
+        let expected_crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
+        let expected_isize = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
+
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Could not seek GZIP header: {e}"))?;
+        parse_gzip_header_from_reader(&mut source)?;
+        let header_end = source
+            .stream_position()
+            .map_err(|e| format!("Could not determine GZIP payload offset: {e}"))?;
+        if header_end + 8 > total_len {
+            return Err("Truncated GZIP payload or trailer.".to_owned());
+        }
+        let deflate_len = (total_len - 8) - header_end;
+        let deflate_stream = source.take(deflate_len);
         let decoder =
             DeflateStreamDecoder::new(deflate_stream).take(max_uncompressed.saturating_add(1));
         Ok(Self {
@@ -4342,7 +5351,9 @@ impl<'a> GzipVerifiedReader<'a> {
             verified_eof: false,
         })
     }
+}
 
+impl<R: std::io::Read> GzipVerifiedReader<R> {
     fn finish_and_verify(&mut self) -> Result<u64, String> {
         use std::io::Read as _;
         let mut drain = [0u8; 16 * 1024];
@@ -4358,7 +5369,7 @@ impl<'a> GzipVerifiedReader<'a> {
     }
 }
 
-impl std::io::Read for GzipVerifiedReader<'_> {
+impl<R: std::io::Read> std::io::Read for GzipVerifiedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.verified_eof || buf.is_empty() {
             return Ok(0);
@@ -4411,7 +5422,7 @@ pub(crate) fn decompress_gzip_stream_bounded<W: std::io::Write>(
     mut sink: W,
 ) -> Result<u64, String> {
     use std::io::Read as _;
-    let mut reader = GzipVerifiedReader::from_gzip_bytes(gz, max_uncompressed)?;
+    let mut reader = GzipVerifiedReader::from_seekable(std::io::Cursor::new(gz), max_uncompressed)?;
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = reader
@@ -4427,15 +5438,89 @@ pub(crate) fn decompress_gzip_stream_bounded<W: std::io::Write>(
 }
 
 pub(crate) fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let gz_bytes = std::fs::read(archive_path).map_err(|e| {
+    let file = std::fs::File::open(archive_path).map_err(|e| {
         format!(
-            "Could not read .tar.gz archive '{}': {e}",
+            "Could not open .tar.gz archive '{}': {e}",
             archive_path.display()
         )
     })?;
-    let mut reader = GzipVerifiedReader::from_gzip_bytes(&gz_bytes, MAX_ARCHIVE_TOTAL_BYTES)?;
+    let buffered = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut reader = GzipVerifiedReader::from_seekable(buffered, MAX_ARCHIVE_TOTAL_BYTES)?;
     extract_tar_reader_safely(&mut reader, dest_dir)?;
     reader.finish_and_verify()?;
+    Ok(())
+}
+
+pub(crate) fn extract_tar_xz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let mut magic_file = std::fs::File::open(archive_path).map_err(|e| {
+        format!(
+            "Could not open .tar.xz archive '{}': {e}",
+            archive_path.display()
+        )
+    })?;
+    let mut magic = [0u8; 6];
+    magic_file
+        .read_exact(&mut magic)
+        .map_err(|_| "Archive is not a valid XZ stream (truncated magic).".to_owned())?;
+    if magic != [0xfd, b'7', b'z', b'X', b'Z', 0x00] {
+        return Err(
+            "Archive is not a valid XZ stream (missing fd 37 7a 58 5a 00 magic).".to_owned(),
+        );
+    }
+    drop(magic_file);
+
+    let stream_file = std::fs::File::open(archive_path).map_err(|e| {
+        format!(
+            "Could not open .tar.xz archive '{}': {e}",
+            archive_path.display()
+        )
+    })?;
+    let mut child = Command::new("xz")
+        .args(["-dc", "--single-stream"])
+        .stdin(Stdio::from(stream_file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not invoke 'xz' to stream .tar.xz archive: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Missing stdout pipe from xz decoder.".to_owned())?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut msg = String::new();
+            let _ = (&mut err_pipe).take(8192).read_to_string(&mut msg);
+            msg
+        })
+    });
+
+    let tar_res = extract_tar_reader_safely(&mut stdout, dest_dir);
+    // Drain any remaining TAR zero trailer blocks so `xz` exits cleanly without SIGPIPE.
+    if tar_res.is_ok() {
+        let mut tail_cap = (&mut stdout).take(64 * 1024);
+        let _ = std::io::copy(&mut tail_cap, &mut std::io::sink());
+    } else {
+        let _ = child.kill();
+    }
+    drop(stdout);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for xz decoder: {e}"))?;
+    let stderr_msg = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    tar_res?;
+    if !status.success() {
+        return Err(format!(
+            "XZ stream verification failed: {}",
+            stderr_msg.trim()
+        ));
+    }
     Ok(())
 }
 
@@ -4848,18 +5933,43 @@ fn move_staged_into_target(
     }
 }
 
-/// Synchronously swap `staged_payload` into `target_path` with `.rollback-<pid>` safety (`T-501`).
+/// Synchronously swap `staged_payload` into `target_path` with `.rollback-<pid>` safety (`T-501`, `B-19`).
 ///
 /// Moves existing `target_path` -> `<target>.rollback-<pid>`, moves `staged_payload` -> `target_path`,
-/// removes `.rollback-<pid>` on success, or restores `<target>.rollback-<pid>` -> `target_path` if
-/// activating the new bundle fails. Never touches user Application Support / `%APPDATA%` / XDG data.
+/// carries forward any unowned user files/folders in portable installs (`B-19`), removes
+/// `.rollback-<pid>` on success, or restores `<target>.rollback-<pid>` -> `target_path` on error.
 pub(crate) fn apply_staged_bundle_swap(
     staged_payload: &Path,
     target_path: &Path,
     pid_tag: u32,
 ) -> Result<(), String> {
     let rollback_path = rollback_path_for_target(target_path, pid_tag)?;
-    let had_existing = std::fs::symlink_metadata(target_path).is_ok();
+    let existing_meta = std::fs::symlink_metadata(target_path).ok();
+    let had_existing = existing_meta.is_some();
+    let is_app_bundle = target_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    let is_portable_dir = existing_meta
+        .as_ref()
+        .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink() && !is_app_bundle);
+
+    let unowned_portable = if is_portable_dir && std::fs::symlink_metadata(staged_payload).is_ok() {
+        let is_non_empty = std::fs::read_dir(target_path)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some();
+        if is_non_empty {
+            verify_portable_install_markers(target_path, PlatformTarget::current())?;
+        }
+        let looks_windows = target_path.join("neoflash-editor.exe").exists()
+            || staged_payload.join("neoflash-editor.exe").exists()
+            || cfg!(windows);
+        verify_portable_unowned_entries_for_swap(target_path, staged_payload, looks_windows)?
+    } else {
+        Vec::new()
+    };
+
     if had_existing && std::fs::symlink_metadata(&rollback_path).is_ok() {
         remove_path_any(&rollback_path).map_err(|e| {
             format!(
@@ -4891,6 +6001,57 @@ pub(crate) fn apply_staged_bundle_swap(
         ));
     }
 
+    if !unowned_portable.is_empty() {
+        let mut moved_rels: Vec<PathBuf> = Vec::new();
+        let mut carry_err: Option<String> = None;
+        for (rel, is_empty_dir) in &unowned_portable {
+            let dst = target_path.join(rel);
+            if *is_empty_dir {
+                if let Err(e) = std::fs::create_dir_all(&dst) {
+                    carry_err = Some(format!(
+                        "Could not preserve user directory '{}': {e}",
+                        dst.display()
+                    ));
+                    break;
+                }
+                continue;
+            }
+            if let Some(parent) = dst.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                carry_err = Some(format!(
+                    "Could not create parent directory '{}' for user file: {e}",
+                    parent.display()
+                ));
+                break;
+            }
+            let src = rollback_path.join(rel);
+            if let Err(e) = std::fs::rename(&src, &dst) {
+                carry_err = Some(format!(
+                    "Could not preserve user file '{}' during portable update: {e}",
+                    rel.display()
+                ));
+                break;
+            }
+            moved_rels.push(rel.clone());
+        }
+        if let Some(err_msg) = carry_err {
+            for rel in moved_rels.iter().rev() {
+                let _ = std::fs::rename(target_path.join(rel), rollback_path.join(rel));
+            }
+            let _ = remove_path_any(target_path);
+            if had_existing && let Err(restore_err) = std::fs::rename(&rollback_path, target_path) {
+                return Err(format!(
+                    "{err_msg}; CRITICAL: rollback from '{}' also failed: {restore_err}",
+                    rollback_path.display()
+                ));
+            }
+            return Err(format!(
+                "{err_msg} (existing installation restored from rollback backup)."
+            ));
+        }
+    }
+
     if had_existing {
         let _ = remove_path_any(&rollback_path);
     }
@@ -4907,6 +6068,31 @@ fn ps_single_quote(raw: &Path) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+fn sh_single_quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn ps_single_quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn render_failure_status_json(target_path: &Path) -> String {
+    let rec = UpdateRelaunchStatus {
+        failed: true,
+        target_path: target_path.display().to_string(),
+        version: None,
+        message: format!(
+            "Update at '{}' failed to launch; restored previous NeoFlash installation from rollback backup.",
+            target_path.display()
+        ),
+        timestamp_unix: crate::recovery::unix_now_secs(),
+    };
+    serde_json::to_string(&rec).unwrap_or_else(|_| {
+        "{\"failed\":true,\"target_path\":\"\",\"version\":null,\"message\":\"Update failed to launch; restored previous installation.\",\"timestamp_unix\":0}".to_owned()
+    })
+}
+
+#[allow(dead_code)]
 pub(crate) fn build_macos_swap_script(
     staged_app: &Path,
     target_app: &Path,
@@ -4914,8 +6100,32 @@ pub(crate) fn build_macos_swap_script(
     wait_pid: u32,
     relaunch: bool,
 ) -> String {
+    let default_status = default_update_status_file_path(&UpdaterConfig::default());
+    build_macos_swap_script_with_readiness(
+        staged_app,
+        target_app,
+        staging_root,
+        wait_pid,
+        relaunch,
+        &default_status,
+        15_000,
+    )
+}
+
+pub(crate) fn build_macos_swap_script_with_readiness(
+    staged_app: &Path,
+    target_app: &Path,
+    staging_root: &Path,
+    wait_pid: u32,
+    relaunch: bool,
+    status_file: &Path,
+    readiness_timeout_ms: u64,
+) -> String {
     let rollback = rollback_path_for_target(target_app, wait_pid)
         .unwrap_or_else(|_| target_app.with_extension(format!("app.rollback-{wait_pid}")));
+    let ready_file = staging_root.join("relaunch.ready");
+    let ready_ticks = readiness_timeout_ms.max(200).div_ceil(100);
+    let failure_json = render_failure_status_json(target_app);
     let relaunch_flag = if relaunch { "1" } else { "0" };
     format!(
         "#!/bin/sh\n\
@@ -4925,9 +6135,18 @@ pub(crate) fn build_macos_swap_script(
          TARGET={target}\n\
          ROLLBACK={rollback}\n\
          STAGE_ROOT={stage_root}\n\
+         READY_FILE={ready_file}\n\
+         STATUS_FILE={status_file}\n\
+         FAILURE_JSON={failure_json}\n\
+         READY_TICKS={ready_ticks}\n\
          RELAUNCH={relaunch_flag}\n\
          cleanup() {{ rm -rf \"$STAGE_ROOT\" 2>/dev/null || true; }}\n\
          trap cleanup EXIT\n\
+         write_failure_status() {{\n\
+           STATUS_DIR=$(dirname \"$STATUS_FILE\")\n\
+           mkdir -p \"$STATUS_DIR\" 2>/dev/null || true\n\
+           printf '%s\\n' \"$FAILURE_JSON\" > \"$STATUS_FILE\"\n\
+         }}\n\
          elapsed=0\n\
          while kill -0 \"$WAIT_PID\" 2>/dev/null; do\n\
            sleep 0.1\n\
@@ -4945,29 +6164,97 @@ pub(crate) fn build_macos_swap_script(
          if ! mv \"$STAGED\" \"$TARGET\" 2>/dev/null; then\n\
            if ! /usr/bin/ditto \"$STAGED\" \"$TARGET\" 2>/dev/null; then\n\
              rm -rf \"$TARGET\" 2>/dev/null || true\n\
-             if [ \"$had_existing\" -eq 1 ]; then\n\
+             if [ \"$had_existing\" -eq 1 ] && [ -e \"$ROLLBACK\" ]; then\n\
                mv \"$ROLLBACK\" \"$TARGET\"\n\
              fi\n\
+             write_failure_status\n\
              exit 1\n\
            fi\n\
          fi\n\
-         rm -rf \"$ROLLBACK\" 2>/dev/null || true\n\
-         if [ \"$RELAUNCH\" = \"1\" ]; then\n\
-           /usr/bin/open \"$TARGET\" >/dev/null 2>&1 || true\n\
-         fi\n",
+         if [ \"$RELAUNCH\" != \"1\" ]; then\n\
+           rm -rf \"$ROLLBACK\" 2>/dev/null || true\n\
+           exit 0\n\
+         fi\n\
+         rm -f \"$READY_FILE\" 2>/dev/null || true\n\
+         BUNDLE_EXE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$TARGET/Contents/Info.plist\" 2>/dev/null || printf 'neoflash-editor')\n\
+         RELAUNCH_EXE=\"$TARGET/Contents/MacOS/$BUNDLE_EXE\"\n\
+         launch_ok=0\n\
+         CHILD_PID=\"\"\n\
+         if [ -x \"$RELAUNCH_EXE\" ]; then\n\
+           NEOFLASH_UPDATE_READY_FILE=\"$READY_FILE\" \"$RELAUNCH_EXE\" >/dev/null 2>&1 &\n\
+           CHILD_PID=$!\n\
+           launch_ok=1\n\
+         fi\n\
+         ready_confirmed=0\n\
+         if [ \"$launch_ok\" -eq 1 ]; then\n\
+           tick=0\n\
+           while [ \"$tick\" -lt \"$READY_TICKS\" ]; do\n\
+             if [ -f \"$READY_FILE\" ]; then\n\
+               ready_confirmed=1\n\
+               break\n\
+             fi\n\
+             if ! kill -0 \"$CHILD_PID\" 2>/dev/null; then\n\
+               if [ -f \"$READY_FILE\" ]; then\n\
+                 ready_confirmed=1\n\
+               fi\n\
+               break\n\
+             fi\n\
+             sleep 0.1\n\
+             tick=$((tick + 1))\n\
+           done\n\
+         fi\n\
+         if [ \"$ready_confirmed\" -eq 1 ]; then\n\
+           rm -rf \"$ROLLBACK\" 2>/dev/null || true\n\
+           rm -f \"$STATUS_FILE\" 2>/dev/null || true\n\
+           exit 0\n\
+         fi\n\
+         if [ -n \"$CHILD_PID\" ]; then\n\
+           kill \"$CHILD_PID\" 2>/dev/null || true\n\
+         fi\n\
+         rm -rf \"$TARGET\" 2>/dev/null || true\n\
+         if [ \"$had_existing\" -eq 1 ] && [ -e \"$ROLLBACK\" ]; then\n\
+           mv \"$ROLLBACK\" \"$TARGET\"\n\
+         fi\n\
+         write_failure_status\n\
+         exit 1\n",
         staged = sh_single_quote(staged_app),
         target = sh_single_quote(target_app),
         rollback = sh_single_quote(&rollback),
         stage_root = sh_single_quote(staging_root),
+        ready_file = sh_single_quote(&ready_file),
+        status_file = sh_single_quote(status_file),
+        failure_json = sh_single_quote_str(&failure_json),
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_windows_swap_script(
     staged_payload: &Path,
     target_dir: &Path,
     staging_root: &Path,
     wait_pid: u32,
     relaunch: bool,
+) -> String {
+    let default_status = default_update_status_file_path(&UpdaterConfig::default());
+    build_windows_swap_script_with_readiness(
+        staged_payload,
+        target_dir,
+        staging_root,
+        wait_pid,
+        relaunch,
+        &default_status,
+        15_000,
+    )
+}
+
+pub(crate) fn build_windows_swap_script_with_readiness(
+    staged_payload: &Path,
+    target_dir: &Path,
+    staging_root: &Path,
+    wait_pid: u32,
+    relaunch: bool,
+    status_file: &Path,
+    readiness_timeout_ms: u64,
 ) -> String {
     let rollback = rollback_path_for_target(target_dir, wait_pid)
         .unwrap_or_else(|_| target_dir.with_extension(format!("rollback-{wait_pid}")));
@@ -4981,6 +6268,9 @@ pub(crate) fn build_windows_swap_script(
                 .map(|name| parent.join(format!("{name}.incoming-{wait_pid}")))
         })
         .unwrap_or_else(|| target_dir.with_extension(format!("incoming-{wait_pid}")));
+    let ready_file = staging_root.join("relaunch.ready");
+    let ready_ticks = readiness_timeout_ms.max(200).div_ceil(100);
+    let failure_json = render_failure_status_json(target_dir);
     let relaunch_bool = if relaunch { "$true" } else { "$false" };
     format!(
         "Set-StrictMode -Version Latest\n\
@@ -4991,6 +6281,10 @@ pub(crate) fn build_windows_swap_script(
          $Incoming = {incoming}\n\
          $Rollback = {rollback}\n\
          $StageRoot = {stage_root}\n\
+         $ReadyFile = {ready_file}\n\
+         $StatusFile = {status_file}\n\
+         $FailureJson = {failure_json}\n\
+         $ReadyTicks = {ready_ticks}\n\
          $Relaunch = {relaunch_bool}\n\
          try {{\n\
              $proc = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue\n\
@@ -5024,14 +6318,113 @@ pub(crate) fn build_windows_swap_script(
                  if ($hadExisting -and (Test-Path -LiteralPath $Rollback)) {{\n\
                      Move-Item -LiteralPath $Rollback -Destination $Target -Force\n\
                  }}\n\
+                 $statusDir = Split-Path -Parent $StatusFile\n\
+                 if (-not [string]::IsNullOrEmpty($statusDir)) {{\n\
+                     New-Item -ItemType Directory -Path $statusDir -Force | Out-Null\n\
+                 }}\n\
+                 Set-Content -LiteralPath $StatusFile -Value $FailureJson -Encoding UTF8\n\
                  throw\n\
              }}\n\
-             if ($hadExisting -and (Test-Path -LiteralPath $Rollback)) {{\n\
-                 Remove-Item -LiteralPath $Rollback -Recurse -Force -ErrorAction SilentlyContinue\n\
+             $sumsFile = Join-Path $Rollback 'PACKAGE-SHA256SUMS.txt'\n\
+             if ($hadExisting -and (Test-Path -LiteralPath $sumsFile -PathType Leaf) -and (Test-Path -LiteralPath $Target -PathType Container)) {{\n\
+                 $ownedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)\n\
+                 [void]$ownedSet.Add('BUILD_METADATA.json')\n\
+                 [void]$ownedSet.Add('PACKAGE-SHA256SUMS.txt')\n\
+                 foreach ($rawLine in [System.IO.File]::ReadAllLines($sumsFile)) {{\n\
+                     $t = $rawLine.Trim()\n\
+                     if ($t.Length -gt 64 -and (-not $t.StartsWith('#'))) {{\n\
+                         $idx = $t.IndexOfAny([char[]]@(' ', \"`t\"))\n\
+                         if ($idx -eq 64) {{\n\
+                             $relPart = $t.Substring($idx).Trim().TrimStart('*').Replace('\\', '/').TrimStart('./')\n\
+                             if ($relPart.Length -gt 0) {{ [void]$ownedSet.Add($relPart) }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 $rbPrefix = $Rollback.TrimEnd('\\', '/') + [System.IO.Path]::DirectorySeparatorChar\n\
+                 foreach ($item in @(Get-ChildItem -LiteralPath $Rollback -Recurse -Force)) {{\n\
+                     $relWin = $item.FullName.Substring($rbPrefix.Length)\n\
+                     $relNorm = $relWin.Replace('\\', '/')\n\
+                     if (-not $item.PSIsContainer) {{\n\
+                         if (-not $ownedSet.Contains($relNorm)) {{\n\
+                             $dstPath = Join-Path $Target $relWin\n\
+                             if (-not (Test-Path -LiteralPath $dstPath)) {{\n\
+                                 $dstDir = Split-Path -Parent $dstPath\n\
+                                 if (-not [string]::IsNullOrEmpty($dstDir)) {{\n\
+                                     New-Item -ItemType Directory -Path $dstDir -Force | Out-Null\n\
+                                 }}\n\
+                                 try {{\n\
+                                     New-Item -ItemType HardLink -Path $dstPath -Target $item.FullName -ErrorAction Stop | Out-Null\n\
+                                 }} catch {{\n\
+                                     Copy-Item -LiteralPath $item.FullName -Destination $dstPath -Force\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }} elseif (@(Get-ChildItem -LiteralPath $item.FullName -Force).Count -eq 0) {{\n\
+                         $dstDir = Join-Path $Target $relWin\n\
+                         if (-not (Test-Path -LiteralPath $dstDir)) {{\n\
+                             New-Item -ItemType Directory -Path $dstDir -Force | Out-Null\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
              }}\n\
-             if ($Relaunch) {{\n\
-                 $exe = Join-Path $Target 'neoflash-editor.exe'\n\
-                 Start-Process -FilePath $exe -WorkingDirectory $Target | Out-Null\n\
+             if (-not $Relaunch) {{\n\
+                 if ($hadExisting -and (Test-Path -LiteralPath $Rollback)) {{\n\
+                     Remove-Item -LiteralPath $Rollback -Recurse -Force -ErrorAction SilentlyContinue\n\
+                 }}\n\
+             }} else {{\n\
+                 $readyConfirmed = $false\n\
+                 $child = $null\n\
+                 try {{\n\
+                     if (Test-Path -LiteralPath $ReadyFile) {{\n\
+                         Remove-Item -LiteralPath $ReadyFile -Force -ErrorAction SilentlyContinue\n\
+                     }}\n\
+                     $exe = Join-Path $Target 'neoflash-editor.exe'\n\
+                     $env:NEOFLASH_UPDATE_READY_FILE = $ReadyFile\n\
+                     $child = Start-Process -FilePath $exe -WorkingDirectory $Target -PassThru\n\
+                     $ticks = 0\n\
+                     while ($ticks -lt $ReadyTicks) {{\n\
+                         if (Test-Path -LiteralPath $ReadyFile -PathType Leaf) {{\n\
+                             $readyConfirmed = $true\n\
+                             break\n\
+                         }}\n\
+                         if ($child.HasExited) {{\n\
+                             if (Test-Path -LiteralPath $ReadyFile -PathType Leaf) {{\n\
+                                 $readyConfirmed = $true\n\
+                             }}\n\
+                             break\n\
+                         }}\n\
+                         Start-Sleep -Milliseconds 100\n\
+                         $ticks += 1\n\
+                     }}\n\
+                 }} catch {{\n\
+                     $readyConfirmed = $false\n\
+                 }} finally {{\n\
+                     Remove-Item Env:NEOFLASH_UPDATE_READY_FILE -ErrorAction SilentlyContinue\n\
+                 }}\n\
+                 if ($readyConfirmed) {{\n\
+                     if ($hadExisting -and (Test-Path -LiteralPath $Rollback)) {{\n\
+                         Remove-Item -LiteralPath $Rollback -Recurse -Force -ErrorAction SilentlyContinue\n\
+                     }}\n\
+                     if (Test-Path -LiteralPath $StatusFile) {{\n\
+                         Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue\n\
+                     }}\n\
+                 }} else {{\n\
+                     if ($null -ne $child -and (-not $child.HasExited)) {{\n\
+                         Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue\n\
+                     }}\n\
+                     if (Test-Path -LiteralPath $Target) {{\n\
+                         Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue\n\
+                     }}\n\
+                     if ($hadExisting -and (Test-Path -LiteralPath $Rollback)) {{\n\
+                         Move-Item -LiteralPath $Rollback -Destination $Target -Force\n\
+                     }}\n\
+                     $statusDir = Split-Path -Parent $StatusFile\n\
+                     if (-not [string]::IsNullOrEmpty($statusDir)) {{\n\
+                         New-Item -ItemType Directory -Path $statusDir -Force | Out-Null\n\
+                     }}\n\
+                     Set-Content -LiteralPath $StatusFile -Value $FailureJson -Encoding UTF8\n\
+                     exit 1\n\
+                 }}\n\
              }}\n\
          }} finally {{\n\
              Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue\n\
@@ -5041,9 +6434,13 @@ pub(crate) fn build_windows_swap_script(
         incoming = ps_single_quote(&incoming),
         rollback = ps_single_quote(&rollback),
         stage_root = ps_single_quote(staging_root),
+        ready_file = ps_single_quote(&ready_file),
+        status_file = ps_single_quote(status_file),
+        failure_json = ps_single_quote_str(&failure_json),
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_linux_swap_script(
     staged_payload: &Path,
     target_path: &Path,
@@ -5052,8 +6449,35 @@ pub(crate) fn build_linux_swap_script(
     wait_pid: u32,
     relaunch: bool,
 ) -> String {
+    let default_status = default_update_status_file_path(&UpdaterConfig::default());
+    build_linux_swap_script_with_readiness(
+        staged_payload,
+        target_path,
+        relaunch_exe,
+        staging_root,
+        wait_pid,
+        relaunch,
+        &default_status,
+        15_000,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_linux_swap_script_with_readiness(
+    staged_payload: &Path,
+    target_path: &Path,
+    relaunch_exe: &Path,
+    staging_root: &Path,
+    wait_pid: u32,
+    relaunch: bool,
+    status_file: &Path,
+    readiness_timeout_ms: u64,
+) -> String {
     let rollback = rollback_path_for_target(target_path, wait_pid)
         .unwrap_or_else(|_| target_path.with_extension(format!("rollback-{wait_pid}")));
+    let ready_file = staging_root.join("relaunch.ready");
+    let ready_ticks = readiness_timeout_ms.max(200).div_ceil(100);
+    let failure_json = render_failure_status_json(target_path);
     let relaunch_flag = if relaunch { "1" } else { "0" };
     format!(
         "#!/bin/sh\n\
@@ -5064,9 +6488,18 @@ pub(crate) fn build_linux_swap_script(
          ROLLBACK={rollback}\n\
          RELAUNCH_EXE={relaunch_exe}\n\
          STAGE_ROOT={stage_root}\n\
+         READY_FILE={ready_file}\n\
+         STATUS_FILE={status_file}\n\
+         FAILURE_JSON={failure_json}\n\
+         READY_TICKS={ready_ticks}\n\
          RELAUNCH={relaunch_flag}\n\
          cleanup() {{ rm -rf \"$STAGE_ROOT\" 2>/dev/null || true; }}\n\
          trap cleanup EXIT\n\
+         write_failure_status() {{\n\
+           STATUS_DIR=$(dirname \"$STATUS_FILE\")\n\
+           mkdir -p \"$STATUS_DIR\" 2>/dev/null || true\n\
+           printf '%s\\n' \"$FAILURE_JSON\" > \"$STATUS_FILE\"\n\
+         }}\n\
          elapsed=0\n\
          while kill -0 \"$WAIT_PID\" 2>/dev/null; do\n\
            sleep 0.1\n\
@@ -5084,21 +6517,96 @@ pub(crate) fn build_linux_swap_script(
          if ! mv \"$STAGED\" \"$TARGET\" 2>/dev/null; then\n\
            if ! cp -a \"$STAGED\" \"$TARGET\" 2>/dev/null; then\n\
              rm -rf \"$TARGET\" 2>/dev/null || true\n\
-             if [ \"$had_existing\" -eq 1 ]; then\n\
+             if [ \"$had_existing\" -eq 1 ] && [ -e \"$ROLLBACK\" ]; then\n\
                mv \"$ROLLBACK\" \"$TARGET\"\n\
              fi\n\
+             write_failure_status\n\
              exit 1\n\
            fi\n\
          fi\n\
-         rm -rf \"$ROLLBACK\" 2>/dev/null || true\n\
-         if [ \"$RELAUNCH\" = \"1\" ]; then\n\
-           \"$RELAUNCH_EXE\" >/dev/null 2>&1 &\n\
-         fi\n",
+         if [ \"$had_existing\" -eq 1 ] && [ -d \"$ROLLBACK\" ] && [ -f \"$ROLLBACK/PACKAGE-SHA256SUMS.txt\" ] && [ -d \"$TARGET\" ]; then\n\
+           OWNED_LIST=\"$STAGE_ROOT/owned-manifest.txt\"\n\
+           {{\n\
+             printf 'BUILD_METADATA.json\\nPACKAGE-SHA256SUMS.txt\\n'\n\
+             tr -d '\\r' < \"$ROLLBACK/PACKAGE-SHA256SUMS.txt\" | sed \\\n\
+                 -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d' \\\n\
+                 -e 's/^[0-9A-Fa-f]\\{{64\\}}[[:space:]][[:space:]]*//' \\\n\
+                 -e 's/^\\*//' -e 's/^\\.\\///'\n\
+           }} > \"$OWNED_LIST\"\n\
+           (\n\
+             cd \"$ROLLBACK\"\n\
+             find . \\( -type f -o -type l \\) | while IFS= read -r rel_dot; do\n\
+               rel=\"${{rel_dot#./}}\"\n\
+               if ! grep -Fqx -- \"$rel\" \"$OWNED_LIST\" 2>/dev/null; then\n\
+                 if [ ! -e \"$TARGET/$rel\" ] && [ ! -L \"$TARGET/$rel\" ]; then\n\
+                   mkdir -p \"$(dirname \"$TARGET/$rel\")\"\n\
+                   ln \"$ROLLBACK/$rel\" \"$TARGET/$rel\" 2>/dev/null || cp -Pp \"$ROLLBACK/$rel\" \"$TARGET/$rel\"\n\
+                 fi\n\
+               fi\n\
+             done\n\
+             find . -type d | while IFS= read -r d_dot; do\n\
+               [ \"$d_dot\" = \".\" ] && continue\n\
+               rel_d=\"${{d_dot#./}}\"\n\
+               if [ -z \"$(ls -A \"$ROLLBACK/$rel_d\" 2>/dev/null)\" ]; then\n\
+                 if ! grep -Fq -- \"$rel_d/\" \"$OWNED_LIST\" 2>/dev/null && [ ! -e \"$TARGET/$rel_d\" ]; then\n\
+                   mkdir -p \"$TARGET/$rel_d\"\n\
+                 fi\n\
+               fi\n\
+             done\n\
+           )\n\
+         fi\n\
+         if [ \"$RELAUNCH\" != \"1\" ]; then\n\
+           rm -rf \"$ROLLBACK\" 2>/dev/null || true\n\
+           exit 0\n\
+         fi\n\
+         rm -f \"$READY_FILE\" 2>/dev/null || true\n\
+         launch_ok=0\n\
+         CHILD_PID=\"\"\n\
+         if [ -x \"$RELAUNCH_EXE\" ]; then\n\
+           NEOFLASH_UPDATE_READY_FILE=\"$READY_FILE\" \"$RELAUNCH_EXE\" >/dev/null 2>&1 &\n\
+           CHILD_PID=$!\n\
+           launch_ok=1\n\
+         fi\n\
+         ready_confirmed=0\n\
+         if [ \"$launch_ok\" -eq 1 ]; then\n\
+           tick=0\n\
+           while [ \"$tick\" -lt \"$READY_TICKS\" ]; do\n\
+             if [ -f \"$READY_FILE\" ]; then\n\
+               ready_confirmed=1\n\
+               break\n\
+             fi\n\
+             if ! kill -0 \"$CHILD_PID\" 2>/dev/null; then\n\
+               if [ -f \"$READY_FILE\" ]; then\n\
+                 ready_confirmed=1\n\
+               fi\n\
+               break\n\
+             fi\n\
+             sleep 0.1\n\
+             tick=$((tick + 1))\n\
+           done\n\
+         fi\n\
+         if [ \"$ready_confirmed\" -eq 1 ]; then\n\
+           rm -rf \"$ROLLBACK\" 2>/dev/null || true\n\
+           rm -f \"$STATUS_FILE\" 2>/dev/null || true\n\
+           exit 0\n\
+         fi\n\
+         if [ -n \"$CHILD_PID\" ]; then\n\
+           kill \"$CHILD_PID\" 2>/dev/null || true\n\
+         fi\n\
+         rm -rf \"$TARGET\" 2>/dev/null || true\n\
+         if [ \"$had_existing\" -eq 1 ] && [ -e \"$ROLLBACK\" ]; then\n\
+           mv \"$ROLLBACK\" \"$TARGET\"\n\
+         fi\n\
+         write_failure_status\n\
+         exit 1\n",
         staged = sh_single_quote(staged_payload),
         target = sh_single_quote(target_path),
         rollback = sh_single_quote(&rollback),
         relaunch_exe = sh_single_quote(relaunch_exe),
         stage_root = sh_single_quote(staging_root),
+        ready_file = sh_single_quote(&ready_file),
+        status_file = sh_single_quote(status_file),
+        failure_json = sh_single_quote_str(&failure_json),
     )
 }
 
@@ -5131,12 +6639,14 @@ pub(crate) fn spawn_atomic_replace_and_relaunch(
             let path = prepared.staging_root.join("swap-and-relaunch.sh");
             write_executable_script(
                 &path,
-                &build_macos_swap_script(
+                &build_macos_swap_script_with_readiness(
                     &prepared.staged_payload_path,
                     &prepared.target_install_path,
                     &prepared.staging_root,
                     wait_pid,
                     relaunch,
+                    &prepared.status_file_path,
+                    prepared.readiness_timeout_ms,
                 ),
             )?;
             let mut cmd = Command::new("/bin/sh");
@@ -5157,12 +6667,14 @@ pub(crate) fn spawn_atomic_replace_and_relaunch(
             let path = prepared.staging_root.join("swap-and-relaunch.ps1");
             std::fs::write(
                 &path,
-                build_windows_swap_script(
+                build_windows_swap_script_with_readiness(
                     &prepared.staged_payload_path,
                     &prepared.target_install_path,
                     &prepared.staging_root,
                     wait_pid,
                     relaunch,
+                    &prepared.status_file_path,
+                    prepared.readiness_timeout_ms,
                 ),
             )
             .map_err(|e| format!("Could not write Windows update helper: {e}"))?;
@@ -5202,13 +6714,15 @@ pub(crate) fn spawn_atomic_replace_and_relaunch(
             let path = prepared.staging_root.join("swap-and-relaunch.sh");
             write_executable_script(
                 &path,
-                &build_linux_swap_script(
+                &build_linux_swap_script_with_readiness(
                     &prepared.staged_payload_path,
                     &prepared.target_install_path,
                     &relaunch_exe,
                     &prepared.staging_root,
                     wait_pid,
                     relaunch,
+                    &prepared.status_file_path,
+                    prepared.readiness_timeout_ms,
                 ),
             )?;
             let mut cmd = Command::new("/bin/sh");

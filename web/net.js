@@ -69,7 +69,22 @@
     const resourceAliases=new Map(Object.entries(options.resourceAliases||{}));
     const requests=new WeakSet(),headers=new WeakSet(),variables=new WeakSet(),loaders=new WeakMap(),legacy=new WeakMap();
     const active=new Set(),probes=new Set(),resources=new Map(),resourceCache=new Map();
+    const resourceScopeStack=[];
     let generation=1,disposed=false,activeBytes=0;
+    function normalizeScopePrefix(prefix){
+      if(typeof prefix!=='string'||!prefix)return '';
+      return prefix.endsWith('/')?prefix:prefix+'/';
+    }
+    function currentResourceScopePrefix(){
+      if(resourceScopeStack.length>0)return resourceScopeStack[resourceScopeStack.length-1];
+      if(typeof options.getResourcePrefix==='function')return normalizeScopePrefix(options.getResourcePrefix());
+      return '';
+    }
+    function withResourcePrefix(prefix,fn){
+      resourceScopeStack.push(normalizeScopePrefix(prefix));
+      try{return fn();}
+      finally{resourceScopeStack.pop();}
+    }
     function publicationOrigin(){
       if(!baseURL)return null;
       try{const u=new URL(baseURL);return ['http:','https:'].includes(u.protocol)?u.origin:null;}catch(_){return null;}
@@ -103,15 +118,44 @@
       if(resources.has(resource.path))throw new TypeError('Duplicate portable resource path.');
       resources.set(resource.path,{...resource,byteLength:length});resourceBytes+=length;
     }
-    function registerResources(list,extraAssetUrls=null,extraAliases=null){
-      open();const added=[];
+    function preflightResources(list,retiringPaths=null){
+      open();
+      let freedCount=0,freedBytes=0;
+      const retiringSet=new Set();
+      for(const p of retiringPaths||[]){
+        if(typeof p==='string'&&resources.has(p)&&!retiringSet.has(p)){
+          retiringSet.add(p);
+          freedCount++;
+          freedBytes+=resources.get(p).byteLength||0;
+        }
+      }
+      let projectedSize=Math.max(0,resources.size-freedCount);
+      let projectedBytes=Math.max(0,resourceBytes-freedBytes);
+      const stagedPaths=new Set();
+      const staged=[];
       for(const resource of list||[]){
         if(!resource||typeof resource.path!=='string'||!resource.path)continue;
-        if(resources.has(resource.path))continue;
-        const encoded=text(resource.data_base64||'','Resource base64'),length=encoded?encoded.length/4*3-(encoded.endsWith('==')?2:encoded.endsWith('=')?1:0):0;
-        if(!Number.isInteger(length)||length<0||length>MAX_BYTES||resourceBytes+length>MAX_ACTIVE_BYTES)throw new RangeError('Portable resources exceed their 16 MiB each / 64 MiB total limit.');
-        if(resources.size>=1024)throw new RangeError('A publication supports at most 1024 portable resources.');
-        resources.set(resource.path,{...resource,byteLength:length});resourceBytes+=length;added.push(resource.path);
+        if((resources.has(resource.path)&&!retiringSet.has(resource.path))||stagedPaths.has(resource.path))continue;
+        const encoded=text(resource.data_base64||'','Resource base64');
+        const length=encoded?encoded.length/4*3-(encoded.endsWith('==')?2:encoded.endsWith('=')?1:0):0;
+        if(!Number.isInteger(length)||length<0||length>MAX_BYTES||projectedBytes+length>MAX_ACTIVE_BYTES){
+          throw new RangeError('Portable resources exceed their 16 MiB each / 64 MiB total limit.');
+        }
+        if(projectedSize+1>1024)throw new RangeError('A publication supports at most 1024 portable resources.');
+        stagedPaths.add(resource.path);
+        projectedSize++;
+        projectedBytes+=length;
+        staged.push({resource,length});
+      }
+      return staged;
+    }
+    function registerResources(list,extraAssetUrls=null,extraAliases=null){
+      const staged=preflightResources(list,null);
+      const added=[];
+      for(const{resource,length}of staged){
+        resources.set(resource.path,{...resource,byteLength:length});
+        resourceBytes+=length;
+        added.push(resource.path);
       }
       if(extraAssetUrls&&typeof extraAssetUrls==='object'){
         for(const[k,v]of Object.entries(extraAssetUrls)){if(typeof k==='string'&&typeof v==='string'&&!assetUrls.has(k))assetUrls.set(k,v);}
@@ -139,13 +183,27 @@
     function current(operation){return !disposed&&operation.generation===generation&&operation.record.operation===operation;}
     function notify(operation,event){
       if(!current(operation))return false;
-      try {if(operation.record.raw)operation.record.raw.onEvent?.(event);else hub.dispatch(operation.record.receiver,event);if(current(operation)&&!operation.record.raw)options.onAfterDispatch?.();}
+      try {
+        withResourcePrefix(operation.scopePrefix||'',()=>{
+          if(operation.record.raw)operation.record.raw.onEvent?.(event);
+          else hub.dispatch(operation.record.receiver,event);
+          if(current(operation)&&!operation.record.raw)options.onAfterDispatch?.();
+        });
+      }
       catch(error){throw new CallbackFailure(error);}
       return current(operation);
     }
     function callback(operation,name,args,resolved){
       if(!current(operation))return false;
-      try {const fn=arguments.length===4?resolved:operation.record.receiver[name];if(!current(operation))return false;if(typeof fn==='function')Reflect.apply(fn,operation.record.receiver,args);if(current(operation))options.onAfterDispatch?.();}
+      try {
+        const hasResolved=arguments.length===4;
+        withResourcePrefix(operation.scopePrefix||'',()=>{
+          const fn=hasResolved?resolved:operation.record.receiver[name];
+          if(!current(operation))return;
+          if(typeof fn==='function')Reflect.apply(fn,operation.record.receiver,args);
+          if(current(operation))options.onAfterDispatch?.();
+        });
+      }
       catch(error){throw new CallbackFailure(error);}
       return current(operation);
     }
@@ -155,7 +213,7 @@
     class URLRequestHeader {constructor(name='',value=''){this.name=text(name,'Header name');this.value=text(value,'Header value');headers.add(this);Object.seal(this);}}
     class URLRequest {constructor(url=null){this.url=url===null?null:text(url,'Request URL');this.method='GET';this.data=null;this.contentType='application/x-www-form-urlencoded';this.requestHeaders=[];requests.add(this);Object.seal(this);}}
     class URLRequestMethod {constructor(){unsupported('URLRequestMethod construction');}}
-    Object.assign(URLRequestMethod,{GET:'GET',POST:'POST'});Object.freeze(URLRequestMethod);
+    Object.assign(URLRequestMethod,{GET:'GET',POST:'POST',PUT:'PUT',DELETE:'DELETE',HEAD:'HEAD',OPTIONS:'OPTIONS'});Object.freeze(URLRequestMethod);
     class URLLoaderDataFormat {constructor(){unsupported('URLLoaderDataFormat construction');}}
     Object.assign(URLLoaderDataFormat,{TEXT:'text',BINARY:'binary',VARIABLES:'variables'});Object.freeze(URLLoaderDataFormat);
     class URLVariables {
@@ -213,7 +271,7 @@
     function snapshot(request){
       if(!requests.has(request))throw new TypeError('load requires a URLRequest.');
       let url=text(request.url,'Request URL');if(!url||url.length>8192)throw new RangeError('Request URL must contain 1 through 8192 characters.');
-      const method=request.method;if(method!=='GET'&&method!=='POST')unsupported(`URLRequest method ${method}`);
+      const method=request.method;if(!['GET','POST','PUT','DELETE','HEAD','OPTIONS'].includes(method))unsupported(`URLRequest method ${method}`);
       const requestHeaders=headerPairs(request.requestHeaders),contentType=text(request.contentType,'contentType');
       if(/[\r\n\0]/.test(contentType))throw new TypeError('Invalid contentType.');
       let body=null;
@@ -222,12 +280,12 @@
         else body=utf8(variables.has(request.data)?formString(request.data):text(request.data,'Request data'),'Request body');
       }
       if(body&&body.byteLength>MAX_BYTES)throw new RangeError('Request body exceeds 16 MiB.');
-      if(method==='GET'&&body){
-        if(binary.ByteArray.__nfIs(request.data))throw new TypeError('GET data must be URLVariables or an encoded string; binary GET bodies are unsupported.');
+      if((method==='GET'||method==='HEAD')&&body){
+        if(binary.ByteArray.__nfIs(request.data))throw new TypeError(`${method} data must be URLVariables or an encoded string; binary ${method} bodies are unsupported.`);
         const fragment=url.indexOf('#'),suffix=fragment<0?'':url.slice(fragment);if(fragment>=0)url=url.slice(0,fragment);
         url+=(url.includes('?')?'&':'?')+decoder.decode(body)+suffix;body=null;
       }
-      if(method==='POST'&&body&&!requestHeaders.some(([name])=>name.toLowerCase()==='content-type'))requestHeaders.push(['Content-Type',contentType]);
+      if(body&&!requestHeaders.some(([name])=>name.toLowerCase()==='content-type'))requestHeaders.push(['Content-Type',contentType]);
       if(url.length>8192)throw new RangeError('GET URL data exceeds 8192 characters; use POST for larger form data.');
       return {url,method,body,headers:requestHeaders};
     }
@@ -311,11 +369,20 @@
       retained(operation,prepared.body?.byteLength||0);record.operation=operation;active.add(operation);
       try{schedule(()=>{if(current(operation))void runSend(operation,prepared);});}catch(error){cancel(record);throw error;}
     }
-    function resourceFor(url){
+    function lookupExactResource(key){
+      return resources.get(key)||(resourceAliases.has(key)?resources.get(resourceAliases.get(key)):null)||null;
+    }
+    function resourceFor(url,explicitPrefix){
       if(/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)||url.startsWith('/'))return null;
       let path;try{path=decodeURIComponent(url.split(/[?#]/,1)[0]).replace(/^(?:\.\/)+/,'');}catch(_){throw new TypeError('Resource URL contains an invalid percent escape.');}
       if(path.includes('\\')||path.split('/').some(part=>part==='..'))throw new TypeError('Resource paths cannot traverse directories or use backslashes.');
-      return resources.get(path)||(resourceAliases.has(path)?resources.get(resourceAliases.get(path)):null)||null;
+      if(path.startsWith('__nfpub/'))return lookupExactResource(path);
+      const pfx=explicitPrefix!==undefined?normalizeScopePrefix(explicitPrefix):currentResourceScopePrefix();
+      if(pfx){
+        const scopedRes=lookupExactResource(pfx+path);
+        if(scopedRes)return scopedRes;
+      }
+      return lookupExactResource(path);
     }
     function decodeResource(resource){
       if(resourceCache.has(resource.path))return resourceCache.get(resource.path);
@@ -392,23 +459,26 @@
     async function read(operation,request){
       const record=operation.record;
       if(/^data:/i.test(request.url)){
-        if(request.method!=='GET')throw new TypeError('data: URIs are immutable and support GET only.');
+        if(request.method!=='GET'&&request.method!=='HEAD')throw new TypeError('data: URIs are immutable and support GET/HEAD only.');
         const dataRes=decodeDataURI(request.url);
-        retained(operation,dataRes.length);record.total=dataRes.length;
+        const outBytes=request.method==='HEAD'?new Uint8Array(0):dataRes.bytes;
+        retained(operation,outBytes.length);record.total=dataRes.length;
         if(!operation.legacy&&!notify(operation,new events.Event('open')))return null;
-        record.loadedBytes=dataRes.length;
-        if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,dataRes.length,dataRes.length)))return null;
-        return dataRes.bytes;
+        record.loadedBytes=outBytes.length;
+        if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,outBytes.length,dataRes.length)))return null;
+        return outBytes;
       }
-      const resource=resourceFor(request.url);
+      const resource=resourceFor(request.url,operation.scopePrefix);
       const extRel=(resource&&resource.byteLength===0)?(assetUrls.get(resource.path)||null):null;
       if(resource&&!extRel){
-        if(request.method!=='GET')throw new TypeError('Bundled resources are immutable and support GET only; POST requires an HTTP(S) endpoint.');
-        const bytes=decodeResource(resource);retained(operation,bytes.length);record.total=bytes.length;
+        if(request.method!=='GET'&&request.method!=='HEAD')throw new TypeError(`Bundled resources are immutable and support GET/HEAD only; ${request.method} requires an HTTP(S) endpoint.`);
+        const bytes=decodeResource(resource);
+        const outBytes=request.method==='HEAD'?new Uint8Array(0):bytes;
+        retained(operation,outBytes.length);record.total=bytes.length;
         if(!operation.legacy&&!notify(operation,new events.Event('open')))return null;
-        record.loadedBytes=bytes.length;
-        if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,bytes.length,bytes.length)))return null;
-        return bytes;
+        record.loadedBytes=outBytes.length;
+        if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,outBytes.length,bytes.length)))return null;
+        return outBytes;
       }
       const targetUrl=extRel||request.url;
       let url;try{url=new URL(targetUrl,baseURL||undefined);}catch(_){throw new TypeError(`Resource '${request.url}' is not bundled and no HTTP(S) base URL is available.`);}
@@ -458,7 +528,7 @@
         retained(operation,bytes.length);record.loadedBytes=bytes.length;chunks.push(bytes);
         if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,record.loadedBytes,record.total)))return null;
       }
-      record.total=record.loadedBytes;
+      if(request.method!=='HEAD')record.total=record.loadedBytes;
       const result=new Uint8Array(record.loadedBytes);let offset=0;for(const chunk of chunks){result.set(chunk,offset);offset+=chunk.length;}return result;
     }
     function defaultLegacyData(operation,source){
@@ -475,7 +545,7 @@
       try{
         const bytes=await read(operation,request);if(bytes===null||!current(operation))return;
         if(operation.record.raw){
-          try {operation.record.raw.onComplete(bytes);}catch(error){throw new CallbackFailure(error);}
+          try {withResourcePrefix(operation.scopePrefix||'',()=>operation.record.raw.onComplete(bytes));}catch(error){throw new CallbackFailure(error);}
         }else if(operation.legacy)legacyData(operation,decoder.decode(bytes));
         else{
           const record=operation.record;
@@ -493,12 +563,13 @@
       const prepared=snapshot(request);cancel(record);
       if(active.size>=MAX_OPERATIONS)throw new RangeError('At most 32 resource/network loads may run concurrently.');
       record.loadedBytes=0;record.total=0;if(legacyMode)record.loaded=false;else record.data=null;
-      const operation={record,generation,legacy:legacyMode,format:record.format,controller:new AbortController(),retained:0,reader:null};
+      const scopePrefix=record.scopePrefix||currentResourceScopePrefix()||'';
+      const operation={record,generation,legacy:legacyMode,format:record.format,scopePrefix,controller:new AbortController(),retained:0,reader:null};
       record.operation=operation;active.add(operation);
       try {schedule(()=>{if(current(operation))void run(operation,prepared);});}catch(error){cancel(record);throw error;}
     }
     class URLLoader extends events.EventDispatcher {
-      constructor(request=null){super();open();loaders.set(this,{receiver:this,generation,operation:null,data:null,format:'text',loadedBytes:0,total:0});Object.assign(this,hub.methods(this));Object.seal(this);if(request!==null)this.load(request);}
+      constructor(request=null){super();open();loaders.set(this,{receiver:this,generation,operation:null,data:null,format:'text',loadedBytes:0,total:0,scopePrefix:currentResourceScopePrefix()});Object.assign(this,hub.methods(this));Object.seal(this);if(request!==null)this.load(request);}
       get data(){return state(this).data;}set data(value){state(this).data=value;}
       get dataFormat(){return state(this).format;}set dataFormat(value){if(!['text','binary','variables'].includes(value))throw new TypeError('dataFormat requires text, binary or variables.');state(this).format=value;}
       get bytesLoaded(){return state(this).loadedBytes;}get bytesTotal(){return state(this).total;}
@@ -511,7 +582,7 @@
     // govern URLLoader, image loaders and any future binary consumers.
     function loadBytes(request,callbacks){
       open();if(!callbacks||typeof callbacks.onComplete!=='function')throw new TypeError('Raw transport requires an onComplete callback.');
-      const record={receiver:null,generation,operation:null,data:null,format:'binary',loadedBytes:0,total:0,raw:callbacks};
+      const record={receiver:null,generation,operation:null,data:null,format:'binary',loadedBytes:0,total:0,scopePrefix:currentResourceScopePrefix(),raw:callbacks};
       start(record,request);return Object.freeze({close:()=>cancel(record)});
     }
     // AS2 request-header wiring shares the existing browser validation rules.
@@ -526,7 +597,7 @@
     }
     const legacyReserved=new Set(['onLoad','onData','onHTTPStatus','loaded','contentType']);
     class LoadVars {
-      constructor(){open();legacy.set(this,{receiver:this,generation,operation:null,loaded:undefined,loadedBytes:undefined,total:undefined,contentType:'application/x-www-form-urlencoded',headers:[]});}
+      constructor(){open();legacy.set(this,{receiver:this,generation,operation:null,loaded:undefined,loadedBytes:undefined,total:undefined,contentType:'application/x-www-form-urlencoded',headers:[],scopePrefix:currentResourceScopePrefix()});}
       get contentType(){return state(this,legacy).contentType;}set contentType(value){state(this,legacy).contentType=text(value,'contentType');}
       get loaded(){return state(this,legacy).loaded;}set loaded(value){state(this,legacy).loaded=value;}
       decode(source){state(this,legacy);mergeFields(this,parseForm(source));}
@@ -535,6 +606,7 @@
       load(url){const request=new URLRequest(url);start(state(this,legacy),request,true);return true;}
       sendAndLoad(url,target,method='POST'){
         const source=state(this,legacy),destination=state(target,legacy),request=new URLRequest(url);request.method=method;
+        if(!destination.scopePrefix&&source.scopePrefix)destination.scopePrefix=source.scopePrefix;
         request.data=formString(this,legacyReserved);request.contentType=source.contentType;request.requestHeaders=source.headers.slice();start(destination,request,true);return true;
       }
       addRequestHeader(name,value){const record=state(this,legacy);record.headers=legacyRequestHeaders(record.headers,name,value);}
@@ -556,9 +628,34 @@
       }
     }
     noBase(LoadVars,'LoadVars',value=>legacy.has(value));
-    function reset(){open();for(const operation of [...active])cancel(operation.record);for(const p of [...probes]){probes.delete(p);try{p.controller.abort();}catch(_){}}generation++;hub.clear();resourceCache.clear();}
+    function scoped(prefix){
+      const pfx=normalizeScopePrefix(prefix);
+      if(!pfx)return {URLLoader,LoadVars};
+      function ScopedURLLoader(request=null){
+        if(!new.target)throw new TypeError("Class constructor URLLoader cannot be invoked without 'new'");
+        return withResourcePrefix(pfx,()=>new URLLoader(request));
+      }
+      ScopedURLLoader.prototype=URLLoader.prototype;
+      Object.defineProperties(ScopedURLLoader,{
+        __nfIs:{value:value=>loaders.has(value)},
+        __nfInitialize:{value:()=>unsupported('URLLoader native subclassing')},
+        [Symbol.hasInstance]:{value:value=>loaders.has(value)},
+      });
+      function ScopedLoadVars(...args){
+        if(!new.target)throw new TypeError("Class constructor LoadVars cannot be invoked without 'new'");
+        return withResourcePrefix(pfx,()=>new LoadVars(...args));
+      }
+      ScopedLoadVars.prototype=LoadVars.prototype;
+      Object.defineProperties(ScopedLoadVars,{
+        __nfIs:{value:value=>legacy.has(value)},
+        __nfInitialize:{value:()=>unsupported('LoadVars native subclassing')},
+        [Symbol.hasInstance]:{value:value=>legacy.has(value)},
+      });
+      return Object.freeze({URLLoader:ScopedURLLoader,LoadVars:ScopedLoadVars});
+    }
+    function reset(){open();resourceScopeStack.length=0;for(const operation of [...active])cancel(operation.record);for(const p of [...probes]){probes.delete(p);try{p.controller.abort();}catch(_){}}generation++;hub.clear();resourceCache.clear();}
     function dispose(){if(disposed)return;reset();disposed=true;}
-    return Object.freeze({URLRequest,URLRequestHeader,URLRequestMethod,URLVariables,URLLoader,URLLoaderDataFormat,ProgressEvent,IOErrorEvent,HTTPStatusEvent,LoadVars,legacyRequestHeaders,loadBytes,mediaSource,probeMediaBytes,publicationOrigin,registerResources,unregisterResources,prepareNavigation,navigateToURL,sendToURL,getURL,reset,dispose});
+    return Object.freeze({URLRequest,URLRequestHeader,URLRequestMethod,URLVariables,URLLoader,URLLoaderDataFormat,ProgressEvent,IOErrorEvent,HTTPStatusEvent,LoadVars,legacyRequestHeaders,loadBytes,mediaSource,probeMediaBytes,publicationOrigin,preflightResources,registerResources,unregisterResources,withResourcePrefix,scoped,prepareNavigation,navigateToURL,sendToURL,getURL,reset,dispose});
   }
   const api=Object.freeze({create});if(typeof module!=='undefined'&&module.exports)module.exports=api;else global.NeoFlashNet=api;
 })(globalThis);

@@ -23,6 +23,8 @@ pub(super) struct SwfDictionaryCompiler<'a> {
     pub(super) symbol_char_ids: BTreeMap<String, u16>,
     pub(super) button_variant_ids: BTreeMap<(String, String), u16>,
     pub(super) sprite_variant_ids: BTreeMap<String, u16>,
+    pub(super) graphic_frame_ids: BTreeMap<(String, u32), u16>,
+    pub(super) graphic_compile_stack: BTreeSet<(String, u32)>,
     pub(super) avm1_exports: Vec<(u16, String)>,
     pub(super) avm2_symbol_classes: Vec<(u16, String)>,
     pub(super) avm2_symbol_kinds: BTreeMap<String, SymbolKind>,
@@ -91,6 +93,46 @@ pub(super) fn spec_qname(spec: &AbcClassSpec) -> String {
     }
 }
 
+fn swf_instance_frame_from_age(playback: InstancePlayback, age: u32, frame_count: u32) -> u32 {
+    let count = frame_count.max(1);
+    match playback {
+        InstancePlayback::Independent | InstancePlayback::Loop => age % count,
+        InstancePlayback::LoopFrom(start) => age.saturating_add(start) % count,
+        InstancePlayback::PlayOnce => age.min(count - 1),
+        InstancePlayback::PlayOnceFrom(start) => age.saturating_add(start).min(count - 1),
+        InstancePlayback::SingleFrame(frame) => frame.min(count - 1),
+    }
+}
+
+fn layer_syncs_symbol_at_frame(
+    layer: &Layer,
+    active_k_idx: Option<usize>,
+    element_id: &str,
+) -> bool {
+    let Some(k_idx) = active_k_idx else {
+        return false;
+    };
+    let kf = &layer.keyframes[k_idx];
+    if kf.keyed_properties.is_some() || (kf.tween.is_some() && kf.tween_kind == TweenKind::Motion) {
+        let Some(span_start) = layer.keyframes[..=k_idx]
+            .iter()
+            .rfind(|k| k.keyed_properties.is_none())
+        else {
+            return false;
+        };
+        if span_start.tween.is_none() || span_start.tween_kind != TweenKind::Motion {
+            return false;
+        }
+        if span_start.motion_tracks.is_empty() {
+            span_start.sync_symbols
+        } else {
+            span_start.motion_sync_symbols_for(element_id)
+        }
+    } else {
+        kf.tween.is_some() && kf.tween_kind == TweenKind::Classic && kf.sync_symbols
+    }
+}
+
 impl<'a> SwfDictionaryCompiler<'a> {
     pub(super) fn new(project: &'a Project, options: &'a SwfPublishOptions) -> Self {
         Self {
@@ -114,6 +156,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
             symbol_char_ids: BTreeMap::new(),
             button_variant_ids: BTreeMap::new(),
             sprite_variant_ids: BTreeMap::new(),
+            graphic_frame_ids: BTreeMap::new(),
+            graphic_compile_stack: BTreeSet::new(),
             avm1_exports: Vec::new(),
             avm2_symbol_classes: Vec::new(),
             avm2_symbol_kinds: BTreeMap::new(),
@@ -343,7 +387,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                             .insert((symbol_id.clone(), key), cid);
                         return Ok(Some(cid));
                     }
-                    if eff_kind != SymbolKind::Button && sym.kind == SymbolKind::Button {
+                    if eff_kind == SymbolKind::MovieClip && sym.kind != SymbolKind::MovieClip {
                         if let Some(&sid) = self.sprite_variant_ids.get(symbol_id) {
                             return Ok(Some(sid));
                         }
@@ -605,9 +649,30 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     continue;
                 };
                 for (element_offset, el) in kf.elements.iter().enumerate() {
-                    let Some(cid) =
-                        self.ensure_timeline_element_character(el, kf.bitmap_fill(&el.id))?
-                    else {
+                    let synced_cid = if let ElementKind::Instance {
+                        symbol_id,
+                        playback,
+                    } = &el.kind
+                        && let Some(child_sym) = self.project.symbol(symbol_id)
+                        && el.effective_symbol_kind_for(child_sym) == SymbolKind::Graphic
+                    {
+                        let count = child_sym.timeline.frame_count.max(1);
+                        let age = state_frame.saturating_sub(neoflash_core::placement_start(
+                            layer,
+                            state_frame,
+                            &el.id,
+                        ));
+                        let child_frame = swf_instance_frame_from_age(*playback, age, count);
+                        Some(self.ensure_synced_graphic_frame_character(symbol_id, child_frame)?)
+                    } else {
+                        None
+                    };
+                    let Some(cid) = (match synced_cid {
+                        Some(res) => res,
+                        None => {
+                            self.ensure_timeline_element_character(el, kf.bitmap_fill(&el.id))?
+                        }
+                    }) else {
                         continue;
                     };
                     // Button states may use different characters at the same depth as long as
@@ -772,12 +837,58 @@ impl<'a> SwfDictionaryCompiler<'a> {
         Ok(button_id)
     }
 
+    pub(super) fn ensure_synced_graphic_frame_character(
+        &mut self,
+        symbol_id: &str,
+        child_frame: u32,
+    ) -> Result<Option<u16>, ExportError> {
+        let Some(sym) = self.project.symbol(symbol_id).cloned() else {
+            return Ok(None);
+        };
+        let count = sym.timeline.frame_count.max(1);
+        let clamped_frame = child_frame.min(count - 1);
+        let cache_key = (symbol_id.to_owned(), clamped_frame);
+        if let Some(&existing) = self.graphic_frame_ids.get(&cache_key) {
+            return Ok(Some(existing));
+        }
+        if !self.graphic_compile_stack.insert(cache_key.clone()) {
+            return Ok(self.symbol_char_ids.get(symbol_id).copied());
+        }
+        let res = self.build_timeline_tags_inner(&sym.timeline, false, Some(clamped_frame));
+        self.graphic_compile_stack.remove(&cache_key);
+        let (sprite_tags, frame_count) = res?;
+        let sprite_key = (frame_count, crate::sha256_bytes(&sprite_tags));
+        if let Some(&existing) = self.anonymous_sprites.get(&sprite_key) {
+            self.graphic_frame_ids.insert(cache_key, existing);
+            return Ok(Some(existing));
+        }
+        let sid = self.alloc_char_id();
+        self.anonymous_sprites.insert(sprite_key, sid);
+        let mut w = SwfBitWriter::new();
+        w.u16(sid);
+        w.u16(frame_count);
+        w.bytes(&sprite_tags);
+        self.root_tags.write_tag(39, &w.buf);
+        self.graphic_frame_ids.insert(cache_key, sid);
+        Ok(Some(sid))
+    }
+
     pub(super) fn build_timeline_tags(
         &mut self,
         timeline: &Timeline,
         is_root: bool,
     ) -> Result<(Vec<u8>, u16), ExportError> {
+        self.build_timeline_tags_inner(timeline, is_root, None)
+    }
+
+    fn build_timeline_tags_inner(
+        &mut self,
+        timeline: &Timeline,
+        is_root: bool,
+        single_frame: Option<u32>,
+    ) -> Result<(Vec<u8>, u16), ExportError> {
         let total_frames = timeline.frame_count.max(1);
+        let visual_only = single_frame.is_some();
         let layout = compute_swf_timeline_layout(timeline).map_err(|issue| {
             ExportError::Options(format!(
                 "SWF timeline layout is not representable: {issue:?}"
@@ -808,6 +919,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     && kf.tween_kind == TweenKind::Shape
                     && let Some(next_kf) = layer.keyframes.get(k_idx + 1)
                     && next_kf.frame < effective_end
+                    && single_frame.is_none_or(|tf| kf.frame <= tf && tf <= next_kf.frame)
                     && let Some(morph) = prepare_morph_keys(kf, next_kf)
                 {
                     let morph_id = self.alloc_char_id();
@@ -816,18 +928,32 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     morph_spans.insert((l_idx, k_idx), (morph_id, kf.frame, next_kf.frame, easing));
                     continue;
                 }
-                for el in &kf.elements {
-                    let _ = self.ensure_timeline_element_character(el, kf.bitmap_fill(&el.id))?;
+                if !visual_only {
+                    for el in &kf.elements {
+                        if let ElementKind::Instance { symbol_id, .. } = &el.kind
+                            && self.project.symbol(symbol_id).is_some_and(|s| {
+                                el.effective_symbol_kind_for(s) == SymbolKind::Graphic
+                            })
+                        {
+                            continue;
+                        }
+                        let _ =
+                            self.ensure_timeline_element_character(el, kf.bitmap_fill(&el.id))?;
+                    }
                 }
             }
         }
 
-        let stream_plan = plan_timeline_stream_sounds(
-            timeline,
-            total_frames,
-            self.project.fps.clamp(1, 255),
-            &self.stream_sounds,
-        );
+        let stream_plan = if visual_only {
+            TimelineStreamPlan::default()
+        } else {
+            plan_timeline_stream_sounds(
+                timeline,
+                total_frames,
+                self.project.fps.clamp(1, 255),
+                &self.stream_sounds,
+            )
+        };
         // Ensure fallback DefineSound entries exist if overlapping Stream sounds fell back to StartSound.
         for &(l_idx, f_idx) in &stream_plan.fallback_event_frames {
             if let Some(snd) = timeline
@@ -859,7 +985,14 @@ impl<'a> SwfDictionaryCompiler<'a> {
             .map(|(idx, layer)| (layer.id.as_str(), idx))
             .collect();
 
-        for frame in 0..total_frames {
+        let frame_range = if let Some(tf) = single_frame {
+            let clamped = tf.min(total_frames - 1);
+            clamped..(clamped + 1)
+        } else {
+            0..total_frames
+        };
+
+        for frame in frame_range {
             let mut next_slots: BTreeMap<u16, SlotPlacement> = BTreeMap::new();
             let mut frame_labels: Vec<(&str, bool)> = Vec::new();
             let mut frame_sounds: Vec<&FrameSound> = Vec::new();
@@ -871,7 +1004,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     .end_frame
                     .unwrap_or(total_frames)
                     .min(total_frames);
-                if frame < effective_end {
+                if !visual_only && frame < effective_end {
                     for kf in &layer.keyframes {
                         if kf.frame == frame {
                             if kf.is_navigable_label() {
@@ -942,6 +1075,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     next_slots.insert(
                         base_depth,
                         SlotPlacement {
+                            element_id: start_el.id.clone(),
                             character_id: morph_id,
                             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                             color_transform: start_el.transform.color_transform,
@@ -962,11 +1096,49 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 // Evaluate layer at `frame`
                 let sampled_elements = neoflash_core::sample_layer_in(timeline, layer, frame);
                 for (e_offset, el) in sampled_elements.iter().enumerate() {
-                    let Some(cid) = self.ensure_timeline_element_character(
-                        el,
-                        active_k_idx.and_then(|k| layer.keyframes[k].bitmap_fill(&el.id)),
-                    )?
-                    else {
+                    let synced_cid = if let ElementKind::Instance {
+                        symbol_id,
+                        playback,
+                    } = &el.kind
+                        && let Some(child_sym) = self.project.symbol(symbol_id)
+                    {
+                        let eff_kind = el.effective_symbol_kind_for(child_sym);
+                        let synced_layer = layer_syncs_symbol_at_frame(layer, active_k_idx, &el.id);
+                        let sync_instance = eff_kind == SymbolKind::Graphic
+                            || (eff_kind == SymbolKind::MovieClip
+                                && (synced_layer
+                                    || matches!(
+                                        playback,
+                                        InstancePlayback::SingleFrame(_)
+                                            | InstancePlayback::PlayOnce
+                                            | InstancePlayback::PlayOnceFrom(_)
+                                    )));
+                        if sync_instance {
+                            let count = child_sym.timeline.frame_count.max(1);
+                            let age = if synced_layer {
+                                frame
+                            } else {
+                                frame.saturating_sub(neoflash_core::placement_start(
+                                    layer, frame, &el.id,
+                                ))
+                            };
+                            let child_frame = swf_instance_frame_from_age(*playback, age, count);
+                            Some(
+                                self.ensure_synced_graphic_frame_character(symbol_id, child_frame)?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(cid) = (match synced_cid {
+                        Some(res) => res,
+                        None => self.ensure_timeline_element_character(
+                            el,
+                            active_k_idx.and_then(|k| layer.keyframes[k].bitmap_fill(&el.id)),
+                        )?,
+                    }) else {
                         continue;
                     };
                     let depth = base_depth
@@ -977,7 +1149,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         .expect("display depth is checked by SWF preflight");
                     let is_button_inst =
                         el.effective_symbol_kind(self.project) == Some(SymbolKind::Button);
-                    let clip_actions = if !self.options.profile.is_avm2()
+                    let clip_actions = if !visual_only
+                        && !self.options.profile.is_avm2()
                         && !self.options.scriptless_mode
                         && !is_button_inst
                     {
@@ -995,6 +1168,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     next_slots.insert(
                         depth,
                         SlotPlacement {
+                            element_id: el.id.clone(),
                             character_id: cid,
                             matrix: transform_matrix(el.transform),
                             color_transform: el.transform.color_transform,
@@ -1034,7 +1208,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
 
             // Pre-placement DoAction: scripts owned by a top Actions layer above all placed art
             // on this frame (such as SWF frames where DoAction preceded PlaceObject2).
-            if !self.options.profile.is_avm2() && !self.options.scriptless_mode {
+            if !visual_only && !self.options.profile.is_avm2() && !self.options.scriptless_mode {
                 for fs in &timeline.scripts {
                     let is_pre_place = fs
                         .layer
@@ -1082,7 +1256,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         write_place_object_tag(&mut stream_tags, depth, slot, None);
                     }
                     Some(prev) if !prev.same_state(slot) => {
-                        let is_move = prev.character_id == slot.character_id
+                        let is_move = prev.element_id == slot.element_id
+                            && prev.character_id == slot.character_id
                             && prev.name == slot.name
                             && prev.clip_depth == slot.clip_depth
                             && prev.clip_actions == slot.clip_actions
@@ -1118,7 +1293,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 }
             }
 
-            if !self.options.profile.is_avm2() && !self.options.scriptless_mode {
+            if !visual_only && !self.options.profile.is_avm2() && !self.options.scriptless_mode {
                 for fs in &timeline.scripts {
                     let is_pre_place = fs
                         .layer
@@ -1169,7 +1344,12 @@ impl<'a> SwfDictionaryCompiler<'a> {
             }
         }
 
-        let frame_count = u16::try_from(total_frames)
+        let emitted_frames = if single_frame.is_some() {
+            1
+        } else {
+            total_frames
+        };
+        let frame_count = u16::try_from(emitted_frames)
             .map_err(|_| ExportError::Options("SWF timeline exceeds 65535 frames".to_owned()))?;
         if is_root {
             Ok((Vec::new(), frame_count))
@@ -1201,6 +1381,19 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     }
                 }
             }
+        }
+
+        if sym.kind == SymbolKind::Graphic
+            && sym
+                .linkage_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && sym
+                .class_name
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Ok(());
         }
 
         let char_id = if sym.kind == SymbolKind::Button {

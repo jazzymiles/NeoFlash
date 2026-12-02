@@ -3,7 +3,7 @@
 use super::effects::HeadlessEffectTransaction;
 use super::import_export::{
     BatchImportSpec, ExportSpec, export_project_with_spec, import_project_with_spec,
-    parse_library_folder_flag, plan_export_effects,
+    parse_library_folder_flag, plan_export_effects, preplan_export_sequence_directory,
 };
 use super::jsfl_fs::{
     JsflExecRequest, execute_jsfl_on_project, jsfl_value_to_json, read_jsfl_source_file,
@@ -603,6 +603,9 @@ fn run_cmd_batch<R: Read, W1: Write>(
     };
     for op in &ops {
         op.validate_effects(final_save_target.as_deref())?;
+        if let BatchOp::Export(spec) = op {
+            preplan_export_sequence_directory(spec, &effects)?;
+        }
     }
 
     let result = run_batch_transaction(
@@ -1610,6 +1613,109 @@ fn execute_batch_op(
                     "element_id": eid,
                     "event": format!("{obj_event:?}").to_ascii_lowercase(),
                 }));
+            }
+
+            if let Some(layer_sel) = layer.as_deref() {
+                let layer_idx = resolve_layer_index(&sym.timeline, layer_sel)?;
+                if sym.timeline.layers[layer_idx].properties.role == LayerRole::Folder {
+                    return Err(CliError::runtime(
+                        "invalid_layer",
+                        format!(
+                            "Folder layer '{}' cannot own a frame script",
+                            sym.timeline.layers[layer_idx].name
+                        ),
+                    ));
+                }
+                let layer_id = sym.timeline.layers[layer_idx].id.clone();
+                let first_non_folder_idx = sym
+                    .timeline
+                    .layers
+                    .iter()
+                    .position(|l| l.properties.role != LayerRole::Folder);
+                let match_idx = sym
+                    .timeline
+                    .scripts
+                    .iter()
+                    .position(|s| s.frame == frame && s.layer.as_deref() == Some(layer_id.as_str()))
+                    .or_else(|| {
+                        if first_non_folder_idx == Some(layer_idx)
+                            && sym
+                                .timeline
+                                .scripts
+                                .iter()
+                                .filter(|s| s.frame == frame)
+                                .count()
+                                == 1
+                        {
+                            sym.timeline
+                                .scripts
+                                .iter()
+                                .position(|s| s.frame == frame && s.layer.is_none())
+                        } else {
+                            None
+                        }
+                    });
+                let resolved_lang = match match_idx {
+                    Some(idx) => explicit_lang.unwrap_or(sym.timeline.scripts[idx].script.language),
+                    None => explicit_lang.unwrap_or(sym_default_lang),
+                };
+                if remove_empty && source.trim().is_empty() {
+                    if let Some(idx) = match_idx {
+                        sym.timeline.scripts.remove(idx);
+                    }
+                    sym.timeline
+                        .scripts
+                        .retain(|s| !(s.frame == frame && s.layer.as_deref() == Some(&layer_id)));
+                } else {
+                    if frame >= sym.timeline.frame_count {
+                        sym.timeline.frame_count = frame + 1;
+                    }
+                    if let Some(end) = &mut sym.timeline.layers[layer_idx].properties.end_frame
+                        && *end <= frame
+                    {
+                        *end = frame + 1;
+                    }
+                    if let Some(idx) = match_idx {
+                        sym.timeline.scripts[idx].layer = Some(layer_id.clone());
+                        sym.timeline.scripts[idx].script = Script {
+                            language: resolved_lang,
+                            source,
+                        };
+                    } else {
+                        sym.timeline.scripts.push(FrameScript {
+                            layer: Some(layer_id.clone()),
+                            frame,
+                            script: Script {
+                                language: resolved_lang,
+                                source,
+                            },
+                        });
+                        sym.timeline.scripts.sort_by_key(|s| s.frame);
+                    }
+                }
+                upgrade_project_format_versions(project);
+                return Ok(json!({
+                    "target": "frame",
+                    "symbol_id": sym_id,
+                    "layer_id": layer_id,
+                    "frame": frame,
+                    "language": format!("{resolved_lang:?}").to_ascii_lowercase(),
+                }));
+            }
+
+            let scripts_at_frame_count = sym
+                .timeline
+                .scripts
+                .iter()
+                .filter(|s| s.frame == frame)
+                .count();
+            if scripts_at_frame_count >= 2 {
+                return Err(CliError::usage(
+                    "ambiguous_script_layer",
+                    format!(
+                        "Multiple frame scripts exist at frame {frame} across different layers; specify 'layer' explicitly"
+                    ),
+                ));
             }
 
             let resolved_lang =

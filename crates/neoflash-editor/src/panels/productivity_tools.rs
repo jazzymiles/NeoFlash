@@ -121,13 +121,13 @@ fn start_and_digits_row(
             .add(
                 Field::new(&mut digits, "Pad digits")
                     .prefix("Digits")
-                    .range(min_digits..=8.0)
+                    .range(min_digits..=8.0_f64.max(min_digits))
                     .decimals(0)
                     .width(metrics::field_s()),
             )
             .changed()
         {
-            *pad_digits = digits.round().clamp(min_digits, 8.0) as usize;
+            *pad_digits = digits.round().clamp(min_digits, 8.0_f64.max(min_digits)) as usize;
         }
     });
 }
@@ -408,16 +408,241 @@ impl Default for RandomizeSelectionConfig {
 // 3. String Sanitization, Unused Scanning & Deterministic PRNG Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Internal system resource paths that store portable document settings rather than user media.
+/// Internal system resource paths that store portable document settings rather than user media (`ED-43`).
 pub(crate) fn is_internal_system_resource_path(path: &str) -> bool {
-    path.eq_ignore_ascii_case(Project::SWATCHES_RESOURCE_PATH)
-        || path.eq_ignore_ascii_case(Project::GLOBAL_SWATCHES_RESOURCE_PATH)
-        || path.eq_ignore_ascii_case(Project::VECTOR_STYLES_RESOURCE_PATH)
-        || path.eq_ignore_ascii_case(Project::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
-        || path.eq_ignore_ascii_case(Project::SHARED_LIBRARIES_RESOURCE_PATH)
-        || path.eq_ignore_ascii_case(Project::PUBLISH_SETTINGS_RESOURCE_PATH)
-        || path.eq_ignore_ascii_case("publish/profiles.json")
-        || path.eq_ignore_ascii_case("fonts/embedding.json")
+    let trimmed = path.trim();
+    trimmed.eq_ignore_ascii_case(Project::SWATCHES_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::GLOBAL_SWATCHES_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::VECTOR_STYLES_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::SHARED_LIBRARIES_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::PUBLISH_SETTINGS_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::FONTS_METADATA_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case(Project::FONT_EMBEDDING_RESOURCE_PATH)
+        || trimmed.eq_ignore_ascii_case("publish/profiles.json")
+        || trimmed.eq_ignore_ascii_case("fonts/embedding.json")
+        || trimmed.starts_with("neoflash/")
+}
+
+#[derive(Default)]
+struct ScriptReferenceAnalysis {
+    literals: HashSet<String>,
+    identifiers: HashSet<String>,
+    has_dynamic_asset_load: bool,
+    has_dynamic_symbol_lookup: bool,
+}
+
+fn collect_project_script_references(project: &Project) -> ScriptReferenceAnalysis {
+    let mut analysis = ScriptReferenceAnalysis::default();
+    let mut scripts: Vec<&str> = Vec::new();
+    for unit in &project.sources {
+        if !unit.source.trim().is_empty() {
+            scripts.push(unit.source.as_str());
+        }
+    }
+    for sym in &project.symbols {
+        for fs in &sym.timeline.scripts {
+            if !fs.script.source.trim().is_empty() {
+                scripts.push(fs.script.source.as_str());
+            }
+        }
+        for layer in &sym.timeline.layers {
+            for key in &layer.keyframes {
+                for el in &key.elements {
+                    for os in &el.scripts {
+                        if !os.script.source.trim().is_empty() {
+                            scripts.push(os.script.source.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const ASSET_LOAD_CALLS: &[&str] = &[
+        "attachSound",
+        "loadSound",
+        "loadMovie",
+        "loadMovieNum",
+        "loadClip",
+        "URLRequest",
+        "NetStream",
+        "fetch",
+        "attachBitmap",
+        "loadBytes",
+    ];
+    const SYMBOL_LOOKUP_CALLS: &[&str] = &["attachMovie", "getDefinitionByName"];
+
+    for src in scripts {
+        let bytes = src.as_bytes();
+        let mut code_no_comments = String::with_capacity(src.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    code_no_comments.push('\n');
+                    continue;
+                }
+                if bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    code_no_comments.push(' ');
+                    continue;
+                }
+            }
+            if b == b'"' || b == b'\'' || b == b'`' {
+                let quote = b;
+                i += 1;
+                let mut lit = String::new();
+                let mut interpolated = false;
+                while i < bytes.len() && bytes[i] != quote {
+                    if quote == b'`'
+                        && bytes[i] == b'$'
+                        && i + 1 < bytes.len()
+                        && bytes[i + 1] == b'{'
+                    {
+                        interpolated = true;
+                    }
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let ch = src[i..].chars().next().unwrap_or(' ');
+                        lit.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        let ch = src[i..].chars().next().unwrap_or(' ');
+                        lit.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                if interpolated {
+                    analysis.has_dynamic_asset_load = true;
+                }
+                if !lit.is_empty() {
+                    analysis.literals.insert(lit);
+                }
+                code_no_comments.push_str("\"\"");
+                continue;
+            }
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            code_no_comments.push(ch);
+            i += ch.len_utf8();
+        }
+
+        // Tokenize identifiers and inspect call-argument shapes on comment/string-sanitized code.
+        let cb = code_no_comments.as_bytes();
+        let mut k = 0usize;
+        while k < cb.len() {
+            let ch = code_no_comments[k..].chars().next().unwrap_or(' ');
+            if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+                let start = k;
+                k += ch.len_utf8();
+                while k < cb.len() {
+                    let next = code_no_comments[k..].chars().next().unwrap_or(' ');
+                    if next.is_ascii_alphanumeric() || next == '_' || next == '$' || next == '.' {
+                        k += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let token = &code_no_comments[start..k];
+                let bare = token.rsplit('.').next().unwrap_or(token);
+                analysis.identifiers.insert(token.to_owned());
+                if bare != token {
+                    analysis.identifiers.insert(bare.to_owned());
+                }
+                let rest = code_no_comments[k..].trim_start();
+                if let Some(after_paren) = rest.strip_prefix('(') {
+                    let arg = after_paren.trim_start();
+                    // Plain string literal collapsed to `""` followed immediately by `)` or `,`.
+                    let is_plain_literal_arg =
+                        arg.starts_with("\"\"") && arg[2..].trim_start().starts_with([')', ',']);
+                    if !arg.starts_with(')') && !is_plain_literal_arg {
+                        if ASSET_LOAD_CALLS.contains(&bare) {
+                            analysis.has_dynamic_asset_load = true;
+                        }
+                        if SYMBOL_LOOKUP_CALLS.contains(&bare) {
+                            analysis.has_dynamic_symbol_lookup = true;
+                        }
+                    }
+                }
+            } else {
+                k += ch.len_utf8();
+            }
+        }
+    }
+    analysis
+}
+
+fn resource_referenced_by_scripts(
+    res: &neoflash_core::ResourceUnit,
+    refs: &ScriptReferenceAnalysis,
+) -> bool {
+    if refs.has_dynamic_asset_load {
+        return true;
+    }
+    if refs.literals.is_empty() {
+        return false;
+    }
+    let normalized = res
+        .path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_owned();
+    let basename = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let stem = basename.rsplit_once('.').map_or(basename, |(s, _)| s);
+    let first_dot_stem = basename.split_once('.').map_or(basename, |(s, _)| s);
+    [
+        res.id.as_str(),
+        normalized.as_str(),
+        basename,
+        stem,
+        first_dot_stem,
+    ]
+    .into_iter()
+    .filter(|cand| !cand.is_empty())
+    .any(|cand| refs.literals.contains(cand))
+}
+
+fn symbol_referenced_by_scripts(
+    sym: &neoflash_core::Symbol,
+    refs: &ScriptReferenceAnalysis,
+) -> bool {
+    if refs.has_dynamic_symbol_lookup {
+        return true;
+    }
+    if refs.literals.contains(&sym.id) || refs.literals.contains(&sym.name) {
+        return true;
+    }
+    if let Some(linkage) = sym.linkage_id.as_deref().map(str::trim)
+        && !linkage.is_empty()
+        && (refs.literals.contains(linkage) || refs.identifiers.contains(linkage))
+    {
+        return true;
+    }
+    if let Some(cls) = sym.class_name.as_deref().map(str::trim)
+        && !cls.is_empty()
+    {
+        let short = cls.rsplit('.').next().unwrap_or(cls);
+        if refs.literals.contains(cls)
+            || refs.identifiers.contains(cls)
+            || refs.identifiers.contains(short)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Convert an arbitrary symbol or resource name into a valid ActionScript `PascalCase` class identifier.
@@ -534,12 +759,16 @@ pub fn symbol_has_linkage(project: &Project, symbol_id: &str) -> bool {
 ///   or `Keyframe.video` across used symbols/scenes, or internal metadata resources.
 pub fn scan_unused_library_items(project: &Project) -> UnusedLibraryReport {
     let scene_set: HashSet<Id> = project.scene_ids().into_iter().collect();
+    let script_refs = collect_project_script_references(project);
 
-    // Seed reachable symbols with all scenes (including root) and all linkage-exported symbols.
+    // Seed reachable symbols with all scenes (including root), linkage-exported symbols, and
+    // symbols referenced by scripts (`ED-43`).
     let mut reachable_symbols: HashSet<Id> = HashSet::new();
     let mut stack: Vec<Id> = Vec::new();
     for sym in &project.symbols {
-        if (scene_set.contains(&sym.id) || symbol_has_linkage(project, &sym.id))
+        if (scene_set.contains(&sym.id)
+            || symbol_has_linkage(project, &sym.id)
+            || symbol_referenced_by_scripts(sym, &script_refs))
             && reachable_symbols.insert(sym.id.clone())
         {
             stack.push(sym.id.clone());
@@ -601,7 +830,11 @@ pub fn scan_unused_library_items(project: &Project) -> UnusedLibraryReport {
         }
     }
     for res in &project.resources {
-        if is_internal_system_resource_path(&res.path) {
+        if Project::is_internal_metadata_resource(res)
+            || is_internal_system_resource_path(&res.path)
+            || neoflash_export::is_font_resource(res)
+            || resource_referenced_by_scripts(res, &script_refs)
+        {
             continue;
         }
         if !used_resources.contains(&res.id) {
@@ -737,13 +970,17 @@ impl Editor {
 
         let mut resources_renamed = 0usize;
         if matches!(config.target, BatchRenameTarget::AllItems) {
+            let script_refs = collect_project_script_references(&candidate);
             let mut occupied_lower: HashSet<String> = candidate
                 .resources
                 .iter()
                 .map(|r| r.path.to_lowercase())
                 .collect();
             for (idx, res) in candidate.resources.iter_mut().enumerate() {
-                if is_internal_system_resource_path(&res.path) {
+                if Project::is_internal_metadata_resource(res)
+                    || is_internal_system_resource_path(&res.path)
+                    || resource_referenced_by_scripts(res, &script_refs)
+                {
                     continue;
                 }
                 let path_obj = Path::new(&res.path);

@@ -8,7 +8,8 @@ pub(super) fn render_element(
     bitmap_fills: &[AuthoredBitmapFill],
     frame_video_resource: Option<&str>,
     ctx: &ExportContext,
-) -> (Vec<String>, bool) {
+    location: &str,
+) -> Result<(Vec<String>, bool), ImportError> {
     let ct = element
         .transform
         .color_transform
@@ -28,25 +29,27 @@ pub(super) fn render_element(
             playback,
         } => {
             let Some(sym_info) = ctx.symbols.get(symbol_id) else {
-                return (Vec::new(), false);
+                return Ok((Vec::new(), false));
             };
-            (
-                vec![render_symbol_instance(element, sym_info, *playback, ct)],
+            Ok((
+                vec![render_symbol_instance(
+                    element, sym_info, *playback, ct, location,
+                )?],
                 false,
-            )
+            ))
         }
         ElementKind::Bitmap { resource_id, .. } => {
             let Some(bmp_info) = ctx.bitmaps.get(resource_id) else {
-                return (Vec::new(), false);
+                return Ok((Vec::new(), false));
             };
-            (vec![render_bitmap_instance(element, bmp_info)], false)
+            Ok((vec![render_bitmap_instance(element, bmp_info)], false))
         }
         ElementKind::Text {
             text,
             font_family,
             font_size,
             color,
-        } => (
+        } => Ok((
             vec![render_plain_static_text(
                 element,
                 text,
@@ -55,7 +58,7 @@ pub(super) fn render_element(
                 ct.apply(*color),
             )],
             false,
-        ),
+        )),
         ElementKind::TextBox {
             text,
             width,
@@ -63,12 +66,12 @@ pub(super) fn render_element(
             format,
             word_wrap,
             multiline,
-        } => (
+        } => Ok((
             vec![render_textbox_element(
                 element, text, *width, *height, *word_wrap, *multiline, format, ct,
             )],
             false,
-        ),
+        )),
         ElementKind::Rectangle {
             width,
             height,
@@ -77,13 +80,13 @@ pub(super) fn render_element(
             stroke_width,
         } => {
             if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
-                return (Vec::new(), true);
+                return Ok((Vec::new(), true));
             }
             let eff_fill = ct.apply(*fill);
             let eff_stroke = ct.apply(*stroke);
             let has_stroke = *stroke_width > 0.0 && eff_stroke[3] > 0;
             if !has_stroke && !element.has_parametric_options() && fill_bitmap.is_none() {
-                (
+                Ok((
                     vec![render_primitive_object(
                         "DOMRectangleObject",
                         element,
@@ -92,12 +95,13 @@ pub(super) fn render_element(
                         eff_fill,
                     )],
                     true,
-                )
-            } else if let Some((commands, _)) = element.to_path_commands() {
-                (
+                ))
+            } else if let Some((commands, fill_rule)) = element.to_path_commands() {
+                Ok((
                     render_dom_shapes(
                         element,
                         &commands,
+                        fill_rule,
                         ShapePaintSpec {
                             fill_color: eff_fill,
                             fill_gradient: None,
@@ -106,11 +110,12 @@ pub(super) fn render_element(
                             stroke_gradient: None,
                             stroke_width: *stroke_width,
                         },
-                    ),
+                        location,
+                    )?,
                     true,
-                )
+                ))
             } else {
-                (Vec::new(), true)
+                Ok((Vec::new(), true))
             }
         }
         ElementKind::Ellipse {
@@ -121,7 +126,7 @@ pub(super) fn render_element(
             stroke_width,
         } => {
             if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
-                return (Vec::new(), true);
+                return Ok((Vec::new(), true));
             }
             let close_path = element.oval_options().close_path;
             let eff_fill = if close_path {
@@ -132,7 +137,7 @@ pub(super) fn render_element(
             let eff_stroke = ct.apply(*stroke);
             let has_stroke = *stroke_width > 0.0 && eff_stroke[3] > 0;
             if !has_stroke && !element.has_parametric_options() && fill_bitmap.is_none() {
-                (
+                Ok((
                     vec![render_primitive_object(
                         "DOMOvalObject",
                         element,
@@ -141,12 +146,13 @@ pub(super) fn render_element(
                         eff_fill,
                     )],
                     true,
-                )
-            } else if let Some((commands, _)) = element.to_path_commands() {
-                (
+                ))
+            } else if let Some((commands, fill_rule)) = element.to_path_commands() {
+                Ok((
                     render_dom_shapes(
                         element,
                         &commands,
+                        fill_rule,
                         ShapePaintSpec {
                             fill_color: eff_fill,
                             fill_gradient: None,
@@ -155,23 +161,25 @@ pub(super) fn render_element(
                             stroke_gradient: None,
                             stroke_width: *stroke_width,
                         },
-                    ),
+                        location,
+                    )?,
                     true,
-                )
+                ))
             } else {
-                (Vec::new(), true)
+                Ok((Vec::new(), true))
             }
         }
         ElementKind::Path {
             commands,
+            fill_rule,
             fill,
             stroke,
             stroke_width,
-            ..
-        } => (
+        } => Ok((
             render_dom_shapes(
                 element,
                 commands,
+                *fill_rule,
                 ShapePaintSpec {
                     fill_color: ct.apply(*fill),
                     fill_gradient: None,
@@ -180,21 +188,23 @@ pub(super) fn render_element(
                     stroke_gradient: None,
                     stroke_width: *stroke_width,
                 },
-            ),
+                location,
+            )?,
             true,
-        ),
+        )),
         ElementKind::PaintedPath {
             commands,
+            fill_rule,
             fill,
             stroke,
             fill_gradient,
             stroke_gradient,
             stroke_width,
-            ..
-        } => (
+        } => Ok((
             render_dom_shapes(
                 element,
                 commands,
+                *fill_rule,
                 ShapePaintSpec {
                     fill_color: ct.apply(*fill),
                     fill_gradient: fill_gradient.as_ref().map(|g| transform_gradient(g, ct)),
@@ -203,18 +213,19 @@ pub(super) fn render_element(
                     stroke_gradient: stroke_gradient.as_ref().map(|g| transform_gradient(g, ct)),
                     stroke_width: *stroke_width,
                 },
-            ),
+                location,
+            )?,
             true,
-        ),
+        )),
         ElementKind::Video { width, height } => {
             let eff_res = frame_video_resource
                 .filter(|rid| ctx.embedded_video_ids.contains(*rid))
                 .map(str::to_owned);
             let key = (eff_res, video_size_key(*width, *height));
             if let Some(vid_info) = ctx.videos.get(&key) {
-                (vec![render_video_instance(element, vid_info)], false)
+                Ok((vec![render_video_instance(element, vid_info)], false))
             } else {
-                (Vec::new(), false)
+                Ok((Vec::new(), false))
             }
         }
     }
@@ -243,7 +254,8 @@ pub(super) fn render_symbol_instance(
     sym_info: &SymbolExport,
     playback: InstancePlayback,
     ct: ColorTransform,
-) -> String {
+    location: &str,
+) -> Result<String, ImportError> {
     let mut xml = String::with_capacity(256);
     write!(
         xml,
@@ -337,7 +349,7 @@ pub(super) fn render_symbol_instance(
     let mut children = String::new();
     append_matrix_and_pivot(&mut children, element.transform);
     append_instance_color(&mut children, ct);
-    append_instance_filters(&mut children, &element.filters);
+    append_instance_filters(&mut children, &element.filters, location)?;
     append_object_actionscript(&mut children, &element.scripts);
 
     if children.is_empty() {
@@ -347,24 +359,30 @@ pub(super) fn render_symbol_instance(
         xml.push_str(&children);
         xml.push_str("</DOMSymbolInstance>");
     }
-    xml
+    Ok(xml)
 }
 
-pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) {
+pub(super) fn append_instance_filters(
+    out: &mut String,
+    filters: &[FilterSpec],
+    location: &str,
+) -> Result<(), ImportError> {
     if filters.is_empty() {
-        return;
+        return Ok(());
     }
     out.push_str("  <filters>\n");
     for filter in filters {
+        let q = filter.quality_level();
+        let enabled_attr = if filter.is_enabled() {
+            ""
+        } else {
+            " isEnabled=\"false\""
+        };
         match filter {
-            FilterSpec::Blur {
-                blur_x,
-                blur_y,
-                quality,
-            } => {
+            FilterSpec::Blur { blur_x, blur_y, .. } => {
                 writeln!(
                     out,
-                    "    <BlurFilter blurX=\"{}\" blurY=\"{}\" quality=\"{quality}\"/>",
+                    "    <BlurFilter blurX=\"{}\" blurY=\"{}\" quality=\"{q}\"{enabled_attr}/>",
                     fmt_num(*blur_x),
                     fmt_num(*blur_y),
                 )
@@ -376,13 +394,13 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 blur_x,
                 blur_y,
                 strength,
-                quality,
                 inner,
                 knockout,
+                ..
             } => {
                 write!(
                     out,
-                    "    <GlowFilter blurX=\"{}\" blurY=\"{}\" color=\"#{:06X}\" alpha=\"{}\" strength=\"{}\" quality=\"{quality}\"",
+                    "    <GlowFilter blurX=\"{}\" blurY=\"{}\" color=\"#{:06X}\" alpha=\"{}\" strength=\"{}\" quality=\"{q}\"{enabled_attr}",
                     fmt_num(*blur_x),
                     fmt_num(*blur_y),
                     color & 0xff_ffff,
@@ -406,14 +424,14 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 blur_x,
                 blur_y,
                 strength,
-                quality,
                 inner,
                 knockout,
                 hide_object,
+                ..
             } => {
                 write!(
                     out,
-                    "    <DropShadowFilter angle=\"{}\" blurX=\"{}\" blurY=\"{}\" distance=\"{}\" color=\"#{:06X}\" alpha=\"{}\" strength=\"{}\" quality=\"{quality}\"",
+                    "    <DropShadowFilter angle=\"{}\" blurX=\"{}\" blurY=\"{}\" distance=\"{}\" color=\"#{:06X}\" alpha=\"{}\" strength=\"{}\" quality=\"{q}\"{enabled_attr}",
                     fmt_num(*angle),
                     fmt_num(*blur_x),
                     fmt_num(*blur_y),
@@ -444,13 +462,13 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 blur_x,
                 blur_y,
                 strength,
-                quality,
                 placement,
                 knockout,
+                ..
             } => {
                 write!(
                     out,
-                    "    <BevelFilter angle=\"{}\" blurX=\"{}\" blurY=\"{}\" distance=\"{}\" highlightColor=\"#{:06X}\" highlightAlpha=\"{}\" shadowColor=\"#{:06X}\" shadowAlpha=\"{}\" strength=\"{}\" quality=\"{quality}\" type=\"{}\"",
+                    "    <BevelFilter angle=\"{}\" blurX=\"{}\" blurY=\"{}\" distance=\"{}\" highlightColor=\"#{:06X}\" highlightAlpha=\"{}\" shadowColor=\"#{:06X}\" shadowAlpha=\"{}\" strength=\"{}\" quality=\"{q}\" type=\"{}\"{enabled_attr}",
                     fmt_num(*angle),
                     fmt_num(*blur_x),
                     fmt_num(*blur_y),
@@ -477,9 +495,9 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 blur_x,
                 blur_y,
                 strength,
-                quality,
                 placement,
                 knockout,
+                ..
             }
             | FilterSpec::GradientBevel {
                 distance,
@@ -490,9 +508,9 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 blur_x,
                 blur_y,
                 strength,
-                quality,
                 placement,
                 knockout,
+                ..
             } => {
                 let tag = if matches!(filter, FilterSpec::GradientGlow { .. }) {
                     "GradientGlowFilter"
@@ -501,7 +519,7 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 };
                 write!(
                     out,
-                    "    <{tag} angle=\"{}\" blurX=\"{}\" blurY=\"{}\" distance=\"{}\" strength=\"{}\" quality=\"{quality}\" type=\"{}\"",
+                    "    <{tag} angle=\"{}\" blurX=\"{}\" blurY=\"{}\" distance=\"{}\" strength=\"{}\" quality=\"{q}\" type=\"{}\"{enabled_attr}",
                     fmt_num(*angle),
                     fmt_num(*blur_x),
                     fmt_num(*blur_y),
@@ -527,14 +545,33 @@ pub(super) fn append_instance_filters(out: &mut String, filters: &[FilterSpec]) 
                 }
                 writeln!(out, "    </{tag}>").unwrap();
             }
-            FilterSpec::ColorMatrix { .. } | FilterSpec::Convolution { .. } => {
-                out.push_str(
-                    "    <AdjustColorFilter brightness=\"0\" contrast=\"0\" saturation=\"0\" hue=\"0\"/>\n",
-                );
+            FilterSpec::ColorMatrix { .. } => {
+                if let Some((brightness, contrast, saturation, hue)) = filter.adjust_color_sliders()
+                {
+                    writeln!(
+                        out,
+                        "    <AdjustColorFilter brightness=\"{}\" contrast=\"{}\" saturation=\"{}\" hue=\"{}\"{enabled_attr}/>",
+                        fmt_num(brightness),
+                        fmt_num(contrast),
+                        fmt_num(saturation),
+                        fmt_num(hue),
+                    )
+                    .unwrap();
+                } else {
+                    return Err(ImportError::Blocked(format!(
+                        "{location}: arbitrary 4x5 ColorMatrixFilter cannot be represented losslessly as an XFL AdjustColorFilter"
+                    )));
+                }
+            }
+            FilterSpec::Convolution { .. } => {
+                return Err(ImportError::Blocked(format!(
+                    "{location}: ConvolutionFilter cannot be represented in XFL 2.2 export"
+                )));
             }
         }
     }
     out.push_str("  </filters>\n");
+    Ok(())
 }
 
 pub(super) fn append_instance_color(out: &mut String, ct: ColorTransform) {

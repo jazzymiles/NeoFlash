@@ -52,7 +52,29 @@ const MIME_TYPES = new Map([
   ['.woff2', 'font/woff2'],
 ]);
 
-function parseArgs(argv) {
+export function parsePositiveInteger(raw, flagName) {
+  const text = String(raw ?? '').trim();
+  if (!/^[1-9]\d*$/.test(text)) {
+    throw new Error(`Invalid ${flagName}=${JSON.stringify(raw)}; expected an integer >= 1`);
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`Invalid ${flagName}=${JSON.stringify(raw)}; expected a safe integer >= 1`);
+  }
+  return value;
+}
+
+export function resolveGateConcurrency(env = process.env, cliConcurrency = null) {
+  if (cliConcurrency !== null && cliConcurrency !== undefined) {
+    return parsePositiveInteger(cliConcurrency, '--concurrency');
+  }
+  if (env.NEOFLASH_GATE_CONCURRENCY === undefined) {
+    return 4;
+  }
+  return parsePositiveInteger(env.NEOFLASH_GATE_CONCURRENCY, 'NEOFLASH_GATE_CONCURRENCY');
+}
+
+export function parseArgs(argv) {
   const opts = {
     skipExport: false,
     inputDir: null,
@@ -60,6 +82,7 @@ function parseArgs(argv) {
     httpOnly: false,
     fileOnly: false,
     quietProgress: false,
+    concurrency: null,
   };
   for (const arg of argv) {
     if (arg === '--skip-export') {
@@ -77,11 +100,55 @@ function parseArgs(argv) {
       opts.quietProgress = true;
     } else if (arg.startsWith('--filter=')) {
       opts.filter = arg.slice('--filter='.length);
+    } else if (arg.startsWith('--concurrency=')) {
+      opts.concurrency = parsePositiveInteger(arg.slice('--concurrency='.length), '--concurrency');
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
+  if (opts.httpOnly && opts.fileOnly) {
+    throw new Error('Cannot combine --http-only and --file-only');
+  }
   return opts;
+}
+
+export function buildPlannedJobs(filteredCases, opts, baseUrl, gateDir) {
+  const jobs = [];
+  for (const c of filteredCases) {
+    const levels = Array.isArray(c?.levels) ? c.levels : [];
+    for (const level of levels) {
+      if (!opts.fileOnly) {
+        jobs.push({
+          c,
+          level,
+          protocol: 'http',
+          url: `${baseUrl}/${c.group}/${c.id}/${level}/index.html`,
+          expectOriginError: '',
+        });
+      }
+      // Shared uses cross-directory ../../../_shared_runtime/, blocked by default browser file://
+      // origin isolation; test Full/Balanced/Compact directly over file:// when supported, and
+      // explicitly verify SharedObject's HTTP(S) origin guard on file:// for 02-oop-xml-collections.
+      const shouldTestFile =
+        !opts.httpOnly &&
+        level !== 'shared' &&
+        (c.allowFileProtocol || String(c.id || '').includes('02-oop-xml-collections'));
+      if (shouldTestFile) {
+        const indexFile = path.join(gateDir, c.group, c.id, level, 'index.html');
+        const expectOriginError = !c.allowFileProtocol
+          ? 'SharedObject persistence requires an HTTP(S) origin'
+          : '';
+        jobs.push({
+          c,
+          level,
+          protocol: expectOriginError ? 'file-origin-policy' : 'file',
+          url: pathToFileURL(indexFile).href,
+          expectOriginError,
+        });
+      }
+    }
+  }
+  return jobs;
 }
 
 function sleep(ms) {
@@ -920,7 +987,10 @@ async function runSinglePageCheck(cdp, url, caseSpec, opts = {}) {
   }
 }
 
-async function probeAndRunSafari(baseUrl, smokeCases) {
+export async function probeAndRunSafari(baseUrl, smokeCases) {
+  if (!Array.isArray(smokeCases) || smokeCases.length === 0) {
+    return { status: 'skipped', reason: 'no Safari cases selected', runs: [] };
+  }
   const safariBin = '/usr/bin/safaridriver';
   if (process.platform !== 'darwin' || !fs.existsSync(safariBin)) {
     return { status: 'unavailable', reason: 'not macOS or /usr/bin/safaridriver missing', runs: [] };
@@ -1043,6 +1113,7 @@ async function probeAndRunSafari(baseUrl, smokeCases) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const concurrency = resolveGateConcurrency(process.env, opts.concurrency);
   const startMs = Date.now();
   const gateDir = opts.inputDir ?? DEFAULT_GATE_DIR;
   const manifestPath = path.join(gateDir, 'manifest.json');
@@ -1084,8 +1155,10 @@ async function main() {
     throw new Error(`Missing gate manifest at ${manifestPath}`);
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (!Array.isArray(manifest?.cases)) {
+    throw new Error(`Invalid gate manifest cases array at ${manifestPath}`);
+  }
   console.log(`[gate] Running ${manifest.tier ?? 'existing'} matrix from ${manifestPath}`);
-  const chromeBin = findChromeBinary();
 
   const filteredCases = opts.filter
     ? manifest.cases.filter((c) => c.id.includes(opts.filter) || c.group.includes(opts.filter))
@@ -1093,7 +1166,11 @@ async function main() {
   if (filteredCases.length === 0) {
     throw new Error(`No cases matched filter ${JSON.stringify(opts.filter)}`);
   }
+  if (buildPlannedJobs(filteredCases, opts, 'http://127.0.0.1:0', gateDir).length === 0) {
+    throw new Error('Publish gate scheduled 0 browser jobs for the selected cases and protocol flags');
+  }
 
+  const chromeBin = findChromeBinary();
   const httpSrv = await startStaticServer(gateDir);
   const chrome = await launchChrome(chromeBin);
   const results = [];
@@ -1104,42 +1181,11 @@ async function main() {
     console.log(`[gate] Browser: ${chrome.productVersion} (${chromeBin})`);
     console.log(`[gate] HTTP root: ${httpSrv.baseUrl}`);
 
-    const jobs = [];
-    for (const c of filteredCases) {
-      for (const level of c.levels) {
-        if (!opts.fileOnly) {
-          jobs.push({
-            c,
-            level,
-            protocol: 'http',
-            url: `${httpSrv.baseUrl}/${c.group}/${c.id}/${level}/index.html`,
-            expectOriginError: '',
-          });
-        }
-        // Shared uses cross-directory ../../../_shared_runtime/, blocked by default browser file://
-        // origin isolation; test Full/Balanced/Compact directly over file:// when supported, and
-        // explicitly verify SharedObject's HTTP(S) origin guard on file:// for 02-oop-xml-collections.
-        const shouldTestFile =
-          !opts.httpOnly &&
-          level !== 'shared' &&
-          (c.allowFileProtocol || c.id.includes('02-oop-xml-collections'));
-        if (shouldTestFile) {
-          const indexFile = path.join(gateDir, c.group, c.id, level, 'index.html');
-          const expectOriginError = !c.allowFileProtocol
-            ? 'SharedObject persistence requires an HTTP(S) origin'
-            : '';
-          jobs.push({
-            c,
-            level,
-            protocol: expectOriginError ? 'file-origin-policy' : 'file',
-            url: pathToFileURL(indexFile).href,
-            expectOriginError,
-          });
-        }
-      }
+    const jobs = buildPlannedJobs(filteredCases, opts, httpSrv.baseUrl, gateDir);
+    if (jobs.length === 0) {
+      throw new Error('Publish gate scheduled 0 browser jobs');
     }
 
-    const concurrency = Math.max(1, Number(process.env.NEOFLASH_GATE_CONCURRENCY || 4));
     const orderedResults = new Array(jobs.length);
     let nextJobIdx = 0;
 
@@ -1185,6 +1231,15 @@ async function main() {
     }
 
     await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()));
+    if (
+      passedRuns + failedRuns !== jobs.length ||
+      orderedResults.length !== jobs.length ||
+      orderedResults.some((entry) => !entry)
+    ) {
+      throw new Error(
+        `Incomplete gate execution: scheduled=${jobs.length}, passed=${passedRuns}, failed=${failedRuns}`,
+      );
+    }
     results.push(...orderedResults);
 
     const safariSmokeIds = new Set([
@@ -1229,7 +1284,18 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[gate] Fatal error:', err);
-  process.exit(1);
-});
+const invokedAsCli = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+})();
+
+if (invokedAsCli) {
+  main().catch((err) => {
+    console.error('[gate] Fatal error:', err);
+    process.exit(1);
+  });
+}

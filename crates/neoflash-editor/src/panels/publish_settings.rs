@@ -78,10 +78,8 @@ impl PublishSettingsDraft {
             if let Some(ref act) = active_id
                 && let Some(found) = draft.custom_profiles.iter().find(|p| p.id == *act).cloned()
             {
-                draft.restore_profile_delivery(&found);
-                draft.active_custom_profile_id = Some(found.id.clone());
-                draft.network_preset = found.network_profile.preset;
-                draft.settings.render_mode = found.render_mode;
+                draft.apply_loaded_profile(&found);
+                draft.active_custom_profile_id = Some(found.id);
             }
         }
         let _ = draft.simulate_network(project);
@@ -97,6 +95,23 @@ impl PublishSettingsDraft {
         self.settings.profile.label().to_string()
     }
 
+    fn current_delivery_route(
+        &self,
+        existing: Option<neoflash_export::PublishDeliveryRoute>,
+    ) -> Option<neoflash_export::PublishDeliveryRoute> {
+        match self.settings.profile {
+            PublishProfilePreset::Criteo => Some(neoflash_export::PublishDeliveryRoute::CriteoZip),
+            PublishProfilePreset::WebBannerNative => {
+                Some(neoflash_export::PublishDeliveryRoute::NativeBanner)
+            }
+            _ => match existing {
+                Some(neoflash_export::PublishDeliveryRoute::CriteoZip)
+                | Some(neoflash_export::PublishDeliveryRoute::NativeBanner) => None,
+                other => other,
+            },
+        }
+    }
+
     pub(crate) fn to_publish_profile(&self) -> PublishProfile {
         if let Some(ref act_id) = self.active_custom_profile_id
             && let Some(found) = self.custom_profiles.iter().find(|p| p.id == *act_id)
@@ -104,6 +119,12 @@ impl PublishSettingsDraft {
             let mut profile = found.clone();
             profile.options = self.settings.options.clone();
             profile.criteo_max_zip_kib = self.criteo_max_zip_kib();
+            profile.delivery_route = self.current_delivery_route(found.delivery_route);
+            if profile.effective_delivery_route()
+                == neoflash_export::PublishDeliveryRoute::CriteoZip
+            {
+                profile.html_template = None;
+            }
             profile.network_profile.preset = self.network_preset;
             profile.render_mode = self.settings.render_mode;
             return profile;
@@ -120,6 +141,7 @@ impl PublishSettingsDraft {
             name: self.settings.profile.label().to_string(),
             options: self.settings.options.clone(),
             criteo_max_zip_kib: self.criteo_max_zip_kib(),
+            delivery_route: self.current_delivery_route(None),
             html_template: None,
             network_profile: NetworkSimulationProfile {
                 preset: self.network_preset,
@@ -130,19 +152,68 @@ impl PublishSettingsDraft {
         }
     }
 
+    pub(crate) fn sync_active_custom_profile(&mut self) {
+        if let Some(ref act_id) = self.active_custom_profile_id {
+            let updated = self.to_publish_profile();
+            if let Some(slot) = self.custom_profiles.iter_mut().find(|p| p.id == *act_id)
+                && *slot != updated
+            {
+                *slot = updated;
+                self.profiles_dirty = true;
+            }
+        }
+    }
+
+    fn validate_for_commit(&mut self) -> Result<(), String> {
+        self.settings.sanitize();
+        self.sync_active_custom_profile();
+        if let Some(err) = self.url_error() {
+            return Err(err);
+        }
+        if self.selected_target == PublishTarget::Html5
+            || self.selected_target == PublishTarget::DesktopApp
+            || self.settings.html5_enabled
+            || self.settings.desktop_app_enabled
+            || self.active_custom_profile_id.is_some()
+        {
+            self.to_publish_profile()
+                .validate()
+                .map_err(|e| e.to_string())?;
+        }
+        for prof in &self.custom_profiles {
+            prof.validate().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     fn criteo_max_zip_kib(&self) -> Option<u32> {
         (self.settings.profile == PublishProfilePreset::Criteo)
             .then_some(self.settings.criteo_max_zip_kib)
     }
 
-    fn restore_profile_delivery(&mut self, profile: &PublishProfile) {
-        restore_criteo_preferences(&mut self.settings, profile);
-        if self.settings.profile == PublishProfilePreset::Criteo {
+    fn apply_loaded_profile(&mut self, profile: &PublishProfile) {
+        apply_publish_profile_to_prefs(&mut self.settings, profile);
+        if matches!(
+            self.settings.profile,
+            PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+        ) {
             self.selected_target = PublishTarget::Html5;
+        } else if profile.effective_delivery_route()
+            == neoflash_export::PublishDeliveryRoute::DesktopApp
+        {
+            self.selected_target = PublishTarget::DesktopApp;
         }
+        self.runtime_url = match &self.settings.options.size {
+            SizeLevel::Shared(url) => url.clone(),
+            _ => self.runtime_url.clone(),
+        };
+        self.network_preset = profile.network_profile.preset;
     }
 
     pub(crate) fn select_custom_profile(&mut self, profile_id: &str) -> bool {
+        if self.active_custom_profile_id.as_deref() != Some(profile_id) {
+            self.sync_active_custom_profile();
+        }
         let Some(found) = self
             .custom_profiles
             .iter()
@@ -151,20 +222,15 @@ impl PublishSettingsDraft {
         else {
             return false;
         };
-        self.restore_profile_delivery(&found);
+        self.apply_loaded_profile(&found);
         self.active_custom_profile_id = Some(found.id);
-        self.settings.options = found.options;
-        self.settings.render_mode = found.render_mode;
-        self.runtime_url = match &self.settings.options.size {
-            SizeLevel::Shared(url) => url.clone(),
-            _ => self.runtime_url.clone(),
-        };
-        self.network_preset = found.network_profile.preset;
+        self.profiles_dirty = true;
         self.error = None;
         true
     }
 
     pub(crate) fn duplicate_active_profile(&mut self, new_name: Option<&str>) -> PublishProfile {
+        self.sync_active_custom_profile();
         let base = self.to_publish_profile();
         let duplicated = duplicate_profile(&base, new_name);
         self.custom_profiles.push(duplicated.clone());
@@ -373,11 +439,47 @@ fn video_footer_label(project: &neoflash_core::Project, draft: &PublishSettingsD
 }
 
 fn restore_criteo_preferences(settings: &mut PublishPrefs, profile: &PublishProfile) {
-    if let Some(budget) = profile.criteo_max_zip_kib {
-        settings.profile = PublishProfilePreset::Criteo;
-        settings.criteo_max_zip_kib = budget;
-    } else if settings.profile == PublishProfilePreset::Criteo {
-        settings.profile = PublishProfilePreset::Default;
+    match profile.effective_delivery_route() {
+        neoflash_export::PublishDeliveryRoute::CriteoZip => {
+            settings.profile = PublishProfilePreset::Criteo;
+            if let Some(budget) = profile.criteo_max_zip_kib {
+                settings.criteo_max_zip_kib = budget;
+            }
+        }
+        neoflash_export::PublishDeliveryRoute::NativeBanner => {
+            settings.profile = PublishProfilePreset::WebBannerNative;
+        }
+        _ => {
+            if matches!(
+                settings.profile,
+                PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+            ) {
+                settings.profile = PublishProfilePreset::Default;
+            }
+        }
+    }
+}
+
+fn apply_publish_profile_to_prefs(settings: &mut PublishPrefs, profile: &PublishProfile) {
+    restore_criteo_preferences(settings, profile);
+    settings.options = profile.options.clone();
+    settings.render_mode = profile.render_mode;
+    if profile.html_template.is_some()
+        || matches!(
+            settings.profile,
+            PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+        )
+    {
+        settings.html_wrapper = true;
+    }
+    if profile.effective_delivery_route() == neoflash_export::PublishDeliveryRoute::DesktopApp {
+        settings.desktop_app_enabled = true;
+    }
+    if !matches!(
+        settings.profile,
+        PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+    ) {
+        sync_publish_profile_with_render_mode(settings, profile.render_mode);
     }
 }
 
@@ -401,8 +503,9 @@ pub(crate) fn sync_document_publish_preferences(
 ) {
     // A stored banner preset belongs to this document. It must not affect the next
     // document's workspace delivery or overwrite a different explicit ZIP budget.
-    if active_document_profile(project).is_some_and(|profile| profile.criteo_max_zip_kib.is_some())
-    {
+    if active_document_profile(project).is_some_and(|profile| {
+        profile.effective_delivery_route() == neoflash_export::PublishDeliveryRoute::CriteoZip
+    }) {
         return;
     }
     sync_publish_profile_with_render_mode(settings, project.html_render_mode());
@@ -453,12 +556,12 @@ fn stored_profiles_changed(
 
 impl Editor {
     pub(crate) fn commit_publish_settings_to_project(&mut self, draft: &mut PublishSettingsDraft) {
-        let profiles_changed = draft.profiles_dirty
-            && stored_profiles_changed(
-                &self.project,
-                &draft.custom_profiles,
-                draft.active_custom_profile_id.as_deref(),
-            );
+        draft.sync_active_custom_profile();
+        let profiles_changed = stored_profiles_changed(
+            &self.project,
+            &draft.custom_profiles,
+            draft.active_custom_profile_id.as_deref(),
+        );
         let render_mode = draft.settings.render_mode;
         let render_changed = self.project.html_render_mode() != render_mode;
         if !profiles_changed && !render_changed {
@@ -487,7 +590,7 @@ impl Editor {
     pub(crate) fn effective_publish_preferences(&self) -> PublishPrefs {
         let mut settings = self.workspace.publish.clone();
         if let Some(profile) = active_document_profile(&self.project) {
-            restore_criteo_preferences(&mut settings, &profile);
+            apply_publish_profile_to_prefs(&mut settings, &profile);
         }
         settings
     }
@@ -507,6 +610,7 @@ impl Editor {
 
     pub(crate) fn apply_publish_settings_draft(&mut self, draft: &mut PublishSettingsDraft) {
         draft.settings.sanitize();
+        draft.sync_active_custom_profile();
         self.save_publish_settings(draft);
     }
 
@@ -560,7 +664,9 @@ impl Editor {
                                 .add(c::MenuItem::new(preset.label()).checked(is_checked))
                                 .clicked()
                             {
-                                if draft.active_custom_profile_id.take().is_some() {
+                                if draft.active_custom_profile_id.is_some() {
+                                    draft.sync_active_custom_profile();
+                                    draft.active_custom_profile_id = None;
                                     draft.profiles_dirty = true;
                                 }
                                 draft.settings.apply_profile(preset);
@@ -606,7 +712,11 @@ impl Editor {
     }
 
     /// Footer summary of the selected target: format · size estimate · duration · dimensions.
-    fn publish_summary(&self, draft: &PublishSettingsDraft, estimate: &EstimateState) -> String {
+    fn publish_summary(
+        &mut self,
+        draft: &PublishSettingsDraft,
+        estimate: &EstimateState,
+    ) -> String {
         match draft.selected_target {
             PublishTarget::VideoMp4 => video_footer_label(&self.project, draft),
             PublishTarget::DesktopApp => format!(
@@ -636,10 +746,8 @@ impl Editor {
             }
             PublishTarget::Html5 => {
                 if draft.settings.profile == PublishProfilePreset::WebBannerNative {
-                    match neoflash_export::estimate_native_banner(
-                        &self.project,
-                        &banner_options(&draft.settings),
-                    ) {
+                    let opts = banner_options(&draft.settings);
+                    match self.estimate_native_banner_for_draft(&opts) {
                         Ok(est) => format!(
                             "Web Banner · {} · {} gzip · 1 file",
                             bytes_label(est.raw_bytes),
@@ -662,6 +770,7 @@ impl Editor {
         draft: &mut PublishSettingsDraft,
         estimate: &mut EstimateState,
     ) -> bool {
+        let settings_before_page = draft.settings.clone();
         let mut export_runtime = false;
         page_title(ui, PublishTarget::Html5, draft);
         // The exporter owns the entry file name; Browse selects its folder.
@@ -776,7 +885,9 @@ impl Editor {
                     ui,
                     "Packs index.html and its artwork into a ZIP. The budget applies to the finished archive.",
                 );
-                *estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
+                if draft.settings != settings_before_page {
+                    *estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
+                }
                 if form_block(ui, |ui| weight(ui, estimate, draft)) {
                     self.publish_controller.cancel();
                     *estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
@@ -787,33 +898,30 @@ impl Editor {
                 ui,
                 "Compiles eligible vector/bitmap artwork into one self-contained index.html with inline SVG, timeline transport, and window.clickTag.",
             );
-            form_block(ui, |ui| {
-                match neoflash_export::estimate_native_banner(
-                    &self.project,
-                    &banner_options(&draft.settings),
-                ) {
-                    Ok(est) => {
-                        c::weight_totals(
-                            ui,
-                            &[
-                                ("On disk", &bytes_label(est.raw_bytes)),
-                                ("Transfer (gzip)", &bytes_label(est.gzip_bytes)),
-                                (
-                                    "Budget",
-                                    &format!("{} KB gzip", draft.settings.banner_max_gzip_kb),
-                                ),
-                            ],
-                        );
-                        for diag in &est.diagnostics {
-                            ui.add(c::InlineMessage::error(&format!(
-                                "[{}] {}: {}",
-                                diag.code, diag.location, diag.message
-                            )));
-                        }
+            let native_banner_res =
+                self.estimate_native_banner_for_draft(&banner_options(&draft.settings));
+            form_block(ui, |ui| match native_banner_res {
+                Ok(est) => {
+                    c::weight_totals(
+                        ui,
+                        &[
+                            ("On disk", &bytes_label(est.raw_bytes)),
+                            ("Transfer (gzip)", &bytes_label(est.gzip_bytes)),
+                            (
+                                "Budget",
+                                &format!("{} KB gzip", draft.settings.banner_max_gzip_kb),
+                            ),
+                        ],
+                    );
+                    for diag in &est.diagnostics {
+                        ui.add(c::InlineMessage::error(&format!(
+                            "[{}] {}: {}",
+                            diag.code, diag.location, diag.message
+                        )));
                     }
-                    Err(err) => {
-                        ui.add(c::InlineMessage::error(&err.to_string()));
-                    }
+                }
+                Err(err) => {
+                    ui.add(c::InlineMessage::error(&err));
                 }
             });
         } else {
@@ -872,8 +980,10 @@ impl Editor {
                     }
                 },
             );
-            // Refresh after editing as well as before reading: never paint stale totals.
-            *estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
+            // Refresh after editing only when controls above actually changed (`ED-123`).
+            if draft.settings != settings_before_page {
+                *estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
+            }
             if form_block(ui, |ui| weight(ui, estimate, draft)) {
                 self.publish_controller.cancel();
                 *estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
@@ -1176,91 +1286,143 @@ impl Editor {
             }
         }
         if !close && save {
-            self.apply_publish_settings_draft(&mut draft);
-            close = true;
-        } else if !close && publish {
-            draft.settings.sanitize();
-            if !draft.settings.has_any_enabled_target() {
-                draft.settings.enable_target(draft.selected_target);
-                draft.settings.default_target = draft.selected_target;
+            match draft.validate_for_commit() {
+                Ok(()) => {
+                    self.apply_publish_settings_draft(&mut draft);
+                    close = true;
+                }
+                Err(error) => {
+                    draft.error = Some(error);
+                }
             }
-            let publish_video = draft.settings.video_enabled;
-            let publish_html5 = draft.settings.html5_enabled;
-            let publish_desktop = draft.settings.desktop_app_enabled;
-            let publish_images = draft.settings.image_sequence_enabled;
-            let publish_svg = draft.settings.svg_enabled;
-            let unconfigured =
-                |opt: &Option<String>| opt.as_deref().is_none_or(|s| s.trim().is_empty());
-            let needs_shared_output = publish_html5
-                || (publish_desktop && unconfigured(&draft.settings.desktop_app_folder))
-                || (publish_images && unconfigured(&draft.settings.image_sequence_folder))
-                || (publish_svg && unconfigured(&draft.settings.svg_file));
-            if !needs_shared_output {
-                let mut ok = true;
-                if publish_video {
-                    ok &= self.publish_video_with_settings(None, &draft.settings);
+        } else if !close && publish {
+            if let Err(error) = draft.validate_for_commit() {
+                draft.error = Some(error);
+            } else {
+                if !draft.settings.has_any_enabled_target() {
+                    draft.settings.enable_target(draft.selected_target);
+                    draft.settings.default_target = draft.selected_target;
                 }
-                if ok && publish_desktop {
-                    let prev_mode = self.project.html_render_mode();
-                    if prev_mode != draft.settings.render_mode {
+                let publish_video = draft.settings.video_enabled;
+                let publish_html5 = draft.settings.html5_enabled;
+                let publish_desktop = draft.settings.desktop_app_enabled;
+                let publish_images = draft.settings.image_sequence_enabled;
+                let publish_svg = draft.settings.svg_enabled;
+                let unconfigured =
+                    |opt: &Option<String>| opt.as_deref().is_none_or(|s| s.trim().is_empty());
+                let needs_shared_output = publish_html5
+                    || (publish_desktop && unconfigured(&draft.settings.desktop_app_folder))
+                    || (publish_images && unconfigured(&draft.settings.image_sequence_folder))
+                    || (publish_svg && unconfigured(&draft.settings.svg_file));
+                let chosen_output = if needs_shared_output {
+                    publish_output(&draft.settings, &self.project)
+                } else {
+                    Some(PathBuf::new())
+                };
+                if let Some(output_buf) = chosen_output {
+                    let shared_opt = needs_shared_output.then_some(output_buf.as_path());
+                    let profiles_changed = stored_profiles_changed(
+                        &self.project,
+                        &draft.custom_profiles,
+                        draft.active_custom_profile_id.as_deref(),
+                    );
+                    let render_changed =
+                        self.project.html_render_mode() != draft.settings.render_mode;
+                    let saved_project_snapshot =
+                        (profiles_changed || render_changed).then(|| self.project.clone());
+                    if profiles_changed {
+                        let _ = store_profiles_in_project(
+                            &mut self.project,
+                            &draft.custom_profiles,
+                            draft.active_custom_profile_id.as_deref(),
+                        );
+                    }
+                    if render_changed {
                         self.project
                             .set_html_render_mode(draft.settings.render_mode);
                     }
-                    ok &= self.publish_desktop_app_with_settings(
-                        None,
-                        &Self::runtime_dir(),
-                        &draft.settings,
-                    );
-                    if prev_mode != draft.settings.render_mode {
-                        self.project.set_html_render_mode(prev_mode);
+
+                    let mut ok = true;
+                    if let Some(output) = shared_opt {
+                        if publish_html5 {
+                            ok &= self.publish_html5_atomic(
+                                output,
+                                &Self::runtime_dir(),
+                                &draft.settings,
+                            );
+                            if ok
+                                && draft.settings.html_wrapper
+                                && draft.settings.criteo_zip_budget().is_none()
+                                && draft.settings.profile != PublishProfilePreset::WebBannerNative
+                                && let Some(wrapper) = draft.to_publish_profile().html_template
+                                && let Ok(options) = draft.settings.export_options(&self.project)
+                            {
+                                let resolved_project = self
+                                    .project_with_hydrated_includes()
+                                    .with_resolved_script_language()
+                                    .into_owned();
+                                if let Err(err) =
+                                    neoflash_export::export_project_with_config_and_wrapper(
+                                        &resolved_project,
+                                        output,
+                                        &Self::runtime_dir(),
+                                        &options,
+                                        &draft.settings.publish_html_config(),
+                                        Some(&wrapper),
+                                    )
+                                {
+                                    self.status = format!("Publish failed: {err}");
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if ok && publish_desktop {
+                            ok &= self.publish_desktop_app_with_settings(
+                                Some(output),
+                                &Self::runtime_dir(),
+                                &draft.settings,
+                            );
+                        }
+                        if ok && publish_video {
+                            ok &= self.publish_video_with_settings(Some(output), &draft.settings);
+                        }
+                        if ok && publish_images {
+                            ok &= self.publish_image_sequence_with_settings(
+                                Some(output),
+                                &draft.settings,
+                            );
+                        }
+                        if ok && publish_svg {
+                            ok &= self.publish_svg_with_settings(Some(output), &draft.settings);
+                        }
+                    } else {
+                        if publish_video {
+                            ok &= self.publish_video_with_settings(None, &draft.settings);
+                        }
+                        if ok && publish_desktop {
+                            ok &= self.publish_desktop_app_with_settings(
+                                None,
+                                &Self::runtime_dir(),
+                                &draft.settings,
+                            );
+                        }
+                        if ok && publish_images {
+                            ok &= self.publish_image_sequence_with_settings(None, &draft.settings);
+                        }
+                        if ok && publish_svg {
+                            ok &= self.publish_svg_with_settings(None, &draft.settings);
+                        }
                     }
-                }
-                if ok && publish_images {
-                    ok &= self.publish_image_sequence_with_settings(None, &draft.settings);
-                }
-                if ok && publish_svg {
-                    ok &= self.publish_svg_with_settings(None, &draft.settings);
-                }
-                if ok {
-                    self.save_publish_settings(&mut draft);
-                    close = true;
-                } else {
-                    draft.error = Some(self.status.clone());
-                }
-            } else if let Some(output) = publish_output(&draft.settings, &self.project) {
-                let mut ok = true;
-                if publish_html5 {
-                    ok &= self.publish_html5_atomic(&output, &Self::runtime_dir(), &draft.settings);
-                }
-                if ok && publish_desktop {
-                    let prev_mode = self.project.html_render_mode();
-                    if prev_mode != draft.settings.render_mode {
-                        self.project
-                            .set_html_render_mode(draft.settings.render_mode);
+
+                    if let Some(prev_project) = saved_project_snapshot {
+                        self.project = prev_project;
                     }
-                    ok &= self.publish_desktop_app_with_settings(
-                        Some(&output),
-                        &Self::runtime_dir(),
-                        &draft.settings,
-                    );
-                    if prev_mode != draft.settings.render_mode {
-                        self.project.set_html_render_mode(prev_mode);
+                    if ok {
+                        self.apply_publish_settings_draft(&mut draft);
+                        close = true;
+                    } else {
+                        draft.error = Some(self.status.clone());
                     }
-                }
-                if ok && publish_video {
-                    ok &= self.publish_video_with_settings(Some(&output), &draft.settings);
-                }
-                if ok && publish_images {
-                    ok &= self.publish_image_sequence_with_settings(Some(&output), &draft.settings);
-                }
-                if ok && publish_svg {
-                    ok &= self.publish_svg_with_settings(Some(&output), &draft.settings);
-                }
-                if ok {
-                    self.save_publish_settings(&mut draft);
-                    close = true;
-                } else {
-                    draft.error = Some(self.status.clone());
                 }
             }
         } else if !close
@@ -2199,5 +2361,115 @@ mod profile_and_network_sim_tests {
         );
 
         let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn io09_profile_selection_reopen_effective_preferences_and_criteo_scoping_stay_synced() {
+        let ctx = egui::Context::default();
+        let mut project = Project::demo();
+
+        let mut prof_a = PublishProfile::new(
+            "Shared CDN",
+            neoflash_export::PublishOptions {
+                size: SizeLevel::Shared("https://cdn.example.com/nf".into()),
+                fonts: FontExportPolicy::Subset,
+                audio: AudioExportPolicy::Mp3_96,
+            },
+        );
+        prof_a.network_profile.preset = NetworkPreset::Slow3G;
+        prof_a.html_template = Some(
+            "<title>Custom:$TITLE</title>$RUNTIME_SCRIPT<canvas id=\"stage\"></canvas>".into(),
+        );
+
+        let mut prof_b = PublishProfile::new(
+            "Interactive DOM",
+            neoflash_export::PublishOptions {
+                size: SizeLevel::Balanced,
+                fonts: FontExportPolicy::Embed,
+                audio: AudioExportPolicy::Mp3_160,
+            },
+        );
+        prof_b.render_mode = neoflash_core::HtmlRenderMode::Dom;
+        prof_b.network_profile.preset = NetworkPreset::Cable5Mbps;
+
+        let mut prof_criteo = PublishProfile::new(
+            "Ad Campaign",
+            neoflash_export::PublishOptions {
+                size: SizeLevel::Compact,
+                fonts: FontExportPolicy::Subset,
+                audio: AudioExportPolicy::Mp3_128,
+            },
+        );
+        prof_criteo.criteo_max_zip_kib = Some(95);
+        prof_criteo.delivery_route = Some(neoflash_export::PublishDeliveryRoute::CriteoZip);
+
+        store_profiles_in_project(
+            &mut project,
+            &[prof_a.clone(), prof_b.clone(), prof_criteo.clone()],
+            Some(&prof_a.id),
+        )
+        .unwrap();
+
+        // 1. Opening Publish Settings loads full options, runtime_url, network_preset, and wrapper flag.
+        let mut editor = Editor::from_project(&ctx, project);
+        let eff_a = editor.effective_publish_preferences();
+        assert_eq!(eff_a.options, prof_a.options);
+        assert!(eff_a.html_wrapper);
+
+        editor.open_publish_settings();
+        let mut draft = editor.publish_settings.take().unwrap();
+        assert_eq!(draft.settings.options, prof_a.options);
+        assert_eq!(draft.runtime_url, "https://cdn.example.com/nf");
+        assert_eq!(draft.network_preset, NetworkPreset::Slow3G);
+        assert!(!draft.profiles_dirty);
+
+        // 2. Selecting `prof_b` marks `profiles_dirty = true` and persists `active_profile_id` + `render_mode` on OK.
+        assert!(draft.select_custom_profile(&prof_b.id));
+        assert!(draft.profiles_dirty);
+        assert_eq!(draft.settings.options, prof_b.options);
+        assert_eq!(
+            draft.settings.render_mode,
+            neoflash_core::HtmlRenderMode::Dom
+        );
+        assert_eq!(draft.network_preset, NetworkPreset::Cable5Mbps);
+
+        // Mutate `prof_b` options in the draft and verify `apply_publish_settings_draft` syncs `custom_profiles`
+        // and persists both the updated profile options and `active_profile_id` into `publish/profiles.json`!
+        draft.settings.options.audio = AudioExportPolicy::Mp3_192;
+        editor.apply_publish_settings_draft(&mut draft);
+        assert_eq!(
+            editor.project.html_render_mode(),
+            neoflash_core::HtmlRenderMode::Dom
+        );
+        let (stored_after, active_after) = load_profiles_from_project(&editor.project).unwrap();
+        assert_eq!(active_after.as_deref(), Some(prof_b.id.as_str()));
+        let saved_b = stored_after.iter().find(|p| p.id == prof_b.id).unwrap();
+        assert_eq!(saved_b.options.audio, AudioExportPolicy::Mp3_192);
+        assert_eq!(
+            editor.effective_publish_preferences().options.audio,
+            AudioExportPolicy::Mp3_192
+        );
+        assert_eq!(
+            editor.effective_publish_preferences().render_mode,
+            neoflash_core::HtmlRenderMode::Dom
+        );
+
+        // 3. Selecting document-scoped Criteo profile persists on the document without leaking into
+        //    global `workspace.publish` for unrelated future documents.
+        editor.open_publish_settings();
+        let mut draft_c = editor.publish_settings.take().unwrap();
+        assert!(draft_c.select_custom_profile(&prof_criteo.id));
+        assert_eq!(draft_c.settings.profile, PublishProfilePreset::Criteo);
+        assert_eq!(draft_c.settings.criteo_max_zip_kib, 95);
+        editor.apply_publish_settings_draft(&mut draft_c);
+
+        assert_ne!(
+            editor.workspace.publish.profile,
+            PublishProfilePreset::Criteo,
+            "stored custom Criteo profile must not leak into global workspace.publish"
+        );
+        let eff_c = editor.effective_publish_preferences();
+        assert_eq!(eff_c.profile, PublishProfilePreset::Criteo);
+        assert_eq!(eff_c.criteo_zip_budget(), Some(95 * 1024));
     }
 }

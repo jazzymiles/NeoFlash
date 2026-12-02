@@ -838,32 +838,72 @@ pub(super) fn parse_frame_ik_pose_override(frame_node: Node<'_, '_>) -> FrameIkP
     out
 }
 
+pub(super) enum ArmatureBakeOutcome {
+    Baked,
+    BakedWithUnrepresentedPose(String),
+    AuthoredPosesOnly,
+    UnrepresentedPose(String),
+}
+
 pub(super) fn bake_multi_keyframe_armature_layer(
     keyframes: &mut Vec<Keyframe>,
     metas_per_key: &[Vec<PlacedElementMeta>],
     pose_overrides: &[FrameIkPoseOverride],
     layer_bones: &[IkBoneNode],
     budget: &mut usize,
-) -> bool {
-    if layer_bones.is_empty() || keyframes.is_empty() {
-        return false;
-    }
+) -> ArmatureBakeOutcome {
     let has_any_override = pose_overrides
         .iter()
         .any(|ov| !ov.bone_angles_rad.is_empty() || !ov.root_pos_px.is_empty());
+    if keyframes.is_empty() {
+        return ArmatureBakeOutcome::AuthoredPosesOnly;
+    }
+    if layer_bones.is_empty() {
+        return if has_any_override {
+            ArmatureBakeOutcome::UnrepresentedPose(
+                "XFL armature pose overrides have no matching DOMIKTree bone definitions; retained authored keyframes.".into(),
+            )
+        } else {
+            ArmatureBakeOutcome::AuthoredPosesOnly
+        };
+    }
     if !has_any_override {
-        return false;
+        return ArmatureBakeOutcome::AuthoredPosesOnly;
     }
 
     let base_elems = keyframes[0].elements.clone();
     if base_elems.is_empty() {
-        return false;
+        return ArmatureBakeOutcome::UnrepresentedPose(
+            "XFL armature initial keyframe has no bind-pose elements; IK pose overrides could not be applied.".into(),
+        );
     }
     let empty_meta = Vec::new();
     let metas0 = metas_per_key.first().unwrap_or(&empty_meta);
     let mapping = bind_bones_to_elements(layer_bones, &base_elems, metas0);
     if mapping.iter().all(Option::is_none) {
-        return false;
+        return ArmatureBakeOutcome::UnrepresentedPose(
+            "XFL armature bone targets could not be matched to placed elements; IK pose overrides were not applied.".into(),
+        );
+    }
+
+    let bone_matches_key = |b: &IkBoneNode, key: &str| -> bool {
+        !key.is_empty()
+            && (b.id == key
+                || b.bone_name == key
+                || b.reference_id.as_deref() == Some(key)
+                || b.target_name.as_deref() == Some(key))
+    };
+    let mut unrepresented_keys: Vec<String> = Vec::new();
+    for ov in pose_overrides {
+        for key in ov.bone_angles_rad.keys().chain(ov.root_pos_px.keys()) {
+            let matched_bound = layer_bones
+                .iter()
+                .enumerate()
+                .any(|(bi, b)| mapping[bi].is_some() && bone_matches_key(b, key));
+            if !matched_bound && !unrepresented_keys.contains(key) {
+                unrepresented_keys.push(key.clone());
+            }
+        }
     }
 
     // Compute local bind offsets at keyframe 0.
@@ -954,6 +994,7 @@ pub(super) fn bake_multi_keyframe_armature_layer(
     // Build per-keyframe resolved local angles & root positions (carrying forward previous keyframe values).
     let mut key_local_angles: Vec<Vec<f64>> = Vec::with_capacity(keyframes.len());
     let mut key_root_pos: Vec<Vec<[f64; 2]>> = Vec::with_capacity(keyframes.len());
+    let mut key_has_explicit_bone_override: Vec<Vec<bool>> = Vec::with_capacity(keyframes.len());
     for k_idx in 0..keyframes.len() {
         let ov = pose_overrides.get(k_idx).cloned().unwrap_or_default();
         let mut angs = if k_idx == 0 {
@@ -969,57 +1010,93 @@ pub(super) fn bake_multi_keyframe_armature_layer(
         } else {
             key_root_pos[k_idx - 1].clone()
         };
+        let mut explicit_flags = vec![false; layer_bones.len()];
         for (b_idx, b) in layer_bones.iter().enumerate() {
             if let Some(a) = lookup_bone_angle(b, &ov) {
                 angs[b_idx] = a;
+                explicit_flags[b_idx] = true;
             }
             if b.parent.is_none()
                 && let Some(xy) = lookup_bone_pos(b, &ov)
             {
                 rpos[b_idx] = xy;
+                explicit_flags[b_idx] = true;
+            }
+            if let Some(p_idx) = b.parent
+                && explicit_flags[p_idx]
+            {
+                explicit_flags[b_idx] = true;
             }
         }
         key_local_angles.push(angs);
         key_root_pos.push(rpos);
+        key_has_explicit_bone_override.push(explicit_flags);
     }
 
-    let mut elem_to_bone = vec![None; base_elems.len()];
-    for (b_idx, maybe_e) in mapping.iter().enumerate() {
-        if let Some(e_idx) = *maybe_e {
-            elem_to_bone[e_idx] = Some(b_idx);
-        }
-    }
-
-    let solve_pose_elems = |local_angs: &[f64], root_positions: &[[f64; 2]]| -> Vec<Element> {
-        let mut wpos = vec![[0.0_f64, 0.0]; layer_bones.len()];
-        let mut wang = vec![0.0_f64; layer_bones.len()];
-        for (b_idx, b) in layer_bones.iter().enumerate() {
-            if let Some(p_idx) = b.parent {
-                let (ps, pc) = wang[p_idx].sin_cos();
-                let lo = local_bind_offsets[b_idx];
-                wpos[b_idx] = [
-                    wpos[p_idx][0] + pc * lo[0] - ps * lo[1],
-                    wpos[p_idx][1] + ps * lo[0] + pc * lo[1],
-                ];
-                wang[b_idx] = wang[p_idx] + local_angs[b_idx];
-            } else {
-                wpos[b_idx] = root_positions[b_idx];
-                wang[b_idx] = local_angs[b_idx];
+    let build_elem_to_bone =
+        |elems: &[Element], metas: &[PlacedElementMeta]| -> Vec<Option<usize>> {
+            let map_k = bind_bones_to_elements(layer_bones, elems, metas);
+            let mut out = vec![None; elems.len()];
+            for (b_idx, maybe_e) in map_k.iter().enumerate() {
+                if let Some(e_idx) = *maybe_e {
+                    out[e_idx] = Some(b_idx);
+                }
             }
-        }
-        let mut out_elems = Vec::with_capacity(base_elems.len());
-        for (e_idx, base_el) in base_elems.iter().enumerate() {
-            let mut el = base_el.clone();
-            if let Some(b_idx) = elem_to_bone[e_idx]
-                && let Some(inv_b0) = inv_affine(bone_mats_0[b_idx])
-            {
-                let bf = rigid_matrix(wpos[b_idx], wang[b_idx]);
-                let delta = mul_affine(bf, inv_b0);
-                let composed = mul_affine(delta, transform_matrix(base_el.transform));
-                if let Some(mut tr) = Transform::from_matrix(composed) {
-                    tr.alpha = base_el.transform.alpha;
-                    tr.color_transform = base_el.transform.color_transform;
-                    el.transform = tr;
+            out
+        };
+    let elem_to_bone_0 = build_elem_to_bone(&base_elems, metas0);
+
+    let compute_world_bones =
+        |local_angs: &[f64], root_positions: &[[f64; 2]]| -> (Vec<[f64; 2]>, Vec<f64>) {
+            let mut wpos = vec![[0.0_f64, 0.0]; layer_bones.len()];
+            let mut wang = vec![0.0_f64; layer_bones.len()];
+            for (b_idx, b) in layer_bones.iter().enumerate() {
+                if let Some(p_idx) = b.parent {
+                    let (ps, pc) = wang[p_idx].sin_cos();
+                    let lo = local_bind_offsets[b_idx];
+                    wpos[b_idx] = [
+                        wpos[p_idx][0] + pc * lo[0] - ps * lo[1],
+                        wpos[p_idx][1] + ps * lo[0] + pc * lo[1],
+                    ];
+                    wang[b_idx] = wang[p_idx] + local_angs[b_idx];
+                } else {
+                    wpos[b_idx] = root_positions[b_idx];
+                    wang[b_idx] = local_angs[b_idx];
+                }
+            }
+            (wpos, wang)
+        };
+
+    let apply_bone_deltas = |source_elems: &[Element],
+                             source_elem_to_bone: &[Option<usize>],
+                             ref_bone_mats: &[[f64; 6]],
+                             local_angs: &[f64],
+                             root_positions: &[[f64; 2]],
+                             explicit_flags: Option<&[bool]>|
+     -> Vec<Element> {
+        let (wpos, wang) = compute_world_bones(local_angs, root_positions);
+        let mut out_elems = Vec::with_capacity(source_elems.len());
+        for (e_idx, src_el) in source_elems.iter().enumerate() {
+            let mut el = src_el.clone();
+            if let Some(b_idx) = source_elem_to_bone.get(e_idx).copied().flatten() {
+                let base_bind_tr = mapping[b_idx].map(|ei0| base_elems[ei0].transform);
+                let should_apply = match explicit_flags {
+                    None => true,
+                    Some(flags) => {
+                        flags[b_idx] || base_bind_tr.is_some_and(|bt| bt == src_el.transform)
+                    }
+                };
+                if should_apply && let Some(inv_ref) = inv_affine(ref_bone_mats[b_idx]) {
+                    let bf = rigid_matrix(wpos[b_idx], wang[b_idx]);
+                    let delta = mul_affine(bf, inv_ref);
+                    let composed = mul_affine(delta, transform_matrix(src_el.transform));
+                    if let Some(mut tr) = Transform::from_matrix(composed) {
+                        tr.alpha = src_el.transform.alpha;
+                        tr.color_transform = src_el.transform.color_transform;
+                        tr.pivot = src_el.transform.pivot;
+                        tr.primitive = src_el.transform.primitive;
+                        el.transform = tr;
+                    }
                 }
             }
             out_elems.push(el);
@@ -1038,16 +1115,93 @@ pub(super) fn bake_multi_keyframe_armature_layer(
         .sum();
     let cost = total_baked_frames.saturating_mul(elem_bytes.div_ceil(2048).max(1));
     if total_baked_frames > 4095 || cost > *budget {
-        return false;
+        return ArmatureBakeOutcome::UnrepresentedPose(
+            "XFL armature span exceeds the per-document IK pose sampling budget; retained authored keyframes without in-between pose baking.".into(),
+        );
     }
 
+    let base_bitmap_fills = keyframes[0].bitmap_fills.clone();
+    let base_appearances = keyframes[0].appearances.clone();
+    let base_vector_effects = keyframes[0].vector_effects.clone();
+
     let mut expanded: Vec<Keyframe> = Vec::new();
+    let mut prev_hold_elems = base_elems.clone();
+    let mut prev_hold_elem_to_bone = elem_to_bone_0.clone();
+    let mut prev_hold_ref_mats = bone_mats_0.clone();
+    let mut prev_hold_bitmap_fills = base_bitmap_fills.clone();
+    let mut prev_hold_appearances = base_appearances.clone();
+    let mut prev_hold_vector_effects = base_vector_effects.clone();
+
     for k_idx in 0..keyframes.len() {
         let mut kf = keyframes[k_idx].clone();
         kf.tween = None;
         kf.tween_kind = neoflash_core::TweenKind::Classic;
         kf.orient_to_path = false;
-        kf.elements = solve_pose_elems(&key_local_angles[k_idx], &key_root_pos[k_idx]);
+
+        let (k_wpos, k_wang) = compute_world_bones(&key_local_angles[k_idx], &key_root_pos[k_idx]);
+        let bone_mats_k: Vec<[f64; 6]> = (0..layer_bones.len())
+            .map(|i| rigid_matrix(k_wpos[i], k_wang[i]))
+            .collect();
+
+        if kf.elements.is_empty() {
+            // Pose-only keyframe (`<elements/>` omitted): inherit elements and side-tables from the active span.
+            kf.elements = apply_bone_deltas(
+                &prev_hold_elems,
+                &prev_hold_elem_to_bone,
+                &prev_hold_ref_mats,
+                &key_local_angles[k_idx],
+                &key_root_pos[k_idx],
+                None,
+            );
+            if kf.bitmap_fills.is_empty() {
+                kf.bitmap_fills = prev_hold_bitmap_fills.clone();
+            }
+            if kf.appearances.is_empty() {
+                kf.appearances = prev_hold_appearances.clone();
+            }
+            if kf.vector_effects.is_empty() {
+                kf.vector_effects = prev_hold_vector_effects.clone();
+            }
+        } else if k_idx == 0 {
+            kf.elements = apply_bone_deltas(
+                &kf.elements,
+                &elem_to_bone_0,
+                &bone_mats_0,
+                &key_local_angles[0],
+                &key_root_pos[0],
+                None,
+            );
+            prev_hold_elems = kf.elements.clone();
+            prev_hold_elem_to_bone = elem_to_bone_0.clone();
+            prev_hold_ref_mats = bone_mats_k.clone();
+            prev_hold_bitmap_fills = kf.bitmap_fills.clone();
+            prev_hold_appearances = kf.appearances.clone();
+            prev_hold_vector_effects = kf.vector_effects.clone();
+        } else {
+            let metas_k = metas_per_key.get(k_idx).unwrap_or(&empty_meta);
+            let elem_to_bone_k = build_elem_to_bone(&kf.elements, metas_k);
+            kf.elements = apply_bone_deltas(
+                &kf.elements,
+                &elem_to_bone_k,
+                &bone_mats_0,
+                &key_local_angles[k_idx],
+                &key_root_pos[k_idx],
+                Some(&key_has_explicit_bone_override[k_idx]),
+            );
+            prev_hold_elems = kf.elements.clone();
+            prev_hold_elem_to_bone = elem_to_bone_k;
+            prev_hold_ref_mats = bone_mats_k.clone();
+            prev_hold_bitmap_fills = kf.bitmap_fills.clone();
+            prev_hold_appearances = kf.appearances.clone();
+            prev_hold_vector_effects = kf.vector_effects.clone();
+        }
+
+        let span_source_elems = kf.elements.clone();
+        let span_elem_to_bone = prev_hold_elem_to_bone.clone();
+        let span_ref_mats = bone_mats_k;
+        let span_bitmap_fills = kf.bitmap_fills.clone();
+        let span_appearances = kf.appearances.clone();
+        let span_vector_effects = kf.vector_effects.clone();
         expanded.push(kf);
 
         if k_idx + 1 < keyframes.len() {
@@ -1082,7 +1236,17 @@ pub(super) fn bake_multi_keyframe_armature_layer(
                     let frame_num = f_a + step;
                     expanded.push(Keyframe {
                         frame: frame_num,
-                        elements: solve_pose_elems(&interp_angs, &interp_roots),
+                        elements: apply_bone_deltas(
+                            &span_source_elems,
+                            &span_elem_to_bone,
+                            &span_ref_mats,
+                            &interp_angs,
+                            &interp_roots,
+                            None,
+                        ),
+                        bitmap_fills: span_bitmap_fills.clone(),
+                        appearances: span_appearances.clone(),
+                        vector_effects: span_vector_effects.clone(),
                         ..Default::default()
                     });
                 }
@@ -1092,5 +1256,12 @@ pub(super) fn bake_multi_keyframe_armature_layer(
 
     *budget -= cost;
     *keyframes = expanded;
-    true
+    if unrepresented_keys.is_empty() {
+        ArmatureBakeOutcome::Baked
+    } else {
+        ArmatureBakeOutcome::BakedWithUnrepresentedPose(format!(
+            "Sampled bound XFL inverse-kinematics poses, while bone pose override(s) [{}] could not be matched to placed elements.",
+            unrepresented_keys.join(", ")
+        ))
+    }
 }

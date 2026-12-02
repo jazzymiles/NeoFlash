@@ -1,73 +1,11 @@
 use super::PointRole;
-use super::deform_envelope::{element_stage_bounds, map_element_stage_points};
+use super::deform_envelope::map_element_stage_points;
 use super::handles_recognition::{inverse_f64, move_selected_anchors};
 use super::smooth_reshape::{editable_element_commands, write_editable_element_commands};
 use crate::app::Editor;
 use eframe::egui::Pos2;
 use neoflash_core::*;
 use std::collections::HashMap;
-
-fn deform_stage_point_with_asset_warp_pins(
-    point: [f64; 2],
-    pins: &[WarpPin],
-    falloff_radius: f64,
-) -> [f64; 2] {
-    if pins.is_empty() {
-        return point;
-    }
-    if pins.len() == 1 {
-        let pin = &pins[0];
-        let dx = point[0] - pin.rest_pos[0];
-        let dy = point[1] - pin.rest_pos[1];
-        let d2 = dx * dx + dy * dy;
-        let r2 = falloff_radius.max(20.0).powi(2);
-        let w = 1.0 / (1.0 + d2 / r2);
-        let (rx, ry) = if pin.rotation.abs() > 1e-6 && pin.kind != WarpPinKind::Fixed {
-            let rad = pin.rotation.to_radians();
-            let c = rad.cos();
-            let s = rad.sin();
-            (dx * c - dy * s, dx * s + dy * c)
-        } else {
-            (dx, dy)
-        };
-        let target_x = pin.pos[0] + rx;
-        let target_y = pin.pos[1] + ry;
-        return [
-            point[0] + (target_x - point[0]) * w,
-            point[1] + (target_y - point[1]) * w,
-        ];
-    }
-    let mut sum_w = 0.0;
-    let mut acc_x = 0.0;
-    let mut acc_y = 0.0;
-    for pin in pins {
-        let dx = point[0] - pin.rest_pos[0];
-        let dy = point[1] - pin.rest_pos[1];
-        let d2 = dx * dx + dy * dy;
-        let w = pin.stiffness.clamp(0.05, 1.0) / (d2 + 16.0);
-        let (rx, ry) = if pin.rotation.abs() > 1e-6 && pin.kind != WarpPinKind::Fixed {
-            let rad = pin.rotation.to_radians();
-            let c = rad.cos();
-            let s = rad.sin();
-            (dx * c - dy * s, dx * s + dy * c)
-        } else {
-            (dx, dy)
-        };
-        let target_pos = if pin.kind == WarpPinKind::Fixed {
-            pin.rest_pos
-        } else {
-            pin.pos
-        };
-        acc_x += (target_pos[0] + rx) * w;
-        acc_y += (target_pos[1] + ry) * w;
-        sum_w += w;
-    }
-    if sum_w > 1e-9 {
-        [acc_x / sum_w, acc_y / sum_w]
-    } else {
-        point
-    }
-}
 
 impl Editor {
     fn active_asset_warp_element_id(&self) -> Option<Id> {
@@ -86,7 +24,7 @@ impl Editor {
     }
 
     /// Return the Stage-space `WarpPin`s `(pin_id, [stage_x, stage_y], kind)` for the selected
-    /// element (`T-271`).
+    /// element (`T-271`, `ED-39`).
     pub fn asset_warp_stage_pins(&self) -> Vec<(Id, [f64; 2], WarpPinKind)> {
         let Some(target_id) = self.active_asset_warp_element_id() else {
             return Vec::new();
@@ -95,10 +33,23 @@ impl Editor {
             && let Some(key) = layer.key_at(self.frame)
             && let Some(rig) = key.asset_warp(&target_id)
         {
+            let mat = key
+                .elements
+                .iter()
+                .find(|e| e.id == target_id)
+                .map(|el| neoflash_core::transform_matrix(el.transform));
             return rig
                 .pins
                 .iter()
-                .map(|p| (p.id.clone(), p.pos, p.kind))
+                .map(|p| {
+                    let stage_pos = mat.map_or(p.pos, |m| {
+                        [
+                            m[0] * p.pos[0] + m[2] * p.pos[1] + m[4],
+                            m[1] * p.pos[0] + m[3] * p.pos[1] + m[5],
+                        ]
+                    });
+                    (p.id.clone(), stage_pos, p.kind)
+                })
                 .collect();
         }
         Vec::new()
@@ -120,6 +71,7 @@ impl Editor {
 
     /// Re-evaluate the mesh deformation of `element_id` from its undeformed base shape and
     /// active `WarpPin`s (`T-271`).
+    #[allow(dead_code)]
     pub fn deform_shape_with_warp_pins(&mut self, element_id: &str) -> bool {
         if !self.layer_editable() {
             return false;
@@ -127,15 +79,14 @@ impl Editor {
         let symbol_id = self.symbol_id().to_owned();
         let layer_idx = self.layer;
         let frame = self.frame;
-        let pins: Vec<WarpPin> = self
+        let rig = self
             .symbol()
             .timeline
             .layers
             .get(layer_idx)
             .and_then(|l| l.key_at(frame))
             .and_then(|k| k.asset_warp(element_id))
-            .map(|r| r.pins.clone())
-            .unwrap_or_default();
+            .cloned();
 
         let current_el = self
             .symbol()
@@ -156,18 +107,9 @@ impl Editor {
             .or_insert_with(|| current_el.clone())
             .clone();
 
-        let warped_el = if pins.is_empty() {
-            base_el
-        } else {
-            let radius = element_stage_bounds(&base_el)
-                .map(|[x0, y0, x1, y1]| (x1 - x0).max(y1 - y0).max(40.0) * 0.75)
-                .unwrap_or(100.0);
-            let Some(el) = map_element_stage_points(&base_el, 4, |pt| {
-                deform_stage_point_with_asset_warp_pins(pt, &pins, radius)
-            }) else {
-                return false;
-            };
-            el
+        let warped_el = match rig {
+            Some(ref r) if !r.pins.is_empty() => apply_asset_warp_to_element(&base_el, r),
+            _ => base_el,
         };
 
         self.ensure_key(false);
@@ -205,6 +147,7 @@ impl Editor {
         {
             return None;
         }
+        let mut local_pt = stage_pt;
         if let Some(el) = self
             .symbol()
             .timeline
@@ -214,6 +157,10 @@ impl Editor {
             .and_then(|k| k.elements.iter().find(|e| e.id == target_id))
             .cloned()
         {
+            let m = neoflash_core::transform_matrix(el.transform);
+            local_pt = inverse_f64(m, stage_pt[0], stage_pt[1])
+                .map(|(x, y)| [x, y])
+                .unwrap_or(stage_pt);
             let has_existing_pins = self
                 .symbol()
                 .timeline
@@ -238,8 +185,8 @@ impl Editor {
         let new_pin = WarpPin {
             id: pin_id.clone(),
             kind: WarpPinKind::Open,
-            rest_pos: stage_pt,
-            pos: stage_pt,
+            rest_pos: local_pt,
+            pos: local_pt,
             rotation: 0.0,
             stiffness: 1.0,
         };
@@ -287,45 +234,47 @@ impl Editor {
         let symbol_id = self.symbol_id().to_owned();
         let layer_idx = self.layer;
         let frame = self.frame;
-        let will_move = self
+        let Some((el_id, local_pt)) = self
             .symbol()
             .timeline
             .layers
             .get(layer_idx)
             .and_then(|l| l.key_at(frame))
-            .is_some_and(|key| {
-                key.asset_warps.iter().any(|rig| {
-                    rig.pins.iter().any(|p| {
-                        p.id == pin_id
-                            && (p.pos[0] - stage_pt[0]).hypot(p.pos[1] - stage_pt[1]) > 1e-6
-                    })
-                })
-            });
-        if !will_move {
-            return false;
-        }
-        let mut target_element_id: Option<Id> = None;
-
-        if let Some(el_id) = self
-            .symbol()
-            .timeline
-            .layers
-            .get(layer_idx)
-            .and_then(|l| l.key_at(frame))
-            .and_then(|k| {
-                k.asset_warps
+            .and_then(|key| {
+                let rig = key
+                    .asset_warps
                     .iter()
-                    .find(|r| r.pins.iter().any(|p| p.id == pin_id))
-                    .map(|r| r.element_id.clone())
+                    .find(|r| r.pins.iter().any(|p| p.id == pin_id))?;
+                let local = key
+                    .elements
+                    .iter()
+                    .find(|e| e.id == rig.element_id)
+                    .and_then(|el| {
+                        inverse_f64(
+                            neoflash_core::transform_matrix(el.transform),
+                            stage_pt[0],
+                            stage_pt[1],
+                        )
+                        .map(|(x, y)| [x, y])
+                    })
+                    .unwrap_or(stage_pt);
+                let will_move = rig.pins.iter().any(|p| {
+                    p.id == pin_id && (p.pos[0] - local[0]).hypot(p.pos[1] - local[1]) > 1e-6
+                });
+                will_move.then(|| (rig.element_id.clone(), local))
             })
-            && let Some(el) = self
-                .symbol()
-                .timeline
-                .layers
-                .get(layer_idx)
-                .and_then(|l| l.key_at(frame))
-                .and_then(|k| k.elements.iter().find(|e| e.id == el_id))
-                .cloned()
+        else {
+            return false;
+        };
+
+        if let Some(el) = self
+            .symbol()
+            .timeline
+            .layers
+            .get(layer_idx)
+            .and_then(|l| l.key_at(frame))
+            .and_then(|k| k.elements.iter().find(|e| e.id == el_id))
+            .cloned()
         {
             self.vector
                 .asset_warp_base_elements
@@ -333,6 +282,9 @@ impl Editor {
                 .or_insert(el);
         }
 
+        // ED-39: Keep authored `Element` base path commands in undeformed rest coordinates so
+        // `sample_layer` (`evaluate.rs`) deforms rest vertices once, `Reset` cleanly restores the
+        // rest shape, and deformed commands are materialized into `Element` only on `Bake`.
         self.ensure_key(false);
         let mut moved = false;
         {
@@ -341,12 +293,11 @@ impl Editor {
                 let key_frame = layer.key_at(frame).map(|k| k.frame).unwrap_or(frame);
                 if let Some(key) = layer.keyframes.iter_mut().find(|k| k.frame == key_frame) {
                     for rig in &mut key.asset_warps {
-                        if let Some(pin) = rig.pins.iter_mut().find(|p| p.id == pin_id) {
-                            if (pin.pos[0] - stage_pt[0]).hypot(pin.pos[1] - stage_pt[1]) > 1e-6 {
-                                pin.pos = stage_pt;
-                                moved = true;
-                            }
-                            target_element_id = Some(rig.element_id.clone());
+                        if let Some(pin) = rig.pins.iter_mut().find(|p| p.id == pin_id)
+                            && (pin.pos[0] - local_pt[0]).hypot(pin.pos[1] - local_pt[1]) > 1e-6
+                        {
+                            pin.pos = local_pt;
+                            moved = true;
                         }
                     }
                 }
@@ -356,9 +307,6 @@ impl Editor {
             return false;
         }
         self.vector.selected_warp_pin = Some(pin_id.to_owned());
-        if let Some(el_id) = target_element_id {
-            let _ = self.deform_shape_with_warp_pins(&el_id);
-        }
         true
     }
 
@@ -397,7 +345,6 @@ impl Editor {
         self.ensure_key(false);
         let layer_idx = self.layer;
         let frame = self.frame;
-        let mut target_element_id: Option<Id> = None;
         let mut removed = false;
         {
             let symbol = self.symbol_mut();
@@ -409,7 +356,6 @@ impl Editor {
                         rig.pins.retain(|p| p.id != pin_id);
                         if rig.pins.len() != before_len {
                             removed = true;
-                            target_element_id = Some(rig.element_id.clone());
                         }
                     }
                     key.asset_warps.retain(|r| !r.pins.is_empty());
@@ -422,9 +368,6 @@ impl Editor {
         }
         if self.vector.selected_warp_pin.as_deref() == Some(pin_id) {
             self.vector.selected_warp_pin = None;
-        }
-        if let Some(el_id) = target_element_id {
-            let _ = self.deform_shape_with_warp_pins(&el_id);
         }
         self.commit_history();
         true

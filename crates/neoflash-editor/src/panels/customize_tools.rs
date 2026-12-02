@@ -177,7 +177,7 @@ fn available_column(
         .collect();
     available.sort_by_key(|spec| spec.name);
     group_caption(ui, &format!("Available tools · {}", available.len()));
-    ui.add(nf::Search::new(&mut draft.query, "Find tool").width(size.x));
+    super::dialog_helpers::show_search_field(ui, &mut draft.query, "Find tool", Some(size.x));
     let list = egui::vec2(
         size.x,
         size.y - metrics::section_header() - metrics::control() - 2.0 * metrics::row_gap(),

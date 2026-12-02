@@ -501,6 +501,114 @@ end
         self.assertFalse(provenance.is_licence_name("gplot.c"))
         self.assertFalse(provenance.is_licence_name("binding-example.jpg"))
 
+    def test_b15_stage_bundle_passes_local_payload_only_audit_without_refresh(self):
+        stage_spec = importlib.util.spec_from_file_location(
+            "stage_bundled_media_b15", ROOT / "scripts" / "stage-bundled-media.py"
+        )
+        stage_mod = importlib.util.module_from_spec(stage_spec)
+        stage_spec.loader.exec_module(stage_mod)
+
+        def choose_payload(predicate) -> bytes:
+            idx = 0
+            while True:
+                cand = f"payload-{idx}".encode("utf-8")
+                if predicate(hashlib.sha256(cand).hexdigest()):
+                    return cand
+                idx += 1
+
+        # Deliberately pick payloads whose SHA-256 hex digests sort OPPOSITE to
+        # their canonical relative paths (bin/ffmpeg, bin/ffprobe, lib/libavcodec.61.dylib)
+        # so digest-first vs (relative_path, sha256) ordering would collide.
+        ffmpeg_bytes = choose_payload(lambda h: h.startswith("f"))
+        ffprobe_bytes = choose_payload(lambda h: h.startswith("8"))
+        dylib_bytes = choose_payload(lambda h: h.startswith("1"))
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            cellar_ffmpeg = base / "Cellar" / "ffmpeg" / "7.1"
+            (cellar_ffmpeg / "bin").mkdir(parents=True)
+            (cellar_ffmpeg / "lib").mkdir(parents=True)
+            (cellar_ffmpeg / "COPYING.GPLv3").write_text("GPLv3\n", encoding="utf-8")
+            src_ffmpeg = cellar_ffmpeg / "bin" / "ffmpeg"
+            src_ffprobe = cellar_ffmpeg / "bin" / "ffprobe"
+            src_dylib = cellar_ffmpeg / "lib" / "libavcodec.61.dylib"
+            src_ffmpeg.write_bytes(ffmpeg_bytes)
+            src_ffprobe.write_bytes(ffprobe_bytes)
+            src_dylib.write_bytes(dylib_bytes)
+
+            dest = base / "staged-media"
+
+            def fake_run_checked(cmd: list[str], env=None) -> str:
+                prog = cmd[0]
+                if prog == "otool":
+                    flag, target = cmd[1], cmd[2]
+                    if flag == "-D":
+                        if target.endswith(".dylib"):
+                            return f"{target}:\n{target}\n"
+                        return f"{target}:\n"
+                    if flag == "-L":
+                        if target in (str(src_ffmpeg), str(src_ffprobe)):
+                            return (
+                                f"{target}:\n"
+                                f"\t{src_dylib} (compatibility version 61.0.0, current version 61.3.100)\n"
+                                "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n"
+                            )
+                        if target == str(src_dylib):
+                            return (
+                                f"{target}:\n"
+                                f"\t{src_dylib} (compatibility version 61.0.0, current version 61.3.100)\n"
+                                "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n"
+                            )
+                        if target.endswith("/bin/ffmpeg") or target.endswith("/bin/ffprobe"):
+                            return (
+                                f"{target}:\n"
+                                "\t@executable_path/../lib/libavcodec.61.dylib (compatibility version 61.0.0, current version 61.3.100)\n"
+                                "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n"
+                            )
+                        return (
+                            f"{target}:\n"
+                            "\t@loader_path/libavcodec.61.dylib (compatibility version 61.0.0, current version 61.3.100)\n"
+                            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n"
+                        )
+                    if flag == "-l":
+                        return f"{target}:\nLoad command 0\n      cmd LC_SEGMENT_64\n"
+                if prog in ("install_name_tool", "codesign"):
+                    return ""
+                if prog.endswith("/bin/ffmpeg") or prog.endswith("/bin/ffprobe"):
+                    return "ffmpeg version 7.1\n"
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch.object(stage_mod, "run_checked", side_effect=fake_run_checked):
+                stage_mod.stage_bundle(dest, src_ffmpeg, src_ffprobe)
+
+            sums_before = (dest / "provenance" / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            rel_order = [
+                line.split("  ", 1)[1] for line in sums_before.strip().splitlines()
+            ]
+            self.assertEqual(
+                rel_order,
+                ["bin/ffmpeg", "bin/ffprobe", "lib/libavcodec.61.dylib"],
+            )
+
+            report_file = base / "local-audit-report.json"
+            exit_code = provenance.main(
+                [
+                    "--media-root",
+                    str(dest),
+                    "--local-payload-only",
+                    "--report",
+                    str(report_file),
+                ]
+            )
+            report = json.loads(report_file.read_text(encoding="utf-8"))
+            self.assertEqual(exit_code, 0, report)
+            self.assertTrue(report["payload_ready"], report["missing"])
+            self.assertEqual(report["missing"], [])
+
+            provenance.refresh_staged_hashes(dest)
+            sums_after = (dest / "provenance" / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertEqual(sums_after, sums_before)
+
 
 if __name__ == "__main__":
     unittest.main()

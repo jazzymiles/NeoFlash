@@ -90,28 +90,34 @@ function __nfArrayFormatElement(item, locale, as3 = true, isAs1 = false) {
         if (item === undefined) return isAs1 ? '' : 'undefined';
         if (item === null) return 'null';
     }
-    const program = typeof __nfProgram !== 'undefined' ? __nfProgram : null;
-    if (__nfArrayIsArray(item)) {
-        const key = locale ? 'toLocaleString' : 'toString';
-        const resolved = item[key];
-        if (resolved !== __nfArrayMethods[key] && typeof resolved === 'function') {
-            return __nfArrayString(__nfArrayApply(resolved, item, []));
+    if (!locale) {
+        if (typeof __nfToStringValue === 'function') {
+            return __nfToStringValue(item, as3, isAs1);
         }
-        return locale ? __nfArrayLocaleString(item) : __nfArrayJoin(item, ',', as3, isAs1);
-    }
-    if (typeof item === 'object' || typeof item === 'function') {
-        const key = locale ? 'toLocaleString' : 'toString';
-        const resolved = item[key];
-        const defaultMethod = program?.defaultObjectMethod?.(item, key, resolved);
-        if (defaultMethod) return __nfArrayString(__nfArrayApply(defaultMethod, item, []));
-        if (locale && typeof resolved === 'function') return __nfArrayString(__nfArrayApply(resolved, item, []));
+        if (__nfArrayIsArray(item) && item.toString === __nfArrayMethods.toString) {
+            return __nfArrayJoin(item, ',', as3, isAs1);
+        }
         return __nfArrayString(item);
     }
-    if (locale) return __nfArrayString(Object(item).toLocaleString());
-    return __nfArrayString(item);
+    const program = typeof __nfProgram !== 'undefined' ? __nfProgram : null;
+    if (__nfArrayIsArray(item)) {
+        const resolved = item.toLocaleString;
+        if (resolved !== __nfArrayMethods.toLocaleString && typeof resolved === 'function') {
+            return __nfArrayString(__nfArrayApply(resolved, item, []));
+        }
+        return __nfArrayLocaleString(item);
+    }
+    if (typeof item === 'object' || typeof item === 'function') {
+        const resolved = item.toLocaleString;
+        const defaultMethod = program?.defaultObjectMethod?.(item, 'toLocaleString', resolved);
+        if (defaultMethod) return __nfArrayString(__nfArrayApply(defaultMethod, item, []));
+        if (typeof resolved === 'function') return __nfArrayString(__nfArrayApply(resolved, item, []));
+        return __nfArrayString(item);
+    }
+    return __nfArrayString(Object(item).toLocaleString());
 }
-function __nfArrayJoin(target, separator, as3 = true, isAs1 = false) {
-    const length = __nfArrayReadLength(target);
+function __nfArrayJoin(target, separator, as3 = true, isAs1 = false, knownLength = undefined) {
+    const length = knownLength === undefined ? __nfArrayReadLength(target) : knownLength;
     if (__nfArraySeen.has(target)) return '';
     __nfArraySeen.add(target);
     try {
@@ -135,8 +141,8 @@ function __nfArrayDefaultString(value, as3 = true, isAs1 = false) {
     }
     return value;
 }
-function __nfArrayLocaleString(target) {
-    const length = __nfArrayReadLength(target);
+function __nfArrayLocaleString(target, knownLength = undefined) {
+    const length = knownLength === undefined ? __nfArrayReadLength(target) : knownLength;
     if (__nfArraySeen.has(target)) return '';
     __nfArraySeen.add(target);
     try {
@@ -240,8 +246,8 @@ function __nfArrayCompare(a, b, options, as3) {
     }
     return options & 2 ? -result : result;
 }
-function __nfArraySort(receiver, args, as3, onFields) {
-    const length = __nfArrayReadLength(receiver);
+function __nfArraySort(receiver, args, as3, onFields, knownLength = undefined) {
+    const length = knownLength === undefined ? __nfArrayReadLength(receiver) : knownLength;
     let flags = 0, compare, uniqueCompare;
     if (onFields) {
         if (args.length < 1 || args.length > 2) throw new __nfArrayTypeError('sortOn requires a field name or field-name array and optional sort flags.');
@@ -319,10 +325,10 @@ function __nfArraySort(receiver, args, as3, onFields) {
     }
     return receiver;
 }
-function __nfArrayIterate(receiver, name, args) {
+function __nfArrayIterate(receiver, name, args, knownLength = undefined) {
     const callback = args[0], thisObject = args.length > 1 ? args[1] : null;
     if (typeof callback !== 'function' || args.length > 2) throw new __nfArrayTypeError(`${name} requires a callback and optional thisObject.`);
-    const length = __nfArrayReadLength(receiver), result = [];
+    const length = knownLength === undefined ? __nfArrayReadLength(receiver) : knownLength, result = [];
     // The initial length is fixed; current values are fetched for each index.
     // AVM2 visits holes as undefined, unlike JavaScript Array.prototype.map.
     for (let index = 0; index < length; index++) {
@@ -375,17 +381,17 @@ function __nfArrayBorrowSlice(target, length, args) {
     return out;
 }
 function __nfArrayBorrowSplice(target, length, args) {
-    __nfArrayBound(length + Math.max(0, args.length - 2));
     if (!args.length) return [];
     const start = __nfArrayRelativeIndex(args[0], length, 0);
     const actualDelete = args.length === 1 ? length - start : Math.min(Math.max(__nfArrayTruncInt(args[1]), 0), length - start);
+    const items = __nfArrayApply(__nfArrayMethods.slice, args, [2]);
+    const itemCount = items.length, delta = itemCount - actualDelete;
+    __nfArrayBound(length - actualDelete + itemCount);
     const removed = new __nfNativeArray(actualDelete);
     for (let index = 0; index < actualDelete; index++) {
         const source = start + index;
         if (source in target) removed[index] = target[source];
     }
-    const items = __nfArrayApply(__nfArrayMethods.slice, args, [2]);
-    const itemCount = items.length, delta = itemCount - actualDelete;
     if (delta > 0 && typeof __nfVectorIs === 'function' && __nfVectorIs(target)) {
         // Vector append trap rejects index > length; expand sequentially before shifting right.
         __nfArrayWriteProp(target, 'length', length + delta);
@@ -441,10 +447,10 @@ function __nfArrayExecute(receiver, name, args, as3, legacyCase) {
     const isAs1 = !as3 && (Boolean(legacyCase) || (legacyCase === undefined && typeof __nfLegacyCase !== 'undefined' && Boolean(__nfLegacyCase)));
     if (!as3 && name === 'join') {
         const sep = !args.length || args[0] === undefined ? ',' : (args[0] === null ? 'null' : __nfArrayString(args[0]));
-        return __nfArrayJoin(target, sep, false, isAs1);
+        return __nfArrayJoin(target, sep, false, isAs1, length);
     }
     if (!as3 && name === 'toString') {
-        if (array) return __nfArrayJoin(target, ',', false, isAs1);
+        if (array) return __nfArrayJoin(target, ',', false, isAs1, length);
         return __nfArrayApply(__nfArrayMethods.toString, target, args);
     }
     if (!as3 && name === 'toLocaleString') return __nfArrayApply(__nfArrayMethods[name], target, args);
@@ -452,28 +458,36 @@ function __nfArrayExecute(receiver, name, args, as3, legacyCase) {
         if (!as3) throw new __nfArrayTypeError(`${name} is an AS3 Array method.`);
         return __nfArrayMutateAt(target, length, name, args);
     }
-    if (name === 'sort' || name === 'sortOn') return __nfArraySort(target, args, as3, name === 'sortOn');
+    if (name === 'sort' || name === 'sortOn') return __nfArraySort(target, args, as3, name === 'sortOn', length);
     if (name === 'map' || name === 'filter' || name === 'forEach' || name === 'every' || name === 'some') {
         if (!as3) throw new __nfArrayTypeError(`${name} is an AS3 Array method. Use an AS2 loop or a custom method.`);
-        return __nfArrayIterate(target, name, args);
+        return __nfArrayIterate(target, name, args, length);
     }
     if (as3 && (name === 'indexOf' || name === 'lastIndexOf')) return __nfArrayIndexSearch(target, length, name === 'lastIndexOf', args);
-    if (as3 && name === 'join') return __nfArrayJoin(target, args.length && args[0] !== undefined ? __nfArrayString(args[0]) : ',');
+    if (as3 && name === 'join') return __nfArrayJoin(target, args.length && args[0] !== undefined ? __nfArrayString(args[0]) : ',', true, false, length);
     if (as3 && name === 'toString') {
-        if (array) return __nfArrayJoin(target, ',');
+        if (array) return __nfArrayJoin(target, ',', true, false, length);
         if (typeof target.join === 'function') return __nfArrayApply(target.join, target, []);
         const program = typeof __nfProgram !== 'undefined' ? __nfProgram : null;
         const defaultMethod = program?.defaultObjectMethod?.(target, 'toString', target.toString);
         return defaultMethod ? __nfArrayApply(defaultMethod, target, []) : __nfArrayApply(__nfArrayObjectToString, target, []);
     }
-    if (as3 && name === 'toLocaleString') return __nfArrayLocaleString(target);
+    if (as3 && name === 'toLocaleString') return __nfArrayLocaleString(target, length);
     if (name === 'concat') {
         __nfArrayConcatBound(target, length, args);
         return __nfArrayApply(__nfArrayMethods.concat, target, args);
     }
     if (array) {
         if (name === 'push' || name === 'unshift') __nfArrayBound(length + args.length);
-        if (name === 'splice') __nfArrayBound(length + Math.max(0, args.length - 2));
+        if (name === 'splice') {
+            if (!args.length) return [];
+            const start = __nfArrayRelativeIndex(args[0], length, 0);
+            const actualDelete = args.length === 1 ? length - start : Math.min(Math.max(__nfArrayTruncInt(args[1]), 0), length - start);
+            const itemCount = Math.max(0, args.length - 2);
+            __nfArrayBound(length - actualDelete + itemCount);
+            const normalizedArgs = args.length <= 2 ? [start, actualDelete] : [start, actualDelete, ...__nfArrayApply(__nfArrayMethods.slice, args, [2])];
+            return __nfArrayApply(__nfArrayMethods.splice, target, normalizedArgs);
+        }
         return __nfArrayApply(__nfArrayMethods[name], target, args);
     }
     if (name === 'slice') return __nfArrayBorrowSlice(target, length, args);

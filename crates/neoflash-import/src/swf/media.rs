@@ -6,7 +6,7 @@ use super::bits::SwfSlice;
 use super::shape::SwfBitmapRef;
 use crate::ImportReport;
 use crate::legacy::contents::ContentsSoundSettings;
-use crate::legacy::media::decode_binary_sound;
+use crate::legacy::media::{decode_binary_sound, decode_swf_adpcm_stream_blocks};
 use flate2::read::ZlibDecoder;
 use image::{ExtendedColorType, ImageEncoder};
 use neoflash_core::{
@@ -47,9 +47,13 @@ pub(crate) struct SwfStreamSoundCollector {
     pub stream_rate_flag: u8,
     pub stream_is_16_bit: bool,
     pub stream_is_stereo: bool,
+    pub avg_sample_count: u16,
     pub start_frame: Option<u32>,
     pub total_samples: u32,
     pub payload: Vec<u8>,
+    pub adpcm_blocks: Vec<Vec<u8>>,
+    pub adpcm_encoded_bytes: usize,
+    pub adpcm_budget_truncated: bool,
 }
 
 /// Preserve every exposure of large, equal-sized JPEG dictionaries within the existing
@@ -535,7 +539,7 @@ pub(crate) fn parse_sound_stream_head(payload: &[u8]) -> Option<SwfStreamSoundCo
     let stream_rate_flag = r.ub(2)? as u8;
     let stream_is_16_bit = r.bit()?;
     let stream_is_stereo = r.bit()?;
-    let _avg_sample_count = r.u16()?;
+    let avg_sample_count = r.u16()?;
     if stream_compression == 2 && r.remaining() >= 2 {
         let _latency_seek = r.i16()?;
     }
@@ -545,9 +549,13 @@ pub(crate) fn parse_sound_stream_head(payload: &[u8]) -> Option<SwfStreamSoundCo
         stream_rate_flag,
         stream_is_16_bit,
         stream_is_stereo,
+        avg_sample_count,
         start_frame: None,
         total_samples: 0,
         payload: Vec::new(),
+        adpcm_blocks: Vec::new(),
+        adpcm_encoded_bytes: 0,
+        adpcm_budget_truncated: false,
     })
 }
 
@@ -581,11 +589,15 @@ pub(crate) fn append_sound_stream_block(
             .total_samples
             .saturating_add((block.len() / bytes_per_frame.max(1)) as u32);
         collector.payload.extend_from_slice(block);
-    }
-    // Note: ADPCM SoundStreamBlocks each reset their own 2-bit `code_size` header per block, so
-    // only single-block ADPCM or PCM/MP3 multi-block streams concatenate directly; handled in finalize.
-    else if collector.stream_compression == 1 && collector.payload.is_empty() {
-        collector.payload.extend_from_slice(block);
+    } else if collector.stream_compression == 1 {
+        // Each ADPCM SoundStreamBlock starts with its own 2-bit `code_size` header and initial
+        // predictor state, so retain per-block payloads for independent decoding in `finalize`.
+        if collector.adpcm_encoded_bytes.saturating_add(block.len()) <= MAX_RESOURCE_TOTAL_BYTES {
+            collector.adpcm_encoded_bytes += block.len();
+            collector.adpcm_blocks.push(block.to_vec());
+        } else {
+            collector.adpcm_budget_truncated = true;
+        }
     }
 }
 
@@ -599,40 +611,84 @@ pub(crate) fn finalize_stream_sound(
     report: &mut ImportReport,
 ) -> Option<(u32, FrameSound)> {
     let start_frame = collector.start_frame?;
-    if collector.payload.is_empty() {
+    if collector.stream_compression == 1 {
+        if collector.adpcm_blocks.is_empty() {
+            return None;
+        }
+    } else if collector.payload.is_empty() {
         return None;
     }
     let _ = collector.playback_rate_flag;
-    let format_flags = (u16::from(collector.stream_compression) << 4)
-        | (u16::from(collector.stream_rate_flag) << 2)
-        | (if collector.stream_is_16_bit { 0x02 } else { 0 })
-        | (if collector.stream_is_stereo { 0x01 } else { 0 });
-    let sample_count = collector.total_samples.max(1);
-    let settings = ContentsSoundSettings {
-        format_flags,
-        sample_count,
-        export_format: None,
-        export_bits: None,
-        encoded_byte_count: Some(collector.payload.len() as u32),
-        imported_mp3_quality: None,
-        secondary_format_flags: None,
-        secondary_sample_count: None,
-        use_8k_sample_rate: None,
-    };
-    let decoded = match decode_binary_sound(&collector.payload, 5, &settings) {
-        Ok(s) => s,
-        Err(err) => {
-            report.warning(
-                "swf_media_not_imported",
-                format!("{location}#stream:{stream_uid}"),
-                format!(
-                    "SWF timeline stream sound could not be imported: {}.",
-                    err.message
-                ),
-            );
-            return None;
+    let decoded = if collector.stream_compression == 1 {
+        let rate_code = usize::from(collector.stream_rate_flag & 0x03);
+        let sample_rate_hz = [5512_u32, 11025, 22050, 44100][rate_code];
+        let channels = if collector.stream_is_stereo {
+            2_u16
+        } else {
+            1_u16
+        };
+        let scale_44 = 1_u64 << (3 - rate_code);
+        match decode_swf_adpcm_stream_blocks(
+            &collector.adpcm_blocks,
+            channels,
+            sample_rate_hz,
+            scale_44,
+            collector.avg_sample_count,
+            collector.adpcm_budget_truncated,
+            MAX_RESOURCE_BYTES,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                report.warning(
+                    "swf_media_not_imported",
+                    format!("{location}#stream:{stream_uid}"),
+                    format!(
+                        "SWF timeline stream sound could not be imported: {}.",
+                        err.message
+                    ),
+                );
+                return None;
+            }
+        }
+    } else {
+        let format_flags = (u16::from(collector.stream_compression) << 4)
+            | (u16::from(collector.stream_rate_flag) << 2)
+            | (if collector.stream_is_16_bit { 0x02 } else { 0 })
+            | (if collector.stream_is_stereo { 0x01 } else { 0 });
+        let sample_count = collector.total_samples.max(1);
+        let settings = ContentsSoundSettings {
+            format_flags,
+            sample_count,
+            export_format: None,
+            export_bits: None,
+            encoded_byte_count: Some(collector.payload.len() as u32),
+            imported_mp3_quality: None,
+            secondary_format_flags: None,
+            secondary_sample_count: None,
+            use_8k_sample_rate: None,
+        };
+        match decode_binary_sound(&collector.payload, 5, &settings) {
+            Ok(s) => s,
+            Err(err) => {
+                report.warning(
+                    "swf_media_not_imported",
+                    format!("{location}#stream:{stream_uid}"),
+                    format!(
+                        "SWF timeline stream sound could not be imported: {}.",
+                        err.message
+                    ),
+                );
+                return None;
+            }
         }
     };
+    if decoded.short_read {
+        report.warning(
+            "swf_sound_short_read",
+            format!("{location}#stream:{stream_uid}"),
+            "SWF timeline stream sound ended early; available audio samples were retained.",
+        );
+    }
     let resource_id = register_media_resource(
         format!("swf-stream-{stream_uid}"),
         format!("sounds/stream-{stream_uid}.{}", decoded.extension),
@@ -1697,5 +1753,94 @@ mod tests {
         assert_eq!(compact_jpeg_dimensions(&tags, 3, 3 * 16 * 32), None);
         assert_eq!(compact_jpeg_dimensions(&tags, 3, 3 * 8 * 16), Some([8, 16]));
         assert_eq!(compact_jpeg_dimensions(&tags, 4, 3 * 8 * 16), None);
+    }
+
+    #[test]
+    fn io29_multi_block_adpcm_stream_decodes_all_blocks_and_warns_on_truncated_block() {
+        // Build a valid 4-sample mono ADPCM block (`code_size_index = 0` => 2-bit deltas):
+        // Bits: 2-bit code_size (00), 16-bit signed initial_sample, 6-bit step_index (000000),
+        //       followed by three 2-bit zero deltas (00, 00, 00) + 2 padding bits = 32 bits (4 bytes).
+        let make_adpcm_4_samples = |init_sample: i16| -> [u8; 4] {
+            let u = init_sample as u16 as u32;
+            let word: u32 = u << 14; // top 2 bits = 00 (code_size=2), next 16 bits = init_sample, remaining 14 bits = 0
+            word.to_be_bytes()
+        };
+
+        // SoundStreamHead2: playback 22kHz 16-bit mono (0x0A), stream ADPCM (1<<4 = 0x10) | 22kHz (2<<2 = 0x08) | 16-bit (0x02) = 0x1A, avg_sample_count = 4
+        let head_payload = [0x0Au8, 0x1Au8, 4, 0];
+        let mut collector = parse_sound_stream_head(&head_payload).expect("valid ADPCM head");
+        append_sound_stream_block(&mut collector, 0, &make_adpcm_4_samples(1000));
+        append_sound_stream_block(&mut collector, 1, &make_adpcm_4_samples(-1000));
+        append_sound_stream_block(&mut collector, 2, &make_adpcm_4_samples(2000));
+
+        let mut resources = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut report = ImportReport {
+            source: "io29.swf".into(),
+            format: crate::ImportFormat::Swf,
+            version: Some("8".into()),
+            can_import: true,
+            statistics: Default::default(),
+            diagnostics: Vec::new(),
+            binary_fla: None,
+            swf: None,
+            swc: None,
+        };
+        let (start_frame, snd) = finalize_stream_sound(
+            "root-1",
+            collector,
+            &mut resources,
+            &mut total_bytes,
+            "io29.swf",
+            &mut report,
+        )
+        .expect("multi-block ADPCM stream finalized");
+        assert_eq!(start_frame, 0);
+        assert_eq!(snd.sync, SoundSync::Stream);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(resources.len(), 1);
+        let wav_bytes = resources[0].decoded_bytes().unwrap();
+        // 44-byte RIFF/WAVE header + 12 mono 16-bit samples (24 bytes) = 68 bytes.
+        assert_eq!(wav_bytes.len(), 44 + 12 * 2);
+        let sample_at = |idx: usize| -> i16 {
+            let off = 44 + idx * 2;
+            i16::from_le_bytes([wav_bytes[off], wav_bytes[off + 1]])
+        };
+        assert_eq!(sample_at(0), 1000);
+        assert_eq!(sample_at(4), -1000);
+        assert_eq!(sample_at(8), 2000);
+
+        // Now verify a trailing truncated 1-byte ADPCM block retains valid frames and emits `swf_sound_short_read`.
+        let mut trunc_collector = parse_sound_stream_head(&head_payload).unwrap();
+        append_sound_stream_block(&mut trunc_collector, 0, &make_adpcm_4_samples(500));
+        append_sound_stream_block(&mut trunc_collector, 1, &[0x00]); // truncated before 24-bit block header
+        let mut trunc_report = ImportReport {
+            source: "io29-trunc.swf".into(),
+            format: crate::ImportFormat::Swf,
+            version: Some("8".into()),
+            can_import: true,
+            statistics: Default::default(),
+            diagnostics: Vec::new(),
+            binary_fla: None,
+            swf: None,
+            swc: None,
+        };
+        let _ = finalize_stream_sound(
+            "root-2",
+            trunc_collector,
+            &mut resources,
+            &mut total_bytes,
+            "io29-trunc.swf",
+            &mut trunc_report,
+        )
+        .expect("valid block retained despite truncated tail block");
+        assert!(
+            trunc_report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "swf_sound_short_read"),
+            "expected swf_sound_short_read, got {:?}",
+            trunc_report.diagnostics
+        );
     }
 }

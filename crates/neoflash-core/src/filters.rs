@@ -1385,13 +1385,81 @@ pub fn apply_filters_rgba(
     Ok((padded_w, padded_h, padding, out))
 }
 
-pub fn filter_rgba(
+/// Typed runtime filter wrapper (`RT-81`) carrying shared `Arc<[u8]>` displacement pixels directly
+/// without serializing `BitmapData` through `FilterSpec::from_displacement` decimal JSON `Vec<f64>`.
+#[derive(Clone, Debug)]
+pub enum RuntimeFilter<'a> {
+    Spec(&'a FilterSpec),
+    Displacement {
+        enabled: bool,
+        spec: DisplacementSpec,
+        map_rgba: std::sync::Arc<[u8]>,
+    },
+}
+
+impl RuntimeFilter<'_> {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Spec(s) => s.is_enabled(),
+            Self::Displacement { enabled, .. } => *enabled,
+        }
+    }
+
+    pub fn work(&self) -> usize {
+        match self {
+            Self::Spec(s) => s.work(),
+            Self::Displacement { enabled, .. } => {
+                if *enabled {
+                    4
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), FilterError> {
+        match self {
+            Self::Spec(s) => s.validate(),
+            Self::Displacement { spec, map_rgba, .. } => {
+                let finite = |value: f64, low: f64, high: f64| {
+                    value.is_finite() && (low..=high).contains(&value)
+                };
+                let map_pixels = (spec.map_width as usize).checked_mul(spec.map_height as usize);
+                if ![0, 1, 2, 4, 8].contains(&spec.component_x)
+                    || ![0, 1, 2, 4, 8].contains(&spec.component_y)
+                    || !finite(spec.scale_x, -8192., 8192.)
+                    || !finite(spec.scale_y, -8192., 8192.)
+                    || !finite(spec.alpha, 0., 1.)
+                    || spec.color > 0xffffff
+                    || !matches!(spec.mode.as_str(), "wrap" | "clamp" | "ignore" | "color")
+                    || (!map_rgba.is_empty()
+                        && (map_pixels.is_none()
+                            || map_pixels.unwrap() > MAX_FILTER_PIXELS
+                            || map_rgba.len() != map_pixels.unwrap() * 4))
+                {
+                    return Err(error(
+                        "Displacement requires valid channels (0/1/2/4/8), mode (wrap/clamp/ignore/color), finite scales within +/-8192, RGB color and alpha 0..1",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn filter_rgba_resolved(
     width: u32,
     height: u32,
     rgba: &[u8],
-    filters: &[FilterSpec],
+    filters: &[RuntimeFilter<'_>],
 ) -> Result<Vec<u8>, FilterError> {
-    validate_filters(filters)?;
+    if filters.len() > MAX_OBJECT_FILTERS {
+        return Err(error("filter chain exceeds 64 filters"));
+    }
+    for f in filters {
+        f.validate()?;
+    }
     let count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| error("raster size overflow"))?;
@@ -1406,17 +1474,24 @@ pub fn filter_rgba(
             "raster must be 1..8192 per side, at most 4194304 pixels, with exactly width*height*4 RGBA bytes",
         ));
     }
-    let work = filters.iter().map(FilterSpec::work).sum::<usize>();
+    let work = filters.iter().map(RuntimeFilter::work).sum::<usize>();
     if count.saturating_mul(work) > MAX_FILTER_WORK {
         return Err(error(
             "filter chain exceeds the 128 Mi channel-pass work budget; reduce raster size or quality",
         ));
     }
     let mut result = rgba.to_vec();
-    for filter in filters {
-        if !filter.is_enabled() {
+    for entry in filters {
+        if !entry.is_enabled() {
             continue;
         }
+        let filter = match entry {
+            RuntimeFilter::Displacement { spec, map_rgba, .. } => {
+                displacement_with_map(&mut result, width as usize, height as usize, spec, map_rgba);
+                continue;
+            }
+            RuntimeFilter::Spec(f) => *f,
+        };
         if let Some(disp) = filter.as_displacement() {
             displacement(&mut result, width as usize, height as usize, &disp);
             continue;
@@ -1448,6 +1523,8 @@ pub fn filter_rgba(
                 bevel_gradient(&mut result, width as usize, height as usize, filter);
             }
             FilterSpec::ColorMatrix { matrix } => {
+                let mut decoded = *matrix;
+                decoded[15] = decoded_color_matrix_value(decoded[15]);
                 for pixel in result.as_chunks_mut::<4>().0.iter_mut() {
                     let old = [
                         pixel[0] as f64,
@@ -1456,7 +1533,7 @@ pub fn filter_rgba(
                         pixel[3] as f64,
                     ];
                     for row in 0..4 {
-                        let m = &matrix[row * 5..row * 5 + 5];
+                        let m = &decoded[row * 5..row * 5 + 5];
                         pixel[row] = byte(
                             m[0] * old[0] + m[1] * old[1] + m[2] * old[2] + m[3] * old[3] + m[4],
                         );
@@ -1555,15 +1632,36 @@ pub fn filter_rgba(
     }
     Ok(result)
 }
+
+pub fn filter_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    filters: &[FilterSpec],
+) -> Result<Vec<u8>, FilterError> {
+    validate_filters(filters)?;
+    let wrapped: Vec<RuntimeFilter<'_>> = filters.iter().map(RuntimeFilter::Spec).collect();
+    filter_rgba_resolved(width, height, rgba, &wrapped)
+}
+
 fn byte(value: f64) -> u8 {
     value.round().clamp(0., 255.) as u8
 }
 
 fn displacement(rgba: &mut [u8], w: usize, h: usize, filter: &DisplacementSpec) {
+    displacement_with_map(rgba, w, h, filter, &filter.map_rgba);
+}
+
+fn displacement_with_map(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    filter: &DisplacementSpec,
+    map_rgba: &[u8],
+) {
     let DisplacementSpec {
         map_width,
         map_height,
-        map_rgba,
         map_point,
         component_x,
         component_y,

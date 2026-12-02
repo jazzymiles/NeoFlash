@@ -181,6 +181,48 @@ impl AiProviderProfile {
             capabilities: AiProviderCapabilities::default(),
         }
     }
+
+    /// Canonical `(provider, normalized_endpoint_url)` identity used to bind destination consent
+    /// and stored credentials (`ED-42`).
+    pub fn destination_key(&self) -> String {
+        canonical_ai_destination_key(self.kind, &self.base_url)
+    }
+}
+
+/// Normalize `(provider, endpoint_url)` to a canonical key so changing host, scheme, port, base
+/// path, or provider family invalidates prior destination consent and stored secrets (`ED-42`).
+pub fn canonical_ai_destination_key(kind: AiProviderKind, base_url: &str) -> String {
+    let kind_slug = match kind {
+        AiProviderKind::OpenAi => "openai",
+        AiProviderKind::Anthropic => "anthropic",
+        AiProviderKind::Gemini => "gemini",
+        AiProviderKind::LocalOpenAiCompatible => "local_openai",
+    };
+    let effective = if base_url.trim().is_empty() {
+        kind.default_base_url()
+    } else {
+        base_url.trim()
+    };
+    if let Ok(parsed) = Url::parse(effective)
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host_lower = host.to_ascii_lowercase();
+        let port_suffix = parsed
+            .port()
+            .filter(|p| !matches!((scheme.as_str(), *p), ("https", 443) | ("http", 80)))
+            .map_or(String::new(), |p| format!(":{p}"));
+        let path = parsed.path().trim_end_matches('/');
+        return format!("{kind_slug}:{scheme}://{host_lower}{port_suffix}{path}");
+    }
+    format!(
+        "{kind_slug}:{}",
+        effective.trim_end_matches('/').to_ascii_lowercase()
+    )
+}
+
+pub fn scoped_profile_secret_key(profile_id: &str, destination_key: &str) -> String {
+    format!("{profile_id}::{destination_key}")
 }
 
 /// Errors produced by secret storage, request formatting, or transport.
@@ -403,6 +445,48 @@ impl KeychainSecretStore {
     }
 }
 
+pub(crate) fn build_security_interactive_add_line(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<String, AiConnectionError> {
+    if service.is_empty()
+        || account.is_empty()
+        || secret.is_empty()
+        || service.chars().any(char::is_control)
+        || account.chars().any(char::is_control)
+        || secret.chars().any(char::is_control)
+    {
+        return Err(AiConnectionError::SecretStore {
+            message:
+                "Keychain service, profile ID, or secret contains empty or control characters."
+                    .into(),
+        });
+    }
+    fn quote_security_arg(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('"');
+        for ch in raw.chars() {
+            if matches!(ch, '\\' | '"') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    }
+    let mut hex_secret = String::with_capacity(secret.len() * 2);
+    for byte in secret.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_secret, "{byte:02x}");
+    }
+    Ok(format!(
+        "add-generic-password -U -s {} -a {} -X {hex_secret}\n",
+        quote_security_arg(service),
+        quote_security_arg(account),
+    ))
+}
+
 impl SecretStore for KeychainSecretStore {
     fn get_secret(&self, profile_id: &str) -> Result<Option<String>, AiConnectionError> {
         let output = std::process::Command::new("/usr/bin/security")
@@ -444,22 +528,35 @@ impl SecretStore for KeychainSecretStore {
         if trimmed.is_empty() {
             return self.delete_secret(profile_id);
         }
-        let output = std::process::Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                &self.service,
-                "-a",
-                profile_id,
-                "-w",
-                trimmed,
-            ])
-            .output()
+        let stdin_line = build_security_interactive_add_line(&self.service, profile_id, trimmed)?;
+        let mut child = std::process::Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| AiConnectionError::SecretStore {
                 message: format!("Failed to invoke /usr/bin/security: {e}"),
             })?;
-        if output.status.success() {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            stdin
+                .write_all(stdin_line.as_bytes())
+                .and_then(|()| stdin.flush())
+                .map_err(|e| AiConnectionError::SecretStore {
+                    message: format!("Failed writing to /usr/bin/security stdin: {e}"),
+                })?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| AiConnectionError::SecretStore {
+                message: format!("Failed waiting for /usr/bin/security: {e}"),
+            })?;
+        let stderr_str = String::from_utf8_lossy(&output.stderr);
+        if output.status.success()
+            && !stderr_str.contains("SecKeychainItem")
+            && !stderr_str.contains("security:")
+        {
             Ok(())
         } else {
             Err(AiConnectionError::SecretStore {
@@ -648,11 +745,45 @@ impl AiPrefs {
     }
 }
 
+struct DestinationBoundSecretStore {
+    profile_id: String,
+    scoped_key: String,
+    allow_legacy_unscoped: bool,
+    inner: Arc<dyn SecretStore>,
+}
+
+impl SecretStore for DestinationBoundSecretStore {
+    fn get_secret(&self, requested_id: &str) -> Result<Option<String>, AiConnectionError> {
+        if requested_id == self.profile_id {
+            if let Some(secret) = self.inner.get_secret(&self.scoped_key)?
+                && !secret.trim().is_empty()
+            {
+                return Ok(Some(secret));
+            }
+            if !self.allow_legacy_unscoped {
+                return Ok(None);
+            }
+        }
+        self.inner.get_secret(requested_id)
+    }
+
+    fn set_secret(&self, profile_id: &str, secret: &str) -> Result<(), AiConnectionError> {
+        self.inner.set_secret(profile_id, secret)
+    }
+
+    fn delete_secret(&self, profile_id: &str) -> Result<(), AiConnectionError> {
+        self.inner.delete_secret(profile_id)
+    }
+}
+
 /// Editor-wide AI connection coordinator owning the [`SecretStore`] and runtime connection test
 /// status without ever exposing raw credentials to `WorkspacePrefs` or `.nflash` documents.
 pub struct AiConnectionManager {
     secret_store: Arc<dyn SecretStore>,
     test_states: BTreeMap<String, AiProfileTestState>,
+    test_destinations: BTreeMap<String, String>,
+    secret_destinations: BTreeMap<String, String>,
+    secret_presence_cache: std::cell::RefCell<std::collections::HashMap<String, bool>>,
 }
 
 impl fmt::Debug for AiConnectionManager {
@@ -669,7 +800,14 @@ impl AiConnectionManager {
         Self {
             secret_store,
             test_states: BTreeMap::new(),
+            test_destinations: BTreeMap::new(),
+            secret_destinations: BTreeMap::new(),
+            secret_presence_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub fn clear_secret_presence_cache(&self) {
+        self.secret_presence_cache.borrow_mut().clear();
     }
 
     pub fn in_memory() -> Self {
@@ -684,12 +822,78 @@ impl AiConnectionManager {
         Arc::clone(&self.secret_store)
     }
 
+    pub fn secret_store_for_profile(&self, profile: &AiProviderProfile) -> Arc<dyn SecretStore> {
+        let dest = profile.destination_key();
+        let allow_legacy_unscoped = self
+            .secret_destinations
+            .get(&profile.id)
+            .is_none_or(|bound| bound == &dest);
+        Arc::new(DestinationBoundSecretStore {
+            profile_id: profile.id.clone(),
+            scoped_key: scoped_profile_secret_key(&profile.id, &dest),
+            allow_legacy_unscoped,
+            inner: Arc::clone(&self.secret_store),
+        })
+    }
+
     pub fn has_secret(&self, profile_id: &str) -> bool {
-        self.secret_store
-            .get_secret(profile_id)
+        let cache_key = format!(
+            "raw:{profile_id}:{}",
+            self.secret_destinations
+                .get(profile_id)
+                .map_or("", String::as_str)
+        );
+        if let Some(&cached) = self.secret_presence_cache.borrow().get(&cache_key) {
+            return cached;
+        }
+        let present = if let Some(dest) = self.secret_destinations.get(profile_id) {
+            let scoped = scoped_profile_secret_key(profile_id, dest);
+            self.secret_store
+                .get_secret(&scoped)
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .secret_store
+                    .get_secret(profile_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| !s.trim().is_empty())
+        } else {
+            self.secret_store
+                .get_secret(profile_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        self.secret_presence_cache
+            .borrow_mut()
+            .insert(cache_key, present);
+        present
+    }
+
+    pub fn has_secret_for_profile(&self, profile: &AiProviderProfile) -> bool {
+        let dest = profile.destination_key();
+        let cache_key = format!(
+            "prof:{}:{dest}:{}",
+            profile.id,
+            self.secret_destinations
+                .get(&profile.id)
+                .map_or("", String::as_str)
+        );
+        if let Some(&cached) = self.secret_presence_cache.borrow().get(&cache_key) {
+            return cached;
+        }
+        let present = self
+            .secret_store_for_profile(profile)
+            .get_secret(&profile.id)
             .ok()
             .flatten()
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_some_and(|s| !s.trim().is_empty());
+        self.secret_presence_cache
+            .borrow_mut()
+            .insert(cache_key, present);
+        present
     }
 
     pub fn set_secret(&mut self, profile_id: &str, secret: &str) -> Result<(), AiConnectionError> {
@@ -698,22 +902,84 @@ impl AiConnectionManager {
             register_redacted_secret(trimmed);
         }
         self.secret_store.set_secret(profile_id, secret)?;
+        self.secret_destinations.remove(profile_id);
         self.test_states.remove(profile_id);
+        self.test_destinations.remove(profile_id);
+        self.clear_secret_presence_cache();
         Ok(())
     }
 
+    pub fn set_secret_for_profile(
+        &mut self,
+        profile: &AiProviderProfile,
+        secret: &str,
+    ) -> Result<(), AiConnectionError> {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            register_redacted_secret(trimmed);
+        }
+        let dest = profile.destination_key();
+        let scoped = scoped_profile_secret_key(&profile.id, &dest);
+        self.secret_store.set_secret(&scoped, secret)?;
+        let _ = self.secret_store.delete_secret(&profile.id);
+        self.secret_destinations.insert(profile.id.clone(), dest);
+        self.test_states.remove(&profile.id);
+        self.test_destinations.remove(&profile.id);
+        self.clear_secret_presence_cache();
+        Ok(())
+    }
+
+    /// Record the prior destination of `profile_id` when its provider/URL changes without a new
+    /// secret so any legacy unscoped credential cannot leak to the new destination (`ED-42`).
+    pub fn note_profile_destination_change(
+        &mut self,
+        prev: &AiProviderProfile,
+        next: &AiProviderProfile,
+    ) {
+        let prev_dest = prev.destination_key();
+        let next_dest = next.destination_key();
+        if prev_dest != next_dest {
+            self.secret_destinations
+                .entry(prev.id.clone())
+                .or_insert(prev_dest);
+            self.test_states.remove(&prev.id);
+            self.test_destinations.remove(&prev.id);
+            self.clear_secret_presence_cache();
+        }
+    }
+
     pub fn delete_secret(&mut self, profile_id: &str) -> Result<(), AiConnectionError> {
+        if let Some(dest) = self.secret_destinations.remove(profile_id) {
+            let _ = self
+                .secret_store
+                .delete_secret(&scoped_profile_secret_key(profile_id, &dest));
+        }
         let res = self.secret_store.delete_secret(profile_id);
         self.test_states.remove(profile_id);
+        self.test_destinations.remove(profile_id);
+        self.clear_secret_presence_cache();
         res
     }
 
     pub fn clear_test_state(&mut self, profile_id: &str) {
         self.test_states.remove(profile_id);
+        self.test_destinations.remove(profile_id);
     }
 
     pub fn set_test_state(&mut self, profile_id: impl Into<String>, state: AiProfileTestState) {
-        self.test_states.insert(profile_id.into(), state);
+        let id = profile_id.into();
+        self.test_destinations.remove(&id);
+        self.test_states.insert(id, state);
+    }
+
+    pub fn set_test_state_for_profile(
+        &mut self,
+        profile: &AiProviderProfile,
+        state: AiProfileTestState,
+    ) {
+        self.test_destinations
+            .insert(profile.id.clone(), profile.destination_key());
+        self.test_states.insert(profile.id.clone(), state);
     }
 
     pub fn test_state(&self, profile_id: &str) -> AiProfileTestState {
@@ -724,8 +990,13 @@ impl AiConnectionManager {
     }
 
     pub fn profile_status(&self, profile: &AiProviderProfile) -> AiConnectionStatus {
-        if profile.kind.requires_secret() && !self.has_secret(&profile.id) {
+        if profile.kind.requires_secret() && !self.has_secret_for_profile(profile) {
             return AiConnectionStatus::NoKey;
+        }
+        if let Some(bound_dest) = self.test_destinations.get(&profile.id)
+            && bound_dest != &profile.destination_key()
+        {
+            return AiConnectionStatus::NotTested;
         }
         match self.test_states.get(&profile.id) {
             Some(AiProfileTestState::Connected { .. }) => AiConnectionStatus::Ready,
@@ -738,7 +1009,10 @@ impl AiConnectionManager {
         &mut self,
         profile: &AiProviderProfile,
     ) -> Result<String, AiConnectionError> {
-        let res = test_provider_connection(profile, self.secret_store.as_ref());
+        let bound_store = self.secret_store_for_profile(profile);
+        let res = test_provider_connection(profile, bound_store.as_ref());
+        let dest = profile.destination_key();
+        self.test_destinations.insert(profile.id.clone(), dest);
         match &res {
             Ok(_) => {
                 self.test_states.insert(
@@ -790,7 +1064,8 @@ impl AiConnectionManager {
         profile: AiProviderProfile,
         request: AiPromptRequest,
     ) -> AiConnectionWorker {
-        AiConnectionWorker::spawn(profile, request, Arc::clone(&self.secret_store))
+        let bound_store = self.secret_store_for_profile(&profile);
+        AiConnectionWorker::spawn(profile, request, bound_store)
     }
 }
 
@@ -967,6 +1242,9 @@ pub struct AiAssetMetadata {
     pub exclusion_reason: Option<String>,
 }
 
+/// Maximum number of selected stage element summaries serialized into an [`AiContextPack`] (`ED-117`).
+pub const MAX_SUMMARY_SELECTED_ELEMENTS: usize = 128;
+
 /// Deterministic, bounded, redacted context snapshot built strictly from user selection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AiContextPack {
@@ -974,6 +1252,8 @@ pub struct AiContextPack {
     pub symbol_name: String,
     pub active_frame: u32,
     pub selected_elements: Vec<AiSelectedElementSummary>,
+    #[serde(default)]
+    pub selected_element_total: usize,
     pub script_excerpt: Option<AiScriptExcerpt>,
     pub selected_assets: Vec<AiAssetMetadata>,
 }
@@ -994,16 +1274,21 @@ impl AiContextPack {
             || "Scene 1".to_owned(),
             |s| redact_sensitive_tokens(&s.name),
         );
+        let selected_id_set: std::collections::HashSet<&str> =
+            selected_ids.iter().map(String::as_str).collect();
         let mut selected_elements = Vec::new();
-        let mut referenced_resource_ids = Vec::new();
+        let mut selected_element_total = 0usize;
+        let mut referenced_resource_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
 
         if let Some(sym) = symbol {
             for layer in &sym.timeline.layers {
                 if let Some(kf) = layer.key_at(active_frame) {
                     for el in &kf.elements {
-                        if !selected_ids.iter().any(|id| id == &el.id) {
+                        if !selected_id_set.contains(el.id.as_str()) {
                             continue;
                         }
+                        selected_element_total += 1;
                         let kind_label = match &el.kind {
                             ElementKind::Rectangle { .. } => "Rectangle",
                             ElementKind::Ellipse { .. } => "Ellipse",
@@ -1012,19 +1297,20 @@ impl AiContextPack {
                             ElementKind::Text { .. } => "Text",
                             ElementKind::TextBox { .. } => "TextBox",
                             ElementKind::Bitmap { resource_id, .. } => {
-                                referenced_resource_ids.push(resource_id.clone());
+                                referenced_resource_ids.insert(resource_id.as_str());
                                 "Bitmap"
                             }
                             ElementKind::Video { .. } => "Video",
                             ElementKind::Instance { .. } => "Instance",
+                        };
+                        if selected_elements.len() < MAX_SUMMARY_SELECTED_ELEMENTS {
+                            selected_elements.push(AiSelectedElementSummary {
+                                id: el.id.clone(),
+                                name: redact_sensitive_tokens(&el.name),
+                                kind_label: kind_label.to_owned(),
+                                position: [el.transform.x, el.transform.y],
+                            });
                         }
-                        .to_owned();
-                        selected_elements.push(AiSelectedElementSummary {
-                            id: el.id.clone(),
-                            name: redact_sensitive_tokens(&el.name),
-                            kind_label,
-                            position: [el.transform.x, el.transform.y],
-                        });
                     }
                 }
             }
@@ -1044,14 +1330,12 @@ impl AiContextPack {
 
         let mut selected_assets = Vec::new();
         for resource in &project.resources {
-            let is_referenced = referenced_resource_ids.iter().any(|id| id == &resource.id)
-                || selected_ids.iter().any(|id| id == &resource.id);
+            let is_referenced = referenced_resource_ids.contains(resource.id.as_str())
+                || selected_id_set.contains(resource.id.as_str());
             if !is_referenced {
                 continue;
             }
-            let decoded_len = resource
-                .decoded_bytes()
-                .map_or(resource.data_base64.len(), |b| b.len());
+            let decoded_len = resource.byte_len();
             let mime_allowed = ALLOWED_ASSET_MIME_TYPES
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(resource.media_type.trim()));
@@ -1088,6 +1372,7 @@ impl AiContextPack {
             symbol_name,
             active_frame,
             selected_elements,
+            selected_element_total,
             script_excerpt,
             selected_assets,
         }
@@ -1121,6 +1406,11 @@ impl AiContextPack {
             } else {
                 Vec::new()
             },
+            selected_element_total: if selection.selected_elements {
+                self.selected_element_total
+            } else {
+                0
+            },
             script_excerpt: if selection.script_excerpt {
                 self.script_excerpt.clone()
             } else {
@@ -1141,6 +1431,13 @@ impl AiContextPack {
     /// Human-readable `"Not sent: ..."` summary for excluded assets and truncated scripts (`R-097`).
     pub fn omitted_items_note(&self) -> Option<String> {
         let mut items = Vec::new();
+        if self.selected_element_total > self.selected_elements.len() {
+            items.push(format!(
+                "{} additional selected elements beyond {}",
+                self.selected_element_total - self.selected_elements.len(),
+                MAX_SUMMARY_SELECTED_ELEMENTS
+            ));
+        }
         if let Some(script) = &self.script_excerpt
             && script.truncated
         {
@@ -1367,6 +1664,13 @@ impl AiPromptRequest {
                 "selected_elements".into(),
                 serde_json::to_value(&self.context_pack.selected_elements).unwrap_or_default(),
             );
+            if self.context_pack.selected_element_total > self.context_pack.selected_elements.len()
+            {
+                ctx_map.insert(
+                    "selected_element_total".into(),
+                    serde_json::json!(self.context_pack.selected_element_total),
+                );
+            }
         }
         if let Some(script) = &self.context_pack.script_excerpt {
             ctx_map.insert(
@@ -2313,6 +2617,149 @@ pub fn test_provider_connection(
     Ok(format!("Connected · {model_label}"))
 }
 
+/// Streaming redactor holding back a bounded trailing tail (`<= 192` bytes across up to two
+/// whitespace-delimited tokens) so secret prefixes (`sk-...`, `Bearer ...`, custom registered
+/// tokens) split across SSE chunks are redacted before emitting `AiStreamEvent::TextDelta` (`ED-118`).
+#[derive(Default)]
+pub(crate) struct StreamingSecretRedactor {
+    pending: String,
+}
+
+impl StreamingSecretRedactor {
+    const MAX_HOLD_BYTES: usize = 192;
+
+    fn find_hold_tail_start(s: &str) -> usize {
+        const KNOWN_PREFIXES: &[&str] = &[
+            "sk-",
+            "AIza",
+            "ant-api",
+            "Bearer ",
+            "bearer ",
+            "x-api-key:",
+            "X-Api-Key:",
+            "x-goog-api-key:",
+            "X-Goog-Api-Key:",
+            "api_key=",
+            "apikey=",
+            "api-key=",
+            "access_token=",
+            "secret_key=",
+        ];
+        if s.is_empty() {
+            return 0;
+        }
+        let min_bound = s.len().saturating_sub(Self::MAX_HOLD_BYTES);
+        let mut window_start = min_bound;
+        while window_start < s.len() && !s.is_char_boundary(window_start) {
+            window_start += 1;
+        }
+        let tail = &s[window_start..];
+        let mut earliest_hold = tail.len();
+
+        // 1. Check if any suffix of `tail` is a partial prefix of a known secret marker or custom secret.
+        let custom_list: Vec<String> = CUSTOM_REDACTED_SECRETS
+            .get()
+            .and_then(|m| m.lock().ok().map(|g| g.clone()))
+            .unwrap_or_default();
+
+        for (idx, _) in tail.char_indices() {
+            let suffix = &tail[idx..];
+            let matches_partial_known = KNOWN_PREFIXES.iter().any(|kp| {
+                suffix.len() < kp.len()
+                    && kp.as_bytes()[..suffix.len()].eq_ignore_ascii_case(suffix.as_bytes())
+            });
+            let matches_partial_custom = custom_list
+                .iter()
+                .any(|cs| suffix.len() < cs.len() && cs.starts_with(suffix));
+            if matches_partial_known || matches_partial_custom {
+                earliest_hold = earliest_hold.min(idx);
+                break;
+            }
+        }
+
+        // 2. Check if `tail` ends inside an active token (`sk-...`, `AIza...`, `ant-api...`) or
+        //    an active header/assignment (`Bearer <tok>`, `api_key=<tok>`, etc.) that hasn't hit
+        //    a terminating non-token character yet.
+        let ends_in_token_or_lead = tail
+            .chars()
+            .last()
+            .is_some_and(|c| is_token_char(c) || matches!(c, ' ' | '\t' | '"' | '\'' | ':' | '='));
+        if ends_in_token_or_lead {
+            for (idx, _) in tail.char_indices() {
+                let suffix = &tail[idx..];
+                for tok_prefix in ["sk-", "AIza", "ant-api"] {
+                    if let Some(rest) = suffix.strip_prefix(tok_prefix)
+                        && rest.chars().all(is_token_char)
+                    {
+                        earliest_hold = earliest_hold.min(idx);
+                    }
+                }
+                for hdr_prefix in [
+                    "Bearer ",
+                    "bearer ",
+                    "x-api-key:",
+                    "X-Api-Key:",
+                    "x-goog-api-key:",
+                    "X-Goog-Api-Key:",
+                    "api_key=",
+                    "apikey=",
+                    "api-key=",
+                    "access_token=",
+                    "secret_key=",
+                ] {
+                    if suffix.len() >= hdr_prefix.len()
+                        && suffix[..hdr_prefix.len()].eq_ignore_ascii_case(hdr_prefix)
+                    {
+                        let after = suffix[hdr_prefix.len()..].trim_start_matches([' ', '\t']);
+                        let inner = after
+                            .strip_prefix('"')
+                            .or_else(|| after.strip_prefix('\''))
+                            .unwrap_or(after);
+                        if inner.chars().all(is_token_char) {
+                            earliest_hold = earliest_hold.min(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        window_start + earliest_hold
+    }
+
+    pub(crate) fn push_chunk(&mut self, delta: &str) -> String {
+        if delta.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(delta);
+        let cut = Self::find_hold_tail_start(&self.pending);
+        if cut == 0 {
+            if self.pending.len() > Self::MAX_HOLD_BYTES {
+                self.pending = redact_sensitive_tokens(&self.pending);
+                let mut fallback = self.pending.len().saturating_sub(Self::MAX_HOLD_BYTES);
+                while fallback < self.pending.len() && !self.pending.is_char_boundary(fallback) {
+                    fallback += 1;
+                }
+                let emitted = self.pending[..fallback].to_owned();
+                self.pending.drain(..fallback);
+                return emitted;
+            }
+            return String::new();
+        }
+        let emitted = redact_sensitive_tokens(&self.pending[..cut]);
+        self.pending.drain(..cut);
+        emitted
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = redact_sensitive_tokens(&self.pending);
+        self.pending.clear();
+        tail
+    }
+}
+
 /// Execute a streaming (or non-streaming) AI prompt request over `ureq` + `rustls` with
 /// configurable timeout, [`CancellationToken`], and automatic HTTP 429 / 5xx retry handling.
 pub fn run_streaming_request(
@@ -2376,7 +2823,8 @@ pub fn run_streaming_request(
             let provider_kind = profile.kind;
             let delta_req_id = request.request_id.clone();
             let on_event_cell = std::cell::RefCell::new(&mut on_event);
-            stream_ai_post_lines(
+            let mut stream_redactor = StreamingSecretRedactor::default();
+            let res = stream_ai_post_lines(
                 &endpoint,
                 &formatted.path_and_query,
                 &formatted.headers,
@@ -2393,8 +2841,12 @@ pub fn run_streaming_request(
                 |line| match parse_sse_line(provider_kind, line) {
                     Ok(SseParseOutcome::Ignore) => Ok(true),
                     Ok(SseParseOutcome::Delta(delta)) => {
-                        let safe_delta = redact_sensitive_tokens(&delta);
-                        if full_text.len().saturating_add(safe_delta.len()) > MAX_AI_RESPONSE_BYTES
+                        let safe_delta = stream_redactor.push_chunk(&delta);
+                        if full_text
+                            .len()
+                            .saturating_add(safe_delta.len())
+                            .saturating_add(stream_redactor.pending.len())
+                            > MAX_AI_RESPONSE_BYTES
                         {
                             sse_error = Some(AiConnectionError::Protocol {
                                 message: format!(
@@ -2404,20 +2856,66 @@ pub fn run_streaming_request(
                             });
                             return Err(AiHttpError::Protocol("response_limit".into()));
                         }
-                        full_text.push_str(&safe_delta);
-                        (on_event_cell.borrow_mut())(AiStreamEvent::TextDelta {
-                            request_id: delta_req_id.clone(),
-                            delta: safe_delta,
-                        });
+                        if !safe_delta.is_empty() {
+                            full_text.push_str(&safe_delta);
+                            (on_event_cell.borrow_mut())(AiStreamEvent::TextDelta {
+                                request_id: delta_req_id.clone(),
+                                delta: safe_delta,
+                            });
+                        }
                         Ok(true)
                     }
-                    Ok(SseParseOutcome::Done) => Ok(false),
+                    Ok(SseParseOutcome::Done) => {
+                        let tail = stream_redactor.finish();
+                        if !tail.is_empty() {
+                            if full_text.len().saturating_add(tail.len()) > MAX_AI_RESPONSE_BYTES {
+                                sse_error = Some(AiConnectionError::Protocol {
+                                    message: format!(
+                                        "Provider response exceeds the {} MiB limit.",
+                                        MAX_AI_RESPONSE_BYTES / (1024 * 1024)
+                                    ),
+                                });
+                                return Err(AiHttpError::Protocol("response_limit".into()));
+                            }
+                            full_text.push_str(&tail);
+                            (on_event_cell.borrow_mut())(AiStreamEvent::TextDelta {
+                                request_id: delta_req_id.clone(),
+                                delta: tail,
+                            });
+                        }
+                        Ok(false)
+                    }
                     Err(err) => {
                         sse_error = Some(err);
                         Err(AiHttpError::Protocol("sse_parse_error".into()))
                     }
                 },
-            )
+            );
+            if res.is_ok() {
+                let tail = stream_redactor.finish();
+                if !tail.is_empty() {
+                    if full_text.len().saturating_add(tail.len()) > MAX_AI_RESPONSE_BYTES {
+                        sse_error = Some(AiConnectionError::Protocol {
+                            message: format!(
+                                "Provider response exceeds the {} MiB limit.",
+                                MAX_AI_RESPONSE_BYTES / (1024 * 1024)
+                            ),
+                        });
+                        Err(AiHttpError::Protocol("response_limit".into()))
+                    } else {
+                        full_text.push_str(&tail);
+                        (on_event_cell.borrow_mut())(AiStreamEvent::TextDelta {
+                            request_id: request.request_id.clone(),
+                            delta: tail,
+                        });
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            } else {
+                res
+            }
         } else {
             send_ai_post_json(
                 &endpoint,
@@ -2435,13 +2933,23 @@ pub fn run_streaming_request(
                 });
                 match parse_non_streaming_response(profile.kind, &json_body) {
                     Ok(parsed_text) => {
-                        if !parsed_text.is_empty() {
+                        let safe_text = redact_sensitive_tokens(&parsed_text);
+                        if safe_text.len() > MAX_AI_RESPONSE_BYTES {
+                            sse_error = Some(AiConnectionError::Protocol {
+                                message: format!(
+                                    "Provider response exceeds the {} MiB limit.",
+                                    MAX_AI_RESPONSE_BYTES / (1024 * 1024)
+                                ),
+                            });
+                            return Err(AiHttpError::Protocol("response_limit".into()));
+                        }
+                        if !safe_text.is_empty() {
                             on_event(AiStreamEvent::TextDelta {
                                 request_id: request.request_id.clone(),
-                                delta: parsed_text.clone(),
+                                delta: safe_text.clone(),
                             });
                         }
-                        full_text = parsed_text;
+                        full_text = safe_text;
                         Ok(())
                     }
                     Err(err) => {
@@ -2539,6 +3047,7 @@ pub fn run_streaming_request(
             return Err(err);
         }
 
+        full_text = redact_sensitive_tokens(&full_text);
         let proposals = parse_untrusted_proposals(&full_text);
         for proposal in &proposals {
             on_event(AiStreamEvent::ProposalReady {

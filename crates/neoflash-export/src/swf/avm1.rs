@@ -271,7 +271,7 @@ pub(super) fn collect_refs_and_child_free_in_stmts(
 ) {
     for stmt in stmts {
         match stmt {
-            SwfStmt::VarDecl { name, init } => {
+            SwfStmt::VarDecl { name, init, .. } => {
                 direct_refs.insert(name.clone());
                 if let Some(rhs) = init {
                     collect_refs_and_child_free_in_expr(rhs, direct_refs, child_free);
@@ -449,6 +449,121 @@ pub(super) fn collect_free_vars_of_function(
     }
 }
 
+fn avm1_expr_is_pure(expr: &SwfExpr) -> bool {
+    match expr {
+        SwfExpr::Null
+        | SwfExpr::Undefined
+        | SwfExpr::Bool(_)
+        | SwfExpr::Int(_)
+        | SwfExpr::Float(_)
+        | SwfExpr::Str(_)
+        | SwfExpr::Ident(_)
+        | SwfExpr::Function { .. } => true,
+        SwfExpr::Unary { expr, .. } => avm1_expr_is_pure(expr),
+        SwfExpr::Binary { op, lhs, rhs } => {
+            !matches!(op, SwfBinaryOp::In | SwfBinaryOp::Is | SwfBinaryOp::As)
+                && avm1_expr_is_pure(lhs)
+                && avm1_expr_is_pure(rhs)
+        }
+        SwfExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            avm1_expr_is_pure(cond) && avm1_expr_is_pure(then_expr) && avm1_expr_is_pure(else_expr)
+        }
+        SwfExpr::ArrayLit(elems) => elems.iter().all(avm1_expr_is_pure),
+        SwfExpr::ObjectLit(props) => props.iter().all(|(_, v)| avm1_expr_is_pure(v)),
+        SwfExpr::Member(..)
+        | SwfExpr::Index(..)
+        | SwfExpr::Call { .. }
+        | SwfExpr::New { .. }
+        | SwfExpr::Delete(_)
+        | SwfExpr::ApplyType { .. }
+        | SwfExpr::XmlLit { .. }
+        | SwfExpr::XmlAttr { .. }
+        | SwfExpr::XmlDescendants { .. } => false,
+    }
+}
+
+/// Evaluates `args[0..n]` in strict left-to-right source order while leaving
+/// `[args[n - 1], ..., args[0]]` (`args[0]` on top) on the AVM1 stack.
+fn avm1_emit_reversed_args(
+    out: &mut Vec<u8>,
+    args: &[SwfExpr],
+    reg_map: &HashMap<String, u8>,
+    next_depth: usize,
+) -> Result<(), String> {
+    if args.len() <= 1 || args.iter().all(avm1_expr_is_pure) {
+        for a in args.iter().rev() {
+            avm1_compile_expr_bounded(out, a, reg_map, next_depth)?;
+        }
+        return Ok(());
+    }
+    if args.len() == 2 {
+        avm1_compile_expr_bounded(out, &args[0], reg_map, next_depth)?;
+        avm1_compile_expr_bounded(out, &args[1], reg_map, next_depth)?;
+        out.push(0x4d); // ActionStackSwap -> [arg1, arg0]
+        return Ok(());
+    }
+    let site_id = out.len();
+    let last_idx = args.len() - 1;
+    let mut temps = Vec::with_capacity(last_idx);
+    for (idx, a) in args[..last_idx].iter().enumerate() {
+        let tmp = format!("__avm1_ord_{next_depth}_{site_id}_{idx}");
+        avm1_push_string(out, &tmp)?;
+        avm1_compile_expr_bounded(out, a, reg_map, next_depth)?;
+        out.push(0x3c); // ActionDefineLocal
+        temps.push(tmp);
+    }
+    avm1_compile_expr_bounded(out, &args[last_idx], reg_map, next_depth)?;
+    for tmp in temps.iter().rev() {
+        avm1_push_string(out, tmp)?;
+        out.push(0x1c); // ActionGetVariable
+    }
+    Ok(())
+}
+
+/// Evaluates `target` first and `args[0..n]` in left-to-right source order, leaving
+/// `[args[n - 1], ..., args[0], n, target]` (`target` on top) on the AVM1 stack.
+fn avm1_emit_target_and_reversed_args(
+    out: &mut Vec<u8>,
+    target: &SwfExpr,
+    args: &[SwfExpr],
+    reg_map: &HashMap<String, u8>,
+    next_depth: usize,
+) -> Result<(), String> {
+    if args.is_empty() {
+        avm1_push_int(out, 0);
+        return avm1_compile_expr_bounded(out, target, reg_map, next_depth);
+    }
+    if avm1_expr_is_pure(target) && args.iter().all(avm1_expr_is_pure) {
+        for a in args.iter().rev() {
+            avm1_compile_expr_bounded(out, a, reg_map, next_depth)?;
+        }
+        avm1_push_int(out, args.len() as i32);
+        return avm1_compile_expr_bounded(out, target, reg_map, next_depth);
+    }
+    if args.len() == 1 {
+        avm1_compile_expr_bounded(out, target, reg_map, next_depth)?;
+        avm1_compile_expr_bounded(out, &args[0], reg_map, next_depth)?;
+        out.push(0x4d); // [arg0, target]
+        avm1_push_int(out, 1); // [arg0, target, 1]
+        out.push(0x4d); // [arg0, 1, target]
+        return Ok(());
+    }
+    let site_id = out.len();
+    let recv_tmp = format!("__avm1_ord_{next_depth}_{site_id}_r");
+    avm1_push_string(out, &recv_tmp)?;
+    avm1_compile_expr_bounded(out, target, reg_map, next_depth)?;
+    out.push(0x3c); // ActionDefineLocal
+    avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
+    avm1_push_int(out, args.len() as i32);
+    avm1_push_string(out, &recv_tmp)?;
+    out.push(0x1c); // ActionGetVariable
+    Ok(())
+}
+
 pub(super) fn avm1_compile_expr(
     out: &mut Vec<u8>,
     expr: &SwfExpr,
@@ -496,9 +611,7 @@ fn avm1_compile_expr_bounded(
             }
         }
         SwfExpr::ArrayLit(elems) => {
-            for el in elems.iter().rev() {
-                compile_child(out, el)?;
-            }
+            avm1_emit_reversed_args(out, elems, reg_map, next_depth)?;
             avm1_push_int(out, elems.len() as i32);
             out.push(0x42); // ActionInitArray
         }
@@ -620,9 +733,15 @@ fn avm1_compile_expr_bounded(
                 return Ok(());
             }
             if *op == SwfBinaryOp::In {
-                // Evaluate `rhs[lhs] !== undefined` in AVM1
-                compile_child(out, rhs)?;
-                compile_child(out, lhs)?;
+                // Evaluate `rhs[lhs] !== undefined` in AVM1 while preserving `lhs` -> `rhs` source order.
+                if avm1_expr_is_pure(lhs) && avm1_expr_is_pure(rhs) {
+                    compile_child(out, rhs)?;
+                    compile_child(out, lhs)?;
+                } else {
+                    compile_child(out, lhs)?;
+                    compile_child(out, rhs)?;
+                    out.push(0x4d); // ActionStackSwap -> [rhs, lhs]
+                }
                 out.push(0x4e); // ActionGetMember
                 out.push(0x96);
                 out.extend_from_slice(&1u16.to_le_bytes());
@@ -687,38 +806,34 @@ fn avm1_compile_expr_bounded(
                 "ActionScript 3 generic Vector.<T> types are not supported in AVM1".to_owned(),
             );
         }
-        SwfExpr::New { callee, args } => {
-            for a in args.iter().rev() {
-                compile_child(out, a)?;
-            }
-            avm1_push_int(out, args.len() as i32);
-            match callee.as_ref() {
-                SwfExpr::Ident(name) => {
-                    if let Some(&reg) = reg_map.get(name) {
-                        avm1_push_register(out, reg);
-                        out.push(0x96);
-                        out.extend_from_slice(&1u16.to_le_bytes());
-                        out.push(0x03); // Undefined method name
-                        out.push(0x53); // ActionNewMethod
-                        return Ok(());
-                    }
-                    avm1_push_string(out, name)?;
-                    out.push(0x40); // ActionNewObject
-                }
-                SwfExpr::Member(obj, prop) => {
-                    compile_child(out, obj)?;
-                    avm1_push_string(out, prop)?;
-                    out.push(0x53); // ActionNewMethod
-                }
-                other => {
-                    compile_child(out, other)?;
+        SwfExpr::New { callee, args } => match callee.as_ref() {
+            SwfExpr::Ident(name) => {
+                avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
+                avm1_push_int(out, args.len() as i32);
+                if let Some(&reg) = reg_map.get(name) {
+                    avm1_push_register(out, reg);
                     out.push(0x96);
                     out.extend_from_slice(&1u16.to_le_bytes());
                     out.push(0x03); // Undefined method name
                     out.push(0x53); // ActionNewMethod
+                    return Ok(());
                 }
+                avm1_push_string(out, name)?;
+                out.push(0x40); // ActionNewObject
             }
-        }
+            SwfExpr::Member(obj, prop) => {
+                avm1_emit_target_and_reversed_args(out, obj, args, reg_map, next_depth)?;
+                avm1_push_string(out, prop)?;
+                out.push(0x53); // ActionNewMethod
+            }
+            other => {
+                avm1_emit_target_and_reversed_args(out, other, args, reg_map, next_depth)?;
+                out.push(0x96);
+                out.extend_from_slice(&1u16.to_le_bytes());
+                out.push(0x03); // Undefined method name
+                out.push(0x53); // ActionNewMethod
+            }
+        },
     }
     Ok(())
 }
@@ -753,9 +868,7 @@ fn avm1_compile_call_bounded(
     if let SwfExpr::Ident(name) = callee
         && let Some(&reg) = reg_map.get(name)
     {
-        for a in args.iter().rev() {
-            compile_child(out, a)?;
-        }
+        avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
         avm1_push_int(out, args.len() as i32);
         avm1_push_register(out, reg);
         out.push(0x96);
@@ -771,9 +884,7 @@ fn avm1_compile_call_bounded(
     if let SwfExpr::Ident(name) = callee
         && name == "super"
     {
-        for a in args.iter().rev() {
-            compile_child(out, a)?;
-        }
+        avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
         avm1_push_int(out, args.len() as i32);
         compile_child(out, callee)?;
         out.push(0x96);
@@ -996,9 +1107,7 @@ fn avm1_compile_call_bounded(
                 return Ok(());
             }
             _ => {
-                for a in args.iter().rev() {
-                    compile_child(out, a)?;
-                }
+                avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
                 avm1_push_int(out, args.len() as i32);
                 avm1_push_string(out, short_fn)?;
                 out.push(0x3d); // ActionCallFunction
@@ -1011,11 +1120,7 @@ fn avm1_compile_call_bounded(
     }
 
     if let SwfExpr::Member(recv, method_name) = callee {
-        for a in args.iter().rev() {
-            compile_child(out, a)?;
-        }
-        avm1_push_int(out, args.len() as i32);
-        compile_child(out, recv)?;
+        avm1_emit_target_and_reversed_args(out, recv, args, reg_map, next_depth)?;
         avm1_push_string(out, method_name)?;
         out.push(0x52); // ActionCallMethod
         if discard_result {
@@ -1025,11 +1130,7 @@ fn avm1_compile_call_bounded(
     }
 
     // Arbitrary callable expression (e.g. `makeAdder(10)(5)`, `(x => x * 2)(4)`, `fns[0](3)`):
-    for a in args.iter().rev() {
-        compile_child(out, a)?;
-    }
-    avm1_push_int(out, args.len() as i32);
-    compile_child(out, callee)?;
+    avm1_emit_target_and_reversed_args(out, callee, args, reg_map, next_depth)?;
     out.push(0x96);
     out.extend_from_slice(&1u16.to_le_bytes());
     out.push(0x03); // Undefined method name -> call function value directly
@@ -1296,7 +1397,7 @@ fn avm1_compile_stmt_with_flow(
     ctx: &mut Avm1FlowCtx,
 ) -> Result<(), String> {
     match stmt {
-        SwfStmt::VarDecl { name, init } => {
+        SwfStmt::VarDecl { name, init, .. } => {
             if let Some(rhs) = init {
                 avm1_push_string(out, name)?;
                 avm1_compile_expr(out, rhs, reg_map)?;
@@ -1494,8 +1595,8 @@ fn avm1_compile_stmt_with_flow(
             body,
         } => {
             let depth_id = ctx.frames.len();
-            let obj_tmp = format!("__nf_fe_{depth_id}");
-            let key_tmp = format!("__nf_fk_{depth_id}");
+            let obj_tmp = format!("__avm1_fe_{depth_id}");
+            let key_tmp = format!("__avm1_fk_{depth_id}");
             if *is_each {
                 avm1_push_string(out, &obj_tmp)?;
                 avm1_compile_expr(out, object, reg_map)?;
@@ -1761,6 +1862,7 @@ fn avm1_compile_stmt_with_flow(
                         let mut branch_body = Vec::with_capacity(cbody.len() + 2);
                         branch_body.push(SwfStmt::VarDecl {
                             name: cname.clone(),
+                            type_ann: None,
                             init: Some(SwfExpr::Ident(tmp_err.clone())),
                         });
                         if !in_function && cname != &tmp_err {

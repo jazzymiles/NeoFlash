@@ -39,7 +39,7 @@ where
         ..options.clone()
     };
     let (value, mut report, external_images) =
-        export_lottie_internal(project, &dot_opts, Some(cancel), &mut on_progress)?;
+        export_lottie_internal(project, &dot_opts, None, Some(cancel), &mut on_progress)?;
     check_cancel_flag(Some(cancel))?;
     let json = if dot_opts.pretty {
         serde_json::to_string_pretty(&value)?

@@ -1187,6 +1187,177 @@ fn edit_multiple_frames_selects_other_keyframe_only_objects_and_transforms_range
 }
 
 #[test]
+fn edit_multiple_frames_dense_pointer_drag_respects_locked_hidden_cancel_and_undo() {
+    use crate::app::Tool;
+    use crate::selection::{Selection, SelectionTarget};
+    use crate::tests::{primary_button, rectangle_stage, stage_input_frame};
+
+    let (mut editor, ctx, page) = rectangle_stage();
+    editor.stage_view.prefs.guides_snap = false;
+    editor.stage_view.prefs.grid_snap = false;
+    editor.stage_view.prefs.objects_snap = false;
+    editor.stage_view.prefs.pixels_snap = false;
+
+    let make_rect = |id: String, x: f64, y: f64| Element {
+        id: id.clone(),
+        name: id,
+        transform: Transform {
+            x,
+            y,
+            ..Transform::default()
+        },
+        kind: ElementKind::Rectangle {
+            width: 20.,
+            height: 20.,
+            fill: [60, 140, 220, 255],
+            stroke: [0; 4],
+            stroke_width: 0.,
+        },
+        ..Element::default()
+    };
+
+    let dense_count = 1_500usize;
+    let frame0_elems: Vec<Element> = (0..dense_count)
+        .map(|i| make_rect(format!("dense-{i}"), 20.0, 20.0 + (i % 10) as f64))
+        .collect();
+    let frame3_elems: Vec<Element> = (0..dense_count)
+        .map(|i| make_rect(format!("dense-{i}"), 120.0, 20.0 + (i % 10) as f64))
+        .collect();
+
+    let active_layer_id = editor.symbol().timeline.layers[0].id.clone();
+    {
+        let timeline = &mut editor.symbol_mut().timeline;
+        timeline.frame_count = 10;
+        timeline.layers[0].keyframes = vec![
+            Keyframe {
+                frame: 0,
+                elements: frame0_elems,
+                ..Default::default()
+            },
+            Keyframe {
+                frame: 3,
+                elements: frame3_elems,
+                ..Default::default()
+            },
+        ];
+        timeline.layers.push(Layer {
+            id: "locked-layer".into(),
+            name: "Locked".into(),
+            visible: true,
+            locked: true,
+            properties: LayerProperties::default(),
+            keyframes: vec![
+                Keyframe {
+                    frame: 0,
+                    elements: vec![make_rect("locked-el".into(), 20.0, 20.0)],
+                    ..Default::default()
+                },
+                Keyframe {
+                    frame: 3,
+                    elements: vec![make_rect("locked-el".into(), 120.0, 20.0)],
+                    ..Default::default()
+                },
+            ],
+        });
+        timeline.layers.push(Layer {
+            id: "hidden-layer".into(),
+            name: "Hidden".into(),
+            visible: false,
+            locked: false,
+            properties: LayerProperties::default(),
+            keyframes: vec![
+                Keyframe {
+                    frame: 0,
+                    elements: vec![make_rect("hidden-el".into(), 20.0, 20.0)],
+                    ..Default::default()
+                },
+                Keyframe {
+                    frame: 3,
+                    elements: vec![make_rect("hidden-el".into(), 120.0, 20.0)],
+                    ..Default::default()
+                },
+            ],
+        });
+    }
+    editor.project.validate().unwrap();
+    editor.history = History::default();
+    editor.frame = 0;
+    editor.timeline_edit.edit_multiple = true;
+    editor.onion_before = 0;
+    editor.onion_after = 5;
+    editor.tool = Tool::Select;
+
+    let targets: Vec<SelectionTarget> = (0..dense_count)
+        .map(|i| SelectionTarget {
+            layer: active_layer_id.clone(),
+            element: format!("dense-{i}"),
+        })
+        .collect();
+    editor.selection = Selection {
+        symbol: editor.symbol_id().to_owned(),
+        targets: targets.clone(),
+    };
+    stage_input_frame(&mut editor, &ctx, 0.01, vec![]);
+    let baseline = editor.project.clone();
+
+    // 1. Escape during active drag cancels both current-frame and other-keyframe edits.
+    let from = page.min + egui::vec2(25.0, 25.0);
+    let mid = from + egui::vec2(30.0, 10.0);
+    stage_input_frame(
+        &mut editor,
+        &ctx,
+        0.1,
+        vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+    );
+    stage_input_frame(
+        &mut editor,
+        &ctx,
+        0.12,
+        vec![egui::Event::PointerMoved(mid)],
+    );
+    assert_eq!(
+        editor.symbol().timeline.layers[0].keyframes[1].elements[dense_count - 1]
+            .transform
+            .x,
+        150.0
+    );
+    editor.cancel_selection_gesture();
+    stage_input_frame(&mut editor, &ctx, 0.16, vec![primary_button(mid, false)]);
+    assert_eq!(editor.project, baseline);
+    assert!(!editor.history.can_undo());
+
+    // 2. Full drag updates all 1,500 placements on both keyframes in O(L + E), leaves locked/hidden untouched, and undoes in 1 step.
+    editor.selection = Selection {
+        symbol: editor.symbol_id().to_owned(),
+        targets,
+    };
+    let to = from + egui::vec2(40.0, 15.0);
+    stage_input_frame(
+        &mut editor,
+        &ctx,
+        0.2,
+        vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+    );
+    stage_input_frame(&mut editor, &ctx, 0.22, vec![egui::Event::PointerMoved(to)]);
+    stage_input_frame(&mut editor, &ctx, 0.24, vec![primary_button(to, false)]);
+    stage_input_frame(&mut editor, &ctx, 0.26, vec![]);
+
+    let layers = &editor.symbol().timeline.layers;
+    assert_eq!(
+        layers[0].keyframes[0].elements[dense_count - 1].transform.x,
+        60.0
+    );
+    assert_eq!(
+        layers[0].keyframes[1].elements[dense_count - 1].transform.x,
+        160.0
+    );
+    assert_eq!(layers[1].keyframes[1].elements[0].transform.x, 120.0);
+    assert_eq!(layers[2].keyframes[1].elements[0].transform.x, 120.0);
+    editor.project.validate().unwrap();
+    undo_restores(&mut editor, &baseline);
+}
+
+#[test]
 fn multi_layer_paste_auto_creates_layers_and_shape_hints_swatches_bitmap_paste_and_sessions_work() {
     let ctx = egui::Context::default();
     let mut editor = Editor::from_project(&ctx, Project::blank());
@@ -3311,11 +3482,13 @@ fn t120_vector_effects_envelope_warp_mesh_perspective_and_expand() {
     assert!(matches!(sampled[0].kind, ElementKind::Path { .. }));
 
     assert!(editor.expand_element_vector_effects_command("warp-rect"));
-    assert!(
-        editor.symbol().timeline.layers[0].keyframes[0]
-            .vector_effects("warp-rect")
-            .is_none()
-    );
+    let remaining_veff = editor.symbol().timeline.layers[0].keyframes[0]
+        .vector_effects("warp-rect")
+        .expect("gradient_mesh converts to vector_mesh when expanding envelope/procedural effects");
+    assert!(remaining_veff.envelope_warp.is_none());
+    assert!(remaining_veff.procedural_effects.is_empty());
+    assert!(remaining_veff.gradient_mesh.is_none());
+    assert!(remaining_veff.vector_mesh.is_some());
     assert!(matches!(
         editor.symbol().timeline.layers[0].keyframes[0].elements[0].kind,
         ElementKind::Path { .. }
@@ -5780,8 +5953,12 @@ fn t199_stepped_keys_preserve_exact_metadata_without_cloning_it_to_generated_fra
         start.markers,
         before.symbols[0].timeline.layers[0].keyframes[0].markers
     );
+    assert!(
+        start.filters.is_empty(),
+        "ED-60: keyframe filters already baked onto start.elements must be cleared so evaluation never applies them twice"
+    );
     assert_eq!(
-        start.filters,
+        sample_layer(layer, 0)[0].filters,
         before.symbols[0].timeline.layers[0].keyframes[0].filters
     );
     assert!(start.tween.is_none());
@@ -8425,4 +8602,219 @@ fn nested_folder_hide_others_and_lock_others_preserve_ancestors_and_descendants_
     editor.project.validate().unwrap();
     undo_restores(&mut editor, &pre_child_state);
     undo_restores(&mut editor, &before);
+}
+
+#[test]
+fn t511_ed02_ed10_ed60_ed63_video_source_baseline_stepped_and_motion_keys() {
+    let ctx = egui::Context::default();
+    let mk_rect = |id: &str, x: f64, y: f64| Element {
+        id: id.into(),
+        transform: Transform {
+            x,
+            y,
+            ..Default::default()
+        },
+        kind: ElementKind::Rectangle {
+            width: 20.0,
+            height: 20.0,
+            fill: [100, 150, 200, 255],
+            stroke: [0, 0, 0, 0],
+            stroke_width: 0.0,
+        },
+        ..Default::default()
+    };
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    // ED-02: Deleting the last TimelineVideoSpan preserves Progressive/External source on ResourceUnit.
+    let mut vid_project = Project::blank();
+    let mut vres =
+        ResourceUnit::from_bytes("vid-prog", "media/intro.mp4", "video/mp4", b"x").unwrap();
+    vres.data_base64 = "".into();
+    vid_project.resources.push(vres);
+    vid_project.symbols[0].timeline.layers[0].keyframes[0].video = Some(TimelineVideoSpan {
+        resource: "vid-prog".into(),
+        sync: VideoSyncMode::Stream,
+        deployment: VideoDeploymentMode::Progressive,
+        external_path: None,
+        stream_url: Some("https://cdn.example.com/intro.mp4".into()),
+        start_offset_ms: 0,
+        end_offset_ms: None,
+        loop_video: false,
+        muted: false,
+        cue_points: Vec::new(),
+    });
+    vid_project.upgrade_format_for_features();
+    vid_project.validate().unwrap();
+    let mut vid_editor = Editor::from_project(&ctx, vid_project);
+    let before_vid = vid_editor.project.clone();
+    assert!(vid_editor.set_keyframe_video_span(None));
+    assert!(
+        vid_editor.symbol().timeline.layers[0].keyframes[0]
+            .video
+            .is_none()
+    );
+    let res = vid_editor
+        .project
+        .resources
+        .iter()
+        .find(|r| r.id == "vid-prog")
+        .unwrap();
+    assert_eq!(
+        res.video_source,
+        Some(ResourceVideoSource {
+            deployment: VideoDeploymentMode::Progressive,
+            source_url_or_path: "https://cdn.example.com/intro.mp4".into(),
+        })
+    );
+    vid_editor.project.validate().unwrap();
+    undo_restores(&mut vid_editor, &before_vid);
+
+    // ED-60: Stepped keyframe conversion clears already-baked filters/expressions and carries bitmap_fills.
+    let mut step_project = Project::blank();
+    step_project.format_version = 9;
+    step_project
+        .resources
+        .push(ResourceUnit::from_bytes("bmp-1", "tex.png", "image/png", TINY_PNG).unwrap());
+    let tl = &mut step_project.symbols[0].timeline;
+    tl.frame_count = 5;
+    tl.layers[0].keyframes = vec![
+        Keyframe {
+            frame: 0,
+            elements: vec![Element {
+                filters: vec![FilterSpec::Blur {
+                    blur_x: 4.0,
+                    blur_y: 4.0,
+                    quality: 1,
+                }],
+                ..mk_rect("box", 10.0, 20.0)
+            }],
+            tween: Some(Easing::Linear),
+            tween_kind: TweenKind::Classic,
+            filters: vec![FilterSpec::Blur {
+                blur_x: 6.0,
+                blur_y: 6.0,
+                quality: 1,
+            }],
+            bitmap_fills: vec![AuthoredBitmapFill {
+                element_id: "box".into(),
+                resource_id: "bmp-1".into(),
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                repeat: true,
+                smoothing: false,
+            }],
+            property_expressions: vec![PropertyExpression {
+                property: TweenProperty::X,
+                expression: "value + 5".into(),
+                enabled: true,
+                ..PropertyExpression::default()
+            }],
+            ..Default::default()
+        },
+        Keyframe {
+            frame: 4,
+            elements: vec![mk_rect("box", 90.0, 20.0)],
+            ..Default::default()
+        },
+    ];
+    step_project.upgrade_format_for_features();
+    step_project.validate().unwrap();
+    let mut step_editor = Editor::from_project(&ctx, step_project);
+    let lid = step_editor.symbol().timeline.layers[0].id.clone();
+    step_editor.select_frame_range(FrameRange {
+        layers: vec![lid],
+        start: 0,
+        end: 3,
+    });
+    assert!(step_editor.convert_to_keyframes_stepped(2, true));
+    for f in [0u32, 2u32] {
+        let kf = step_editor.symbol().timeline.layers[0]
+            .keyframes
+            .iter()
+            .find(|k| k.frame == f)
+            .unwrap();
+        assert!(
+            kf.filters.is_empty(),
+            "frame filters already baked onto elements must not double-apply at frame {f}"
+        );
+        assert!(
+            kf.property_expressions.is_empty(),
+            "property_expressions already baked must be cleared at frame {f}"
+        );
+        assert_eq!(
+            kf.bitmap_fills.len(),
+            1,
+            "active bitmap_fills must carry onto stepped keyframe at frame {f}"
+        );
+    }
+    step_editor.project.validate().unwrap();
+
+    // ED-10 & ED-63: CommitBaseline skips unchanged symbols while O(N) motion property key diffing keys changed properties.
+    let mut mot_project = Project::blank();
+    let untouched_sym = Symbol {
+        id: "untouched-sym".into(),
+        name: "Untouched".into(),
+        folder: String::new(),
+        kind: SymbolKind::MovieClip,
+        timeline: Timeline {
+            guides: Vec::new(),
+            frame_count: 4,
+            layers: vec![Layer {
+                id: "u-layer".into(),
+                name: "Layer 1".into(),
+                visible: true,
+                locked: false,
+                properties: LayerProperties::default(),
+                keyframes: vec![Keyframe {
+                    frame: 0,
+                    elements: vec![mk_rect("u-rect", 5.0, 5.0)],
+                    ..Default::default()
+                }],
+            }],
+            scripts: Vec::new(),
+        },
+        class_name: None,
+        linkage_id: None,
+    };
+    mot_project.symbols.push(untouched_sym.clone());
+    mot_project.symbols[0].timeline.frame_count = 5;
+    mot_project.symbols[0].timeline.layers[0].keyframes = vec![
+        Keyframe {
+            frame: 0,
+            elements: vec![mk_rect("m1", 0.0, 0.0), mk_rect("m2", 10.0, 20.0)],
+            tween: Some(Easing::Linear),
+            tween_kind: TweenKind::Motion,
+            ..Default::default()
+        },
+        Keyframe {
+            frame: 2,
+            elements: vec![mk_rect("m1", 0.0, 0.0), mk_rect("m2", 10.0, 20.0)],
+            tween: Some(Easing::Linear),
+            tween_kind: TweenKind::Motion,
+            keyed_properties: Some(Vec::new()),
+            ..Default::default()
+        },
+    ];
+    mot_project.upgrade_format_for_features();
+    mot_project.validate().unwrap();
+    let mut mot_editor = Editor::from_project(&ctx, mot_project);
+    mot_editor.transact(|ed| {
+        ed.symbol_mut().timeline.layers[0].keyframes[1].elements[1]
+            .transform
+            .y = 75.0;
+    });
+    let kf2 = &mot_editor.symbol().timeline.layers[0].keyframes[1];
+    assert_eq!(kf2.motion_key_properties_for("m2"), &[TweenProperty::Y]);
+    assert!(kf2.motion_key_properties_for("m1").is_empty());
+    assert_eq!(
+        mot_editor.project.symbol("untouched-sym").unwrap(),
+        &untouched_sym
+    );
+    mot_editor.project.validate().unwrap();
 }

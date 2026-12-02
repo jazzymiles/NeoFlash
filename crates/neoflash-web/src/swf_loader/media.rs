@@ -8,7 +8,7 @@ use super::{
 };
 use neoflash_core::{
     ElementKind, FrameSound, Keyframe, Layer, LayerProperties, ResourceUnit, SoundEffect,
-    SoundSync, Symbol, SymbolKind, Timeline, TimelineVideoSpan,
+    SoundSync, Symbol, SymbolKind, Timeline,
 };
 use std::collections::BTreeMap;
 
@@ -844,7 +844,7 @@ pub(super) fn finalize_video_streams(ctx: &mut SwfDecodeCtx, frame_rate: f64) {
 
         let mut vid_kf = Keyframe {
             frame: 0,
-            video: Some(TimelineVideoSpan::embedded(res_id)),
+            video: None,
             ..Default::default()
         };
         vid_kf.elements.push(make_default_element(
@@ -856,20 +856,26 @@ pub(super) fn finalize_video_streams(ctx: &mut SwfDecodeCtx, frame_rate: f64) {
             0.0,
             0.0,
         ));
-        let mut layers = vec![Layer {
+        let viewport_layer = Layer {
             id: format!("swf-{}-vidlyr-{stream_id}", ctx.mount_seq),
             name: "Video Stream".into(),
             visible: true,
             locked: false,
             keyframes: vec![vid_kf],
             properties: LayerProperties::default(),
-        }];
+        };
 
-        if def.codec_id == 3
+        let layers = if def.codec_id == 3
             && let Some(sv_layer) = decode_screen_video_layer(ctx, &def)
         {
-            layers.push(sv_layer);
-        }
+            vec![sv_layer, viewport_layer]
+        } else {
+            ctx.warn(format!(
+                "SWF DefineVideoStream {stream_id} uses legacy FLV video codec {} which browsers cannot play natively without offline transcoding; retaining viewport placeholder.",
+                def.codec_id
+            ));
+            vec![viewport_layer]
+        };
 
         let sym_id = format!("swf-{}-char-{stream_id}", ctx.mount_seq);
         ctx.symbols.push(Symbol {

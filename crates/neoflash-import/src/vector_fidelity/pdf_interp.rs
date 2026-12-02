@@ -270,16 +270,134 @@ impl Default for PdfGState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InheritedFormStyleKey {
+    fill_color: Color,
+    stroke_color: Color,
+    fill_alpha_bits: u64,
+    stroke_alpha_bits: u64,
+    blend_mode_disc: u8,
+    fill_cs_name: Option<String>,
+    stroke_cs_name: Option<String>,
+    line_width_bits: u64,
+    line_cap: i64,
+    line_join: i64,
+    miter_limit_bits: u64,
+    dash_bits: Vec<u64>,
+    dash_phase_bits: u64,
+    font_name: String,
+    font_size_bits: u64,
+}
+
+impl PdfGState {
+    fn inherited_form_style_key(&self) -> Option<InheritedFormStyleKey> {
+        if self.fill_pattern.is_some() || self.stroke_pattern.is_some() {
+            return None;
+        }
+        let blend_mode_disc = match self.blend_mode {
+            BlendMode::Normal => 0,
+            BlendMode::Multiply => 1,
+            BlendMode::Screen => 2,
+            BlendMode::Overlay => 3,
+            BlendMode::Darken => 4,
+            BlendMode::Lighten => 5,
+            BlendMode::Add => 6,
+            BlendMode::Subtract => 7,
+            BlendMode::Difference => 8,
+            BlendMode::Invert => 9,
+            BlendMode::Alpha => 10,
+            BlendMode::Erase => 11,
+            BlendMode::Layer => 12,
+            BlendMode::Hardlight => 13,
+        };
+        Some(InheritedFormStyleKey {
+            fill_color: self.fill_color,
+            stroke_color: self.stroke_color,
+            fill_alpha_bits: self.fill_alpha.to_bits(),
+            stroke_alpha_bits: self.stroke_alpha.to_bits(),
+            blend_mode_disc,
+            fill_cs_name: self.fill_cs_name.clone(),
+            stroke_cs_name: self.stroke_cs_name.clone(),
+            line_width_bits: self.line_width.to_bits(),
+            line_cap: self.line_cap,
+            line_join: self.line_join,
+            miter_limit_bits: self.miter_limit.to_bits(),
+            dash_bits: self.dash_pattern.iter().map(|v| v.to_bits()).collect(),
+            dash_phase_bits: self.dash_phase.to_bits(),
+            font_name: self.text_style.font_name.clone(),
+            font_size_bits: self.text_style.font_size.to_bits(),
+        })
+    }
+}
+
+fn prepare_pdf_path_transform(
+    src_cmds: &[PathCommand],
+    ctm: [f64; 6],
+    handling: VectorTransformHandling,
+) -> (Vec<PathCommand>, Transform, [f64; 6]) {
+    match handling {
+        VectorTransformHandling::BakeTransformsIntoPaths => (
+            bake_matrix_into_commands(src_cmds, ctm),
+            Transform::default(),
+            identity_matrix(),
+        ),
+        VectorTransformHandling::KeepElementTransforms => {
+            if let Some(tf) = Transform::from_matrix(ctm) {
+                (src_cmds.to_vec(), tf, ctm)
+            } else {
+                (
+                    bake_matrix_into_commands(src_cmds, ctm),
+                    Transform::default(),
+                    identity_matrix(),
+                )
+            }
+        }
+    }
+}
+
+fn resolve_pdf_shading_paint(
+    pat: &PdfShadingPaint,
+    initial_ctm: [f64; 6],
+    elem_mat: [f64; 6],
+    alpha_mul: f64,
+) -> Option<PdfShadingPaint> {
+    let local_mat = if elem_mat == identity_matrix() {
+        initial_ctm
+    } else {
+        affine_multiply(invert_affine_2x2_with_origin(elem_mat)?, initial_ctm)
+    };
+    match pat {
+        PdfShadingPaint::Gradient(grad) => {
+            let mut p = grad.clone();
+            p.matrix = affine_multiply(local_mat, p.matrix);
+            for st in &mut p.stops {
+                st.color = with_alpha(st.color, alpha_mul);
+            }
+            p.validate().ok()?;
+            Some(PdfShadingPaint::Gradient(p))
+        }
+        PdfShadingPaint::Mesh(mesh) => {
+            let mut m = mesh.clone();
+            m.transform_in_place(local_mat);
+            m.apply_alpha_in_place(alpha_mul);
+            m.validate().ok()?;
+            Some(PdfShadingPaint::Mesh(m))
+        }
+    }
+}
+
 fn with_alpha(mut c: Color, alpha_mul: f64) -> Color {
     c[3] = ((f64::from(c[3]) * alpha_mul.clamp(0.0, 1.0)).round()).clamp(0.0, 255.0) as u8;
     c
 }
 
+type FormSymbolEntry = (String, [f64; 4], [f64; 6]);
+
 struct PdfSharedBuild<'a> {
     project: &'a mut Project,
     options: &'a VectorImportOptions,
     report: &'a mut ImportReport,
-    form_symbol_cache: HashMap<ObjectId, (String, [f64; 4], [f64; 6])>,
+    form_symbol_cache: HashMap<(ObjectId, InheritedFormStyleKey), FormSymbolEntry>,
     active_form_ids: HashSet<ObjectId>,
     png_resource_cache: HashMap<Vec<u8>, String>,
     total_ops: usize,
@@ -324,6 +442,7 @@ impl<'a> PdfSharedBuild<'a> {
         &mut self,
         scope: &PdfResourceScope,
         form_ref: &PdfFormRef,
+        caller_gstate: &PdfGState,
         source_label: &str,
         form_depth: usize,
     ) -> Result<(String, [f64; 4], [f64; 6]), ImportError> {
@@ -339,8 +458,9 @@ impl<'a> PdfSharedBuild<'a> {
                 "Cyclic PDF Form XObject reference detected.".into(),
             ));
         }
-        if let Some(oid) = form_ref.id
-            && let Some(cached) = self.form_symbol_cache.get(&oid)
+        let style_key_opt = caller_gstate.inherited_form_style_key();
+        if let (Some(oid), Some(style_key)) = (form_ref.id, style_key_opt.as_ref())
+            && let Some(cached) = self.form_symbol_cache.get(&(oid, style_key.clone()))
         {
             return Ok(cached.clone());
         }
@@ -359,6 +479,7 @@ impl<'a> PdfSharedBuild<'a> {
                 &form.content,
                 &form.scope,
                 internal_flip,
+                Some(caller_gstate),
                 (bw, bh),
                 &format!("{source_label}::Form[{}]", form.name),
                 form_depth + 1,
@@ -438,8 +559,9 @@ impl<'a> PdfSharedBuild<'a> {
             });
             self.report.statistics.symbols += 1;
             let triple = (sym_id, form.bbox, form.matrix);
-            if let Some(oid) = form.id {
-                self.form_symbol_cache.insert(oid, triple.clone());
+            if let (Some(oid), Some(style_key)) = (form.id, style_key_opt) {
+                self.form_symbol_cache
+                    .insert((oid, style_key), triple.clone());
             }
             Ok(triple)
         })();
@@ -450,11 +572,13 @@ impl<'a> PdfSharedBuild<'a> {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn interpret_stream(
         &mut self,
         content: &str,
         scope: &PdfResourceScope,
         initial_ctm: [f64; 6],
+        inherited_gstate: Option<&PdfGState>,
         bounds_wh: (f64, f64),
         stream_label: &str,
         form_depth: usize,
@@ -478,9 +602,18 @@ impl<'a> PdfSharedBuild<'a> {
         };
 
         let mut operand_stack: Vec<String> = Vec::new();
-        let mut gstate = PdfGState {
-            ctm: initial_ctm,
-            ..PdfGState::default()
+        let mut gstate = if let Some(parent_gs) = inherited_gstate {
+            let mut gs = parent_gs.clone();
+            gs.ctm = initial_ctm;
+            gs.clip = None;
+            gs.clip_geom = None;
+            gs.mask_mode = MaskMode::Geometry;
+            gs
+        } else {
+            PdfGState {
+                ctm: initial_ctm,
+                ..PdfGState::default()
+            }
         };
         let mut gstate_stack: Vec<PdfGState> = Vec::new();
         let mut current_path: Vec<PathCommand> = Vec::new();
@@ -694,6 +827,7 @@ impl<'a> PdfSharedBuild<'a> {
                                     &sm_form.content,
                                     &sm_form.scope,
                                     sm_mat,
+                                    None,
                                     ((bx1 - bx0).abs().max(1.0), (by1 - by0).abs().max(1.0)),
                                     &format!("{stream_label}::SMask[{gs_name}]"),
                                     form_depth + 1,
@@ -1033,23 +1167,33 @@ impl<'a> PdfSharedBuild<'a> {
                         && !current_path.is_empty()
                     {
                         let baked = bake_matrix_into_commands(&current_path, gstate.ctm);
-                        gstate.clip_geom = Some((baked.clone(), clip_rule));
+                        let (inter_cmds, inter_rule) =
+                            if let Some((ref prev_cmds, prev_rule)) = gstate.clip_geom {
+                                super::svg_support::intersect_clip_paths(
+                                    prev_cmds, prev_rule, &baked, clip_rule,
+                                )
+                            } else {
+                                (baked, clip_rule)
+                            };
+                        gstate.clip_geom = Some((inter_cmds.clone(), inter_rule));
                         gstate.mask_mode = MaskMode::Geometry;
                         match self.options.mask_handling {
                             VectorMaskHandling::MaskLayers => {
-                                gstate.clip = Some(std::sync::Arc::new(Element {
-                                    id: new_id("element"),
-                                    name: "PDF Clip Path".to_owned(),
-                                    transform: Transform::default(),
-                                    kind: ElementKind::Path {
-                                        commands: baked,
-                                        fill_rule: clip_rule,
-                                        fill: [255, 255, 255, 255],
-                                        stroke: [0, 0, 0, 0],
-                                        stroke_width: 0.0,
-                                    },
-                                    ..Element::default()
-                                }));
+                                gstate.clip = (!inter_cmds.is_empty()).then(|| {
+                                    std::sync::Arc::new(Element {
+                                        id: new_id("element"),
+                                        name: "PDF Clip Path".to_owned(),
+                                        transform: Transform::default(),
+                                        kind: ElementKind::Path {
+                                            commands: inter_cmds,
+                                            fill_rule: inter_rule,
+                                            fill: [255, 255, 255, 255],
+                                            stroke: [0, 0, 0, 0],
+                                            stroke_width: 0.0,
+                                        },
+                                        ..Element::default()
+                                    })
+                                });
                                 self.report.diagnostics.push(Diagnostic {
                                     severity: Severity::Info,
                                     code: "pdf-clipping-path-mapped".to_owned(),
@@ -1077,7 +1221,12 @@ impl<'a> PdfSharedBuild<'a> {
                         }
                     }
 
-                    if tok != "n" && !current_path.is_empty() {
+                    let clip_is_disjoint = gstate
+                        .clip_geom
+                        .as_ref()
+                        .is_some_and(|(cmds, _)| cmds.is_empty());
+
+                    if tok != "n" && !current_path.is_empty() && !clip_is_disjoint {
                         let do_fill =
                             matches!(tok.as_str(), "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
                         let do_stroke = matches!(tok.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*");
@@ -1097,63 +1246,33 @@ impl<'a> PdfSharedBuild<'a> {
                             None
                         };
 
-                        // If BOTH filled AND dashed-stroked, emit the closed fill path first so
-                        // open dash segments do not break the fill interior!
-                        if do_fill && dashed_cmds.is_some() {
-                            let (fill_final, fill_tf, fill_mat) = match self
-                                .options
-                                .transform_handling
-                            {
-                                VectorTransformHandling::BakeTransformsIntoPaths => (
-                                    bake_matrix_into_commands(&current_path, gstate.ctm),
-                                    Transform::default(),
-                                    identity_matrix(),
-                                ),
-                                VectorTransformHandling::KeepElementTransforms => {
-                                    if let Some(tf) = Transform::from_matrix(gstate.ctm) {
-                                        (current_path.clone(), tf, gstate.ctm)
-                                    } else {
-                                        (
-                                            bake_matrix_into_commands(&current_path, gstate.ctm),
-                                            Transform::default(),
-                                            identity_matrix(),
-                                        )
-                                    }
-                                }
+                        let flatten_clip_opt =
+                            if self.options.mask_handling == VectorMaskHandling::FlattenClip {
+                                gstate.clip_geom.as_ref()
+                            } else {
+                                None
                             };
-                            let resolve_fill_pat =
-                                |pat: &PdfShadingPaint| -> Option<PdfShadingPaint> {
-                                    let stage_mat = initial_ctm;
-                                    let local_mat = if fill_mat == identity_matrix() {
-                                        stage_mat
-                                    } else {
-                                        affine_multiply(
-                                            invert_affine_2x2_with_origin(fill_mat)?,
-                                            stage_mat,
-                                        )
-                                    };
-                                    match pat {
-                                        PdfShadingPaint::Gradient(grad) => {
-                                            let mut p = grad.clone();
-                                            p.matrix = affine_multiply(local_mat, p.matrix);
-                                            for st in &mut p.stops {
-                                                st.color = with_alpha(st.color, gstate.fill_alpha);
-                                            }
-                                            p.validate().ok()?;
-                                            Some(PdfShadingPaint::Gradient(p))
-                                        }
-                                        PdfShadingPaint::Mesh(mesh) => {
-                                            let mut m = mesh.clone();
-                                            m.transform_in_place(local_mat);
-                                            m.apply_alpha_in_place(gstate.fill_alpha);
-                                            m.validate().ok()?;
-                                            Some(PdfShadingPaint::Mesh(m))
-                                        }
-                                    }
-                                };
-                            let resolved_fp =
-                                gstate.fill_pattern.as_ref().and_then(resolve_fill_pat);
-                            if validate_path_commands(&fill_final).is_ok() {
+
+                        let emit_fill_element =
+                            |fill_final: Vec<PathCommand>,
+                             effective_rule: FillRule,
+                             fill_tf: Transform,
+                             fill_mat: [f64; 6],
+                             current_bucket: &mut VectorGroupBucket,
+                             report: &mut ImportReport| {
+                                if fill_final.is_empty()
+                                    || validate_path_commands(&fill_final).is_err()
+                                {
+                                    return;
+                                }
+                                let resolved_fp = gstate.fill_pattern.as_ref().and_then(|pat| {
+                                    resolve_pdf_shading_paint(
+                                        pat,
+                                        initial_ctm,
+                                        fill_mat,
+                                        gstate.fill_alpha,
+                                    )
+                                });
                                 let el_id = new_id("element");
                                 let (fg, fc) = match resolved_fp {
                                     Some(PdfShadingPaint::Gradient(g)) => (Some(g), [0, 0, 0, 0]),
@@ -1175,7 +1294,7 @@ impl<'a> PdfSharedBuild<'a> {
                                 let kind = if fg.is_some() {
                                     ElementKind::PaintedPath {
                                         commands: fill_final,
-                                        fill_rule,
+                                        fill_rule: effective_rule,
                                         fill: fc,
                                         stroke: [0, 0, 0, 0],
                                         fill_gradient: fg,
@@ -1185,7 +1304,7 @@ impl<'a> PdfSharedBuild<'a> {
                                 } else {
                                     ElementKind::Path {
                                         commands: fill_final,
-                                        fill_rule,
+                                        fill_rule: effective_rule,
                                         fill: fc,
                                         stroke: [0, 0, 0, 0],
                                         stroke_width: 0.0,
@@ -1199,71 +1318,142 @@ impl<'a> PdfSharedBuild<'a> {
                                     blend_mode: gstate.blend_mode,
                                     ..Element::default()
                                 });
-                                self.report.statistics.elements += 1;
+                                report.statistics.elements += 1;
+                            };
+
+                        if let Some((clip_cmds, clip_rule)) = flatten_clip_opt {
+                            if do_fill {
+                                let stage_fill =
+                                    bake_matrix_into_commands(&current_path, gstate.ctm);
+                                let (clipped_fill, clipped_rule) =
+                                    super::svg_support::clip_fill_commands(
+                                        &stage_fill,
+                                        fill_rule,
+                                        clip_cmds,
+                                        *clip_rule,
+                                    );
+                                emit_fill_element(
+                                    clipped_fill,
+                                    clipped_rule,
+                                    Transform::default(),
+                                    identity_matrix(),
+                                    &mut current_bucket,
+                                    self.report,
+                                );
                             }
+                            if do_stroke {
+                                let src_cmds = dashed_cmds.as_deref().unwrap_or(&current_path);
+                                let stage_stroke = bake_matrix_into_commands(src_cmds, gstate.ctm);
+                                let clipped_stroke = super::svg_support::clip_stroke_commands(
+                                    &stage_stroke,
+                                    clip_cmds,
+                                    *clip_rule,
+                                );
+                                let sw = gstate.line_width * ctm_stroke_scale(gstate.ctm);
+                                let stroke_grad = gstate.stroke_pattern.as_ref().and_then(|p| {
+                                    match resolve_pdf_shading_paint(
+                                        p,
+                                        initial_ctm,
+                                        identity_matrix(),
+                                        gstate.stroke_alpha,
+                                    )? {
+                                        PdfShadingPaint::Gradient(g) => Some(g),
+                                        PdfShadingPaint::Mesh(_) => None,
+                                    }
+                                });
+                                let stroke_col = if stroke_grad.is_none() {
+                                    with_alpha(gstate.stroke_color, gstate.stroke_alpha)
+                                } else {
+                                    [0, 0, 0, 0]
+                                };
+                                if !clipped_stroke.is_empty()
+                                    && sw > 0.0
+                                    && validate_path_commands(&clipped_stroke).is_ok()
+                                {
+                                    let kind = if stroke_grad.is_some() {
+                                        ElementKind::PaintedPath {
+                                            commands: clipped_stroke,
+                                            fill_rule: FillRule::NonZero,
+                                            fill: [0, 0, 0, 0],
+                                            stroke: stroke_col,
+                                            fill_gradient: None,
+                                            stroke_gradient: stroke_grad,
+                                            stroke_width: sw,
+                                        }
+                                    } else {
+                                        ElementKind::Path {
+                                            commands: clipped_stroke,
+                                            fill_rule: FillRule::NonZero,
+                                            fill: [0, 0, 0, 0],
+                                            stroke: stroke_col,
+                                            stroke_width: sw,
+                                        }
+                                    };
+                                    current_bucket.elements.push(Element {
+                                        id: new_id("element"),
+                                        name: format!(
+                                            "PDF Path {}",
+                                            current_bucket.elements.len() + 1
+                                        ),
+                                        transform: Transform::default(),
+                                        kind,
+                                        blend_mode: gstate.blend_mode,
+                                        ..Element::default()
+                                    });
+                                    self.report.statistics.elements += 1;
+                                }
+                            }
+                            current_path.clear();
+                            operand_stack.clear();
+                            continue;
+                        }
+
+                        // If BOTH filled AND dashed-stroked, emit the closed fill path first so
+                        // open dash segments do not break the fill interior!
+                        if do_fill && dashed_cmds.is_some() {
+                            let (fill_final, fill_tf, fill_mat) = prepare_pdf_path_transform(
+                                &current_path,
+                                gstate.ctm,
+                                self.options.transform_handling,
+                            );
+                            emit_fill_element(
+                                fill_final,
+                                fill_rule,
+                                fill_tf,
+                                fill_mat,
+                                &mut current_bucket,
+                                self.report,
+                            );
                         }
 
                         let src_cmds = dashed_cmds.as_deref().unwrap_or(&current_path);
                         let effective_do_fill = do_fill && dashed_cmds.is_none();
 
-                        let (final_cmds, elem_transform, elem_mat) =
-                            match self.options.transform_handling {
-                                VectorTransformHandling::BakeTransformsIntoPaths => (
-                                    bake_matrix_into_commands(src_cmds, gstate.ctm),
-                                    Transform::default(),
-                                    identity_matrix(),
-                                ),
-                                VectorTransformHandling::KeepElementTransforms => {
-                                    if let Some(tf) = Transform::from_matrix(gstate.ctm) {
-                                        (src_cmds.to_vec(), tf, gstate.ctm)
-                                    } else {
-                                        (
-                                            bake_matrix_into_commands(src_cmds, gstate.ctm),
-                                            Transform::default(),
-                                            identity_matrix(),
-                                        )
-                                    }
-                                }
-                            };
-                        let resolve_pat = |pat: &PdfShadingPaint,
-                                           alpha_mul: f64|
-                         -> Option<PdfShadingPaint> {
-                            let stage_mat = initial_ctm;
-                            let local_mat = if elem_mat == identity_matrix() {
-                                stage_mat
-                            } else {
-                                affine_multiply(invert_affine_2x2_with_origin(elem_mat)?, stage_mat)
-                            };
-                            match pat {
-                                PdfShadingPaint::Gradient(grad) => {
-                                    let mut p = grad.clone();
-                                    p.matrix = affine_multiply(local_mat, p.matrix);
-                                    for st in &mut p.stops {
-                                        st.color = with_alpha(st.color, alpha_mul);
-                                    }
-                                    p.validate().ok()?;
-                                    Some(PdfShadingPaint::Gradient(p))
-                                }
-                                PdfShadingPaint::Mesh(mesh) => {
-                                    let mut m = mesh.clone();
-                                    m.transform_in_place(local_mat);
-                                    m.apply_alpha_in_place(alpha_mul);
-                                    m.validate().ok()?;
-                                    Some(PdfShadingPaint::Mesh(m))
-                                }
-                            }
-                        };
+                        let (final_cmds, elem_transform, elem_mat) = prepare_pdf_path_transform(
+                            src_cmds,
+                            gstate.ctm,
+                            self.options.transform_handling,
+                        );
                         let resolved_fill = if effective_do_fill {
-                            gstate
-                                .fill_pattern
-                                .as_ref()
-                                .and_then(|p| resolve_pat(p, gstate.fill_alpha))
+                            gstate.fill_pattern.as_ref().and_then(|p| {
+                                resolve_pdf_shading_paint(
+                                    p,
+                                    initial_ctm,
+                                    elem_mat,
+                                    gstate.fill_alpha,
+                                )
+                            })
                         } else {
                             None
                         };
                         let stroke_grad = if do_stroke {
                             gstate.stroke_pattern.as_ref().and_then(|p| {
-                                match resolve_pat(p, gstate.stroke_alpha)? {
+                                match resolve_pdf_shading_paint(
+                                    p,
+                                    initial_ctm,
+                                    elem_mat,
+                                    gstate.stroke_alpha,
+                                )? {
                                     PdfShadingPaint::Gradient(g) => Some(g),
                                     PdfShadingPaint::Mesh(_) => None,
                                 }
@@ -1694,6 +1884,7 @@ impl<'a> PdfSharedBuild<'a> {
                             .build_or_reuse_form_symbol(
                                 scope,
                                 form_ref,
+                                &gstate,
                                 stream_label,
                                 form_depth,
                             )?;
@@ -1701,8 +1892,7 @@ impl<'a> PdfSharedBuild<'a> {
                         let inv_internal = [1.0, 0.0, 0.0, -1.0, bx0, by1];
                         let inst_mat =
                             affine_multiply(affine_multiply(gstate.ctm, form_matrix), inv_internal);
-                        if let Some(mut tf) = Transform::from_matrix(inst_mat) {
-                            tf.alpha = gstate.fill_alpha.clamp(0.0, 1.0);
+                        if let Some(tf) = Transform::from_matrix(inst_mat) {
                             current_bucket.elements.push(Element {
                                 id: new_id("element"),
                                 name: format!("PDF Form ({name})"),
@@ -1824,8 +2014,8 @@ pub(super) fn import_pdf_ai_with_bounds(
         ));
     }
 
-    let pages = match pdf::pages(bytes) {
-        Ok(pages) => pages,
+    let (pages, _live_pdf_caches) = match pdf::pages(bytes) {
+        Ok(parsed) => (parsed.pages, Some(parsed.caches)),
         // Older NeoFlash exchange snippets have no xref or page tree, just textual operators.
         Err(_)
             if bytes.len() <= 1024 * 1024
@@ -1834,13 +2024,16 @@ pub(super) fn import_pdf_ai_with_bounds(
         {
             let text = String::from_utf8_lossy(bytes);
             let (w, h) = parse_pdf_media_box(&text).unwrap_or((project.width, project.height));
-            vec![Page {
-                content: extract_pdf_streams(bytes).join("\n"),
-                bounds: [0., 0., f64::from(w), f64::from(h)],
-                media_box: Some([0., 0., f64::from(w), f64::from(h)]),
-                rotation: 0,
-                scope: PdfResourceScope::empty(),
-            }]
+            (
+                vec![Page {
+                    content: extract_pdf_streams(bytes).join("\n"),
+                    bounds: [0., 0., f64::from(w), f64::from(h)],
+                    media_box: Some([0., 0., f64::from(w), f64::from(h)]),
+                    rotation: 0,
+                    scope: PdfResourceScope::empty(),
+                }],
+                None,
+            )
         }
         Err(e) => return Err(e),
     };
@@ -1879,6 +2072,7 @@ pub(super) fn import_pdf_ai_with_bounds(
                 &page.content,
                 &page.scope,
                 page_matrix,
+                None,
                 (f64::from(pw), f64::from(ph)),
                 &format!("{source_name}::stream[{stream_idx}]"),
                 0,

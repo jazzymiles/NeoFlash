@@ -224,7 +224,8 @@ fn check_export_profile_does_not_alias_source(
 ) -> Result<(), CliError> {
     if let Some(proj_path) = source_project {
         if let Some(ref prof_out) = spec.export_profile
-            && super::paths_refer_to_same_file(proj_path, prof_out)
+            && (super::paths_refer_to_same_file(proj_path, prof_out)
+                || (proj_path.is_dir() && super::path_is_inside_dir(prof_out, proj_path)))
         {
             return Err(CliError::runtime(
                 "source_overwrite_refused",
@@ -250,13 +251,302 @@ fn check_export_profile_does_not_alias_source(
     Ok(())
 }
 
+fn resolve_atlas_options_for_spec(spec: &ExportSpec) -> Result<AtlasOptions, CliError> {
+    let ext = ext_lower(&spec.out).unwrap_or_else(|| "json".to_owned());
+    let format = match spec.atlas_format.as_deref() {
+        Some(raw) => parse_atlas_format(raw)?,
+        None => match ext.as_str() {
+            "xml" => AtlasFormat::StarlingXml,
+            "css" => AtlasFormat::Css,
+            _ => AtlasFormat::JsonHash,
+        },
+    };
+    Ok(AtlasOptions {
+        format,
+        extrude: spec.atlas_extrude,
+        ..AtlasOptions::default()
+    })
+}
+
+fn collect_planned_export_outputs(
+    project: &Project,
+    spec: &ExportSpec,
+) -> Result<neoflash_export::PlannedExportOutputs, CliError> {
+    let mut planned = neoflash_export::PlannedExportOutputs::default();
+    if spec.target.trim().is_empty() && spec.export_profile.is_some() {
+        return Ok(planned);
+    }
+    let target = ExportTarget::parse(&spec.target)?;
+    if spec.out.as_os_str().is_empty() {
+        return Err(CliError::usage(
+            "missing_flag",
+            "'export' requires 'out' / --out <path> when 'target' is specified",
+        ));
+    }
+    let parent = || output_parent(&spec.out);
+    let plan_banner = |out: &Path, planned: &mut neoflash_export::PlannedExportOutputs| {
+        let dir_target = out.is_dir() || out.extension().is_none();
+        let final_path = if dir_target {
+            planned.add_owned_dir(out);
+            out.join("index.html")
+        } else {
+            out.to_path_buf()
+        };
+        planned.add_file(&final_path);
+        if final_path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("index.html"))
+        {
+            let dir = output_parent(&final_path);
+            planned.add_file(dir.join("neoflash-export.json"));
+            planned.add_owned_dir(dir.join("assets"));
+        }
+    };
+
+    match target {
+        ExportTarget::Html5 => {
+            let (_, _, route) = resolve_publish_profile_and_options(project, spec)?;
+            match route {
+                BuiltinHtmlRoute::Standard => planned.add_owned_dir(&spec.out),
+                BuiltinHtmlRoute::Criteo => planned.add_file(criteo_output(project, &spec.out)?),
+                BuiltinHtmlRoute::BannerNative => plan_banner(&spec.out, &mut planned),
+                BuiltinHtmlRoute::DesktopApp => planned.add_owned_dir(&spec.out),
+            }
+        }
+        ExportTarget::Desktop | ExportTarget::Xcode | ExportTarget::Xfl => {
+            planned.add_owned_dir(&spec.out);
+        }
+        ExportTarget::Banner => plan_banner(&spec.out, &mut planned),
+        ExportTarget::Fla => {
+            let fla_profile = match spec.fla_profile.as_deref() {
+                Some(raw) => parse_fla_profile(raw)?,
+                None => FlaTargetProfile::AnimateCC,
+            };
+            if fla_profile.is_directory() {
+                planned.add_owned_dir(&spec.out);
+            } else {
+                planned.add_file(&spec.out);
+            }
+        }
+        ExportTarget::Swf | ExportTarget::Audio => planned.add_file(&spec.out),
+        ExportTarget::Image => {
+            let format = match spec.image_format.as_deref() {
+                Some(raw) => parse_image_export_format(raw)?,
+                None => match ext_lower(&spec.out).as_deref() {
+                    Some(ext) => parse_image_export_format(ext)?,
+                    None => ImageExportFormat::Png,
+                },
+            };
+            let path = if format == ImageExportFormat::Jpeg
+                && ext_lower(&spec.out).as_deref() == Some("jpeg")
+            {
+                spec.out.clone()
+            } else {
+                spec.out.with_extension(format.extension())
+            };
+            planned.add_file(path);
+        }
+        ExportTarget::Sequence => {
+            let format = match spec.image_format.as_deref() {
+                Some(raw) => parse_image_export_format(raw)?,
+                None => match ext_lower(&spec.out).as_deref() {
+                    Some(ext) => parse_image_export_format(ext).unwrap_or(ImageExportFormat::Png),
+                    None => ImageExportFormat::Png,
+                },
+            };
+            let extension = format.extension();
+            let base =
+                if !spec.out.is_file() && (spec.out.is_dir() || spec.out.extension().is_none()) {
+                    spec.out.join(format!("frame.{extension}"))
+                } else {
+                    spec.out.clone()
+                };
+            if spec.frame.is_some() && spec.end_frame.is_none() {
+                planned.add_file(base.with_extension(extension));
+            } else {
+                let directory = output_parent(&base);
+                let stem = sequence_stem(&base);
+                planned.add_file(base.with_extension(extension));
+                planned.add_file(directory.join(".neoflash-sequences.json"));
+                planned.add_numbered_family(directory, stem, [extension], true);
+            }
+        }
+        ExportTarget::Aep => {
+            let aep = spec.out.with_extension("aep");
+            let builder_requested = spec
+                .out
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsx"));
+            let xml_requested = spec
+                .out
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("aepx"));
+            let stem = aep
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or("project");
+            if !builder_requested {
+                planned.add_file(&aep);
+                if spec.include_aepx.unwrap_or(true) || xml_requested {
+                    planned.add_file(aep.with_extension("aepx"));
+                }
+            }
+            if spec.include_extendscript.unwrap_or(true) || builder_requested {
+                planned.add_file(aep.with_extension("jsx"));
+            }
+            planned.add_owned_dir(parent().join(format!("{stem}_Footage")));
+        }
+        ExportTarget::Svg => {
+            let start = spec.frame.unwrap_or(0);
+            let end = spec.end_frame.unwrap_or(start).max(start);
+            if end == start {
+                planned.add_file(&spec.out);
+            } else {
+                let stem = spec
+                    .out
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("frame");
+                let dir = parent();
+                for frame in start..=end {
+                    planned.add_file(dir.join(format!("{stem}_{:04}.svg", frame + 1)));
+                }
+                planned.add_numbered_family(dir, stem, ["svg"], false);
+            }
+        }
+        ExportTarget::Lottie => {
+            planned.add_file(&spec.out);
+            if spec.html_preview {
+                planned.add_file(spec.out.with_extension("preview.html"));
+            }
+            let dotlottie = spec.target.trim().eq_ignore_ascii_case("dotlottie")
+                || ext_lower(&spec.out).as_deref() == Some("lottie");
+            if spec.assets_folder || (dotlottie && spec.html_preview) {
+                planned.add_owned_dir(parent().join("images"));
+            }
+        }
+        ExportTarget::Atlas => {
+            let atlas_opts = resolve_atlas_options_for_spec(spec)?;
+            let (image_path, metadata_path, stem, img_ext) =
+                neoflash_export::resolve_atlas_output_paths(&spec.out, &atlas_opts);
+            planned.add_file(metadata_path);
+            planned.add_file(image_path);
+            planned.add_numbered_family(parent(), stem, [img_ext], true);
+        }
+        ExportTarget::Video
+            if VideoFormat::from_path(&spec.out) == Some(VideoFormat::PngSequence) =>
+        {
+            let directory = parent();
+            let stem = sequence_stem(&spec.out);
+            planned.add_file(&spec.out);
+            planned.add_file(directory.join(".neoflash-sequences.json"));
+            planned.add_numbered_family(directory, stem, ["png", "wav"], true);
+        }
+        ExportTarget::Video => planned.add_file(&spec.out),
+    }
+    Ok(planned)
+}
+
+fn validate_export_spec_no_collisions(
+    project: &Project,
+    spec: &ExportSpec,
+) -> Result<(), CliError> {
+    check_export_profile_does_not_alias_source(spec.project_source_path.as_deref(), spec)?;
+    let planned = collect_planned_export_outputs(project, spec)?;
+    if let Some(proj_path) = spec.project_source_path.as_deref()
+        && let Some(colliding) = planned.find_collision(proj_path)
+    {
+        return Err(CliError::runtime(
+            "source_overwrite_refused",
+            format!(
+                "Refusing to overwrite source project '{}' with export output '{}'. Choose a separate --out path.",
+                proj_path.display(),
+                colliding.display(),
+            ),
+        ));
+    }
+    if let Some(ref prof_out) = spec.export_profile {
+        if fs::symlink_metadata(prof_out).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(CliError::runtime(
+                "io_error",
+                format!(
+                    "Failed writing --export-profile '{}': target is a directory",
+                    prof_out.display()
+                ),
+            ));
+        }
+        if let Some(colliding) = planned.find_collision(prof_out) {
+            return Err(CliError::runtime(
+                "output_collision",
+                format!(
+                    "Refusing colliding --export-profile '{}' with primary export output '{}'. Choose separate output paths.",
+                    prof_out.display(),
+                    colliding.display(),
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-register sequence output directories across all batch export steps before execution so
+/// `HeadlessEffectTransaction::activate()` locks multiple sequence folders in canonical order (`ED-96`).
+pub(crate) fn preplan_export_sequence_directory(
+    spec: &ExportSpec,
+    effects: &HeadlessEffectTransaction,
+) -> Result<(), CliError> {
+    if spec.target.trim().is_empty() || spec.out.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let Ok(target) = ExportTarget::parse(&spec.target) else {
+        return Ok(());
+    };
+    match target {
+        ExportTarget::Sequence => {
+            if spec.frame.is_some() && spec.end_frame.is_none() {
+                return Ok(());
+            }
+            let extension = match spec.image_format.as_deref() {
+                Some(raw) => parse_image_export_format(raw)
+                    .map(|f| f.extension())
+                    .unwrap_or("png"),
+                None => match ext_lower(&spec.out).as_deref() {
+                    Some(ext) => parse_image_export_format(ext)
+                        .map(|f| f.extension())
+                        .unwrap_or("png"),
+                    None => "png",
+                },
+            };
+            let base =
+                if !spec.out.is_file() && (spec.out.is_dir() || spec.out.extension().is_none()) {
+                    spec.out.join(format!("frame.{extension}"))
+                } else {
+                    spec.out.clone()
+                };
+            effects.preplan_sequence_directory(output_parent(&base))?;
+        }
+        ExportTarget::Atlas => {
+            effects.preplan_sequence_directory(output_parent(&spec.out))?;
+        }
+        ExportTarget::Video
+            if VideoFormat::from_path(&spec.out) == Some(VideoFormat::PngSequence) =>
+        {
+            effects.preplan_sequence_directory(output_parent(&spec.out))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Register the exact files or owned output trees that one batch export may mutate.
 pub(crate) fn plan_export_effects(
     project: &Project,
     spec: &ExportSpec,
     effects: &HeadlessEffectTransaction,
 ) -> Result<(), CliError> {
-    check_export_profile_does_not_alias_source(spec.project_source_path.as_deref(), spec)?;
+    validate_export_spec_no_collisions(project, spec)?;
     if let Some(ref prof_out) = spec.export_profile {
         effects.plan_path(prof_out)?;
     }
@@ -294,7 +584,32 @@ pub(crate) fn plan_export_effects(
             effects.plan_tree(&spec.out)?;
         }
         ExportTarget::Banner => plan_banner_effects(&spec.out, effects)?,
-        ExportTarget::Fla | ExportTarget::Xfl => effects.plan_path(&spec.out)?,
+        ExportTarget::Fla => {
+            let fla_profile = match spec.fla_profile.as_deref() {
+                Some(raw) => parse_fla_profile(raw)?,
+                None => FlaTargetProfile::AnimateCC,
+            };
+            if fla_profile.is_directory() {
+                neoflash_export::preflight_xfl_output_dir(&spec.out)
+                    .map_err(|error| CliError::runtime("export_failed", error.to_string()))?;
+                if fs::symlink_metadata(&spec.out).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    effects.plan_path(&spec.out)?;
+                } else {
+                    effects.plan_tree(&spec.out)?;
+                }
+            } else {
+                effects.plan_path(&spec.out)?;
+            }
+        }
+        ExportTarget::Xfl => {
+            neoflash_export::preflight_xfl_output_dir(&spec.out)
+                .map_err(|error| CliError::runtime("export_failed", error.to_string()))?;
+            if fs::symlink_metadata(&spec.out).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                effects.plan_path(&spec.out)?;
+            } else {
+                effects.plan_tree(&spec.out)?;
+            }
+        }
         ExportTarget::Swf | ExportTarget::Audio => effects.plan_path(&spec.out)?,
         ExportTarget::Image => {
             let format = match spec.image_format.as_deref() {
@@ -416,14 +731,12 @@ pub(crate) fn plan_export_effects(
             }
         }
         ExportTarget::Atlas => {
-            effects.plan_path(&spec.out)?;
-            let image = spec.out.with_extension("png");
-            let stem = image
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.is_empty())
-                .unwrap_or("spritesheet");
-            effects.plan_numbered_files(parent(), stem, ["png"], true, false)?;
+            let atlas_opts = resolve_atlas_options_for_spec(spec)?;
+            let (image_path, metadata_path, stem, img_ext) =
+                neoflash_export::resolve_atlas_output_paths(&spec.out, &atlas_opts);
+            effects.plan_path(&metadata_path)?;
+            effects.plan_path(&image_path)?;
+            effects.plan_numbered_files(parent(), stem, [img_ext], true, false)?;
         }
         ExportTarget::Video
             if VideoFormat::from_path(&spec.out) == Some(VideoFormat::PngSequence) =>
@@ -1303,6 +1616,122 @@ fn resolve_target_symbol_id(
     Ok(sym.id.clone())
 }
 
+fn unique_timeline_layer_name(timeline: &Timeline, preferred: &str) -> String {
+    let base = preferred.trim();
+    let base = if base.is_empty() { "Media" } else { base };
+    if !timeline
+        .layers
+        .iter()
+        .any(|l| l.name.eq_ignore_ascii_case(base))
+    {
+        return base.to_owned();
+    }
+    for n in 2usize..100_000 {
+        let candidate = format!("{base} {n}");
+        if !timeline
+            .layers
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    format!("{base} {}", new_id("layer"))
+}
+
+fn is_dedicated_script_layer(timeline: &Timeline, layer: &Layer) -> bool {
+    let layer_has_media_or_elements = layer
+        .keyframes
+        .iter()
+        .any(|k| k.sound.is_some() || k.video.is_some() || !k.elements.is_empty());
+    if layer_has_media_or_elements {
+        return false;
+    }
+    layer.name.eq_ignore_ascii_case("actions")
+        || timeline
+            .scripts
+            .iter()
+            .any(|s| s.layer.as_deref() == Some(layer.id.as_str()))
+}
+
+fn keyframe_has_media_slot(kf: &Keyframe) -> bool {
+    kf.sound.is_some()
+        || kf.video.is_some()
+        || kf
+            .elements
+            .iter()
+            .any(|e| matches!(e.kind, ElementKind::Video { .. }))
+}
+
+fn ensure_media_keyframe_in_symbol<'a>(
+    project: &'a mut Project,
+    sym_id: &str,
+    opts: &ImportTargetOptions,
+    preferred_layer_stem: &str,
+) -> Result<(usize, &'a mut Keyframe), CliError> {
+    if opts.layer.is_some() {
+        return ensure_editable_keyframe_in_symbol(project, sym_id, opts);
+    }
+    let sym = resolve_symbol_mut(project, sym_id)?;
+    if opts.frame >= sym.timeline.frame_count {
+        sym.timeline.frame_count = opts.frame + 1;
+    }
+    let free_layer_idx = sym.timeline.layers.iter().position(|layer| {
+        !matches!(layer.properties.role, LayerRole::Folder | LayerRole::Guide)
+            && !is_dedicated_script_layer(&sym.timeline, layer)
+            && layer
+                .keyframes
+                .iter()
+                .find(|k| k.frame == opts.frame)
+                .is_none_or(|k| !keyframe_has_media_slot(k))
+            && layer
+                .key_at(opts.frame)
+                .is_none_or(|k| !keyframe_has_media_slot(k))
+    });
+    let layer_idx = match free_layer_idx {
+        Some(pos) => pos,
+        None => {
+            let name = unique_timeline_layer_name(&sym.timeline, preferred_layer_stem);
+            let mut keyframes = vec![Keyframe::default()];
+            if opts.frame > 0 {
+                keyframes.push(Keyframe {
+                    frame: opts.frame,
+                    ..Keyframe::default()
+                });
+            }
+            sym.timeline.layers.push(Layer {
+                id: new_id("layer"),
+                name,
+                visible: true,
+                locked: false,
+                keyframes,
+                properties: LayerProperties::default(),
+            });
+            sym.timeline.layers.len() - 1
+        }
+    };
+    let layer = &mut sym.timeline.layers[layer_idx];
+    if !layer.keyframes.iter().any(|k| k.frame == opts.frame) {
+        let prev_elements = layer
+            .key_at(opts.frame)
+            .map(|k| k.elements.clone())
+            .unwrap_or_default();
+        layer.keyframes.push(Keyframe {
+            frame: opts.frame,
+            elements: prev_elements,
+            ..Keyframe::default()
+        });
+        layer.keyframes.sort_by_key(|k| k.frame);
+    }
+    let kf = layer
+        .keyframes
+        .iter_mut()
+        .find(|k| k.frame == opts.frame)
+        .expect("inserted above");
+    kf.keyed_properties = None;
+    Ok((layer_idx, kf))
+}
+
 fn ensure_editable_keyframe_in_symbol<'a>(
     project: &'a mut Project,
     sym_id: &str,
@@ -1586,32 +2015,45 @@ fn import_audio_into_project(
         read_audio_resource(path, remaining).map_err(|e| CliError::runtime("import_failed", e))?;
     assign_explicit_resource_id(&project.resources, &mut unit, opts.resource_id.as_deref())?;
     unit.path = unique_resource_path(&project.resources, &unit.path);
+    let media_stem = stem_string(path);
     if standalone_name {
-        project.name = stem_string(path);
+        project.name = media_stem.clone();
     }
     let res_id = unit.id.clone();
     let media_type = unit.media_type.clone();
-    if standalone_name && let Some(sym_id) = &target_sym_id {
+    if let Some(sym_id) = &target_sym_id {
         use rodio::Source;
         let bytes = unit
             .decoded_bytes()
             .map_err(|e| CliError::runtime("import_failed", e.to_string()))?;
-        let audio = rodio::Decoder::new(std::io::Cursor::new(bytes))
-            .map_err(|e| CliError::runtime("import_failed", e.to_string()))?;
-        let samples_per_second = u64::from(audio.sample_rate()) * u64::from(audio.channels());
-        // Count decoded samples without retaining PCM or truncating to the preview budget.
-        let frames =
-            (audio.count() as u64 * u64::from(project.fps)).div_ceil(samples_per_second.max(1));
-        if let Some(sym) = project.symbol_mut(sym_id) {
-            sym.timeline.frame_count = opts
-                .frame
-                .saturating_add(frames.clamp(1, u32::MAX.into()) as u32);
+        match rodio::Decoder::new(std::io::Cursor::new(bytes)) {
+            Ok(audio) => {
+                let samples_per_second =
+                    u64::from(audio.sample_rate()) * u64::from(audio.channels());
+                // Count decoded samples without retaining PCM or truncating to the preview budget.
+                let frames = (audio.count() as u64 * u64::from(project.fps))
+                    .div_ceil(samples_per_second.max(1));
+                let needed = opts
+                    .frame
+                    .saturating_add(frames.clamp(1, u32::MAX.into()) as u32);
+                if let Some(sym) = project.symbol_mut(sym_id) {
+                    sym.timeline.frame_count = if standalone_name {
+                        needed
+                    } else {
+                        sym.timeline.frame_count.max(needed)
+                    };
+                }
+            }
+            Err(e) if standalone_name => {
+                return Err(CliError::runtime("import_failed", e.to_string()));
+            }
+            Err(_) => {}
         }
     }
     project.resources.push(unit);
 
     if let Some(sym_id) = target_sym_id {
-        let (layer_idx, kf) = ensure_editable_keyframe_in_symbol(project, &sym_id, opts)?;
+        let (layer_idx, kf) = ensure_media_keyframe_in_symbol(project, &sym_id, opts, &media_stem)?;
         kf.sound = Some(FrameSound {
             resource: res_id,
             sync: if standalone_name {
@@ -1821,7 +2263,8 @@ fn import_video_into_project(
         } else {
             (f64::from(project.height) - f64::from(vid_h)) * 0.5
         };
-        let (layer_idx, kf) = ensure_editable_keyframe_in_symbol(project, &sym_id, opts)?;
+        let media_stem = stem_string(path);
+        let (layer_idx, kf) = ensure_media_keyframe_in_symbol(project, &sym_id, opts, &media_stem)?;
         kf.video = Some(TimelineVideoSpan {
             resource: res_id,
             sync: VideoSyncMode::Stream,
@@ -2594,6 +3037,33 @@ fn import_inputs_into_project(
     opts: &ImportTargetOptions,
 ) -> Result<(ImportReport, Option<SwcLinkReport>), CliError> {
     if inputs.len() > 1 {
+        if let Some(layer_sel) = opts.layer.as_deref()
+            && !opts.library_only
+        {
+            let audio_count = inputs.iter().filter(|p| is_audio_import_path(p)).count();
+            if audio_count >= 2 {
+                return Err(CliError::usage(
+                    "slot_conflict",
+                    format!(
+                        "Cannot place {audio_count} audio inputs onto explicit layer '{layer_sel}' at frame {}; omit --layer to create separate audio layers or import onto distinct frames/layers",
+                        opts.frame
+                    ),
+                ));
+            }
+            let video_count = inputs
+                .iter()
+                .filter(|p| ext_lower(p).as_deref().is_some_and(is_supported_video_ext))
+                .count();
+            if video_count >= 2 {
+                return Err(CliError::usage(
+                    "slot_conflict",
+                    format!(
+                        "Cannot place {video_count} video inputs onto explicit layer '{layer_sel}' at frame {}; omit --layer to create separate video layers or import onto distinct frames/layers",
+                        opts.frame
+                    ),
+                ));
+            }
+        }
         let all_seq_candidates = inputs
             .iter()
             .all(|p| ext_lower(p).as_deref().is_some_and(is_sequence_image_ext));
@@ -2907,36 +3377,57 @@ fn run_cmd_export<W1: Write>(
         .map(Path::to_path_buf);
 
     let project = load_project_valid(&project_path)?;
-    let summary = export_project_with_spec(&project, &spec)?;
+    let effects = HeadlessEffectTransaction::default();
+    let command_result = (|| -> Result<(), CliError> {
+        plan_export_effects(&project, &spec, &effects)?;
+        effects.activate()?;
+        let summary = export_project_with_spec(&project, &spec)?;
 
-    match format {
-        OutputFormat::Json => {
-            let mut obj = serde_json::Map::new();
-            obj.insert("ok".into(), Value::Bool(true));
-            obj.insert("command".into(), Value::String("export".into()));
-            if let Value::Object(map) = summary {
-                obj.extend(map);
+        match format {
+            OutputFormat::Json => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("ok".into(), Value::Bool(true));
+                obj.insert("command".into(), Value::String("export".into()));
+                if let Value::Object(map) = summary {
+                    obj.extend(map);
+                }
+                let text = serialize_json_value(&Value::Object(obj), pretty)?;
+                writeln!(stdout, "{text}").map_err(|e| {
+                    CliError::runtime("io_error", format!("Failed writing stdout: {e}"))
+                })?;
             }
-            let text = serialize_json_value(&Value::Object(obj), pretty)?;
-            writeln!(stdout, "{text}").map_err(|e| {
-                CliError::runtime("io_error", format!("Failed writing stdout: {e}"))
-            })?;
+            OutputFormat::Text => {
+                let target = summary
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("export");
+                let out = summary
+                    .get("output_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                writeln!(stdout, "Exported {target} -> {out}").map_err(|e| {
+                    CliError::runtime("io_error", format!("Failed writing stdout: {e}"))
+                })?;
+            }
         }
-        OutputFormat::Text => {
-            let target = summary
-                .get("target")
-                .and_then(Value::as_str)
-                .unwrap_or("export");
-            let out = summary
-                .get("output_path")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            writeln!(stdout, "Exported {target} -> {out}").map_err(|e| {
-                CliError::runtime("io_error", format!("Failed writing stdout: {e}"))
-            })?;
+        Ok(())
+    })();
+
+    match command_result {
+        Ok(()) => {
+            effects.finalize_after_response();
+            Ok(())
+        }
+        Err(mut error) => {
+            if let Err(rollback_error) = effects.rollback() {
+                error.message = format!(
+                    "{}; filesystem rollback also failed: {}",
+                    error.message, rollback_error.message
+                );
+            }
+            Err(error)
         }
     }
-    Ok(())
 }
 
 fn parse_u32_flag(flag: &str, raw: &str) -> Result<u32, CliError> {
@@ -3088,89 +3579,25 @@ enum BuiltinHtmlRoute {
     DesktopApp,
 }
 
-fn normalize_profile_key(raw: &str) -> String {
-    raw.trim()
-        .to_lowercase()
-        .replace('·', " ")
-        .replace(['-', '_', '/'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+fn route_from_delivery_route(route: neoflash_export::PublishDeliveryRoute) -> BuiltinHtmlRoute {
+    match route {
+        neoflash_export::PublishDeliveryRoute::Html5 => BuiltinHtmlRoute::Standard,
+        neoflash_export::PublishDeliveryRoute::CriteoZip => BuiltinHtmlRoute::Criteo,
+        neoflash_export::PublishDeliveryRoute::NativeBanner => BuiltinHtmlRoute::BannerNative,
+        neoflash_export::PublishDeliveryRoute::DesktopApp => BuiltinHtmlRoute::DesktopApp,
+    }
 }
 
 fn resolve_builtin_profile(
     selector: &str,
     runtime_url: Option<&str>,
 ) -> Result<Option<(PublishProfile, BuiltinHtmlRoute)>, CliError> {
-    let key = normalize_profile_key(selector);
-    let mut profile = PublishProfile::default();
-    match key.as_str() {
-        "default" | "profile default" => {
-            profile.name = "Default".to_owned();
-            profile.options.size = SizeLevel::Full;
-            Ok(Some((profile, BuiltinHtmlRoute::Standard)))
-        }
-        "full" | "web full" | "high quality" | "preview debug" => {
-            profile.id = format!("builtin-{}", key.replace(' ', "-"));
-            profile.name = selector.trim().to_owned();
-            profile.options.size = SizeLevel::Full;
-            Ok(Some((profile, BuiltinHtmlRoute::Standard)))
-        }
-        "balanced" | "web balanced" => {
-            profile.id = "builtin-balanced".to_owned();
-            profile.name = "Balanced".to_owned();
-            profile.options.size = SizeLevel::Balanced;
-            profile.options.audio = AudioExportPolicy::Mp3_160;
-            Ok(Some((profile, BuiltinHtmlRoute::Standard)))
-        }
-        "compact" | "web compact" => {
-            profile.id = "builtin-compact".to_owned();
-            profile.name = "Compact".to_owned();
-            profile.options.size = SizeLevel::Compact;
-            profile.options.fonts = FontExportPolicy::Subset;
-            profile.options.audio = AudioExportPolicy::Mp3_128;
-            Ok(Some((profile, BuiltinHtmlRoute::Standard)))
-        }
-        "shared" | "web shared" => {
-            profile.id = "builtin-shared".to_owned();
-            profile.name = "Shared".to_owned();
-            profile.options.size = SizeLevel::parse("shared", runtime_url)
-                .map_err(|e| CliError::usage("invalid_argument", e.to_string()))?;
-            Ok(Some((profile, BuiltinHtmlRoute::Standard)))
-        }
-        "web app dom" | "dom" => {
-            profile.id = "builtin-web-app-dom".to_owned();
-            profile.name = "Web App · DOM".to_owned();
-            profile.options.size = SizeLevel::Balanced;
-            profile.render_mode = neoflash_core::HtmlRenderMode::Dom;
-            Ok(Some((profile, BuiltinHtmlRoute::Standard)))
-        }
-        "web banner native" | "native banner" => {
-            profile.id = "builtin-web-banner-native".to_owned();
-            profile.name = "Web Banner · Native".to_owned();
-            profile.options.size = SizeLevel::Compact;
-            profile.options.fonts = FontExportPolicy::Subset;
-            profile.options.audio = AudioExportPolicy::Mp3_128;
-            Ok(Some((profile, BuiltinHtmlRoute::BannerNative)))
-        }
-        "criteo" | "criteo html5 zip" | "builtin criteo" => {
-            profile.id = "builtin-criteo".to_owned();
-            profile.name = crate::workspace::PublishProfilePreset::Criteo
-                .label()
-                .to_owned();
-            profile.options.size = SizeLevel::Compact;
-            profile.options.fonts = FontExportPolicy::Subset;
-            profile.options.audio = AudioExportPolicy::Mp3_128;
-            Ok(Some((profile, BuiltinHtmlRoute::Criteo)))
-        }
-        "desktop app" | "desktop" => {
-            profile.id = "builtin-desktop-app".to_owned();
-            profile.name = "Desktop app".to_owned();
-            profile.options.size = SizeLevel::Full;
-            Ok(Some((profile, BuiltinHtmlRoute::DesktopApp)))
-        }
-        _ => Ok(None),
-    }
+    let maybe_profile = neoflash_export::resolve_builtin_publish_profile(selector, runtime_url)
+        .map_err(|e| CliError::usage("invalid_argument", e.to_string()))?;
+    Ok(maybe_profile.map(|profile| {
+        let route = route_from_delivery_route(profile.effective_delivery_route());
+        (profile, route)
+    }))
 }
 
 fn resolve_publish_profile_and_options(
@@ -3180,9 +3607,7 @@ fn resolve_publish_profile_and_options(
     let (stored_profiles, active_id) = load_profiles_from_project(project)
         .map_err(|e| CliError::runtime("export_failed", e.to_string()))?;
 
-    let (mut profile, has_stored_or_preset, route) = if let Some(ref import_path) =
-        spec.import_profile
-    {
+    let (mut profile, has_stored_or_preset) = if let Some(ref import_path) = spec.import_profile {
         let raw_json = fs::read_to_string(import_path).map_err(|e| {
             CliError::runtime(
                 "io_error",
@@ -3194,17 +3619,17 @@ fn resolve_publish_profile_and_options(
         })?;
         let imported = neoflash_export::import_profile_json(&raw_json)
             .map_err(|e| CliError::runtime("invalid_profile_json", e.to_string()))?;
-        (imported, true, BuiltinHtmlRoute::Standard)
+        (imported, true)
     } else if let Some(ref selector) = spec.profile {
         if let Some(found) = stored_profiles
             .into_iter()
             .find(|p| p.id == *selector || p.name.eq_ignore_ascii_case(selector))
         {
-            (found, true, BuiltinHtmlRoute::Standard)
-        } else if let Some((builtin, builtin_route)) =
+            (found, true)
+        } else if let Some((builtin, _)) =
             resolve_builtin_profile(selector, spec.runtime_url.as_deref())?
         {
-            (builtin, true, builtin_route)
+            (builtin, true)
         } else {
             return Err(CliError::runtime(
                 "profile_not_found",
@@ -3220,14 +3645,14 @@ fn resolve_publish_profile_and_options(
             .cloned()
             .or_else(|| stored_profiles.into_iter().next())
         {
-            (found, true, BuiltinHtmlRoute::Standard)
+            (found, true)
         } else {
-            (PublishProfile::default(), false, BuiltinHtmlRoute::Standard)
+            (PublishProfile::default(), false)
         }
     } else if let Some(first) = stored_profiles.into_iter().next() {
-        (first, true, BuiltinHtmlRoute::Standard)
+        (first, true)
     } else {
-        (PublishProfile::default(), false, BuiltinHtmlRoute::Standard)
+        (PublishProfile::default(), false)
     };
 
     if let Some(ref lvl) = spec.size_level {
@@ -3247,11 +3672,7 @@ fn resolve_publish_profile_and_options(
         profile.render_mode = neoflash_core::HtmlRenderMode::parse(rm)
             .map_err(|e| CliError::usage("invalid_argument", e))?;
     }
-    let route = if profile.criteo_max_zip_kib.is_some() {
-        BuiltinHtmlRoute::Criteo
-    } else {
-        route
-    };
+    let route = route_from_delivery_route(profile.effective_delivery_route());
     Ok((profile, has_stored_or_preset, route))
 }
 
@@ -3518,7 +3939,7 @@ pub(crate) fn export_project_with_spec(
     project: &Project,
     spec: &ExportSpec,
 ) -> Result<Value, CliError> {
-    check_export_profile_does_not_alias_source(spec.project_source_path.as_deref(), spec)?;
+    validate_export_spec_no_collisions(project, spec)?;
     project
         .validate()
         .map_err(|e| CliError::runtime("validation_failed", e.to_string()))?;
@@ -3529,50 +3950,98 @@ pub(crate) fn export_project_with_spec(
     let resolved_project = hydrated.with_resolved_script_language();
     let project = resolved_project.as_ref();
 
-    let exported_profile_summary = if let Some(ref prof_out) = spec.export_profile {
+    let parsed_target = if spec.target.trim().is_empty() && spec.export_profile.is_some() {
+        None
+    } else {
+        let t = ExportTarget::parse(&spec.target)?;
+        if spec.out.as_os_str().is_empty() {
+            return Err(CliError::usage(
+                "missing_flag",
+                "'export' requires --out <path>",
+            ));
+        }
+        Some(t)
+    };
+
+    let staged_profile = if let Some(ref prof_out) = spec.export_profile {
         let (profile, _, _) = resolve_publish_profile_and_options(project, spec)?;
         let json_str = neoflash_export::export_profile_json(&profile)
             .map_err(|e| CliError::runtime("export_failed", e.to_string()))?;
-        crate::windows_platform::atomic_replace_file(prof_out, json_str.as_bytes()).map_err(
-            |e| {
+        let temp_path =
+            neoflash_export::reserve_temp_file(prof_out, json_str.as_bytes()).map_err(|e| {
                 CliError::runtime(
+                    "io_error",
+                    format!(
+                        "Failed staging --export-profile '{}': {e}",
+                        prof_out.display()
+                    ),
+                )
+            })?;
+        Some((temp_path, prof_out.clone(), profile.name, profile.id))
+    } else {
+        None
+    };
+
+    let Some(target) = parsed_target else {
+        if let Some((temp_path, prof_out, prof_name, prof_id)) = staged_profile {
+            if let Err(e) = neoflash_export::commit_staged_files_atomically(&[(
+                temp_path.clone(),
+                prof_out.clone(),
+            )]) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(CliError::runtime(
                     "io_error",
                     format!(
                         "Failed writing --export-profile '{}': {e}",
                         prof_out.display()
                     ),
-                )
-            },
-        )?;
-        Some((prof_out.display().to_string(), profile.name, profile.id))
-    } else {
-        None
-    };
-
-    if spec.target.trim().is_empty()
-        && let Some((out_str, prof_name, prof_id)) = exported_profile_summary
-    {
-        return Ok(json!({
-            "target": "publish-profile",
-            "output_path": out_str,
-            "exported_profile_path": out_str,
-            "profile": prof_name,
-            "profile_id": prof_id,
-        }));
-    }
-
-    let target = ExportTarget::parse(&spec.target)?;
-    if spec.out.as_os_str().is_empty() {
+                ));
+            }
+            let out_str = prof_out.display().to_string();
+            return Ok(json!({
+                "target": "publish-profile",
+                "output_path": out_str,
+                "exported_profile_path": out_str,
+                "profile": prof_name,
+                "profile_id": prof_id,
+            }));
+        }
         return Err(CliError::usage(
             "missing_flag",
-            "'export' requires --out <path>",
+            "'export' requires --target <format>",
         ));
-    }
-    let mut target_summary = export_target_with_spec_inner(project, spec, target)?;
-    if let (Some((prof_path, _, _)), Some(obj)) =
-        (exported_profile_summary, target_summary.as_object_mut())
-    {
-        obj.insert("exported_profile_path".into(), Value::String(prof_path));
+    };
+
+    let mut target_summary = match export_target_with_spec_inner(project, spec, target) {
+        Ok(summary) => summary,
+        Err(err) => {
+            if let Some((ref temp_path, _, _, _)) = staged_profile {
+                let _ = fs::remove_file(temp_path);
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some((temp_path, prof_out, _, _)) = staged_profile {
+        if let Err(e) = neoflash_export::commit_staged_files_atomically(&[(
+            temp_path.clone(),
+            prof_out.clone(),
+        )]) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(CliError::runtime(
+                "io_error",
+                format!(
+                    "Failed writing --export-profile '{}': {e}",
+                    prof_out.display()
+                ),
+            ));
+        }
+        if let Some(obj) = target_summary.as_object_mut() {
+            obj.insert(
+                "exported_profile_path".into(),
+                Value::String(prof_out.display().to_string()),
+            );
+        }
     }
     Ok(target_summary)
 }
@@ -3732,6 +4201,7 @@ fn export_target_with_spec_inner(
                 )
             } else if !host_override
                 && (spec.profile.is_some()
+                    || spec.import_profile.is_some()
                     || profile.html_template.is_some()
                     || profile.render_mode != neoflash_core::HtmlRenderMode::Canvas)
             {
@@ -3878,7 +4348,7 @@ fn export_target_with_spec_inner(
                 "target": target.as_str(),
                 "output_path": spec.out.display().to_string(),
                 "swf_target": target_slug,
-                "swf_version": opts.profile.swf_version(),
+                "swf_version": opts.effective_swf_version(),
                 "scriptless": opts.scriptless_mode,
                 "compatibility": compatibility_report_json_with_label(&report, opts.profile.label()),
             }))

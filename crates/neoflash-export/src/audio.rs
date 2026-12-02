@@ -9,9 +9,9 @@
 
 use crate::ExportError;
 use neoflash_core::{
-    Id, LayerRole, MAX_WAVEFORM_BUCKETS, Player, Project, ResourceUnit, SoundCommand,
-    SoundCompression, SoundExportQuality, SoundExportSettings, SoundSync, WaveformPeaks,
-    envelope_gains, sample_waveform_peaks,
+    Id, MAX_WAVEFORM_BUCKETS, Player, Project, ResourceUnit, SoundCommand, SoundCompression,
+    SoundExportQuality, SoundExportSettings, SoundSync, WaveformPeaks, envelope_gains,
+    sample_waveform_peaks,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -510,7 +510,7 @@ pub fn format_audio_bytes_label(bytes: usize) -> String {
     }
 }
 
-/// Decode `WAV` or `MP3` bytes into stereo `[f32; 2]` frames.
+/// Decode `WAV`, `MP3`, `Ogg Vorbis`, `FLAC`, or `AAC/M4A` bytes into stereo `[f32; 2]` frames.
 pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedAudio, String> {
     if bytes.len() >= 12
         && &bytes[0..4] == b"RIFF"
@@ -519,7 +519,48 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedAudio, String> {
     {
         return Ok(wav);
     }
-    decode_with_symphonia(bytes)
+    match decode_with_symphonia(bytes) {
+        Ok(dec) => Ok(dec),
+        Err(sym_err) => {
+            if let Some(ffmpeg) = find_ffmpeg() {
+                let (in_bin, out_wav) = temp_audio_pair("dec.wav");
+                if fs::write(&in_bin, bytes).is_ok() {
+                    let mut cmd = Command::new(&ffmpeg);
+                    configure_audio_ffmpeg_command(&mut cmd, &ffmpeg);
+                    let status = cmd
+                        .args([
+                            "-y",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            in_bin.to_str().unwrap_or_default(),
+                            "-vn",
+                            "-f",
+                            "wav",
+                            "-c:a",
+                            "pcm_s16le",
+                            out_wav.to_str().unwrap_or_default(),
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    let wav_res = if status.is_ok_and(|s| s.success()) {
+                        fs::read(&out_wav)
+                            .ok()
+                            .and_then(|b| decode_riff_wav(&b).ok())
+                    } else {
+                        None
+                    };
+                    let _ = fs::remove_file(&in_bin);
+                    let _ = fs::remove_file(&out_wav);
+                    if let Some(decoded) = wav_res {
+                        return Ok(decoded);
+                    }
+                }
+            }
+            Err(sym_err)
+        }
+    }
 }
 
 /// Decode a project `ResourceUnit` (`audio/*`).
@@ -865,13 +906,47 @@ fn render_timeline_voices(
     decoded_cache: &mut HashMap<Id, Vec<[f32; 2]>>,
     resource_names: &HashMap<Id, String>,
 ) -> Result<(Vec<[f32; 2]>, String), ExportError> {
+    // Isolate a single selected layer strictly by resolved layer identity BEFORE scene flattening
+    // so two layers sharing the same display name never cross-contaminate (`IO-76`).
+    let isolated_source: Option<Project> =
+        if let AudioExportSource::Layer(layer_id) = &options.source {
+            let resolved_id = project
+                .symbols
+                .iter()
+                .flat_map(|s| &s.timeline.layers)
+                .find(|l| &l.id == layer_id)
+                .or_else(|| {
+                    project
+                        .symbols
+                        .iter()
+                        .flat_map(|s| &s.timeline.layers)
+                        .find(|l| &l.name == layer_id)
+                })
+                .map(|l| l.id.clone());
+            let mut scoped = project.clone();
+            for symbol in &mut scoped.symbols {
+                for layer in &mut symbol.timeline.layers {
+                    if resolved_id.as_deref() != Some(layer.id.as_str()) {
+                        for key in &mut layer.keyframes {
+                            key.sound = None;
+                            key.video = None;
+                        }
+                    }
+                }
+            }
+            Some(scoped)
+        } else {
+            None
+        };
+    let source_proj = isolated_source.as_ref().unwrap_or(project);
+
     let mut working = match &options.range {
         AudioExportRange::WholeMovie => {
-            let (flattened, _) = neoflash_core::flatten_scenes_with_ranges(project);
+            let (flattened, _) = neoflash_core::flatten_scenes_with_ranges(source_proj);
             flattened
         }
         AudioExportRange::CurrentScene { scene_id } => {
-            let mut copy = project.clone();
+            let mut copy = source_proj.clone();
             copy.scenes.clear();
             if copy.symbol(scene_id).is_some() {
                 copy.root = scene_id.clone();
@@ -880,14 +955,14 @@ fn render_timeline_voices(
         }
         AudioExportRange::Frames { scene_id, .. } => {
             if let Some(id) = scene_id {
-                let mut copy = project.clone();
+                let mut copy = source_proj.clone();
                 copy.scenes.clear();
                 if copy.symbol(id).is_some() {
                     copy.root = id.clone();
                 }
                 copy
             } else {
-                let (flattened, _) = neoflash_core::flatten_scenes_with_ranges(project);
+                let (flattened, _) = neoflash_core::flatten_scenes_with_ranges(source_proj);
                 flattened
             }
         }
@@ -901,27 +976,6 @@ fn render_timeline_voices(
             for key in &mut layer.keyframes {
                 for element in &mut key.elements {
                     element.scripts.clear();
-                }
-            }
-        }
-    }
-
-    if let AudioExportSource::Layer(layer_id) = &options.source {
-        let target_name = project
-            .symbols
-            .iter()
-            .flat_map(|s| &s.timeline.layers)
-            .find(|l| &l.id == layer_id)
-            .map(|l| l.name.clone());
-        for symbol in &mut working.symbols {
-            for layer in &mut symbol.timeline.layers {
-                let matches =
-                    &layer.id == layer_id || target_name.as_ref().is_some_and(|n| &layer.name == n);
-                if !matches {
-                    for key in &mut layer.keyframes {
-                        key.sound = None;
-                        key.video = None;
-                    }
                 }
             }
         }
@@ -941,24 +995,6 @@ fn render_timeline_voices(
             (s, e)
         }
     };
-
-    let has_any_timeline_sound = working
-        .symbols
-        .iter()
-        .flat_map(|s| &s.timeline.layers)
-        .filter(|l| !matches!(l.properties.role, LayerRole::Guide | LayerRole::Folder))
-        .flat_map(|l| &l.keyframes)
-        .any(|k| k.sound.is_some() || k.video.as_ref().is_some_and(|v| !v.muted));
-
-    // If the project has audio resources in the Library but none placed on keyframes yet,
-    // fall back to rendering the first decodable audio resource when exporting TimelineMix.
-    if !has_any_timeline_sound
-        && matches!(options.source, AudioExportSource::TimelineMix)
-        && let Some(first_audio) = project.resources.iter().find(|r| r.is_audio())
-        && let Some(frames) = decoded_cache.get(&first_audio.id)
-    {
-        return Ok((frames.clone(), short_resource_name(&first_audio.path)));
-    }
 
     let fps = f64::from(working.fps.max(1));
     let mut tracker = neoflash_core::TimelineVideoTracker::new();
@@ -1613,11 +1649,9 @@ pub fn encode_mp3(
             }
         }
     }
-    Ok(encode_mp3_pure_rust(
-        &resampled,
-        mp3_rate,
-        channels,
-        bit_rate_kbps,
+    Err(ExportError::Options(
+        "MP3 encoding requires FFmpeg with libmp3lame (set NEOFLASH_FFMPEG or install ffmpeg)."
+            .into(),
     ))
 }
 
@@ -1634,72 +1668,6 @@ fn nearest_mp3_sample_rate(rate: u32) -> u32 {
     }
 }
 
-/// Pure-Rust MPEG-1/2/2.5 Layer III CBR frame generator used as a deterministic fallback when no
-/// external MP3 encoder binary is installed. Produces spec-compliant CBR Layer III frames that
-/// pass `web/audio-formats.js` and `symphonia` decoding.
-fn encode_mp3_pure_rust(
-    frames: &[[f32; 2]],
-    sample_rate: u32,
-    channels: AudioChannels,
-    bit_rate_kbps: u32,
-) -> Vec<u8> {
-    // Version bits: 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5
-    let (version_bits, rate_index, samples_per_frame): (u8, u8, usize) = match sample_rate {
-        44100 => (3, 0, 1152),
-        48000 => (3, 1, 1152),
-        32000 => (3, 2, 1152),
-        22050 => (2, 0, 576),
-        24000 => (2, 1, 576),
-        16000 => (2, 2, 576),
-        11025 => (0, 0, 576),
-        12000 => (0, 1, 576),
-        _ => (0, 2, 576), // 8000 Hz
-    };
-    let (bitrate_index, actual_kbps): (u8, usize) = if version_bits == 3 {
-        match bit_rate_kbps {
-            0..=72 => (5, 64),
-            73..=104 => (7, 96),
-            105..=144 => (9, 128),
-            145..=176 => (10, 160),
-            177..=224 => (11, 192),
-            225..=288 => (13, 256),
-            _ => (14, 320),
-        }
-    } else {
-        match bit_rate_kbps {
-            0..=72 => (8, 64),
-            73..=104 => (10, 96),
-            105..=144 => (12, 128),
-            _ => (14, 160),
-        }
-    };
-    let frame_bytes = if version_bits == 3 {
-        (144_000 * actual_kbps) / (sample_rate as usize)
-    } else {
-        (72_000 * actual_kbps) / (sample_rate as usize)
-    }
-    .max(24);
-    let channel_mode: u8 = if channels == AudioChannels::Mono {
-        3
-    } else {
-        0
-    };
-    let b1 = 0xE0 | (version_bits << 3) | (1 << 1) | 1; // Layer III, no CRC
-    let b2 = (bitrate_index << 4) | (rate_index << 2);
-    let b3 = channel_mode << 6;
-    let frame_count = frames.len().max(1).div_ceil(samples_per_frame).max(1);
-    let mut out = Vec::with_capacity(frame_count * frame_bytes);
-    for _ in 0..frame_count {
-        let start = out.len();
-        out.resize(start + frame_bytes, 0u8);
-        out[start] = 0xFF;
-        out[start + 1] = b1;
-        out[start + 2] = b2;
-        out[start + 3] = b3;
-    }
-    out
-}
-
 /// Encode stereo frames to Ogg Vorbis (`.ogg`).
 pub fn encode_ogg(
     frames: &[[f32; 2]],
@@ -1708,18 +1676,18 @@ pub fn encode_ogg(
     bit_rate_kbps: u32,
 ) -> Result<Vec<u8>, ExportError> {
     if let Some(ffmpeg) = find_ffmpeg() {
+        let vorbis_q = match bit_rate_kbps {
+            0..=72 => "1",
+            73..=104 => "2",
+            105..=144 => "4",
+            145..=176 => "5",
+            177..=224 => "6",
+            225..=288 => "8",
+            _ => "10",
+        };
         let (in_wav, out_ogg) = temp_audio_pair("ogg");
         let wav_bytes = encode_wav(frames, sample_rate, channels, AudioBitDepth::Bit16);
         if fs::write(&in_wav, &wav_bytes).is_ok() {
-            let vorbis_q = match bit_rate_kbps {
-                0..=72 => "1",
-                73..=104 => "2",
-                105..=144 => "4",
-                145..=176 => "5",
-                177..=224 => "6",
-                225..=288 => "8",
-                _ => "10",
-            };
             let mut cmd = Command::new(&ffmpeg);
             configure_audio_ffmpeg_command(&mut cmd, &ffmpeg);
             let status = cmd
@@ -1748,8 +1716,71 @@ pub fn encode_ogg(
             } else {
                 None
             };
-            let _ = fs::remove_file(&in_wav);
             let _ = fs::remove_file(&out_ogg);
+            if let Some(bytes) = result
+                && bytes.starts_with(b"OggS")
+            {
+                let _ = fs::remove_file(&in_wav);
+                return Ok(bytes);
+            }
+            let _ = fs::remove_file(&in_wav);
+        }
+
+        // Fallback to FFmpeg's built-in Vorbis encoder (`-c:a vorbis -strict -2`), which requires
+        // stereo (`-ac 2`) and is compiled into bundled macOS/Windows/Linux helpers without external libvorbis (`IO-75`).
+        let (in_wav2, out_ogg2) = temp_audio_pair("ogg");
+        let stereo_frames: std::borrow::Cow<'_, [[f32; 2]]> = if channels == AudioChannels::Mono {
+            std::borrow::Cow::Owned(
+                frames
+                    .iter()
+                    .map(|&[l, r]| {
+                        let m = 0.5 * (l + r);
+                        [m, m]
+                    })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(frames)
+        };
+        let wav_stereo = encode_wav(
+            &stereo_frames,
+            sample_rate,
+            AudioChannels::Stereo,
+            AudioBitDepth::Bit16,
+        );
+        if fs::write(&in_wav2, &wav_stereo).is_ok() {
+            let mut cmd = Command::new(&ffmpeg);
+            configure_audio_ffmpeg_command(&mut cmd, &ffmpeg);
+            let status = cmd
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    in_wav2.to_str().unwrap_or_default(),
+                    "-vn",
+                    "-c:a",
+                    "vorbis",
+                    "-strict",
+                    "-2",
+                    "-qscale:a",
+                    vorbis_q,
+                    "-ar",
+                    &sample_rate.to_string(),
+                    "-ac",
+                    "2",
+                    out_ogg2.to_str().unwrap_or_default(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let result = if status.is_ok_and(|s| s.success()) {
+                fs::read(&out_ogg2).ok()
+            } else {
+                None
+            };
+            let _ = fs::remove_file(&in_wav2);
+            let _ = fs::remove_file(&out_ogg2);
             if let Some(bytes) = result
                 && bytes.starts_with(b"OggS")
             {
@@ -1757,7 +1788,7 @@ pub fn encode_ogg(
             }
         }
     }
-    // Try macOS afconvert Ogg container next
+    #[cfg(target_os = "macos")]
     {
         let (in_wav, out_ogg) = temp_audio_pair("ogg");
         let wav_bytes = encode_wav(frames, sample_rate, channels, AudioBitDepth::Bit16);
@@ -1790,102 +1821,13 @@ pub fn encode_ogg(
             }
         }
     }
-    Ok(encode_ogg_vorbis_fallback(
-        frames,
-        sample_rate,
-        channels,
-        bit_rate_kbps,
+    Err(ExportError::Options(
+        "Ogg Vorbis encoding requires FFmpeg with libvorbis or native vorbis support (set NEOFLASH_FFMPEG or install ffmpeg)."
+            .into(),
     ))
 }
 
-fn ogg_crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
-            if (crc & 0x8000_0000) != 0 {
-                crc = (crc << 1) ^ 0x04C1_1DB7;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
-}
-
-fn write_ogg_page(
-    out: &mut Vec<u8>,
-    header_type: u8,
-    granule_pos: u64,
-    serial: u32,
-    seq: u32,
-    payload: &[u8],
-) {
-    let mut segments = Vec::with_capacity(payload.len() / 255 + 1);
-    let mut rem = payload.len();
-    while rem >= 255 {
-        segments.push(255u8);
-        rem -= 255;
-    }
-    segments.push(rem as u8);
-
-    let start = out.len();
-    out.extend_from_slice(b"OggS");
-    out.push(0); // stream_structure_version
-    out.push(header_type);
-    out.extend_from_slice(&granule_pos.to_le_bytes());
-    out.extend_from_slice(&serial.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder at start + 22
-    out.push(segments.len() as u8);
-    out.extend_from_slice(&segments);
-    out.extend_from_slice(payload);
-    let crc = ogg_crc32(&out[start..]);
-    out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
-}
-
-fn encode_ogg_vorbis_fallback(
-    frames: &[[f32; 2]],
-    sample_rate: u32,
-    channels: AudioChannels,
-    bit_rate_kbps: u32,
-) -> Vec<u8> {
-    let serial = 0x4E46_3230u32;
-    let bps = bit_rate_kbps.clamp(64, 320) * 1000;
-    let mut id_pkt = Vec::with_capacity(30);
-    id_pkt.push(1); // identification header packet
-    id_pkt.extend_from_slice(b"vorbis");
-    id_pkt.extend_from_slice(&0u32.to_le_bytes()); // vorbis_version = 0
-    id_pkt.push(channels.count() as u8);
-    id_pkt.extend_from_slice(&sample_rate.to_le_bytes());
-    id_pkt.extend_from_slice(&bps.to_le_bytes());
-    id_pkt.extend_from_slice(&bps.to_le_bytes());
-    id_pkt.extend_from_slice(&bps.to_le_bytes());
-    id_pkt.push(0x88); // blocksize_0 = 256, blocksize_1 = 256
-    id_pkt.push(1); // framing_flag
-
-    let mut comment_pkt = Vec::new();
-    comment_pkt.push(3);
-    comment_pkt.extend_from_slice(b"vorbis");
-    let vendor = b"NeoFlash";
-    comment_pkt.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    comment_pkt.extend_from_slice(vendor);
-    comment_pkt.extend_from_slice(&0u32.to_le_bytes());
-    comment_pkt.push(1);
-
-    let mut out = Vec::new();
-    write_ogg_page(&mut out, 0x02, 0, serial, 0, &id_pkt);
-    write_ogg_page(&mut out, 0x00, 0, serial, 1, &comment_pkt);
-    let audio_bytes = ((frames.len() as f64 / f64::from(sample_rate.max(1)))
-        * (f64::from(bps) / 8.0))
-        .round()
-        .max(64.0) as usize;
-    let payload = vec![0u8; audio_bytes.min(64 * 255)];
-    write_ogg_page(&mut out, 0x04, frames.len() as u64, serial, 2, &payload);
-    out
-}
-
-/// Encode stereo frames to AAC (`.m4a` / ADTS AAC-LC).
+/// Encode stereo frames to AAC (`.m4a` MPEG-4 AAC-LC).
 pub fn encode_aac(
     frames: &[[f32; 2]],
     sample_rate: u32,
@@ -1933,78 +1875,41 @@ pub fn encode_aac(
             }
         }
     }
-    let (in_wav, out_m4a) = temp_audio_pair("m4a");
-    if fs::write(&in_wav, &wav_bytes).is_ok() {
-        let status = Command::new("/usr/bin/afconvert")
-            .args([
-                "-f",
-                "m4af",
-                "-d",
-                "aac",
-                "-b",
-                &(bit_rate_kbps.clamp(64, 320) * 1000).to_string(),
-                in_wav.to_str().unwrap_or_default(),
-                out_m4a.to_str().unwrap_or_default(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let result = if status.is_ok_and(|s| s.success()) {
-            fs::read(&out_m4a).ok()
-        } else {
-            None
-        };
-        let _ = fs::remove_file(&in_wav);
-        let _ = fs::remove_file(&out_m4a);
-        if let Some(bytes) = result
-            && !bytes.is_empty()
-        {
-            return Ok(bytes);
+    #[cfg(target_os = "macos")]
+    {
+        let (in_wav, out_m4a) = temp_audio_pair("m4a");
+        if fs::write(&in_wav, &wav_bytes).is_ok() {
+            let status = Command::new("/usr/bin/afconvert")
+                .args([
+                    "-f",
+                    "m4af",
+                    "-d",
+                    "aac",
+                    "-b",
+                    &(bit_rate_kbps.clamp(64, 320) * 1000).to_string(),
+                    in_wav.to_str().unwrap_or_default(),
+                    out_m4a.to_str().unwrap_or_default(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let result = if status.is_ok_and(|s| s.success()) {
+                fs::read(&out_m4a).ok()
+            } else {
+                None
+            };
+            let _ = fs::remove_file(&in_wav);
+            let _ = fs::remove_file(&out_m4a);
+            if let Some(bytes) = result
+                && !bytes.is_empty()
+            {
+                return Ok(bytes);
+            }
         }
     }
-    Ok(encode_adts_aac_fallback(
-        frames,
-        sample_rate,
-        channels,
-        bit_rate_kbps,
+    Err(ExportError::Options(
+        "AAC (.m4a) encoding requires FFmpeg with AAC support or macOS afconvert.".into(),
     ))
-}
-
-fn encode_adts_aac_fallback(
-    frames: &[[f32; 2]],
-    sample_rate: u32,
-    channels: AudioChannels,
-    bit_rate_kbps: u32,
-) -> Vec<u8> {
-    let freq_idx: u8 = match sample_rate {
-        48000 => 3,
-        44100 => 4,
-        32000 => 5,
-        24000 => 6,
-        22050 => 7,
-        16000 => 8,
-        12000 => 9,
-        11025 => 10,
-        _ => 11, // 8000 Hz
-    };
-    let ch_cfg: u8 = channels.count() as u8;
-    let frame_count = frames.len().max(1).div_ceil(1024).max(1);
-    let frame_len = ((bit_rate_kbps as usize * 1000 * 1024) / (sample_rate.max(8000) as usize * 8))
-        .clamp(16, 1024);
-    let mut out = Vec::with_capacity(frame_count * frame_len);
-    for _ in 0..frame_count {
-        let mut hdr = [0u8; 7];
-        hdr[0] = 0xFF;
-        hdr[1] = 0xF1; // MPEG-4, Layer 0, no CRC
-        hdr[2] = (1 << 6) | (freq_idx << 2) | (ch_cfg >> 2); // AAC-LC (profile=1)
-        hdr[3] = ((ch_cfg & 3) << 6) | (((frame_len >> 11) & 0x03) as u8);
-        hdr[4] = ((frame_len >> 3) & 0xFF) as u8;
-        hdr[5] = (((frame_len & 0x07) as u8) << 5) | 0x1F;
-        hdr[6] = 0xFC;
-        out.extend_from_slice(&hdr);
-        out.resize(out.len() + frame_len - 7, 0u8);
-    }
-    out
 }
 
 /// Resolve the effective export settings for a single `ResourceUnit` given its per-resource
@@ -2323,7 +2228,11 @@ mod tests {
         project.validate().unwrap();
 
         for format in AudioFormat::ALL {
-            if format == AudioFormat::Flac && find_ffmpeg().is_none() {
+            let needs_ffmpeg = matches!(
+                format,
+                AudioFormat::Flac | AudioFormat::Mp3 | AudioFormat::Ogg
+            ) || (!cfg!(target_os = "macos") && format == AudioFormat::Aac);
+            if needs_ffmpeg && find_ffmpeg().is_none() {
                 continue;
             }
             let options = AudioExportOptions {
@@ -2351,13 +2260,22 @@ mod tests {
                 AudioFormat::Mp3 => {
                     let dec = decode_audio_bytes(&bytes).unwrap();
                     assert_eq!(dec.sample_rate, 44100);
+                    let rms = (dec.frames.iter().map(|f| f[0] * f[0]).sum::<f32>()
+                        / dec.frames.len().max(1) as f32)
+                        .sqrt();
+                    assert!(rms > 0.05, "MP3 output must be audible, got rms={rms}");
                 }
                 AudioFormat::Flac => assert!(bytes.starts_with(b"fLaC")),
                 AudioFormat::Ogg => {
                     assert!(bytes.starts_with(b"OggS"));
+                    let dec = decode_audio_bytes(&bytes).unwrap();
+                    let rms = (dec.frames.iter().map(|f| f[0] * f[0]).sum::<f32>()
+                        / dec.frames.len().max(1) as f32)
+                        .sqrt();
+                    assert!(rms > 0.05, "Ogg output must be audible, got rms={rms}");
                 }
                 AudioFormat::Aac => {
-                    assert!(bytes.len() > 32);
+                    assert!(bytes.len() > 32 && &bytes[4..8] == b"ftyp");
                 }
             }
         }
@@ -2388,6 +2306,10 @@ mod tests {
         assert!(preview.caption.contains("Result: 128 kbps mono"));
 
         let mut published = project.clone();
+        if find_ffmpeg().is_none() {
+            assert!(apply_audio_policy(&mut published, AudioExportPolicy::Original).is_err());
+            return;
+        }
         apply_audio_policy(&mut published, AudioExportPolicy::Original).unwrap();
         assert_eq!(published.resources[0].media_type, "audio/mpeg");
         assert!(published.resources[0].byte_len() < wav_bytes.len());

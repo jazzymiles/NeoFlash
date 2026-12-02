@@ -1427,7 +1427,14 @@ impl SwfBytecodePlayer {
             self.execute_avm1_work_list(action_queue);
 
             // Sync any nested sprites whose `current_frame` was modified by scripts
-            let post_depths: Vec<u16> = self.display_list.keys().copied().collect();
+            let post_depths: Vec<u16> = self
+                .display_list
+                .iter()
+                .filter(|(_, slot)| {
+                    self.sprites.contains_key(&slot.character_id) || !slot.children.is_empty()
+                })
+                .map(|(&d, _)| d)
+                .collect();
             for d in post_depths {
                 self.step_sprite_frame_actions(d, false);
             }
@@ -1729,4 +1736,97 @@ pub fn play_swf_path(path: &Path, max_frames: usize) -> Result<SwfPlaybackResult
 pub fn play_swf_bytes(bytes: &[u8], max_frames: usize) -> Result<SwfPlaybackResult, ImportError> {
     let mut player = SwfBytecodePlayer::from_bytes(bytes)?;
     Ok(player.run_frames(max_frames))
+}
+
+#[cfg(test)]
+mod ed48_tests {
+    use super::*;
+
+    fn push_tag(out: &mut Vec<u8>, code: u16, payload: &[u8]) {
+        if payload.len() < 63 {
+            out.extend_from_slice(&((code << 6) | (payload.len() as u16)).to_le_bytes());
+        } else {
+            out.extend_from_slice(&((code << 6) | 0x3F).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn ed48_500_static_placements_step_linearly_and_dangling_dynamic_mask_clears() {
+        let mut tags = Vec::new();
+        // DefineEditText id=1 as lightweight static non-sprite leaf character.
+        push_tag(&mut tags, 37, &[1, 0, 0, 0, 0]);
+        // Place 500 static instances at depths 1..=500 on frame 0.
+        for depth in 1u16..=500 {
+            let mut po = vec![0x06];
+            po.extend_from_slice(&depth.to_le_bytes());
+            po.extend_from_slice(&1u16.to_le_bytes());
+            po.push(0x00);
+            push_tag(&mut tags, 26, &po);
+        }
+        // Also define two empty sprites (id=600, id=601) named "masked_mc" and "mask_mc" to test dynamic mask pruning.
+        for sid in [600u16, 601u16] {
+            let mut st = Vec::new();
+            st.extend_from_slice(&sid.to_le_bytes());
+            st.extend_from_slice(&1u16.to_le_bytes());
+            push_tag(&mut st, 1, &[]);
+            push_tag(&mut st, 0, &[]);
+            push_tag(&mut tags, 39, &st);
+        }
+        for (depth, sid, name) in [
+            (600u16, 600u16, b"masked_mc\0".as_slice()),
+            (601u16, 601u16, b"mask_mc\0".as_slice()),
+        ] {
+            let mut po = vec![0x26]; // HasName | HasMatrix | HasCharacter
+            po.extend_from_slice(&depth.to_le_bytes());
+            po.extend_from_slice(&sid.to_le_bytes());
+            po.push(0x00);
+            po.extend_from_slice(name);
+            push_tag(&mut tags, 26, &po);
+        }
+        push_tag(&mut tags, 1, &[]); // ShowFrame 0
+        for _ in 1..6 {
+            push_tag(&mut tags, 1, &[]); // Quiet ShowFrames 1..5
+        }
+        push_tag(&mut tags, 0, &[]); // End
+
+        let mut swf = Vec::new();
+        swf.extend_from_slice(b"FWS\x08");
+        swf.extend_from_slice(&0u32.to_le_bytes());
+        swf.push(0x00);
+        swf.extend_from_slice(&[0x00, 24]);
+        swf.extend_from_slice(&6u16.to_le_bytes());
+        swf.extend_from_slice(&tags);
+        let len = swf.len() as u32;
+        swf[4..8].copy_from_slice(&len.to_le_bytes());
+
+        let mut player = SwfBytecodePlayer::from_bytes(&swf).expect("parse SWF");
+        let _ = player.step_frame(); // Frame 0 initial placement
+
+        // Bind a dynamic mask on depth 600 -> "depth601", then step 5 quiet frames and time them.
+        player.display_list.get_mut(&600).unwrap().masked_by = Some("depth601".into());
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 {
+            let _ = player.step_frame();
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            player.display_list.get(&600).unwrap().masked_by.as_deref(),
+            Some("depth601"),
+            "live mask must remain bound"
+        );
+        assert!(
+            elapsed.as_millis() < 250,
+            "5 quiet frames on 500 placements must avoid quadratic cloning, took {elapsed:?}"
+        );
+
+        // Remove depth 601 via RemoveObject2 and verify `prune_dangling_masks` clears `masked_by` on depth 600!
+        let _ = player.apply_remove_tag(28, &601u16.to_le_bytes());
+        assert_eq!(
+            player.display_list.get(&600).unwrap().masked_by,
+            None,
+            "dangling mask must be pruned once mask clip is removed"
+        );
+    }
 }

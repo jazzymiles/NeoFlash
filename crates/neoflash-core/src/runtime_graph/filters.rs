@@ -77,24 +77,39 @@ impl Player {
         rgba: &[u8],
         filters: &[FilterSpec],
     ) -> Result<Vec<u8>, FilterError> {
+        let mut map_cache: HashMap<PixelRef, (u32, u32, std::sync::Arc<[u8]>)> = HashMap::new();
         let mut resolved = Vec::with_capacity(filters.len());
         for spec in filters {
-            let mut item = spec.clone();
-            if let Some(mut disp) = item.as_displacement()
+            if let Some(mut disp) = spec.as_displacement()
                 && let Some(ref pixel_ref) = disp.map_bitmap
                 && disp.map_rgba.is_empty()
-                && let Ok(info) = self.bitmap_info(pixel_ref)
-                && !info.disposed
-                && let Ok(bytes) = self.bitmap_pixels(pixel_ref)
             {
-                disp.map_width = info.width;
-                disp.map_height = info.height;
-                disp.map_rgba = bytes;
-                item = FilterSpec::from_displacement(&disp);
+                let cached = if let Some(entry) = map_cache.get(pixel_ref) {
+                    Some(entry.clone())
+                } else if let Ok(info) = self.bitmap_info(pixel_ref)
+                    && !info.disposed
+                    && let Ok(bytes) = self.bitmap_pixels(pixel_ref)
+                {
+                    let arc: std::sync::Arc<[u8]> = bytes.into();
+                    map_cache.insert(pixel_ref.clone(), (info.width, info.height, arc.clone()));
+                    Some((info.width, info.height, arc))
+                } else {
+                    None
+                };
+                if let Some((mw, mh, map_rgba)) = cached {
+                    disp.map_width = mw;
+                    disp.map_height = mh;
+                    resolved.push(crate::filters::RuntimeFilter::Displacement {
+                        enabled: spec.is_enabled(),
+                        spec: disp,
+                        map_rgba,
+                    });
+                    continue;
+                }
             }
-            resolved.push(item);
+            resolved.push(crate::filters::RuntimeFilter::Spec(spec));
         }
-        crate::filter_rgba(width, height, rgba, &resolved)
+        crate::filters::filter_rgba_resolved(width, height, rgba, &resolved)
     }
 }
 impl RuntimeGraph {

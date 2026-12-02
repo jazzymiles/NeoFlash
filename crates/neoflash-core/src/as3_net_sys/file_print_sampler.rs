@@ -256,8 +256,18 @@ impl As3NetSysKernel {
             .filter(|m| !m.closed && m.groupspec_base == groupspec_base)
             .map(|m| m.peer_id.clone())
             .collect();
+        let closed_peers: HashSet<String> = self
+            .net_groups
+            .values()
+            .filter(|m| m.closed && m.groupspec_base == groupspec_base)
+            .map(|m| m.peer_id.clone())
+            .collect();
         for (_, id) in &active_addrs {
             if let Some(member) = self.net_groups.get_mut(id) {
+                member
+                    .manual_neighbors
+                    .retain(|pid| !closed_peers.contains(pid));
+                member.neighbors = member.manual_neighbors.clone();
                 for p in &peers {
                     if *p != member.peer_id {
                         member.neighbors.insert(p.clone());
@@ -679,6 +689,7 @@ impl As3NetSysKernel {
                     receive_mode: "exact".into(),
                     replication_strategy: "lowestFirst".into(),
                     neighbors: BTreeSet::new(),
+                    manual_neighbors: BTreeSet::new(),
                     member_hints: BTreeSet::new(),
                     have_objects: BTreeSet::new(),
                     want_objects: BTreeSet::new(),
@@ -759,13 +770,25 @@ impl As3NetSysKernel {
                     }
                     "add_neighbor" => {
                         let pid = req.get("peerID").and_then(Value::as_str).unwrap_or("");
+                        let is_closed_peer = self
+                            .net_groups
+                            .get(&id)
+                            .map(|m| m.groupspec_base.clone())
+                            .is_some_and(|base| {
+                                self.net_groups.values().any(|other| {
+                                    other.closed
+                                        && other.groupspec_base == base
+                                        && other.peer_id == pid
+                                })
+                            });
                         let m = self
                             .net_groups
                             .get_mut(&id)
                             .ok_or_else(|| "Unknown NetGroup".to_owned())?;
-                        if m.closed || pid.is_empty() {
+                        if m.closed || pid.is_empty() || is_closed_peer {
                             return Ok(json!({ "added": false }));
                         }
+                        m.manual_neighbors.insert(pid.to_owned());
                         Ok(json!({ "added": m.neighbors.insert(pid.to_owned()) }))
                     }
                     "add_member_hint" => {
@@ -1017,6 +1040,7 @@ impl As3NetSysKernel {
                         let base = if let Some(m) = self.net_groups.get_mut(&id) {
                             m.closed = true;
                             m.neighbors.clear();
+                            m.manual_neighbors.clear();
                             Some(m.groupspec_base.clone())
                         } else {
                             None

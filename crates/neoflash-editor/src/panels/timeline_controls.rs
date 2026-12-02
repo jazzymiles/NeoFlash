@@ -1610,6 +1610,32 @@ impl Editor {
         self.symbol().timeline.markers()
     }
 
+    /// Create a uniquely identified `TimelineMarker` at the current playhead (`T-233`, `ED-90`).
+    pub fn add_timeline_marker_at_playhead(&mut self) -> bool {
+        let f = self.frame;
+        let existing = self.active_timeline_markers();
+        let mut next_num = existing.len() + 1;
+        while existing
+            .iter()
+            .any(|m| m.name == format!("Marker {next_num}"))
+        {
+            next_num += 1;
+        }
+        let mut id = neoflash_core::new_id("marker");
+        while existing.iter().any(|m| m.id == id) {
+            id = neoflash_core::new_id("marker");
+        }
+        self.upsert_timeline_marker(TimelineMarker {
+            id,
+            frame: f,
+            duration_frames: 1,
+            name: format!("Marker {next_num}"),
+            comment: String::new(),
+            color_tag: Some("#4296FA".into()),
+            cue_point_parameters: std::collections::BTreeMap::new(),
+        })
+    }
+
     /// Add or update a `TimelineMarker` on the active timeline in 1 Undo step (`T-233`).
     pub fn upsert_timeline_marker(&mut self, mut marker: TimelineMarker) -> bool {
         if marker.id.trim().is_empty() || marker.name.trim().is_empty() {

@@ -1,5 +1,6 @@
 //! Portable, immutable document bytes. Logical resource paths never access files.
 use crate::Id;
+use crate::timeline_video::VideoDeploymentMode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -202,6 +203,14 @@ impl BitmapExportSettings {
     }
 }
 
+/// Resource-level deployment source metadata for a video Library item (`ED-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceVideoSource {
+    #[serde(default)]
+    pub deployment: VideoDeploymentMode,
+    pub source_url_or_path: String,
+}
+
 #[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct ResourceUnit {
     pub id: Id,
@@ -215,6 +224,9 @@ pub struct ResourceUnit {
     /// Optional per-resource publish bitmap compression settings (document version 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitmap_export: Option<BitmapExportSettings>,
+    /// Optional per-resource video deployment source metadata (`ED-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_source: Option<ResourceVideoSource>,
 }
 
 impl PartialEq for ResourceUnit {
@@ -224,6 +236,7 @@ impl PartialEq for ResourceUnit {
             && self.media_type == other.media_type
             && self.audio_export == other.audio_export
             && self.bitmap_export == other.bitmap_export
+            && self.video_source == other.video_source
             && (Arc::ptr_eq(&self.data_base64, &other.data_base64)
                 || *self.data_base64 == *other.data_base64)
     }
@@ -250,6 +263,7 @@ impl ResourceUnit {
             data_base64: Arc::from(""),
             audio_export: None,
             bitmap_export: None,
+            video_source: None,
         };
         result.validate_metadata()?;
         result.data_base64 = STANDARD.encode(bytes).into();
@@ -276,9 +290,35 @@ impl ResourceUnit {
             data_base64: Arc::from(""),
             audio_export: None,
             bitmap_export: None,
+            video_source: None,
         };
         result.validate_metadata()?;
         result.data_base64 = STANDARD.encode(bytes).into();
+        Ok(result)
+    }
+
+    /// Construct a video `ResourceUnit` with explicit `ResourceVideoSource` deployment metadata
+    /// and empty inline payload (`External` or `Progressive` Library video items).
+    pub fn new_video_source(
+        id: impl Into<Id>,
+        path: impl Into<String>,
+        media_type: impl Into<String>,
+        deployment: VideoDeploymentMode,
+        source_url_or_path: impl Into<String>,
+    ) -> Result<Self, ResourceError> {
+        let result = Self {
+            id: id.into(),
+            path: path.into(),
+            media_type: media_type.into(),
+            data_base64: Arc::from(""),
+            audio_export: None,
+            bitmap_export: None,
+            video_source: Some(ResourceVideoSource {
+                deployment,
+                source_url_or_path: source_url_or_path.into(),
+            }),
+        };
+        result.validate_metadata()?;
         Ok(result)
     }
 

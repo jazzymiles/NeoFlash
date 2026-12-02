@@ -455,26 +455,46 @@ fn sort_stage_siblings(items: &mut [(StageChildSortKey, accesskit::NodeId)], top
 
 struct StageEmitContext<'a> {
     ctx: &'a egui::Context,
+    painter: &'a egui::Painter,
+    displayed_draws: &'a [AuthoredDraw],
     viewport_id: egui::ViewportId,
     stage_rect: Rect,
     origin: Pos2,
     zoom: f32,
     mapping: StageMapping,
-    draw_bounds: Vec<(&'a [Id], Rect)>,
+    prefix_bounds: Option<HashMap<&'a [Id], Rect>>,
     top_down: bool,
     auto_label: bool,
     emitted_count: usize,
     detached: HashSet<accesskit::NodeId>,
 }
 
-impl StageEmitContext<'_> {
-    fn lookup_draw_screen_rect(&self, path: &[Id]) -> Option<Rect> {
-        let mut acc = Rect::NOTHING;
-        for (draw_path, r) in &self.draw_bounds {
-            if draw_path.starts_with(path) {
-                acc = acc.union(*r);
+impl<'a> StageEmitContext<'a> {
+    fn lookup_draw_screen_rect(&mut self, path: &[Id]) -> Option<Rect> {
+        let map = self.prefix_bounds.get_or_insert_with(|| {
+            let mut built: HashMap<&'a [Id], Rect> =
+                HashMap::with_capacity(self.displayed_draws.len());
+            let max_prefix_len = MAX_STAGE_A11Y_DEPTH + 1;
+            for draw in self.displayed_draws {
+                let wb = crate::stage::world_bounds(&draw.item, self.painter);
+                if !wb.is_negative() && wb.is_finite() {
+                    let sr = sanitize_rect(Rect::from_min_max(
+                        self.origin + wb.min.to_vec2() * self.zoom,
+                        self.origin + wb.max.to_vec2() * self.zoom,
+                    ));
+                    let depth_limit = draw.item.instance_path.len().min(max_prefix_len);
+                    for len in 1..=depth_limit {
+                        let prefix = &draw.item.instance_path[..len];
+                        built
+                            .entry(prefix)
+                            .and_modify(|acc| *acc = acc.union(sr))
+                            .or_insert(sr);
+                    }
+                }
             }
-        }
+            built
+        });
+        let acc = *map.get(path)?;
         (!acc.is_negative() && acc.is_finite()).then(|| sanitize_rect(acc))
     }
 }
@@ -654,31 +674,22 @@ impl Editor {
         );
 
         let doc_acc = self.project.document_accessibility();
-        let mut draw_bounds = Vec::with_capacity(displayed_draws.len());
         let z = if self.zoom.is_finite() && self.zoom > 1e-6 {
             self.zoom
         } else {
             1.0
         };
-        for draw in displayed_draws {
-            let wb = crate::stage::world_bounds(&draw.item, painter);
-            if !wb.is_negative() && wb.is_finite() {
-                let sr = Rect::from_min_max(
-                    origin + wb.min.to_vec2() * z,
-                    origin + wb.max.to_vec2() * z,
-                );
-                draw_bounds.push((draw.item.instance_path.as_slice(), sanitize_rect(sr)));
-            }
-        }
 
         let mut emit_ctx = StageEmitContext {
             ctx,
+            painter,
+            displayed_draws,
             viewport_id: vp,
             stage_rect,
             origin,
             zoom: z,
             mapping,
-            draw_bounds,
+            prefix_bounds: None,
             top_down: doc_acc.reading_order_top_down,
             auto_label: doc_acc.auto_label,
             emitted_count: 0,
@@ -689,11 +700,13 @@ impl Editor {
         let stage_children = if doc_acc.accessible
             && let Some(sym) = self.project.symbol(&active_symbol_id)
         {
-            let timeline = sym.timeline.clone();
-            self.emit_stage_timeline_children(
+            Self::emit_stage_timeline_children(
+                &self.project,
+                &self.selection,
+                &mut self.accessibility_bridge.stage_targets,
                 &mut emit_ctx,
                 &active_symbol_id,
-                &timeline,
+                &sym.timeline,
                 self.frame,
                 [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 &[],
@@ -720,7 +733,9 @@ impl Editor {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_stage_timeline_children(
-        &mut self,
+        project: &Project,
+        selection: &crate::selection::Selection,
+        stage_targets: &mut HashMap<(egui::ViewportId, accesskit::NodeId), StageActionTarget>,
         ec: &mut StageEmitContext<'_>,
         root_symbol_id: &str,
         timeline: &Timeline,
@@ -743,7 +758,7 @@ impl Editor {
             painter_idx: usize,
         }
 
-        let fps = f64::from(self.project.fps.max(1));
+        let fps = f64::from(project.fps.max(1));
         let count = timeline.frame_count;
         let mut entries: Vec<SampledLayerEntry<'_>> = Vec::new();
         let mut group_names: HashMap<(Id, Id), String> = HashMap::new();
@@ -788,7 +803,7 @@ impl Editor {
                 if let Some(raw_txt) = element_raw_text(&el) {
                     let trimmed = raw_txt.trim();
                     if !trimmed.is_empty() {
-                        let local_r = estimate_element_local_rect(&self.project, &el);
+                        let local_r = estimate_element_local_rect(project, &el);
                         let world_c =
                             crate::stage::affine(transform_matrix(el.transform), local_r.center());
                         text_candidates.push((
@@ -804,7 +819,7 @@ impl Editor {
                     symbol_id,
                     playback,
                 } = &el.kind
-                    && let Some(child_sym) = self.project.symbol(symbol_id)
+                    && let Some(child_sym) = project.symbol(symbol_id)
                 {
                     let c_count = child_sym.timeline.frame_count.max(1);
                     let age = if layer_effectively_synced(timeline, layer) {
@@ -868,23 +883,22 @@ impl Editor {
                 continue;
             }
             if let ElementKind::Instance { symbol_id, .. } = &el.kind
-                && let Some(sym) = self.project.symbol(symbol_id)
+                && let Some(sym) = project.symbol(symbol_id)
                 && symbol_level_extended_accessibility(sym).is_some_and(|x| x.silent)
             {
                 continue;
             }
 
             let is_top_selected = depth == 0
-                && self.selection.symbol == root_symbol_id
-                && self
-                    .selection
+                && selection.symbol == root_symbol_id
+                && selection
                     .targets
                     .iter()
                     .any(|t| t.layer == entry.layer_id && t.element == el.id);
             let in_group = entry.group_id.is_some();
 
             let Some(mut role) =
-                self.classify_stage_element_role(el, ext, is_top_selected || in_group)
+                Self::classify_stage_element_role(project, el, ext, is_top_selected || in_group)
             else {
                 continue;
             };
@@ -895,7 +909,7 @@ impl Editor {
 
             let world_matrix = affine_multiply(parent_matrix, transform_matrix(el.transform));
             let raw_screen_rect = ec.lookup_draw_screen_rect(&full_path).unwrap_or_else(|| {
-                let local_r = estimate_element_local_rect(&self.project, el);
+                let local_r = estimate_element_local_rect(project, el);
                 transform_rect_to_screen(local_r, world_matrix, ec.mapping, ec.origin, ec.zoom)
             });
 
@@ -904,12 +918,12 @@ impl Editor {
                 None => (entry.layer_id.clone(), el.id.clone()),
             };
 
-            // Recurse into MovieClip / Graphic instances unless `force_simple` or `!tab_children`.
+            // Recurse into MovieClip / Graphic instances without cloning `Symbol` or `Timeline` (`ED-121`).
             let nested_children = if let ElementKind::Instance { symbol_id, .. } = &el.kind
-                && let Some(sym) = self.project.symbol(symbol_id).cloned()
+                && let Some(sym) = project.symbol(symbol_id)
                 && sym.kind != SymbolKind::Button
             {
-                let sym_ext = symbol_level_extended_accessibility(&sym);
+                let sym_ext = symbol_level_extended_accessibility(sym);
                 let force_simple =
                     ext.is_some_and(|x| x.force_simple) || sym_ext.is_some_and(|x| x.force_simple);
                 let tab_children =
@@ -918,7 +932,10 @@ impl Editor {
                     let c_frame = entry
                         .child_frame
                         .unwrap_or(frame % sym.timeline.frame_count.max(1));
-                    self.emit_stage_timeline_children(
+                    Self::emit_stage_timeline_children(
+                        project,
+                        selection,
+                        stage_targets,
                         ec,
                         root_symbol_id,
                         &sym.timeline,
@@ -939,7 +956,8 @@ impl Editor {
                 role = accesskit::Role::Group;
             }
 
-            let label = self.resolve_stage_element_label(
+            let label = Self::resolve_stage_element_label(
+                project,
                 el,
                 ext,
                 role,
@@ -947,7 +965,7 @@ impl Editor {
                 &text_candidates,
                 ec.auto_label,
             );
-            let description = self.resolve_stage_element_description(el, ext, &element_lookup);
+            let description = Self::resolve_stage_element_description(el, ext, &element_lookup);
             let text_value = element_raw_text(el).map(str::to_owned);
             let shortcut = ext
                 .map(|x| x.shortcut.trim().to_owned())
@@ -1003,7 +1021,7 @@ impl Editor {
                 }
             });
 
-            self.accessibility_bridge.stage_targets.insert(
+            stage_targets.insert(
                 (ec.viewport_id, ak_id),
                 StageActionTarget {
                     symbol: root_symbol_id.to_owned(),
@@ -1091,7 +1109,7 @@ impl Editor {
                 node.add_action(accesskit::Action::Click);
                 node.set_children(member_ids);
             });
-            self.accessibility_bridge.stage_targets.insert(
+            stage_targets.insert(
                 (ec.viewport_id, group_ak_id),
                 StageActionTarget {
                     symbol: root_symbol_id.to_owned(),
@@ -1117,7 +1135,7 @@ impl Editor {
     }
 
     fn classify_stage_element_role(
-        &self,
+        project: &Project,
         el: &Element,
         ext: Option<&ExtendedAccessibility>,
         force_expose_shape: bool,
@@ -1135,7 +1153,7 @@ impl Editor {
 
         match &el.kind {
             ElementKind::Instance { .. } => {
-                let effective = el.effective_symbol_kind(&self.project);
+                let effective = el.effective_symbol_kind(project);
                 if let Some(acc) = &el.accessibility {
                     return Some(match acc.role {
                         AccessibleRole::Button => accesskit::Role::Button,
@@ -1210,7 +1228,7 @@ impl Editor {
     }
 
     fn resolve_stage_element_label(
-        &self,
+        project: &Project,
         el: &Element,
         ext: Option<&ExtendedAccessibility>,
         role: accesskit::Role,
@@ -1252,7 +1270,7 @@ impl Editor {
         if allow_auto
             && (role == accesskit::Role::Button || matches!(el.kind, ElementKind::Instance { .. }))
         {
-            let local_r = estimate_element_local_rect(&self.project, el);
+            let local_r = estimate_element_local_rect(project, el);
             let world_c = crate::stage::affine(transform_matrix(el.transform), local_r.center());
             let cx = f64::from(world_c.x);
             let cy = f64::from(world_c.y);
@@ -1271,14 +1289,12 @@ impl Editor {
             }
         }
         match &el.kind {
-            ElementKind::Instance { symbol_id, .. } => self
-                .project
+            ElementKind::Instance { symbol_id, .. } => project
                 .symbol(symbol_id)
                 .map(|s| s.name.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Instance".to_owned()),
-            ElementKind::Bitmap { resource_id, .. } => self
-                .project
+            ElementKind::Bitmap { resource_id, .. } => project
                 .resource(resource_id)
                 .map(|r| r.path.clone())
                 .unwrap_or_else(|| "Bitmap".to_owned()),
@@ -1292,7 +1308,6 @@ impl Editor {
     }
 
     fn resolve_stage_element_description(
-        &self,
         el: &Element,
         ext: Option<&ExtendedAccessibility>,
         element_lookup: &HashMap<Id, Element>,
@@ -3582,5 +3597,79 @@ mod tests {
         let ak = out.platform_output.accesskit_update.as_ref().unwrap();
         assert_valid_single_parent_tree(ak);
         editor.project.validate().unwrap();
+    }
+
+    #[test]
+    fn t511_ed121_stage_accesskit_prefix_bounds_handles_large_draws_without_quadratic_scan() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut project = Project::blank();
+        project.symbols[0].timeline.layers[0].keyframes[0]
+            .elements
+            .push(Element {
+                id: "hero-btn".into(),
+                name: "PlayButton".into(),
+                kind: ElementKind::Rectangle {
+                    width: 80.0,
+                    height: 32.0,
+                    fill: [20, 120, 220, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                accessibility: Some(Accessibility {
+                    role: AccessibleRole::Button,
+                    name: "Play Game".into(),
+                    description: String::new(),
+                    tab_order: 1,
+                    disabled: false,
+                }),
+                ..Default::default()
+            });
+        for idx in 0..4_095 {
+            project.symbols[0].timeline.layers[0].keyframes[0]
+                .elements
+                .push(Element {
+                    id: format!("bg-{idx}"),
+                    kind: ElementKind::Rectangle {
+                        width: 4.0,
+                        height: 4.0,
+                        fill: [100, 100, 100, 255],
+                        stroke: [0, 0, 0, 0],
+                        stroke_width: 0.0,
+                    },
+                    ..Default::default()
+                });
+        }
+        let scene = evaluate_scene(&project, &project.root, 0, false, true);
+
+        let mut editor = Editor::from_project(&ctx, project);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(800.0, 600.0), egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    editor.emit_stage_accesskit_tree(
+                        ctx,
+                        &painter,
+                        rect,
+                        rect.min,
+                        StageMapping::identity(),
+                        resp.id,
+                        &scene.draws,
+                    );
+                });
+            },
+        );
+        let ak = out.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            ak.nodes
+                .iter()
+                .any(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Play Game"))
+        );
     }
 }

@@ -130,12 +130,25 @@ fn remove_object_motion_property(
         keys.is_empty()
     };
     key.sync_motion_key_union();
+    if empty {
+        key.keyed_properties = None;
+        key.motion_keys = None;
+        key.roving = false;
+    }
     empty
 }
 
 /// A now-empty generated ◆ may be dropped, but an authored label, sound, accessibility payload,
-/// appearance override, or any future non-motion field keeps the physical keyframe intact.
-fn removable_empty_motion_key(key: &Keyframe) -> bool {
+/// appearance override, element script, distinct non-tweened element, or any future non-motion
+/// field keeps the physical keyframe intact (`ED-33`).
+fn removable_empty_motion_key(key: &Keyframe, tweened_element_id: Option<&str>) -> bool {
+    if key
+        .elements
+        .iter()
+        .any(|el| !el.scripts.is_empty() || tweened_element_id.is_some_and(|id| el.id != id))
+    {
+        return false;
+    }
     let mut payload = key.clone();
     payload.frame = 0;
     payload.elements.clear();
@@ -315,7 +328,7 @@ impl Editor {
             if keyed {
                 let remove = s.span_key_mut(&span, frame).is_some_and(|key| {
                     remove_object_motion_property(key, &element_id, property)
-                        && removable_empty_motion_key(key)
+                        && removable_empty_motion_key(key, Some(element_id.as_str()))
                 });
                 if remove
                     && let Some(layer) = s
@@ -487,7 +500,7 @@ impl Editor {
             }
             let remove_source = s.span_key_mut(&span, from_frame).is_some_and(|key| {
                 remove_object_motion_property(key, &element_id, property)
-                    && removable_empty_motion_key(key)
+                    && removable_empty_motion_key(key, Some(element_id.as_str()))
             });
             if remove_source
                 && let Some(layer) = s
@@ -743,6 +756,35 @@ impl Editor {
         let span = span.clone();
         self.motion_edit(control, move |s| {
             let timeline = &mut s.symbol_mut().timeline;
+            // Shift layer-owned FrameScripts attached to post-span keyframes (`ED-33`) while
+            // avoiding duplicate `(layer, frame)` script collisions.
+            let occupied_script_frames: std::collections::HashSet<u32> = timeline
+                .scripts
+                .iter()
+                .filter(|sc| {
+                    sc.layer.as_deref() == Some(span.layer_id.as_str()) && sc.frame < span.end
+                })
+                .map(|sc| sc.frame)
+                .collect();
+            let mut seen_shifted_frames = occupied_script_frames;
+            for sc in &mut timeline.scripts {
+                if sc.layer.as_deref() == Some(span.layer_id.as_str()) && sc.frame >= span.end {
+                    let mut candidate_frame =
+                        (sc.frame as i64 + delta).clamp(new_end as i64, 999_999) as u32;
+                    while !seen_shifted_frames.insert(candidate_frame) && candidate_frame < 999_999
+                    {
+                        candidate_frame += 1;
+                    }
+                    sc.frame = candidate_frame;
+                }
+            }
+            timeline.scripts.sort_by_key(|sc| sc.frame);
+            let scripts_max = timeline
+                .scripts
+                .iter()
+                .map(|sc| sc.frame + 1)
+                .max()
+                .unwrap_or(1);
             let other_layers_max = timeline
                 .layers
                 .iter()
@@ -754,38 +796,70 @@ impl Editor {
                         .chain(l.properties.end_frame)
                 })
                 .max()
-                .unwrap_or(1);
+                .unwrap_or(1)
+                .max(scripts_max);
             if let Some(layer) = timeline.layers.iter_mut().find(|l| l.id == span.layer_id) {
+                let tweened_el_id = span.motion_element.as_deref();
                 let had_following_key = layer.keyframes.iter().any(|k| k.frame >= span.end);
                 if delta < 0 {
-                    layer.keyframes.retain(|k| {
-                        !(k.frame >= new_end && k.frame < span.end && k.keyed_properties.is_some())
-                    });
+                    let mut retained = Vec::with_capacity(layer.keyframes.len());
+                    for mut key in std::mem::take(&mut layer.keyframes) {
+                        if key.frame >= new_end
+                            && key.frame < span.end
+                            && key.keyed_properties.is_some()
+                        {
+                            let frame_has_layer_script = timeline.scripts.iter().any(|sc| {
+                                sc.frame == key.frame
+                                    && (sc.layer.as_deref() == Some(span.layer_id.as_str())
+                                        || sc.layer.is_none())
+                            });
+                            if removable_empty_motion_key(&key, tweened_el_id)
+                                && !frame_has_layer_script
+                            {
+                                continue;
+                            }
+                            // Preserve payload-bearing interior keyframes outside the shortened
+                            // motion span by converting them to ordinary keyframes (`ED-33`).
+                            key.keyed_properties = None;
+                            key.motion_keys = None;
+                            key.roving = false;
+                            key.tween = None;
+                        }
+                        retained.push(key);
+                    }
+                    layer.keyframes = retained;
                 }
                 for key in &mut layer.keyframes {
                     if key.frame >= span.end {
-                        key.frame = (key.frame as i64 + delta).max(new_end as i64) as u32;
+                        key.frame =
+                            (key.frame as i64 + delta).clamp(new_end as i64, 999_999) as u32;
                     }
                 }
-                if had_following_key {
-                    if let Some(end) = &mut layer.properties.end_frame
-                        && *end >= span.end
-                    {
-                        *end = (*end as i64 + delta).max(new_end as i64) as u32;
+                layer.keyframes.sort_by_key(|k| k.frame);
+                let has_post_end_key = layer.keyframes.iter().any(|k| k.frame >= new_end);
+                let layer_max = layer
+                    .keyframes
+                    .iter()
+                    .map(|k| k.frame + 1)
+                    .max()
+                    .unwrap_or(1)
+                    .max(new_end);
+                if had_following_key || has_post_end_key {
+                    if let Some(end) = &mut layer.properties.end_frame {
+                        if *end >= span.end {
+                            *end = (*end as i64 + delta).max(layer_max as i64) as u32;
+                        } else if *end < layer_max {
+                            *end = layer_max;
+                        }
                     }
-                    let layer_max = layer
-                        .keyframes
-                        .iter()
-                        .map(|k| k.frame + 1)
-                        .max()
-                        .unwrap_or(1)
-                        .max(new_end);
-                    timeline.frame_count = timeline.frame_count.max(layer_max);
+                    timeline.frame_count =
+                        timeline.frame_count.max(layer_max).max(other_layers_max);
                 } else if new_end >= other_layers_max {
                     layer.properties.end_frame = None;
-                    timeline.frame_count = new_end.max(1);
+                    timeline.frame_count = layer_max.max(other_layers_max).max(1);
                 } else {
-                    timeline.frame_count = timeline.frame_count.max(new_end);
+                    timeline.frame_count =
+                        timeline.frame_count.max(layer_max).max(other_layers_max);
                     layer.properties.end_frame =
                         (new_end < timeline.frame_count).then_some(new_end);
                 }

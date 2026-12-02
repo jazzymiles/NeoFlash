@@ -697,12 +697,43 @@ fn build_psd_bytes_with_composite(
 
         let mut bitmap_cache = HashMap::new();
         // Channel image data for each layer (R, G, B, A planes), rendered one
-        // layer at a time in the same bottom-to-top record order as before.
+        // layer at a time in the same bottom-to-top record order as before, keeping
+        // ancestor Folder layers and any governing Mask layer (+ its Folder ancestors)
+        // visible so nested/masked PSD layers preserve their authored appearance (`IO-68`).
         for (layer_index, _) in &layer_records {
             let mut single_proj = project.clone();
             if let Some(target_sym) = single_proj.symbol_mut(&sym_id) {
+                let mut keep_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let walk_ancestors =
+                    |start_id: &str, keep: &mut std::collections::HashSet<String>| {
+                        let mut current = Some(start_id.to_owned());
+                        let mut guard = 0usize;
+                        while let Some(cid) = current {
+                            if !keep.insert(cid.clone())
+                                || guard >= target_sym.timeline.layers.len()
+                            {
+                                break;
+                            }
+                            guard += 1;
+                            current = target_sym
+                                .timeline
+                                .layers
+                                .iter()
+                                .find(|l| l.id == cid)
+                                .and_then(|l| l.properties.parent.clone());
+                        }
+                    };
+                if let Some(target_layer) = target_sym.timeline.layers.get(*layer_index) {
+                    let target_id = target_layer.id.clone();
+                    let mask_id = target_layer.properties.mask.clone();
+                    walk_ancestors(&target_id, &mut keep_ids);
+                    if let Some(mid) = mask_id {
+                        walk_ancestors(&mid, &mut keep_ids);
+                    }
+                }
                 for (other_idx, other_layer) in target_sym.timeline.layers.iter_mut().enumerate() {
-                    if other_idx != *layer_index {
+                    if other_idx != *layer_index && !keep_ids.contains(&other_layer.id) {
                         other_layer.visible = false;
                     }
                 }
@@ -1376,6 +1407,7 @@ struct PsShapeStyle<'a> {
     stroke_width: f64,
     transform: ColorTransform,
     strokes_as_strokes: bool,
+    stroke_fill_gs: Option<usize>,
 }
 
 pub(crate) fn ps_mesh_shfill_clipped(
@@ -1755,6 +1787,7 @@ fn ps_draw(out: &mut String, draw: &AuthoredDraw, options: &ImageExportOptions) 
                     stroke_width: *stroke_width,
                     transform: item.color_transform,
                     strokes_as_strokes: options.ai_strokes_as_strokes,
+                    stroke_fill_gs: None,
                 },
             );
         }
@@ -1778,6 +1811,7 @@ fn ps_draw(out: &mut String, draw: &AuthoredDraw, options: &ImageExportOptions) 
                     stroke_width: *stroke_width,
                     transform: item.color_transform,
                     strokes_as_strokes: options.ai_strokes_as_strokes,
+                    stroke_fill_gs: None,
                 },
             );
         }
@@ -1801,6 +1835,7 @@ fn ps_draw(out: &mut String, draw: &AuthoredDraw, options: &ImageExportOptions) 
                     stroke_width: *stroke_width,
                     transform: item.color_transform,
                     strokes_as_strokes: options.ai_strokes_as_strokes,
+                    stroke_fill_gs: None,
                 },
             );
         }
@@ -1826,6 +1861,7 @@ fn ps_draw(out: &mut String, draw: &AuthoredDraw, options: &ImageExportOptions) 
                     stroke_width: *stroke_width,
                     transform: item.color_transform,
                     strokes_as_strokes: options.ai_strokes_as_strokes,
+                    stroke_fill_gs: None,
                 },
             );
         }
@@ -1865,6 +1901,7 @@ fn ps_draw(out: &mut String, draw: &AuthoredDraw, options: &ImageExportOptions) 
                             stroke_width: run.bold_stroke,
                             transform: item.color_transform,
                             strokes_as_strokes: options.ai_strokes_as_strokes,
+                            stroke_fill_gs: None,
                         },
                     );
                 }
@@ -2378,6 +2415,9 @@ fn pdf_shape(
                 style.stroke_width,
                 &neoflash_core::StrokeWidthProfile::default(),
             );
+            if let Some(gs_idx) = style.stroke_fill_gs {
+                let _ = writeln!(out, "q\n/Gs{gs_idx} gs");
+            }
             pdf_shading_clipped(
                 out,
                 shadings,
@@ -2386,6 +2426,9 @@ fn pdf_shape(
                 sg,
                 style.transform,
             );
+            if style.stroke_fill_gs.is_some() {
+                out.push_str("Q\n");
+            }
         } else {
             let stroke = style.transform.apply(style.stroke);
             if stroke[3] > 0 {
@@ -2406,6 +2449,9 @@ fn pdf_shape(
                         style.stroke_width,
                         &neoflash_core::StrokeWidthProfile::default(),
                     );
+                    if let Some(gs_idx) = style.stroke_fill_gs {
+                        let _ = writeln!(out, "q\n/Gs{gs_idx} gs");
+                    }
                     if pdf_path(out, &outline) {
                         let _ = writeln!(
                             out,
@@ -2414,6 +2460,9 @@ fn pdf_shape(
                             ps_num(f64::from(stroke[1]) / 255.0),
                             ps_num(f64::from(stroke[2]) / 255.0),
                         );
+                    }
+                    if style.stroke_fill_gs.is_some() {
+                        out.push_str("Q\n");
                     }
                 }
             }
@@ -2628,6 +2677,16 @@ fn build_vector_pdf_bytes_with_scene(
             let gs_idx = intern_gs(elem_fill_a, elem_stroke_a, bm_name);
             let _ = writeln!(stream_body, "/Gs{gs_idx} gs");
         }
+        let stroke_fill_gs = ((!options.ai_strokes_as_strokes
+            || matches!(
+                &item.kind,
+                ElementKind::PaintedPath {
+                    stroke_gradient: Some(_),
+                    ..
+                }
+            ))
+            && (elem_stroke_a - elem_fill_a).abs() > 1e-4)
+            .then(|| intern_gs(elem_stroke_a, elem_stroke_a, bm_name));
         let _ = writeln!(
             stream_body,
             "{} {} {} {} {} {} cm",
@@ -2660,6 +2719,7 @@ fn build_vector_pdf_bytes_with_scene(
                         stroke_width: *stroke_width,
                         transform: item.color_transform,
                         strokes_as_strokes: options.ai_strokes_as_strokes,
+                        stroke_fill_gs,
                     },
                 );
             }
@@ -2684,6 +2744,7 @@ fn build_vector_pdf_bytes_with_scene(
                         stroke_width: *stroke_width,
                         transform: item.color_transform,
                         strokes_as_strokes: options.ai_strokes_as_strokes,
+                        stroke_fill_gs,
                     },
                 );
             }
@@ -2708,6 +2769,7 @@ fn build_vector_pdf_bytes_with_scene(
                         stroke_width: *stroke_width,
                         transform: item.color_transform,
                         strokes_as_strokes: options.ai_strokes_as_strokes,
+                        stroke_fill_gs,
                     },
                 );
             }
@@ -2734,6 +2796,7 @@ fn build_vector_pdf_bytes_with_scene(
                         stroke_width: *stroke_width,
                         transform: item.color_transform,
                         strokes_as_strokes: options.ai_strokes_as_strokes,
+                        stroke_fill_gs,
                     },
                 );
             }
@@ -2763,6 +2826,7 @@ fn build_vector_pdf_bytes_with_scene(
                         stroke_width: 0.0,
                         transform: item.color_transform,
                         strokes_as_strokes: true,
+                        stroke_fill_gs: None,
                     },
                 );
             }
@@ -2787,6 +2851,7 @@ fn build_vector_pdf_bytes_with_scene(
                                 stroke_width: run.bold_stroke,
                                 transform: item.color_transform,
                                 strokes_as_strokes: true,
+                                stroke_fill_gs: None,
                             },
                         );
                     }
@@ -3076,6 +3141,7 @@ where
                 project,
                 options.symbol_id.as_deref(),
                 start_frame,
+                end_frame,
                 width,
                 height,
                 options.transparent_background,

@@ -129,22 +129,18 @@ impl DiskFileStamp {
 
     fn capture_file(path: &Path, metadata: &std::fs::Metadata) -> Option<Self> {
         let mut scan = DiskTreeScan::new(metadata_mtime(metadata));
-        let anchor_name = path.file_name().map(PathBuf::from).unwrap_or_default();
-        scan_regular_file(path, &anchor_name, metadata, &mut scan);
-
         // An uncompressed XFL may be opened through either its `.xfl` marker or directly through
-        // `DOMDocument.xml`. Fold the complete LIBRARY tree into both forms so background edits to
-        // symbols are not missed while the anchor file itself remains unchanged.
-        let is_xfl_anchor = is_xfl_anchor(path);
-        if is_xfl_anchor && let Some(parent) = path.parent() {
-            let dom = parent.join("DOMDocument.xml");
-            if dom != path {
-                scan_path_entry(&dom, Path::new("DOMDocument.xml"), &mut scan);
-            }
-            let lib_dir = parent.join("LIBRARY");
-            if lib_dir.is_dir() {
-                scan_directory_tree(&lib_dir, Path::new("LIBRARY"), &mut scan);
-            }
+        // `DOMDocument.xml`. Scan the full parent XFL package directory (`bin/*.dat`, `.as`
+        // scripts, `LIBRARY/`, `DOMDocument.xml`, etc.) matching `capture_directory` (`ED-57`).
+        if is_xfl_anchor(path) {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            scan_directory_tree(parent, Path::new(""), &mut scan);
+        } else {
+            let anchor_name = path.file_name().map(PathBuf::from).unwrap_or_default();
+            scan_regular_file(path, &anchor_name, metadata, &mut scan);
         }
         let (mtime_secs, mtime_nanos) = scan.max_mtime;
         #[cfg(unix)]
@@ -234,21 +230,15 @@ impl DiskMetadataStamp {
         let mut scan = MetadataTreeScan::new(metadata_mtime(&metadata));
         if metadata.is_dir() {
             scan_metadata_directory_tree(path, Path::new(""), &mut scan);
+        } else if is_xfl_anchor(path) {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            scan_metadata_directory_tree(parent, Path::new(""), &mut scan);
         } else {
             let anchor_name = path.file_name().map(PathBuf::from).unwrap_or_default();
             scan.record_file(&anchor_name, &metadata);
-            if is_xfl_anchor(path)
-                && let Some(parent) = path.parent()
-            {
-                let dom = parent.join("DOMDocument.xml");
-                if dom != path {
-                    scan_metadata_path_entry(&dom, Path::new("DOMDocument.xml"), &mut scan);
-                }
-                let library = parent.join("LIBRARY");
-                if library.is_dir() {
-                    scan_metadata_directory_tree(&library, Path::new("LIBRARY"), &mut scan);
-                }
-            }
         }
         #[cfg(unix)]
         let (dev, ino) = {
@@ -279,8 +269,8 @@ impl DiskMetadataStamp {
     }
 }
 
-/// Metadata sidecar written alongside `<stable_id>.nflash`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Metadata sidecar written alongside `<stable_id>.g<n>.nflash` (or legacy `<stable_id>.nflash`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RecoverySidecar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) original_path: Option<PathBuf>,
@@ -288,17 +278,26 @@ pub(crate) struct RecoverySidecar {
     pub(crate) timestamp_unix_secs: u64,
     #[serde(default)]
     pub standalone_script: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) content_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sha256: Option<String>,
 }
 
-/// Parsed crash-recovery snapshot discovered on launch.
+/// Lightweight crash-recovery candidate metadata discovered on launch (`ED-06`).
+/// The full [`Project`] is loaded on demand only when the user accepts recovery.
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveryCandidate {
     pub(crate) id: String,
+    pub(crate) content_path: PathBuf,
+    pub(crate) expected_sha256: Option<String>,
     pub(crate) original_path: Option<PathBuf>,
     pub(crate) document_name: String,
     pub(crate) timestamp_unix_secs: u64,
     pub(crate) standalone_script: Option<bool>,
-    pub(crate) project: Project,
+    pub(crate) is_pure_standalone_wrapper: bool,
 }
 
 fn project_is_pure_standalone_script_wrapper(project: &Project) -> bool {
@@ -353,6 +352,8 @@ pub(crate) struct RecoveryManager {
     external_change: Option<ExternalFileChange>,
     /// Whether the modal external-change confirmation dialog is open for this session.
     external_prompt_open: bool,
+    /// Monotonically increasing generation counter for atomic recovery snapshots (`ED-09`).
+    next_generation: u64,
 }
 
 impl Default for RecoveryManager {
@@ -372,6 +373,7 @@ impl Default for RecoveryManager {
             acknowledged_deleted: false,
             external_change: None,
             external_prompt_open: false,
+            next_generation: 1,
         }
     }
 }
@@ -682,6 +684,10 @@ impl RecoveryManager {
         self.prompts.pop_front()
     }
 
+    pub(crate) fn load_candidate_project(cand: &RecoveryCandidate) -> Result<Project, String> {
+        load_recovery_candidate_project(cand)
+    }
+
     /// Atomically write `<active_id>.json` and `<active_id>.nflash` in the recovery directory.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn write_active(
@@ -701,7 +707,8 @@ impl RecoveryManager {
         )
     }
 
-    /// Atomically write `<active_id>.json` and `<active_id>.nflash` with explicit `standalone_script` metadata.
+    /// Generational atomic write: write & sync `<id>.g<n>.nflash` BEFORE atomically replacing
+    /// `<id>.json` (`content_file` + `sha256`), deleting superseded `<id>.g<prev>.nflash` only afterward (`ED-09`).
     pub(crate) fn write_active_with_mode(
         &mut self,
         project: &Project,
@@ -715,24 +722,48 @@ impl RecoveryManager {
         };
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let project_bytes = project.to_nflash_bytes().map_err(|e| e.to_string())?;
+        let sha256 = neoflash_core::sha256::Sha256::digest_hex(&project_bytes);
+        let id = self.active_id.clone();
+        let sidecar_path = dir.join(format!("{id}.json"));
+        let prior_sidecar_gen = std::fs::read_to_string(&sidecar_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RecoverySidecar>(&raw).ok())
+            .and_then(|m| m.generation)
+            .unwrap_or(0);
+        let max_disk_gen = max_existing_generation_for_id(dir, &id);
+        let generation = self
+            .next_generation
+            .max(prior_sidecar_gen.saturating_add(1))
+            .max(max_disk_gen.saturating_add(1))
+            .max(1);
+        let content_file = format!("{id}.g{generation}.nflash");
+        let content_path = dir.join(&content_file);
+        let content_tmp = dir.join(format!("{content_file}.tmp"));
+
+        atomic_write(&content_tmp, &content_path, &project_bytes)?;
+
         let sidecar = RecoverySidecar {
             original_path: original_path.map(Path::to_path_buf),
             document_name: document_name.to_owned(),
             timestamp_unix_secs,
             standalone_script,
+            generation: Some(generation),
+            content_file: Some(content_file.clone()),
+            sha256: Some(sha256),
         };
         let sidecar_json = serde_json::to_string_pretty(&sidecar).map_err(|e| e.to_string())?;
-        let id = &self.active_id;
-        atomic_write(
+        if let Err(err) = atomic_write(
             &dir.join(format!("{id}.json.tmp")),
-            &dir.join(format!("{id}.json")),
+            &sidecar_path,
             sidecar_json.as_bytes(),
-        )?;
-        atomic_write(
-            &dir.join(format!("{id}.nflash.tmp")),
-            &dir.join(format!("{id}.nflash")),
-            &project_bytes,
-        )?;
+        ) {
+            let _ = std::fs::remove_file(&content_path);
+            return Err(err);
+        }
+
+        self.next_generation = generation.saturating_add(1);
+        prune_superseded_generations(dir, &id, &content_file);
+
         if !self
             .tracked_ids
             .iter()
@@ -743,7 +774,8 @@ impl RecoveryManager {
         Ok(())
     }
 
-    /// Scan the recovery folder on startup without blocking on corrupt or unreadable files.
+    /// Scan the recovery folder on startup without retaining decoded `Project`s in RAM (`ED-06`)
+    /// while verifying generational sidecars and falling back to intact prior generations (`ED-09`).
     pub(crate) fn scan_on_launch(&mut self) -> Vec<String> {
         self.prompts.clear();
         let Some(dir) = &self.dir else {
@@ -757,7 +789,9 @@ impl RecoveryManager {
             Err(e) => return vec![format!("Recovery scan failed: {e}")],
         };
         let mut warnings = Vec::new();
-        let mut candidates = Vec::new();
+        let mut grouped: std::collections::BTreeMap<String, Vec<(Option<u64>, PathBuf)>> =
+            std::collections::BTreeMap::new();
+
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -770,85 +804,146 @@ impl RecoveryManager {
             if path.extension().and_then(|s| s.to_str()) != Some("nflash") {
                 continue;
             }
-            let Some(id) = path
+            let Some(stem) = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
             else {
                 continue;
             };
-            let project = match crate::app::read_nflash_project_file(&path) {
-                Ok(project) => project,
-                Err(e) => {
-                    warnings.push(format!("Recovery file {} skipped: {e}", path.display()));
-                    continue;
-                }
-            };
+            let (id, generation) = parse_recovery_nflash_stem(stem);
+            grouped
+                .entry(id.to_owned())
+                .or_default()
+                .push((generation, path));
+        }
+
+        let mut candidates = Vec::new();
+        for (id, mut files) in grouped {
+            // Order newer generations first, with legacy `<id>.nflash` (`None`) as fallback.
+            files.sort_by(|(gen_a, path_a), (gen_b, path_b)| {
+                gen_b.cmp(gen_a).then_with(|| path_a.cmp(path_b))
+            });
+
             let sidecar_path = dir.join(format!("{id}.json"));
-            let (original_path, document_name, timestamp_unix_secs, standalone_script) =
-                if sidecar_path.exists() {
-                    match std::fs::read_to_string(&sidecar_path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|raw| {
-                            let explicit_standalone =
-                                serde_json::from_str::<serde_json::Value>(&raw)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.get("standalone_script").and_then(|b| b.as_bool())
-                                    });
-                            let meta = serde_json::from_str::<RecoverySidecar>(&raw)
-                                .map_err(|e| e.to_string())?;
-                            Ok((meta, explicit_standalone))
-                        }) {
-                        Ok((meta, explicit_standalone)) => {
+            let parsed_sidecar = if sidecar_path.exists() {
+                match std::fs::read_to_string(&sidecar_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        let explicit_standalone = serde_json::from_str::<serde_json::Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.get("standalone_script").and_then(|b| b.as_bool()));
+                        let meta = serde_json::from_str::<RecoverySidecar>(&raw)
+                            .map_err(|e| e.to_string())?;
+                        Ok((meta, explicit_standalone))
+                    }) {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Recovery metadata {} unreadable ({e}); using project defaults.",
+                            sidecar_path.display()
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut resolved_candidate: Option<RecoveryCandidate> = None;
+
+            if let Some((ref meta, explicit_standalone)) = parsed_sidecar {
+                let preferred_path = match &meta.content_file {
+                    Some(cf) if is_id_owned_nflash_filename(&id, cf) => Some(dir.join(cf)),
+                    Some(cf) => {
+                        warnings.push(format!(
+                            "Recovery metadata {} references invalid content_file '{cf}'; trying fallback generations.",
+                            sidecar_path.display()
+                        ));
+                        None
+                    }
+                    None => {
+                        let legacy = dir.join(format!("{id}.nflash"));
+                        if legacy.exists() {
+                            Some(legacy)
+                        } else {
+                            files.first().map(|(_, p)| p.clone())
+                        }
+                    }
+                };
+
+                if let Some(target_path) = preferred_path {
+                    match inspect_recovery_content_file(&target_path, meta.sha256.as_deref()) {
+                        Ok(header) => {
                             let name = if meta.document_name.trim().is_empty() {
-                                fallback_doc_name(&project, &id)
+                                header.fallback_name
                             } else {
-                                meta.document_name
+                                meta.document_name.clone()
                             };
                             let standalone_opt = if meta.standalone_script {
                                 Some(true)
                             } else {
                                 explicit_standalone
                             };
-                            (
-                                meta.original_path,
-                                name,
-                                meta.timestamp_unix_secs,
-                                standalone_opt,
-                            )
+                            resolved_candidate = Some(RecoveryCandidate {
+                                id: id.clone(),
+                                content_path: target_path,
+                                expected_sha256: meta.sha256.clone(),
+                                original_path: meta.original_path.clone(),
+                                document_name: name,
+                                timestamp_unix_secs: meta.timestamp_unix_secs,
+                                standalone_script: standalone_opt,
+                                is_pure_standalone_wrapper: header.is_pure_standalone_wrapper,
+                            });
                         }
                         Err(e) => {
                             warnings.push(format!(
-                                "Recovery metadata {} unreadable ({e}); using project defaults.",
-                                sidecar_path.display()
+                                "Recovery file {} skipped: {e}",
+                                target_path.display()
                             ));
-                            (
-                                None,
-                                fallback_doc_name(&project, &id),
-                                file_mtime_unix_secs(&path),
-                                None,
-                            )
                         }
                     }
-                } else {
-                    (
-                        None,
-                        fallback_doc_name(&project, &id),
-                        file_mtime_unix_secs(&path),
-                        None,
-                    )
-                };
-            candidates.push(RecoveryCandidate {
-                id,
-                original_path,
-                document_name,
-                timestamp_unix_secs,
-                standalone_script,
-                project,
-            });
+                }
+            }
+
+            if resolved_candidate.is_none() {
+                for (_, fallback_path) in &files {
+                    if let Some((ref meta, _)) = parsed_sidecar
+                        && let Some(ref cf) = meta.content_file
+                        && is_id_owned_nflash_filename(&id, cf)
+                        && *fallback_path == dir.join(cf)
+                    {
+                        continue;
+                    }
+                    match inspect_recovery_content_file(fallback_path, None) {
+                        Ok(header) => {
+                            resolved_candidate = Some(RecoveryCandidate {
+                                id: id.clone(),
+                                content_path: fallback_path.clone(),
+                                expected_sha256: None,
+                                original_path: None,
+                                document_name: header.fallback_name,
+                                timestamp_unix_secs: file_mtime_unix_secs(fallback_path),
+                                standalone_script: None,
+                                is_pure_standalone_wrapper: header.is_pure_standalone_wrapper,
+                            });
+                            break;
+                        }
+                        Err(e) => {
+                            warnings.push(format!(
+                                "Recovery file {} skipped: {e}",
+                                fallback_path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(cand) = resolved_candidate {
+                candidates.push(cand);
+            }
         }
+
         candidates.sort_by(|a, b| {
             b.timestamp_unix_secs
                 .cmp(&a.timestamp_unix_secs)
@@ -945,6 +1040,18 @@ impl Editor {
         let Some(cand) = self.recovery.prompts.front().cloned() else {
             return;
         };
+        let loaded_project = match RecoveryManager::load_candidate_project(&cand) {
+            Ok(project) => project,
+            Err(error) => {
+                // Keep recovery files on disk untouched so nothing is lost on transient/load failure (`ED-06`).
+                self.recovery.pop_prompt();
+                self.message(format!(
+                    "Recovery restore failed for “{}”: {error}",
+                    cand.document_name
+                ));
+                return;
+            }
+        };
         let original = cand.original_path.clone();
         // An already open original keeps its identity, even when clean. Its recovery becomes
         // an independent tab so the existing history, selection and view are never replaced.
@@ -962,7 +1069,8 @@ impl Editor {
                         .document_name
                         .rsplit_once('.')
                         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("as"))
-                        && project_is_pure_standalone_script_wrapper(&cand.project))
+                        && cand.is_pure_standalone_wrapper
+                        && project_is_pure_standalone_script_wrapper(&loaded_project))
             }
         };
         let mut path = None;
@@ -973,7 +1081,7 @@ impl Editor {
             // either document may autosave, Save As or close without deleting the other's copy.
             let mut recovery = self.recovery.for_document(None);
             if let Err(error) = recovery.write_active_with_mode(
-                &cand.project,
+                &loaded_project,
                 None,
                 &cand.document_name,
                 cand.timestamp_unix_secs,
@@ -992,7 +1100,7 @@ impl Editor {
         }
         self.recovery.pop_prompt();
         if self.has_document() {
-            self.open_new_session_tab(ctx, cand.project, path);
+            self.open_new_session_tab(ctx, loaded_project, path);
             self.saved_project = None;
             self.invalidate_dirty_cache();
         } else {
@@ -1000,7 +1108,7 @@ impl Editor {
             let mut fresh = self.recovery.for_document(None);
             self.recovery.move_prompts_to(&mut fresh);
             self.recovery = fresh;
-            self.install_document(ctx, cand.project, path, false);
+            self.install_document(ctx, loaded_project, path, false);
         }
         if is_standalone_as {
             self.configure_active_standalone_script_state();
@@ -1107,6 +1215,7 @@ impl Editor {
     /// Poll all open document tabs (active + background `DocumentSession`s) for external on-disk
     /// modifications, atomic replacements, or deletions (`T-200`).
     /// Returns all `(tab_index, ExternalFileChange)` pairs currently having an unacknowledged conflict.
+    #[cfg(test)]
     pub fn check_external_file_changes(&mut self) -> Vec<(usize, ExternalFileChange)> {
         self.check_external_file_changes_impl(None)
     }
@@ -1182,14 +1291,37 @@ impl Editor {
         active_conflicts
     }
 
+    /// Check whether ONLY the active document tab on disk has an unacknowledged external change,
+    /// leaving background tabs to throttled polling (`ED-58`).
+    pub(crate) fn check_active_disk_change(&mut self) -> bool {
+        if !self.has_document() {
+            return false;
+        }
+        let path = self.tracked_disk_path().map(Path::to_path_buf);
+        if let Some(new_change) = self.recovery.check_disk_change(path.as_deref()) {
+            self.recovery.open_external_prompt();
+            let name = self.document_display_name();
+            self.invalidate_include_dependents_across_sessions();
+            self.notify_with_output(
+                neoflash_ui::components::ToastType::Warning,
+                format!(
+                    "External change: “{name}” was {}. Reload from disk, Keep editing, or Save As.",
+                    new_change.label()
+                ),
+            );
+        }
+        self.recovery.external_change().is_some()
+    }
+
     /// Check whether the active document file on disk has an unacknowledged external change.
+    #[cfg(test)]
     pub fn check_external_modification(&mut self) -> bool {
         let _ = self.check_external_file_changes();
         self.recovery.external_change().is_some()
     }
 
     /// Guard `Save` (`⌘S`) on a tab with an unacknowledged external change so the editor never
-    /// blindly overwrites external changes on disk without an explicit user decision (`T-200`).
+    /// blindly overwrites external changes on disk without an explicit user decision (`T-200`, `ED-56`, `ED-58`).
     pub(crate) fn guard_save_on_external_conflict(&mut self, target_path: Option<&Path>) -> bool {
         if !self.has_document() {
             return false;
@@ -1197,13 +1329,17 @@ impl Editor {
         let Some(tracked) = self.tracked_disk_path().map(Path::to_path_buf) else {
             return true;
         };
-        if let Some(target) = target_path
-            && !crate::document_sessions::same_path(&tracked, target)
-        {
-            // Saving to a different path (`Save As…`) does not overwrite the conflicting file.
-            return true;
+        if let Some(target) = target_path {
+            let tracked_identity = crate::document_sessions::canonical_open_identity(&tracked);
+            let target_identity = crate::document_sessions::canonical_open_identity(target);
+            let overlaps = tracked_identity == target_identity
+                || (target.is_dir() && tracked_identity.starts_with(&target_identity));
+            if !overlaps {
+                // Saving to a different path (`Save As…`) does not overwrite the conflicting file/package.
+                return true;
+            }
         }
-        let _ = self.check_external_modification();
+        let _ = self.check_active_disk_change();
         if let Some(change) = self.recovery.external_change() {
             self.recovery.open_external_prompt();
             let name = self.document_display_name();
@@ -1782,31 +1918,6 @@ impl MetadataTreeScan {
     }
 }
 
-fn scan_metadata_path_entry(path: &Path, relative: &Path, scan: &mut MetadataTreeScan) {
-    if scan.limit_hit {
-        return;
-    }
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(_) => {
-            scan.record_error();
-            return;
-        }
-    };
-    if metadata.is_file() {
-        scan.record_file(relative, &metadata);
-    } else if metadata.is_dir() {
-        scan_metadata_directory_tree(path, relative, scan);
-    } else if metadata.file_type().is_symlink() {
-        if scan.record(b'L', relative, &metadata) && std::fs::read_link(path).is_err() {
-            scan.record_error();
-        }
-    } else {
-        let _ = scan.record(b'O', relative, &metadata);
-    }
-}
-
 fn scan_metadata_directory_tree(root: &Path, prefix: &Path, scan: &mut MetadataTreeScan) {
     if !prefix.as_os_str().is_empty() {
         let metadata = match std::fs::symlink_metadata(root) {
@@ -1998,37 +2109,6 @@ fn scan_regular_file(
     }
 }
 
-fn scan_path_entry(path: &Path, relative: &Path, scan: &mut DiskTreeScan) {
-    if scan.limit_hit {
-        return;
-    }
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            scan.record_error(relative, &error);
-            return;
-        }
-    };
-    if metadata.is_file() {
-        scan_regular_file(path, relative, &metadata, scan);
-    } else if metadata.is_dir() {
-        scan_directory_tree(path, relative, scan);
-    } else if metadata.file_type().is_symlink() {
-        if !scan.record_entry(b'L', relative, metadata.len()) {
-            return;
-        }
-        scan.note_mtime(&metadata);
-        match std::fs::read_link(path) {
-            Ok(target) => scan.hash_framed(target.as_os_str().as_encoded_bytes()),
-            Err(error) => scan.record_error(relative, &error),
-        }
-    } else {
-        let _ = scan.record_entry(b'O', relative, metadata.len());
-        scan.note_mtime(&metadata);
-    }
-}
-
 fn scan_directory_tree(root: &Path, prefix: &Path, scan: &mut DiskTreeScan) {
     if !prefix.as_os_str().is_empty() {
         let metadata = match std::fs::symlink_metadata(root) {
@@ -2150,6 +2230,130 @@ fn file_mtime_unix_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+struct InspectedRecoveryHeader {
+    fallback_name: String,
+    is_pure_standalone_wrapper: bool,
+}
+
+fn parse_recovery_nflash_stem(stem: &str) -> (&str, Option<u64>) {
+    if let Some((base, gen_part)) = stem.rsplit_once(".g")
+        && !base.is_empty()
+        && !gen_part.is_empty()
+        && gen_part.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(generation) = gen_part.parse::<u64>()
+    {
+        return (base, Some(generation));
+    }
+    (stem, None)
+}
+
+fn is_id_owned_nflash_filename(id: &str, file_name: &str) -> bool {
+    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        return false;
+    }
+    let Some(stem) = file_name.strip_suffix(".nflash") else {
+        return false;
+    };
+    let (parsed_id, _) = parse_recovery_nflash_stem(stem);
+    parsed_id == id
+}
+
+fn is_id_owned_any_filename(id: &str, file_name: &str) -> bool {
+    if file_name == format!("{id}.json")
+        || file_name == format!("{id}.json.tmp")
+        || file_name == format!("{id}.nflash")
+        || file_name == format!("{id}.nflash.tmp")
+    {
+        return true;
+    }
+    if let Some(stem) = file_name
+        .strip_suffix(".nflash.tmp")
+        .or_else(|| file_name.strip_suffix(".nflash"))
+    {
+        let (parsed_id, generation) = parse_recovery_nflash_stem(stem);
+        return parsed_id == id && generation.is_some();
+    }
+    false
+}
+
+fn max_existing_generation_for_id(dir: &Path, id: &str) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_gen = 0u64;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".nflash") {
+            let (parsed_id, generation) = parse_recovery_nflash_stem(stem);
+            if parsed_id == id
+                && let Some(g) = generation
+            {
+                max_gen = max_gen.max(g);
+            }
+        }
+    }
+    max_gen
+}
+
+fn prune_superseded_generations(dir: &Path, id: &str, keep_file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name == keep_file_name || name == format!("{id}.json") {
+            continue;
+        }
+        if is_id_owned_any_filename(id, name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn verify_recovery_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let actual = neoflash_core::sha256::Sha256::digest_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(format!(
+            "SHA-256 mismatch (expected {}, got {actual})",
+            expected_hex.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_recovery_content_file(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<InspectedRecoveryHeader, String> {
+    if let Some(expected) = expected_sha256 {
+        verify_recovery_file_sha256(path, expected)?;
+    }
+    let project = crate::app::read_nflash_project_file(path)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| parse_recovery_nflash_stem(s).0)
+        .unwrap_or("Untitled");
+    Ok(InspectedRecoveryHeader {
+        fallback_name: fallback_doc_name(&project, stem),
+        is_pure_standalone_wrapper: project_is_pure_standalone_script_wrapper(&project),
+    })
+}
+
+fn load_recovery_candidate_project(cand: &RecoveryCandidate) -> Result<Project, String> {
+    if let Some(expected) = cand.expected_sha256.as_deref() {
+        verify_recovery_file_sha256(&cand.content_path, expected)?;
+    }
+    crate::app::read_nflash_project_file(&cand.content_path)
+}
+
 fn atomic_write(tmp: &Path, dst: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::windows_platform::atomic_write_with_staging_path(tmp, dst, bytes)
 }
@@ -2162,6 +2366,22 @@ fn remove_id_files(dir: &Path, id: &str) -> Vec<String> {
             && err.kind() != std::io::ErrorKind::NotFound
         {
             errors.push(format!("{}: {err}", target.display()));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if is_id_owned_any_filename(id, name) {
+                let target = entry.path();
+                if let Err(err) = std::fs::remove_file(&target)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    errors.push(format!("{}: {err}", target.display()));
+                }
+            }
         }
     }
     errors
@@ -2433,10 +2653,16 @@ mod tests {
 
         assert!(editor.tick_autosave(2180.0, 1_700_002_180).is_some());
         let id = editor.recovery.active_id().to_owned();
-        let rec_nflash = rec_dir.path().join(format!("{id}.nflash"));
         let rec_sidecar = rec_dir.path().join(format!("{id}.json"));
-        assert!(rec_nflash.exists());
         assert!(rec_sidecar.exists());
+        let meta: RecoverySidecar =
+            serde_json::from_str(&std::fs::read_to_string(&rec_sidecar).unwrap()).unwrap();
+        let rec_nflash = rec_dir.path().join(
+            meta.content_file
+                .as_deref()
+                .unwrap_or(&format!("{id}.nflash")),
+        );
+        assert!(rec_nflash.exists());
         assert!(!rec_dir.path().join(format!("{id}.nflash.tmp")).exists());
         assert!(!rec_dir.path().join(format!("{id}.json.tmp")).exists());
 
@@ -2453,16 +2679,26 @@ mod tests {
 
         let recovered = Project::from_json(&std::fs::read_to_string(&rec_nflash).unwrap()).unwrap();
         assert_eq!(recovered.name, "Hero v2");
-        let meta: RecoverySidecar =
-            serde_json::from_str(&std::fs::read_to_string(&rec_sidecar).unwrap()).unwrap();
         assert_eq!(meta.original_path.as_deref(), Some(user_file.as_path()));
         assert_eq!(meta.document_name, "Hero.nflash");
         assert_eq!(meta.timestamp_unix_secs, 1_700_002_180);
+        assert_eq!(meta.generation, Some(1));
 
-        // Next edit writes again after another 3-minute interval.
+        // Next edit writes generation 2 and removes superseded generation 1 cleanly.
         editor.transact(|e| e.project.name = "Hero v3".into());
         editor.tick_autosave(2360.0, 1_700_002_360);
-        let recovered = Project::from_json(&std::fs::read_to_string(&rec_nflash).unwrap()).unwrap();
+        let meta_v3: RecoverySidecar =
+            serde_json::from_str(&std::fs::read_to_string(&rec_sidecar).unwrap()).unwrap();
+        assert_eq!(meta_v3.generation, Some(2));
+        assert!(
+            !rec_nflash.exists(),
+            "superseded generation 1 must be pruned"
+        );
+        let rec_nflash_v3 = rec_dir
+            .path()
+            .join(meta_v3.content_file.as_deref().unwrap());
+        let recovered =
+            Project::from_json(&std::fs::read_to_string(&rec_nflash_v3).unwrap()).unwrap();
         assert_eq!(recovered.name, "Hero v3");
     }
 
@@ -2927,7 +3163,12 @@ mod tests {
         editor.tick_autosave(0.0, 1_700_100_000);
         editor.tick_autosave(65.0, 1_700_100_065);
         let rec_id_b = editor.recovery.active_id().to_owned();
-        assert!(rec_dir.path().join(format!("{rec_id_b}.nflash")).exists());
+        assert!(
+            rec_dir
+                .path()
+                .join(format!("{rec_id_b}.g1.nflash"))
+                .exists()
+        );
 
         // Tab 2: Imported XFL document
         editor.import_legacy(dom_xml.clone(), &ctx);
@@ -3025,7 +3266,12 @@ mod tests {
         assert_eq!(editor.saved_project, snapshot_saved_project);
         assert_eq!(editor.history.undo_len(), snapshot_undo_len);
         assert!(editor.history.can_undo());
-        assert!(rec_dir.path().join(format!("{rec_id_b}.nflash")).exists());
+        assert!(
+            rec_dir
+                .path()
+                .join(format!("{rec_id_b}.g1.nflash"))
+                .exists()
+        );
 
         // Restore valid external content on disk, then test `Keep editing` (Ignore).
         // Because `path_b` was atomically replaced earlier and not yet acknowledged, its inode still
@@ -3249,5 +3495,148 @@ mod tests {
             !relaunched.is_standalone_script_session(),
             "legacy sidecar without standalone_script must also preserve authoring .nflash with artwork"
         );
+    }
+
+    #[test]
+    fn t511_recovery_generational_fallback_and_on_demand_restore_preserve_disk_files_on_failure() {
+        let rec_dir = TempDir::new("rec-generational-ed06-ed09");
+        let ctx = egui::Context::default();
+        let mut author = Editor::from_project(&ctx, Project::blank());
+        author.recovery.set_dir(Some(rec_dir.path().to_path_buf()));
+        author.workspace.general.autosave = true;
+        author.workspace.general.autosave_minutes = 1;
+
+        author.transact(|ed| ed.project.name = "GenOneIntact".into());
+        author.tick_autosave(0.0, 1_700_200_000);
+        author.tick_autosave(61.0, 1_700_200_061);
+
+        let id = author.recovery.active_id().to_owned();
+        let gen1_path = rec_dir.path().join(format!("{id}.g1.nflash"));
+        assert!(gen1_path.exists());
+
+        // Simulate an interrupted generation-2 write: sidecar updated to point to g2 (or g2 corrupt)
+        // while g1 remains intact on disk. Scanner must reject corrupt g2 and fall back to intact g1!
+        let gen2_path = rec_dir.path().join(format!("{id}.g2.nflash"));
+        std::fs::write(&gen2_path, b"truncated-crash-bytes").unwrap();
+        let mismatched_sidecar = RecoverySidecar {
+            original_path: None,
+            document_name: "StaleFutureName.nflash".into(),
+            timestamp_unix_secs: 1_700_200_999,
+            standalone_script: false,
+            generation: Some(2),
+            content_file: Some(format!("{id}.g2.nflash")),
+            sha256: Some("0".repeat(64)),
+        };
+        std::fs::write(
+            rec_dir.path().join(format!("{id}.json")),
+            serde_json::to_string_pretty(&mismatched_sidecar).unwrap(),
+        )
+        .unwrap();
+
+        let mut relaunched = Editor::from_project(&ctx, Project::blank());
+        relaunched.sessions.clear();
+        relaunched
+            .recovery
+            .set_dir(Some(rec_dir.path().to_path_buf()));
+        relaunched.check_recovery_on_launch();
+        assert!(relaunched.recovery.has_prompt());
+        let cand = relaunched.recovery.current_prompt().unwrap().clone();
+        assert_eq!(cand.content_path, gen1_path);
+        assert_eq!(cand.document_name, "GenOneIntact");
+        assert!(
+            cand.timestamp_unix_secs != 1_700_200_999,
+            "fallback generation must not inherit mismatched future sidecar timestamp"
+        );
+
+        // Corrupt g1 AFTER scan_on_launch to verify on-demand load failure preserves disk files!
+        let saved_gen1_bytes = std::fs::read(&gen1_path).unwrap();
+        std::fs::write(&gen1_path, b"{corrupt after launch").unwrap();
+        relaunched.restore_recovery_prompt(&ctx);
+        assert!(
+            gen1_path.exists(),
+            "failed on-demand recovery load must preserve recovery files on disk"
+        );
+
+        // Restore valid bytes, rescan, and verify Restore loads GenOneIntact on demand cleanly.
+        std::fs::write(&gen1_path, &saved_gen1_bytes).unwrap();
+        let _ = std::fs::remove_file(&gen2_path);
+        let _ = std::fs::remove_file(rec_dir.path().join(format!("{id}.json")));
+        relaunched.check_recovery_on_launch();
+        relaunched.restore_recovery_prompt(&ctx);
+        assert_eq!(relaunched.project.name, "GenOneIntact");
+    }
+
+    #[test]
+    fn t511_ed56_ed57_ed58_xfl_anchor_stamp_conflict_identity_and_active_only_save_check() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("neoflash-ed56-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ED-56 & ED-57: Opening via DOMDocument.xml anchor stamps LIBRARY/ & bin/ and guards Save As to XFL dir.
+        let xfl_dir = dir.join("HeroPkg.xfl");
+        let lib_dir = xfl_dir.join("LIBRARY");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let dom_xml = xfl_dir.join("DOMDocument.xml");
+        let sym_xml = lib_dir.join("Hero.xml");
+        std::fs::write(&dom_xml, b"<DOMDocument width=\"550\" height=\"400\"/>").unwrap();
+        std::fs::write(&sym_xml, b"<DOMSymbolItem name=\"Hero\"/>").unwrap();
+
+        let stamp_before = DiskFileStamp::capture(&dom_xml).expect("xfl anchor stamp");
+        std::fs::write(
+            &sym_xml,
+            b"<DOMSymbolItem name=\"HeroModifiedExternally\"/>",
+        )
+        .unwrap();
+        let stamp_after = DiskFileStamp::capture(&dom_xml).expect("xfl anchor restamp");
+        assert_ne!(
+            stamp_before, stamp_after,
+            "ED-57: DiskFileStamp on DOMDocument.xml must detect edits inside LIBRARY/"
+        );
+
+        let mut editor = Editor::from_project(&ctx, Project::blank());
+        editor.sessions.clear();
+        editor.path = Some(dom_xml.clone());
+        editor.clear_and_retarget_recovery();
+        std::fs::write(
+            &sym_xml,
+            b"<DOMSymbolItem name=\"HeroExternallyChangedAgain\"/>",
+        )
+        .unwrap();
+        assert!(
+            !editor.guard_save_on_external_conflict(Some(&xfl_dir)),
+            "ED-56: Save targeting parent XFL directory of open DOMDocument.xml must block on external change"
+        );
+
+        // ED-58: guard_save_on_external_conflict checks only the active session, leaving inactive tabs unpolled.
+        let path_a = dir.join("tab_a.nflash");
+        let path_b = dir.join("tab_b.nflash");
+        let proj_a = Project::blank();
+        let proj_b = Project::blank();
+        std::fs::write(&path_a, proj_a.to_json().unwrap()).unwrap();
+        std::fs::write(&path_b, proj_b.to_json().unwrap()).unwrap();
+
+        let mut multi = Editor::from_project(&ctx, proj_a);
+        multi.path = Some(path_a.clone());
+        multi.clear_and_retarget_recovery();
+        multi.open_new_session_tab(&ctx, proj_b, Some(path_b.clone()));
+        assert_eq!(multi.active_session, 1);
+
+        // Modify inactive Tab A on disk while saving active Tab B.
+        std::fs::write(&path_a, b"{\"mutated_externally\":true}\n").unwrap();
+        assert!(
+            multi.guard_save_on_external_conflict(Some(&path_b)),
+            "active Tab B has no conflict"
+        );
+        assert!(
+            multi.sessions[0]
+                .as_ref()
+                .unwrap()
+                .recovery
+                .external_change()
+                .is_none(),
+            "ED-58: saving active Tab B must not synchronously hash inactive Tab A"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

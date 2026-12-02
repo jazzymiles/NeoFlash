@@ -423,9 +423,23 @@ fn normalize_unc_segments(path: &str) -> String {
     }
 }
 
+/// Cap the staging filename prefix on a valid UTF-8 (and UTF-16 scalar) boundary (`<= 64` bytes)
+/// so long ~250-byte filenames never exceed filesystem `NAME_MAX` (`255` bytes) when `.neoflash-tmp-<pid>-<seq>`
+/// is appended (`ED-122`).
+pub(crate) fn bounded_atomic_temp_name(name: &str, pid: u32, seq: u64) -> String {
+    const MAX_PREFIX_BYTES: usize = 64;
+    let mut end = name.len().min(MAX_PREFIX_BYTES);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = name[..end].trim_matches('.');
+    let safe_prefix = if prefix.is_empty() { "doc" } else { prefix };
+    format!(".{safe_prefix}.neoflash-tmp-{pid}-{seq}")
+}
+
 /// Atomically write `bytes` to `dst` using a unique adjacent staging file
-/// (`.<name>.neoflash-tmp-<pid>-<seq>`), flushing with `sync_all()`, closing the handle before
-/// replacement (required on Windows NTFS), and replacing `dst` atomically (`T-280`).
+/// (`.<bounded-name>.neoflash-tmp-<pid>-<seq>`), flushing with `sync_all()`, closing the handle before
+/// replacement (required on Windows NTFS), and replacing `dst` atomically (`T-280`, `ED-122`).
 pub fn atomic_replace_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dst
         .parent()
@@ -439,7 +453,7 @@ pub fn atomic_replace_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".{name}.neoflash-tmp-{pid}-{seq}"));
+        let staging = parent.join(bounded_atomic_temp_name(name, pid, seq));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1154,12 +1168,14 @@ mod tests {
         let _ = editor.tick_autosave(0.0, 1_700_500_000);
         let _ = editor.tick_autosave(65.0, 1_700_500_065);
         let active_rec_id = editor.recovery.active_id().to_owned();
-        assert!(rec_dir.join(format!("{active_rec_id}.nflash")).exists());
+        assert!(rec_dir.join(format!("{active_rec_id}.g1.nflash")).exists());
+        assert!(rec_dir.join(format!("{active_rec_id}.json")).exists());
 
         // Overwrite existing file atomically and verify recovery cleanup
         assert!(editor.save(false));
         assert!(!editor.dirty());
-        assert!(!rec_dir.join(format!("{active_rec_id}.nflash")).exists());
+        assert!(!rec_dir.join(format!("{active_rec_id}.g1.nflash")).exists());
+        assert!(!rec_dir.join(format!("{active_rec_id}.json")).exists());
 
         // Reopen from Unicode long path in a fresh Editor instance and verify round-trip
         let mut reopened = Editor::from_project(&ctx, Project::blank());
@@ -1502,5 +1518,27 @@ mod tests {
             rank_native_wgpu_adapter(&modern_igpu_dx12, true, "windows")
                 < rank_native_wgpu_adapter(&discrete_dx12, true, "windows")
         );
+    }
+
+    #[test]
+    fn t511_ed122_atomic_replace_file_bounds_long_ascii_and_multibyte_utf8_names() {
+        let dir = std::env::temp_dir().join(format!("neoflash-ed122-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long_ascii = format!("{}.nflash", "a".repeat(242));
+        assert_eq!(long_ascii.len(), 249);
+        let dst_ascii = dir.join(&long_ascii);
+        atomic_replace_file(&dst_ascii, b"hello-249").expect("249-byte ASCII filename atomic save");
+        assert_eq!(std::fs::read(&dst_ascii).unwrap(), b"hello-249");
+
+        // Multi-byte Cyrillic (2 bytes/char) + CJK (3 bytes/char) boundary safety around 64 bytes!
+        let multibyte_base = format!("{}{}.nflash", "я".repeat(31), "漢".repeat(30));
+        assert!(multibyte_base.len() > 150);
+        let temp_name = bounded_atomic_temp_name(&multibyte_base, 42424, 99);
+        assert!(temp_name.len() < 120);
+        let dst_utf8 = dir.join(&multibyte_base);
+        atomic_replace_file(&dst_utf8, b"utf8-ok").expect("multibyte long filename atomic save");
+        assert_eq!(std::fs::read(&dst_utf8).unwrap(), b"utf8-ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

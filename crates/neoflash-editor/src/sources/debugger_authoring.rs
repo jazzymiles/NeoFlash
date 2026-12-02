@@ -337,13 +337,31 @@ impl Editor {
             let evaluator = ExprEvaluator { scopes: &scopes };
             match evaluator.eval(cond) {
                 Ok(v) if v.is_truthy() => {}
-                _ => return false,
+                Ok(_) => return false,
+                Err(err) => {
+                    self.message_event(
+                        crate::output_pipeline::OutputSeverity::Warning,
+                        crate::output_pipeline::OutputSource::Debugger,
+                        format!("Breakpoint condition error at {key}:{line} (`{cond}`): {err}"),
+                        None,
+                    );
+                    return true;
+                }
             }
         }
 
         if let Some(prop) = spec.watch_property.as_deref() {
-            let Ok(current_val) = self.evaluate_debugger_expression(prop) else {
-                return false;
+            let current_val = match self.evaluate_debugger_expression(prop) {
+                Ok(val) => val,
+                Err(err) => {
+                    self.message_event(
+                        crate::output_pipeline::OutputSeverity::Warning,
+                        crate::output_pipeline::OutputSource::Debugger,
+                        format!("Breakpoint watch error at {key}:{line} (`{prop}`): {err}"),
+                        None,
+                    );
+                    return true;
+                }
             };
             let changed = self.with_authoring_state_mut(|state| {
                 let watch_key = (key.clone(), line, prop.to_owned());
@@ -467,6 +485,106 @@ impl Editor {
         if segments.is_empty() {
             return Err("Variable path must not be empty".to_owned());
         }
+        let trimmed = new_value.trim();
+        let has_authored_scopes =
+            self.with_authoring_state(|state| !state.paused_scopes.is_empty());
+        if !has_authored_scopes
+            && let Some(snapshot) = self.debugger.snapshot()
+            && snapshot.state == crate::debugger_protocol::DebugState::Paused
+        {
+            crate::debugger_protocol::parse_debug_call_argument(trimmed)?;
+            let frame = snapshot.selected_frame.unwrap_or(0);
+            let inspection = self.debugger.inspection();
+            let pause_generation = inspection.pause_generation;
+            let target = if segments.len() == 1 {
+                let name = &segments[0];
+                if let Some(local) = inspection.locals.iter().find(|l| l.name == *name) {
+                    if local.accessor || !local.writable {
+                        return Err(format!(
+                            "Variable '{name}' is not writable in scope '{}'",
+                            local.scope
+                        ));
+                    }
+                    crate::debugger::DebugEditTarget::ScopeVariable {
+                        pause_generation,
+                        frame,
+                        scope_number: local.scope_number,
+                        variable_name: local.name.clone(),
+                    }
+                } else if let Some(local) = snapshot.locals.iter().find(|l| l.name == *name) {
+                    if local.accessor {
+                        return Err(format!(
+                            "Variable '{name}' is an accessor and cannot be edited directly"
+                        ));
+                    }
+                    crate::debugger::DebugEditTarget::ScopeVariable {
+                        pause_generation,
+                        frame,
+                        scope_number: scope_idx,
+                        variable_name: local.name.clone(),
+                    }
+                } else {
+                    return Err(format!("Variable '{var_path}' not found in paused scope"));
+                }
+            } else {
+                let root = &segments[0];
+                let root_local = inspection
+                    .locals
+                    .iter()
+                    .find(|l| l.name == *root)
+                    .ok_or_else(|| format!("Variable '{root}' not found in paused scope"))?;
+                let mut cur_oid = root_local
+                    .object_id
+                    .clone()
+                    .ok_or_else(|| format!("Variable '{root}' is not an inspectable object"))?;
+                for seg in &segments[1..segments.len() - 1] {
+                    let props = inspection.object_properties.get(&cur_oid).ok_or_else(|| {
+                        format!(
+                            "Expand '{root}' in Debugger before editing nested property '{var_path}'"
+                        )
+                    })?;
+                    let prop = props
+                        .iter()
+                        .find(|p| p.name == *seg || p.name == format!("[{seg}]"))
+                        .ok_or_else(|| format!("Property '{seg}' not found on '{var_path}'"))?;
+                    cur_oid = prop
+                        .object_id
+                        .clone()
+                        .ok_or_else(|| format!("Property '{seg}' is not an object"))?;
+                }
+                let leaf = segments.last().unwrap();
+                let props = inspection.object_properties.get(&cur_oid).ok_or_else(|| {
+                    format!(
+                        "Expand '{root}' in Debugger before editing nested property '{var_path}'"
+                    )
+                })?;
+                let leaf_prop = props
+                    .iter()
+                    .find(|p| p.name == *leaf || p.name == format!("[{leaf}]"))
+                    .ok_or_else(|| format!("Property '{leaf}' not found on '{var_path}'"))?;
+                if leaf_prop.accessor || !leaf_prop.writable {
+                    return Err(format!("Property '{var_path}' is not writable"));
+                }
+                crate::debugger::DebugEditTarget::ObjectProperty {
+                    pause_generation,
+                    frame,
+                    object_id: cur_oid,
+                    property_name: leaf_prop.name.clone(),
+                }
+            };
+            let sent = self.commit_debug_inline_edit(crate::debugger::DebugInlineEdit {
+                row_key: var_path.trim().to_owned(),
+                target,
+                initial: String::new(),
+                draft: trimmed.to_owned(),
+                focus: false,
+            });
+            if !sent {
+                return Err("Debugger is disconnected or busy; try again.".to_owned());
+            }
+            return Ok(trimmed.to_owned());
+        }
+
         let result = self.with_authoring_state_mut(|state| {
             let scope = state
                 .paused_scopes
@@ -476,7 +594,6 @@ impl Editor {
                 find_variable_in_slice_mut(&mut scope.variables, &segments).ok_or_else(|| {
                     format!("Variable '{var_path}' not found in scope '{}'", scope.name)
                 })?;
-            let trimmed = new_value.trim();
             var.value = trimmed.to_owned();
             if var.children.is_empty() {
                 if trimmed == "true" || trimmed == "false" {
@@ -949,11 +1066,18 @@ impl Editor {
                                     apply_var_edit = true;
                                 }
                             });
-                            if apply_var_edit {
-                                let _ = self.set_debugger_variable_value(
+                            if apply_var_edit
+                                && let Err(err) = self.set_debugger_variable_value(
                                     0,
                                     var_path_draft.trim(),
                                     &var_value_draft,
+                                )
+                            {
+                                self.message_event(
+                                    crate::output_pipeline::OutputSeverity::Error,
+                                    crate::output_pipeline::OutputSource::Debugger,
+                                    err,
+                                    None,
                                 );
                             }
                             for (scope_idx, scope) in scopes.iter().enumerate() {

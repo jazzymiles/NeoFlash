@@ -33,6 +33,12 @@ pub(crate) fn prune_closed_session_layer_state(closed_session_key: &str) {
 struct LayerClipboard {
     layers: Vec<Layer>,
     frames: u32,
+    source_session: String,
+    scripts: Vec<FrameScript>,
+    donor_symbols: Vec<Symbol>,
+    donor_scene_ids: HashSet<String>,
+    donor_resources: Vec<ResourceUnit>,
+    donor_sources: Vec<SourceUnit>,
 }
 fn blank_layer(name: String, role: LayerRole, parent: Option<Id>) -> Layer {
     Layer {
@@ -1375,7 +1381,7 @@ impl Editor {
     }
 
     fn layer_clipboard_id(&self) -> egui::Id {
-        egui::Id::new(("layer-clipboard", &self.clipboard.session))
+        egui::Id::new("neoflash-shared-layer-clipboard")
     }
     fn layer_change(&mut self, change: impl FnOnce(&mut Project, &str)) {
         self.finish_edits();
@@ -1383,16 +1389,12 @@ impl Editor {
         let symbol = self.symbol_id().to_owned();
         let mut candidate = self.project.clone();
         change(&mut candidate, &symbol);
+        crate::timeline_commands::preserve_orphaned_video_resource_sources(
+            &self.project,
+            &mut candidate,
+        );
         candidate.prune_motion_guides();
-        candidate.upgrade_format_for_features();
-        if candidate
-            .symbols
-            .iter()
-            .flat_map(|s| &s.timeline.layers)
-            .any(|l| !l.properties.is_default())
-        {
-            candidate.format_version = candidate.format_version.max(4);
-        }
+        crate::timeline_commands::upgrade_all_format_versions(&mut candidate);
         if let Err(error) = candidate.validate() {
             self.message(error.to_string());
             return;
@@ -1424,6 +1426,9 @@ impl Editor {
                 .and_then(|l| l.properties.parent.clone())
                 .filter(|id| !removed.contains(id));
             timeline.layers.retain(|l| !removed.contains(&l.id));
+            timeline
+                .scripts
+                .retain(|s| !s.layer.as_ref().is_some_and(|id| removed.contains(id)));
             for layer in &mut timeline.layers {
                 if layer
                     .properties
@@ -1457,7 +1462,7 @@ impl Editor {
             }
         });
     }
-    pub(crate) fn copy_timeline_layers(&self, ctx: &egui::Context, index: usize) {
+    fn build_layer_clipboard(&self, index: usize) -> LayerClipboard {
         let timeline = &self.symbol().timeline;
         let targets = self.target_layer_indices(index);
         let mut indices = BTreeSet::new();
@@ -1468,19 +1473,134 @@ impl Editor {
                 }
             }
         }
-        let layers = indices
+        let layers: Vec<Layer> = indices
             .into_iter()
             .map(|i| timeline.layers[i].clone())
             .collect();
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                self.layer_clipboard_id(),
-                LayerClipboard {
-                    layers,
-                    frames: timeline.frame_count,
-                },
-            )
-        });
+        let copied_layer_ids: HashSet<&str> = layers.iter().map(|l| l.id.as_str()).collect();
+        let scripts: Vec<FrameScript> = timeline
+            .scripts
+            .iter()
+            .filter(|s| {
+                s.layer
+                    .as_deref()
+                    .is_some_and(|lid| copied_layer_ids.contains(lid))
+            })
+            .cloned()
+            .collect();
+
+        let mut seeds = crate::clipboard::SeedAssetRefs::default();
+        if !scripts.is_empty() {
+            seeds.needs_sources = true;
+        }
+        for layer in &layers {
+            for kf in &layer.keyframes {
+                seeds.record_keyframe(kf);
+            }
+        }
+
+        let mut reachable_syms = HashSet::<String>::new();
+        let mut stack = seeds.symbol_ids.clone();
+        let mut linkage_roots_seeded = false;
+        loop {
+            while let Some(sid) = stack.pop() {
+                if self.project.is_scene(&sid) || !reachable_syms.insert(sid.clone()) {
+                    continue;
+                }
+                if let Some(sym) = self.project.symbol(&sid) {
+                    if !sym.timeline.scripts.is_empty()
+                        || sym.class_name.is_some()
+                        || sym.linkage_id.is_some()
+                    {
+                        seeds.needs_sources = true;
+                    }
+                    for sym_layer in &sym.timeline.layers {
+                        for kf in &sym_layer.keyframes {
+                            let prev = seeds.symbol_ids.len();
+                            seeds.record_keyframe(kf);
+                            for new_sid in &seeds.symbol_ids[prev..] {
+                                stack.push(new_sid.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if seeds.needs_sources && !linkage_roots_seeded {
+                linkage_roots_seeded = true;
+                stack.extend(
+                    self.project
+                        .symbols
+                        .iter()
+                        .filter(|symbol| {
+                            symbol.linkage_id.is_some() && !self.project.is_scene(&symbol.id)
+                        })
+                        .map(|symbol| symbol.id.clone()),
+                );
+                continue;
+            }
+            break;
+        }
+
+        let needed_res: HashSet<&str> = seeds.resource_ids.iter().map(String::as_str).collect();
+        let donor_resources: Vec<ResourceUnit> = self
+            .project
+            .resources
+            .iter()
+            .filter(|r| {
+                needed_res.contains(r.id.as_str())
+                    || (!seeds.font_families.is_empty()
+                        && (neoflash_core::is_font_resource_unit(r)
+                            || r.path.eq_ignore_ascii_case("fonts/embedding.json")))
+                    || (!seeds.swatch_ids.is_empty()
+                        && r.path.eq_ignore_ascii_case(
+                            neoflash_core::Project::GLOBAL_SWATCHES_RESOURCE_PATH,
+                        ))
+                    || (!seeds.style_ids.is_empty()
+                        && r.path.eq_ignore_ascii_case(
+                            neoflash_core::Project::VECTOR_STYLES_RESOURCE_PATH,
+                        ))
+                    || (!reachable_syms.is_empty()
+                        && r.path.eq_ignore_ascii_case(
+                            neoflash_core::Project::SHARED_LIBRARIES_RESOURCE_PATH,
+                        ))
+            })
+            .cloned()
+            .collect();
+
+        let mut donor_scene_ids = HashSet::<String>::new();
+        donor_scene_ids.insert(self.project.root.clone());
+        donor_scene_ids.extend(self.project.scenes.iter().cloned());
+
+        let donor_symbols: Vec<Symbol> = self
+            .project
+            .symbols
+            .iter()
+            .filter(|s| reachable_syms.contains(&s.id))
+            .cloned()
+            .collect();
+
+        LayerClipboard {
+            layers,
+            frames: timeline.frame_count,
+            source_session: self.clipboard.session.clone(),
+            scripts,
+            donor_symbols,
+            donor_scene_ids,
+            donor_resources,
+            donor_sources: if seeds.needs_sources {
+                self.project.sources.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+    pub(crate) fn copy_timeline_layers(&self, ctx: &egui::Context, index: usize) {
+        let clip = self.build_layer_clipboard(index);
+        ctx.data_mut(|data| data.insert_temp(self.layer_clipboard_id(), clip));
+    }
+    pub(crate) fn duplicate_timeline_layers(&mut self, index: usize) {
+        let copy = self.build_layer_clipboard(index);
+        self.paste_timeline_layers(copy, index);
     }
     fn paste_timeline_layers_at(
         &mut self,
@@ -1490,58 +1610,215 @@ impl Editor {
         let count = clipboard.layers.len();
         let before_len = self.symbol().timeline.layers.len();
         let pos = insert_pos.min(before_len);
-        self.layer_change(move |project, symbol| {
-            let timeline = &mut project.symbol_mut(symbol).unwrap().timeline;
-            let mut layers = clipboard.layers;
-            let mut mapping = HashMap::new();
-            for layer in &layers {
-                mapping.insert(layer.id.clone(), new_id("layer"));
-                for element in layer.keyframes.iter().flat_map(|k| &k.elements) {
-                    mapping
-                        .entry(element.id.clone())
-                        .or_insert_with(|| new_id("object"));
+        let active_session = self.clipboard.session.clone();
+        let mut import_error: Option<String> = None;
+        self.layer_change(|project, symbol| {
+            let mut seeds = crate::clipboard::SeedAssetRefs::default();
+            if !clipboard.scripts.is_empty() {
+                seeds.needs_sources = true;
+            }
+            for layer in &clipboard.layers {
+                for kf in &layer.keyframes {
+                    seeds.record_keyframe(kf);
                 }
             }
+            let cross_document = clipboard.source_session != active_session
+                || seeds
+                    .symbol_ids
+                    .iter()
+                    .any(|sid| project.symbol(sid).is_none())
+                || seeds
+                    .resource_ids
+                    .iter()
+                    .any(|rid| project.resources.iter().all(|r| &r.id != rid));
+            let imported_maps = if cross_document {
+                let donor_scenes: HashSet<&str> = clipboard
+                    .donor_scene_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                match crate::clipboard::import_cross_document_assets(
+                    project,
+                    &clipboard.donor_symbols,
+                    &donor_scenes,
+                    &clipboard.donor_resources,
+                    &clipboard.donor_sources,
+                    seeds,
+                ) {
+                    Ok(maps) => Some(maps),
+                    Err(err) => {
+                        import_error = Some(format!("Layer paste failed: {err}"));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let has_scripts = !clipboard.scripts.is_empty()
+                || clipboard
+                    .layers
+                    .iter()
+                    .flat_map(|l| &l.keyframes)
+                    .flat_map(|k| &k.elements)
+                    .any(|e| !e.scripts.is_empty());
+            if has_scripts && !project.has_program() {
+                project.enable_program();
+            }
+
+            let mut occupied_ids = imported_maps
+                .as_ref()
+                .map(|m| m.occupied_ids.clone())
+                .unwrap_or_else(|| crate::clipboard::collect_occupied_project_ids(project));
+
+            let mut layers = clipboard.layers;
+            let mut layer_map = HashMap::<Id, Id>::new();
+            for layer in &layers {
+                let fresh_lid = crate::clipboard::alloc_unique_id("layer", &mut occupied_ids);
+                layer_map.insert(layer.id.clone(), fresh_lid);
+            }
+
             for layer in &mut layers {
-                layer.id = mapping[&layer.id].clone();
+                let mut elem_map = HashMap::<Id, Id>::new();
+                let mut ik_map = HashMap::<Id, Id>::new();
+                let mut bone_map = HashMap::<Id, Id>::new();
+                for kf in &layer.keyframes {
+                    for element in &kf.elements {
+                        elem_map.entry(element.id.clone()).or_insert_with(|| {
+                            crate::clipboard::alloc_unique_id("object", &mut occupied_ids)
+                        });
+                    }
+                    for arm in &kf.ik_armatures {
+                        ik_map.entry(arm.id.clone()).or_insert_with(|| {
+                            crate::clipboard::alloc_unique_id("ik", &mut occupied_ids)
+                        });
+                        for bone in &arm.bones {
+                            bone_map.entry(bone.id.clone()).or_insert_with(|| {
+                                crate::clipboard::alloc_unique_id("bone", &mut occupied_ids)
+                            });
+                        }
+                    }
+                }
+
+                layer.id = layer_map[&layer.id].clone();
                 layer.name = format!("{} copy", layer.name);
                 layer.properties.parent = layer
                     .properties
                     .parent
                     .as_ref()
-                    .and_then(|id| mapping.get(id).cloned());
+                    .and_then(|id| layer_map.get(id).cloned());
                 layer.properties.mask = layer
                     .properties
                     .mask
                     .as_ref()
-                    .and_then(|id| mapping.get(id).cloned());
-                layer.properties.motion_guide = layer
-                    .properties
-                    .motion_guide
-                    .as_ref()
-                    .map(|id| mapping.get(id).cloned().unwrap_or_else(|| id.clone()));
+                    .and_then(|id| layer_map.get(id).cloned());
+                layer.properties.motion_guide =
+                    layer.properties.motion_guide.as_ref().and_then(|id| {
+                        layer_map.get(id).cloned().or_else(|| {
+                            project.symbol(symbol).and_then(|s| {
+                                s.timeline
+                                    .layers
+                                    .iter()
+                                    .find(|l| &l.id == id && l.properties.role == LayerRole::Guide)
+                                    .map(|l| l.id.clone())
+                            })
+                        })
+                    });
                 layer.properties.linked_layer = layer
                     .properties
                     .linked_layer
                     .as_ref()
-                    .and_then(|id| mapping.get(id).cloned());
+                    .and_then(|id| layer_map.get(id).cloned());
+
                 for group in &mut layer.properties.groups {
-                    group.id = new_id("group");
+                    group.id = crate::clipboard::alloc_unique_id("group", &mut occupied_ids);
                     for member in &mut group.members {
-                        *member = mapping[member].clone();
+                        if let Some(mapped) = elem_map.get(member) {
+                            *member = mapped.clone();
+                        }
                     }
                 }
+
+                let sym_map = imported_maps.as_ref().map(|m| &m.sym_map);
+                let res_map = imported_maps.as_ref().map(|m| &m.res_map);
                 for key in &mut layer.keyframes {
-                    key.remap_motion_element_ids(&mapping);
-                    for element in &mut key.elements {
-                        element.id = mapping[&element.id].clone();
+                    key.remap_all_ids(&elem_map, sym_map, res_map);
+                    for fx in &mut key.vector_effects {
+                        if let Some(blend) = &mut fx.vector_blend
+                            && let Some(tid) = elem_map.get(&blend.target_element_id)
+                        {
+                            blend.target_element_id = tid.clone();
+                        }
+                    }
+                    for arm in &mut key.ik_armatures {
+                        if let Some(new_arm_id) = ik_map.get(&arm.id) {
+                            arm.id = new_arm_id.clone();
+                        }
+                        if let Some(new_eff) = bone_map.get(&arm.effector_bone_id) {
+                            arm.effector_bone_id = new_eff.clone();
+                        }
+                        for bone in &mut arm.bones {
+                            if let Some(new_bid) = bone_map.get(&bone.id) {
+                                bone.id = new_bid.clone();
+                            }
+                            if let Some(pid) = &mut bone.parent_bone_id
+                                && let Some(new_pid) = bone_map.get(pid)
+                            {
+                                *pid = new_pid.clone();
+                            }
+                        }
+                    }
+                    for js in &mut key.ik_joint_specs {
+                        if let Some(new_bid) = bone_map.get(&js.bone_id) {
+                            js.bone_id = new_bid.clone();
+                        }
+                    }
+                    for skin in &mut key.ik_skins {
+                        if let Some(new_arm_id) = ik_map.get(&skin.armature_id) {
+                            skin.armature_id = new_arm_id.clone();
+                        }
+                        for (bid, _, _) in &mut skin.rest_bones {
+                            if let Some(new_bid) = bone_map.get(bid) {
+                                *bid = new_bid.clone();
+                            }
+                        }
+                        for vb in &mut skin.bindings {
+                            for bw in &mut vb.weights {
+                                if let Some(new_bid) = bone_map.get(&bw.bone_id) {
+                                    bw.bone_id = new_bid.clone();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(maps) = &imported_maps {
+                        for app in &mut key.appearances {
+                            crate::clipboard::remap_appearance_refs(
+                                app,
+                                &maps.swatch_map,
+                                &maps.style_map,
+                            );
+                        }
                     }
                 }
             }
+
+            let timeline = &mut project.symbol_mut(symbol).unwrap().timeline;
             timeline.frame_count = timeline.frame_count.max(clipboard.frames);
+            for mut fs in clipboard.scripts {
+                if let Some(old_lid) = &fs.layer
+                    && let Some(new_lid) = layer_map.get(old_lid)
+                {
+                    fs.layer = Some(new_lid.clone());
+                    timeline.scripts.push(fs);
+                }
+            }
             let pos = pos.min(timeline.layers.len());
             timeline.layers.splice(pos..pos, layers);
         });
+        if let Some(err) = import_error {
+            self.message(err);
+            return 0..0;
+        }
         let after_len = self.symbol().timeline.layers.len();
         if after_len == before_len + count {
             pos..(pos + count)
@@ -2038,11 +2315,7 @@ impl Editor {
             ui.close();
         }
         action!("Duplicate layers", {
-            self.copy_timeline_layers(&ctx, index);
-            let copy = ctx
-                .data(|data| data.get_temp::<LayerClipboard>(self.layer_clipboard_id()))
-                .unwrap();
-            self.paste_timeline_layers(copy, index);
+            self.duplicate_timeline_layers(index);
         });
         action!("Cut layers", {
             self.copy_timeline_layers(&ctx, index);
@@ -3079,6 +3352,145 @@ mod tests {
                 .symbols
                 .iter()
                 .any(|s| s.name == "Art symbol" && s.kind == SymbolKind::MovieClip)
+        );
+        editor.project.validate().unwrap();
+    }
+
+    #[test]
+    fn t511_ed66_layer_paste_cross_tab_assets_scripts_side_tables_and_duplicate_preserves_clipboard()
+     {
+        let ctx = egui::Context::default();
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut donor = Project::blank();
+        donor.enable_program();
+        donor.resources.push(
+            ResourceUnit::from_bytes("donor-bmp", "star.png", "image/png", TINY_PNG).unwrap(),
+        );
+        donor.symbols.push(Symbol {
+            id: "badge-sym".into(),
+            name: "Badge".into(),
+            folder: String::new(),
+            kind: SymbolKind::Graphic,
+            timeline: Timeline {
+                guides: Vec::new(),
+                frame_count: 1,
+                layers: vec![Layer {
+                    id: "badge-layer".into(),
+                    name: "Art".into(),
+                    visible: true,
+                    locked: false,
+                    properties: LayerProperties::default(),
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: vec![shape("badge-shape", 0.0)],
+                        ..Default::default()
+                    }],
+                }],
+                scripts: Vec::new(),
+            },
+            class_name: None,
+            linkage_id: None,
+        });
+        let donor_lid = donor.symbols[0].timeline.layers[0].id.clone();
+        donor.symbols[0].timeline.layers[0].name = "DonorHero".into();
+        donor.symbols[0].timeline.layers[0].keyframes[0].elements = vec![
+            Element {
+                id: "inst-1".into(),
+                name: "badge_inst".into(),
+                kind: ElementKind::Instance {
+                    symbol_id: "badge-sym".into(),
+                    playback: InstancePlayback::Loop,
+                },
+                ..Default::default()
+            },
+            Element {
+                id: "bmp-el".into(),
+                name: "star_bmp".into(),
+                kind: ElementKind::Bitmap {
+                    resource_id: "donor-bmp".into(),
+                    width: 1,
+                    height: 1,
+                    smoothing: false,
+                },
+                ..Default::default()
+            },
+        ];
+        donor.symbols[0].timeline.layers[0].keyframes[0]
+            .element_parents
+            .push(ElementParentLink {
+                child_id: "bmp-el".into(),
+                parent_id: "inst-1".into(),
+            });
+        donor.symbols[0].timeline.scripts.push(FrameScript {
+            frame: 0,
+            layer: Some(donor_lid),
+            script: Script {
+                language: ScriptLanguage::ActionScript3,
+                source: "stop();".into(),
+            },
+        });
+        donor.upgrade_format_for_features();
+        donor.validate().unwrap();
+
+        let mut editor = Editor::from_project(&ctx, donor);
+        editor.copy_timeline_layers(&ctx, 0);
+
+        // Switch to a blank second tab, duplicate its own layer first (must NOT clobber LayerClipboard!),
+        // then paste the copied donor layer from Tab 0!
+        editor.open_new_session_tab(&ctx, Project::blank(), None);
+        editor.duplicate_timeline_layers(0);
+        assert_eq!(editor.symbol().timeline.layers.len(), 2);
+
+        let clip = ctx
+            .data(|d| d.get_temp::<LayerClipboard>(editor.layer_clipboard_id()))
+            .expect("Duplicate layers must not overwrite LayerClipboard");
+        assert_eq!(clip.layers[0].name, "DonorHero");
+        editor.paste_timeline_layers_at_top(clip);
+
+        let pasted = editor
+            .symbol()
+            .timeline
+            .layers
+            .iter()
+            .find(|l| l.name == "DonorHero copy")
+            .expect("cross-tab layer pasted");
+        let new_inst_id = pasted.keyframes[0].elements[0].id.clone();
+        let new_bmp_id = pasted.keyframes[0].elements[1].id.clone();
+        assert_ne!(new_inst_id, "inst-1");
+        assert_eq!(
+            pasted.keyframes[0].element_parents,
+            vec![ElementParentLink {
+                child_id: new_bmp_id,
+                parent_id: new_inst_id,
+            }]
+        );
+        assert!(
+            editor
+                .symbol()
+                .timeline
+                .scripts
+                .iter()
+                .any(|s| s.layer.as_deref() == Some(pasted.id.as_str())
+                    && s.script.source == "stop();"),
+            "layer-owned FrameScript carried and remapped to pasted layer"
+        );
+        assert!(
+            editor.project.symbols.iter().any(|s| s.name == "Badge"),
+            "donor symbol imported across tabs"
+        );
+        assert!(
+            editor
+                .project
+                .resources
+                .iter()
+                .any(|r| r.path == "star.png"),
+            "donor bitmap resource imported across tabs"
         );
         editor.project.validate().unwrap();
     }

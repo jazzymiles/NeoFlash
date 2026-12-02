@@ -296,6 +296,9 @@ pub(crate) struct ImportVideoDraft {
     pub(crate) file_path: String,
     pub(crate) in_time: String,
     pub(crate) out_time: String,
+    /// True once the user (or caller) explicitly edits the Out timecode or drags the out-handle
+    /// (`ED-04`), so an explicit `"00:04.00"` trim is never mistaken for an automatic sentinel.
+    pub(crate) out_time_custom: bool,
     /// 0 = Embed in timeline, 1 = Load external video, 2 = Progressive download
     pub(crate) deployment: usize,
     pub(crate) symbol_kind: SymbolKind,
@@ -313,6 +316,7 @@ impl Default for ImportVideoDraft {
             file_path: String::new(),
             in_time: "00:00.00".to_owned(),
             out_time: "00:04.00".to_owned(),
+            out_time_custom: false,
             deployment: 0,
             symbol_kind: SymbolKind::MovieClip,
             codec: "H.264".to_owned(),
@@ -325,16 +329,36 @@ impl Default for ImportVideoDraft {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct VideoPreviewCacheKey {
+#[derive(Clone, PartialEq, Eq)]
+struct VideoSourceCacheKey {
     file_path: String,
     deployment: usize,
     codec: String,
-    in_time: String,
     include_audio: bool,
     base_dir: Option<std::path::PathBuf>,
     staged_present: bool,
     file_len: Option<u64>,
+    file_mtime: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone)]
+struct VideoSourceCache {
+    key: VideoSourceCacheKey,
+    local_file_name: Option<String>,
+    local_media_type: Option<&'static str>,
+    local_raw_bytes: Option<std::sync::Arc<Vec<u8>>>,
+    local_error: Option<String>,
+    stream: Option<std::sync::Arc<neoflash_export::DecodedVideoStream>>,
+    probed_duration_sec: Option<f64>,
+    dims: Option<(u32, u32)>,
+    fps: Option<f32>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VideoPreviewCacheKey {
+    source: VideoSourceCacheKey,
+    in_ms: u32,
+    out_ms: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -342,8 +366,82 @@ struct VideoPreviewCache {
     key: VideoPreviewCacheKey,
     dims: Option<(u32, u32)>,
     fps: Option<f32>,
-    duration_ms: Option<u32>,
+    probed_duration_sec: Option<f64>,
     tex: Option<egui::TextureHandle>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedVideoTrim {
+    pub strip_max_sec: f64,
+    pub in_sec: f64,
+    pub out_sec: f64,
+    pub duration_sec: f64,
+    pub start_offset_ms: u32,
+    pub end_offset_ms: Option<u32>,
+}
+
+pub(crate) fn resolve_import_video_trim(
+    draft: &ImportVideoDraft,
+    probed_duration_sec: Option<f64>,
+) -> ResolvedVideoTrim {
+    let has_custom_out = draft.out_time_custom || draft.out_time.trim() != "00:04.00";
+    let strip_max_sec = probed_duration_sec
+        .unwrap_or_else(|| {
+            if has_custom_out {
+                parse_timecode_seconds(&draft.out_time)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(4.0)
+                    .max(4.0)
+            } else {
+                4.0
+            }
+        })
+        .max(0.2);
+    let default_out_sec = probed_duration_sec.unwrap_or(4.0).max(0.1);
+    let in_sec = parse_timecode_seconds(&draft.in_time)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 36_000.0);
+    let raw_out_sec = if has_custom_out {
+        parse_timecode_seconds(&draft.out_time)
+            .filter(|v| v.is_finite())
+            .unwrap_or(default_out_sec)
+    } else {
+        default_out_sec
+    };
+    let out_sec = raw_out_sec.clamp(in_sec + 0.1, in_sec + 600.0);
+    let duration_sec = (out_sec - in_sec).clamp(0.1, 600.0);
+    let start_offset_ms = (in_sec * 1000.0).round().max(0.0) as u32;
+    let explicit_trim = start_offset_ms > 0
+        || has_custom_out
+        || probed_duration_sec.is_some_and(|src| out_sec + 0.005 < src);
+    let end_offset_ms = explicit_trim.then(|| {
+        (out_sec * 1000.0)
+            .round()
+            .max(f64::from(start_offset_ms + 1)) as u32
+    });
+    ResolvedVideoTrim {
+        strip_max_sec,
+        in_sec,
+        out_sec,
+        duration_sec,
+        start_offset_ms,
+        end_offset_ms,
+    }
+}
+
+#[cfg(test)]
+static VIDEO_LOCAL_DISK_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_video_local_disk_reads_for_test() {
+    VIDEO_LOCAL_DISK_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn video_local_disk_reads_for_test() -> usize {
+    VIDEO_LOCAL_DISK_READS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Height of the trim strip under the preview (artwork).
@@ -352,6 +450,10 @@ const TRIM_STRIP: f32 = 24.0;
 /// `Import video` has one size per density before and after a file is probed.
 pub(crate) fn import_video_dialog_size(ctx: &egui::Context) -> egui::Vec2 {
     fixed_dialog_size(ctx, metrics::dialog_l(), metrics::dialog_l_height())
+}
+
+fn source_cache_id() -> egui::Id {
+    egui::Id::new("nf2-import-video-source-cache")
 }
 
 fn preview_cache_id() -> egui::Id {
@@ -505,6 +607,8 @@ fn decoded_video_dimensions(stream: Option<&neoflash_export::DecodedVideoStream>
 }
 
 fn read_local_video_file(path: &Path) -> Result<LocalVideoFile, String> {
+    #[cfg(test)]
+    VIDEO_LOCAL_DISK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let file = std::fs::File::open(path)
         .map_err(|error| format!("Could not read video '{}': {error}", path.display()))?;
     let byte_limit = neoflash_core::MAX_RESOURCE_BYTES;
@@ -580,9 +684,19 @@ fn find_identical_video_resource<'a>(
     media_type: &str,
     raw_bytes: &[u8],
 ) -> Option<&'a ResourceUnit> {
+    find_identical_video_resource_with_deployment(resources, media_type, raw_bytes, None)
+}
+
+fn find_identical_video_resource_with_deployment<'a>(
+    resources: &'a [ResourceUnit],
+    media_type: &str,
+    raw_bytes: &[u8],
+    expected_deployment: Option<VideoDeploymentMode>,
+) -> Option<&'a ResourceUnit> {
     resources.iter().find(|resource| {
         resource.is_video()
             && resource.media_type.eq_ignore_ascii_case(media_type)
+            && resource.video_source.as_ref().map(|vs| vs.deployment) == expected_deployment
             && resource
                 .decoded_bytes()
                 .is_ok_and(|existing| existing.as_slice() == raw_bytes)
@@ -729,7 +843,7 @@ impl Editor {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         let bytes = unit.decoded_bytes().unwrap_or_default();
-        let source = if bytes.is_empty() {
+        let source = if bytes.is_empty() || unit.video_source.is_some() {
             neoflash_core::timeline_video::resolve_video_resource_source(&self.project, &unit.id)
         } else {
             None
@@ -842,46 +956,69 @@ impl Editor {
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
-        let local = if draft.deployment == 2 {
+        let (local, probed_stream, probed_duration_sec) = if draft.deployment == 2 {
             validate_progressive_video_url(raw_input)?;
-            None
+            let source_cache = self.resolve_cached_video_source(ctx, &draft, false);
+            let duration = source_cache.probed_duration_sec.or_else(|| {
+                probe_video_duration_seconds_with_base(
+                    raw_input,
+                    draft.deployment,
+                    base_dir.as_deref(),
+                )
+            });
+            (None, source_cache.stream, duration)
         } else {
-            Some(read_local_video_file(&expand_import_path(raw_input))?)
+            let source_key = self.build_video_source_cache_key(&draft, base_dir.clone());
+            let cached = ctx
+                .data(|d| d.get_temp::<VideoSourceCache>(source_cache_id()))
+                .filter(|c| c.key == source_key);
+            if let Some(cached) = cached {
+                if let Some(err) = cached.local_error {
+                    return Err(err);
+                }
+                if let (Some(file_name), Some(media_type), Some(raw_bytes)) = (
+                    cached.local_file_name,
+                    cached.local_media_type,
+                    cached.local_raw_bytes,
+                ) {
+                    (
+                        Some((file_name, media_type, raw_bytes)),
+                        cached.stream,
+                        cached.probed_duration_sec,
+                    )
+                } else {
+                    let local = read_local_video_file(&expand_import_path(raw_input))?;
+                    let stream = local.decode().map(std::sync::Arc::new);
+                    let duration = local.duration_seconds(stream.as_deref());
+                    (
+                        Some((
+                            local.file_name,
+                            local.media_type,
+                            std::sync::Arc::new(local.raw_bytes),
+                        )),
+                        stream,
+                        duration,
+                    )
+                }
+            } else {
+                let local = read_local_video_file(&expand_import_path(raw_input))?;
+                let stream = local.decode().map(std::sync::Arc::new);
+                let duration = local.duration_seconds(stream.as_deref());
+                (
+                    Some((
+                        local.file_name,
+                        local.media_type,
+                        std::sync::Arc::new(local.raw_bytes),
+                    )),
+                    stream,
+                    duration,
+                )
+            }
         };
-        let probed_stream = if let Some(local) = &local {
-            local.decode()
-        } else {
-            self.resolve_import_video_stream(&draft, false)
-        };
-        let probed_duration_sec = if let Some(local) = &local {
-            local.duration_seconds(probed_stream.as_ref())
-        } else {
-            probe_video_duration_seconds_with_base(raw_input, draft.deployment, base_dir.as_deref())
-                .or_else(|| decoded_video_duration_seconds(probed_stream.as_ref()))
-        };
-        let default_out_sec = probed_duration_sec.unwrap_or(4.0).max(0.1);
-        let in_sec = parse_timecode_seconds(&draft.in_time)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 36_000.0);
-        let raw_out_sec = if draft.out_time.trim() == "00:04.00" {
-            probed_duration_sec.unwrap_or(4.0)
-        } else {
-            parse_timecode_seconds(&draft.out_time)
-                .filter(|v| v.is_finite())
-                .unwrap_or(default_out_sec)
-        };
-        let out_sec = raw_out_sec.clamp(in_sec + 0.1, in_sec + 600.0);
-        let duration_sec = (out_sec - in_sec).clamp(0.1, 600.0);
-        let start_offset_ms = (in_sec * 1000.0).round().max(0.0) as u32;
-        let explicit_trim = start_offset_ms > 0
-            || draft.out_time.trim() != "00:04.00"
-            || probed_duration_sec.is_some_and(|src| out_sec + 0.005 < src);
-        let end_offset_ms = explicit_trim.then(|| {
-            (out_sec * 1000.0)
-                .round()
-                .max(f64::from(start_offset_ms + 1)) as u32
-        });
+        let resolved_trim = resolve_import_video_trim(&draft, probed_duration_sec);
+        let duration_sec = resolved_trim.duration_sec;
+        let start_offset_ms = resolved_trim.start_offset_ms;
+        let end_offset_ms = resolved_trim.end_offset_ms;
 
         let mut candidate = self.project.clone();
         let (res_id, rel_path, file_name, resource, video_span) = if draft.deployment == 2 {
@@ -910,14 +1047,14 @@ impl Editor {
                 raw_input.as_bytes(),
             );
             let res_id = new_id("res");
-            let resource = ResourceUnit {
-                id: res_id.clone(),
-                path: rel_path.clone(),
-                media_type: media_type.to_owned(),
-                data_base64: String::new().into(),
-                bitmap_export: None,
-                audio_export: None,
-            };
+            let resource = ResourceUnit::new_video_source(
+                res_id.clone(),
+                rel_path.clone(),
+                media_type,
+                VideoDeploymentMode::Progressive,
+                raw_input.to_owned(),
+            )
+            .map_err(|e| e.to_string())?;
             let span = TimelineVideoSpan {
                 resource: res_id.clone(),
                 sync: VideoSyncMode::Event,
@@ -938,28 +1075,42 @@ impl Editor {
                 span,
             )
         } else {
-            let local = local.expect("local video was read before probing");
-            let LocalVideoFile {
-                file_name,
-                media_type,
-                raw_bytes,
-            } = local;
+            let (file_name, media_type, raw_bytes) =
+                local.expect("local video was read before probing");
+            let raw_slice = raw_bytes.as_slice();
             let preferred_path = format!("video/{file_name}");
-            let identical =
-                find_identical_video_resource(&candidate.resources, media_type, &raw_bytes);
+            let expected_vs_mode = (draft.deployment == 1).then_some(VideoDeploymentMode::External);
+            let identical = find_identical_video_resource_with_deployment(
+                &candidate.resources,
+                media_type,
+                raw_slice,
+                expected_vs_mode,
+            );
             let (res_id, rel_path, resource) = if let Some(existing) = identical {
+                if draft.deployment == 1 {
+                    validate_external_video_path(&existing.path)?;
+                }
                 (existing.id.clone(), existing.path.clone(), None)
             } else {
                 let rel_path =
-                    unique_video_resource_path(&candidate.resources, &preferred_path, &raw_bytes);
+                    unique_video_resource_path(&candidate.resources, &preferred_path, raw_slice);
+                if draft.deployment == 1 {
+                    validate_external_video_path(&rel_path)?;
+                }
                 let res_id = new_id("res");
-                let resource = ResourceUnit::from_bytes(
+                let mut resource = ResourceUnit::from_bytes(
                     res_id.clone(),
                     rel_path.clone(),
                     media_type,
-                    &raw_bytes,
+                    raw_slice,
                 )
                 .map_err(|e| e.to_string())?;
+                if draft.deployment == 1 {
+                    resource.video_source = Some(neoflash_core::ResourceVideoSource {
+                        deployment: VideoDeploymentMode::External,
+                        source_url_or_path: rel_path.clone(),
+                    });
+                }
                 (res_id, rel_path, Some(resource))
             };
             let (deployment, sync, external_path) = if draft.deployment == 1 {
@@ -1304,21 +1455,16 @@ impl Editor {
         stream.frame_at_placement(&placement).map(|(_, f)| f)
     }
 
-    fn resolve_cached_video_preview(
-        &mut self,
-        ctx: &egui::Context,
+    fn build_video_source_cache_key(
+        &self,
         draft: &ImportVideoDraft,
-    ) -> VideoPreviewCache {
+        base_dir: Option<PathBuf>,
+    ) -> VideoSourceCacheKey {
         let raw_input = draft.file_path.trim().to_owned();
-        let base_dir = self
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
         let staged_present = !raw_input.is_empty()
             && neoflash_export::lookup_staged_progressive_video_bytes(&raw_input).is_some();
-        let file_len = if raw_input.is_empty() {
-            None
+        let (file_len, file_mtime) = if raw_input.is_empty() {
+            (None, None)
         } else {
             let expanded = expand_import_path(&raw_input);
             let candidate = if expanded.is_file() {
@@ -1335,34 +1481,141 @@ impl Editor {
                     .map(|dir| dir.join(&raw_input))
                     .filter(|p| p.is_file())
             };
-            candidate.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            candidate
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or((None, None), |m| (Some(m.len()), m.modified().ok()))
         };
-        let key = VideoPreviewCacheKey {
+        VideoSourceCacheKey {
             file_path: raw_input,
             deployment: draft.deployment,
             codec: draft.codec.clone(),
-            in_time: draft.in_time.clone(),
             include_audio: draft.include_audio,
             base_dir,
             staged_present,
             file_len,
+            file_mtime,
+        }
+    }
+
+    fn resolve_cached_video_source(
+        &mut self,
+        ctx: &egui::Context,
+        draft: &ImportVideoDraft,
+        allow_network_fetch: bool,
+    ) -> VideoSourceCache {
+        let base_dir = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let key = self.build_video_source_cache_key(draft, base_dir.clone());
+        if let Some(existing) = ctx.data(|d| d.get_temp::<VideoSourceCache>(source_cache_id()))
+            && existing.key == key
+        {
+            return existing;
+        }
+
+        let raw_input = key.file_path.as_str();
+        let mut local_file_name = None;
+        let mut local_media_type = None;
+        let mut local_raw_bytes = None;
+        let mut local_error = None;
+        let mut stream = None;
+        let mut probed_duration_sec = None;
+
+        if !raw_input.is_empty() {
+            if draft.deployment == 2 {
+                stream = self
+                    .resolve_import_video_stream(draft, allow_network_fetch)
+                    .map(std::sync::Arc::new);
+                probed_duration_sec = probe_video_duration_seconds_with_base(
+                    raw_input,
+                    draft.deployment,
+                    base_dir.as_deref(),
+                )
+                .or_else(|| decoded_video_duration_seconds(stream.as_deref()));
+            } else {
+                let expanded = expand_import_path(raw_input);
+                let resolved_path = if expanded.is_file() {
+                    Some(expanded)
+                } else {
+                    base_dir
+                        .as_deref()
+                        .map(|dir| dir.join(raw_input))
+                        .filter(|p| p.is_file())
+                };
+                if let Some(path) = resolved_path {
+                    match read_local_video_file(&path) {
+                        Ok(local) => {
+                            let decoded = local.decode().map(std::sync::Arc::new);
+                            probed_duration_sec = local.duration_seconds(decoded.as_deref());
+                            local_file_name = Some(local.file_name);
+                            local_media_type = Some(local.media_type);
+                            local_raw_bytes = Some(std::sync::Arc::new(local.raw_bytes));
+                            stream = decoded;
+                        }
+                        Err(err) => {
+                            local_error = Some(err);
+                        }
+                    }
+                } else if let Some(staged) =
+                    neoflash_export::lookup_staged_progressive_video_bytes(raw_input)
+                {
+                    let mime_type = progressive_preview_mime(raw_input, &draft.codec);
+                    stream =
+                        neoflash_export::decode_video_stream_bytes(raw_input, mime_type, &staged)
+                            .ok()
+                            .map(std::sync::Arc::new);
+                    probed_duration_sec = probe_video_bytes_duration_ms(&staged)
+                        .map(|ms| f64::from(ms) / 1000.0)
+                        .or_else(|| decoded_video_duration_seconds(stream.as_deref()));
+                }
+            }
+        }
+
+        let dims = stream
+            .as_deref()
+            .filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| (s.width, s.height));
+        let fps = stream
+            .as_deref()
+            .filter(|s| s.fps.is_finite() && s.fps > 0.0)
+            .map(|s| s.fps);
+        let cache = VideoSourceCache {
+            key,
+            local_file_name,
+            local_media_type,
+            local_raw_bytes,
+            local_error,
+            stream,
+            probed_duration_sec,
+            dims,
+            fps,
+        };
+        ctx.data_mut(|d| d.insert_temp(source_cache_id(), cache.clone()));
+        cache
+    }
+
+    fn resolve_cached_video_preview(
+        &mut self,
+        ctx: &egui::Context,
+        draft: &ImportVideoDraft,
+    ) -> VideoPreviewCache {
+        let source = self.resolve_cached_video_source(ctx, draft, true);
+        let trim = resolve_import_video_trim(draft, source.probed_duration_sec);
+        let in_ms = trim.start_offset_ms;
+        let out_ms = trim.end_offset_ms;
+        let key = VideoPreviewCacheKey {
+            source: source.key.clone(),
+            in_ms,
+            out_ms,
         };
         if let Some(existing) = ctx.data(|d| d.get_temp::<VideoPreviewCache>(preview_cache_id()))
             && existing.key == key
         {
             return existing;
         }
-        let stream = self.resolve_import_video_stream(draft, true);
-        let (dims, fps, duration_ms, tex) = if let Some(stream) = stream {
-            let dims =
-                (stream.width > 0 && stream.height > 0).then_some((stream.width, stream.height));
-            let fps = (stream.fps.is_finite() && stream.fps > 0.0).then_some(stream.fps);
-            let duration_ms = (stream.duration_ms > 0).then_some(stream.duration_ms);
-            let in_ms = (parse_timecode_seconds(&draft.in_time).unwrap_or(0.0) * 1000.0)
-                .round()
-                .max(0.0) as u32;
-            let out_ms = parse_timecode_seconds(&draft.out_time)
-                .map(|s| (s * 1000.0).round().max(f64::from(in_ms + 1)) as u32);
+        let tex = source.stream.as_deref().and_then(|stream| {
             let placement = neoflash_core::ResolvedVideoPlacement {
                 channel: "import-preview".into(),
                 target_path: vec!["preview".into()],
@@ -1378,7 +1631,7 @@ impl Editor {
                 muted: !draft.include_audio,
                 stopped: false,
             };
-            let tex = stream
+            stream
                 .frame_at_placement(&placement)
                 .and_then(|(_, decoded_frame)| {
                     let w = decoded_frame.image.width.max(1) as usize;
@@ -1394,16 +1647,13 @@ impl Editor {
                             egui::TextureOptions::LINEAR,
                         )
                     })
-                });
-            (dims, fps, duration_ms, tex)
-        } else {
-            (None, None, None, None)
-        };
+                })
+        });
         let cache = VideoPreviewCache {
             key,
-            dims,
-            fps,
-            duration_ms,
+            dims: source.dims,
+            fps: source.fps,
+            probed_duration_sec: source.probed_duration_sec,
             tex,
         };
         ctx.data_mut(|d| d.insert_temp(preview_cache_id(), cache.clone()));
@@ -1473,27 +1723,11 @@ impl Editor {
                     }
                 }
             }
-            let base_dir = self
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf);
-            let strip_max_sec = probe_video_duration_seconds_with_base(
-                &draft.file_path,
-                draft.deployment,
-                base_dir.as_deref(),
-            )
-            .unwrap_or_else(|| {
-                parse_timecode_seconds(&draft.out_time)
-                    .unwrap_or(4.0)
-                    .max(4.0)
-            })
-            .max(0.2);
-            let cur_in = parse_timecode_seconds(&draft.in_time)
-                .unwrap_or(0.0)
-                .clamp(0.0, (strip_max_sec - 0.1).max(0.0));
-            let cur_out = parse_timecode_seconds(&draft.out_time)
-                .unwrap_or(strip_max_sec)
+            let trim = resolve_import_video_trim(draft, cached_preview.probed_duration_sec);
+            let strip_max_sec = trim.strip_max_sec;
+            let cur_in = trim.in_sec.clamp(0.0, (strip_max_sec - 0.1).max(0.0));
+            let cur_out = trim
+                .out_sec
                 .clamp((cur_in + 0.1).min(strip_max_sec), strip_max_sec);
             let (span, strip_resp) = ui.allocate_exact_size(
                 egui::vec2(aside_width, TRIM_STRIP),
@@ -1551,6 +1785,7 @@ impl Editor {
                 } else {
                     let next_out = sec.clamp((cur_in + 0.1).min(strip_max_sec), strip_max_sec);
                     draft.out_time = format_timecode_seconds(next_out);
+                    draft.out_time_custom = true;
                 }
             }
             if strip_resp.drag_stopped() {
@@ -1563,14 +1798,26 @@ impl Editor {
                         .prefix("In")
                         .width(half),
                 );
-                ui.add(
+                let out_resp = ui.add(
                     c::TextField::new(&mut draft.out_time, "Out")
                         .prefix("Out")
                         .width(half),
                 );
+                if out_resp.changed() {
+                    draft.out_time_custom = true;
+                } else if !draft.out_time_custom
+                    && !ui.memory(|m| m.has_focus(c::TextField::edit_id(out_resp.id)))
+                    && let Some(probed) = cached_preview.probed_duration_sec
+                {
+                    let formatted = format_timecode_seconds(probed);
+                    if draft.out_time != formatted {
+                        draft.out_time = formatted;
+                    }
+                }
             });
             note(ui, "Drag the in / out handles on the strip to trim.");
         });
+        let prev_file_path = draft.file_path.clone();
         shell.form(ui, "import-video-form", aside_width, |ui, _| {
             form_row(ui, "File", |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1678,23 +1925,13 @@ impl Editor {
             });
         });
 
-        let in_sec = parse_timecode_seconds(&draft.in_time)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 36_000.0);
-        let probed_out_sec = cached_preview
-            .duration_ms
-            .map(|ms| f64::from(ms) / 1000.0)
-            .unwrap_or(4.0);
-        let out_sec = if draft.out_time.trim() == "00:04.00" {
-            probed_out_sec
-        } else {
-            parse_timecode_seconds(&draft.out_time)
-                .filter(|v| v.is_finite())
-                .unwrap_or(probed_out_sec)
+        if draft.file_path != prev_file_path {
+            draft.in_time = "00:00.00".to_owned();
+            draft.out_time = "00:04.00".to_owned();
+            draft.out_time_custom = false;
         }
-        .clamp(in_sec + 0.1, in_sec + 600.0);
-        let dur = out_sec - in_sec;
+        let footer_trim = resolve_import_video_trim(draft, cached_preview.probed_duration_sec);
+        let dur = footer_trim.duration_sec;
         let has_path = !draft.file_path.trim().is_empty();
         let summary = if !has_path {
             "Select a video file or stream URL".to_owned()

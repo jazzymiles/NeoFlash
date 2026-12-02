@@ -935,7 +935,9 @@ pub(super) fn isolate_range_impl(
                                     sampled_key(timeline, &original, left_last, fps)
                                 });
                             end_prop.elements =
-                                sample_layer_in_at_fps(timeline, &original, left_last, fps);
+                                crate::evaluate::sample_layer_for_keyframe_conversion_in_at_fps(
+                                    timeline, &original, left_last, fps,
+                                );
                             for el in &mut end_prop.elements {
                                 if left_start.motion_orient_to_path_for(&el.id)
                                     && let Some(base_rot) =

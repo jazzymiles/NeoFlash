@@ -54,6 +54,7 @@ mod filters;
 mod geometry;
 mod history;
 pub mod i18n;
+pub mod ik;
 pub mod ik_puppet_3d;
 pub mod jsfl;
 mod library_folders;
@@ -70,6 +71,7 @@ mod runtime_lifecycle;
 mod scenes;
 pub mod sha256;
 mod shape_tween;
+pub mod swf_jpeg;
 mod text;
 mod timeline_edit;
 mod timeline_sound;
@@ -85,10 +87,11 @@ pub use accessibility::{
 };
 pub use as3_fte_3d::Display3dPose;
 pub use authored_layers::{
-    AuthoredDraw, AuthoredMaskGroup, AuthoredScene, evaluate_scene, evaluate_scene_with_buttons,
-    evaluate_scene_with_frozen_clips, evaluate_scene_with_symbol_overrides,
-    layer_effective_blend_mode, layer_effective_outline_color, layer_effectively_locked,
-    layer_effectively_synced, layer_effectively_visible, layer_outline_color,
+    AuthoredDraw, AuthoredHitIndex, AuthoredMaskGroup, AuthoredScene, evaluate_scene,
+    evaluate_scene_with_buttons, evaluate_scene_with_frozen_clips,
+    evaluate_scene_with_symbol_overrides, layer_effective_blend_mode,
+    layer_effective_outline_color, layer_effectively_locked, layer_effectively_synced,
+    layer_effectively_visible, layer_outline_color,
 };
 pub use authored_playback::AuthoredPlayback;
 pub use authoring_geometry::{
@@ -96,13 +99,15 @@ pub use authoring_geometry::{
     erase_path_stroke_with_shape, square_sweep_polygon,
 };
 pub use avi::{
-    AviFrameEntry, AviHeaderInfo, AviIndexedContainer, DecodedAviMedia, build_minimal_mjpeg_avi,
-    decode_avi_bytes, index_avi_container, inspect_avi_header, is_avi_bytes, probe_mp4_duration_ms,
-    probe_video_bytes_duration_ms, probe_wav_duration_ms, wrap_pcm_as_wav,
+    AviFrameEntry, AviHeaderInfo, AviIndexedContainer, DecodedAviMedia, MAX_AVI_AUDIO_BYTES,
+    build_minimal_mjpeg_avi, decode_avi_bytes, index_avi_container, inspect_avi_header,
+    is_avi_bytes, probe_mp4_duration_ms, probe_video_bytes_duration_ms, probe_wav_duration_ms,
+    wrap_pcm_as_wav,
 };
 pub use bundle::{
     NFLASH_BUNDLE_HEADER_BYTES, NFLASH_BUNDLE_MAGIC, NFLASH_BUNDLE_VERSION, NflashBundleEntry,
     NflashBundleManifest, has_nflash_bundle_prefix, is_nflash_bundle_bytes,
+    peek_nflash_file_budget,
 };
 pub use clipboard::{
     CLIPBOARD_PREFIX, ClipboardError, ClipboardPayload, MAX_CLIPBOARD_BYTES, PasteResult,
@@ -112,8 +117,8 @@ pub use evaluate::{
     camera_layer_matrix, easing, effective_property_ease, evaluate, evaluate_instance_pose,
     guide_polyline, motion_path_polyline, motion_path_segment, motion_path_waypoints, motion_span,
     placement_start, property_value, sample_layer, sample_layer_at_fps,
-    sample_layer_authored_pose_at_fps, sample_layer_in, sample_layer_in_at_fps,
-    sample_timeline_camera, transform_matrix,
+    sample_layer_authored_pose_at_fps, sample_layer_for_keyframe_conversion_in_at_fps,
+    sample_layer_in, sample_layer_in_at_fps, sample_timeline_camera, transform_matrix,
 };
 pub use extensions::{
     CURRENT_EXTENSION_API_VERSION, CURRENT_HOST_VERSION, CompatibilityReport, CompatibilityStatus,
@@ -127,8 +132,9 @@ pub use extensions::{
     parse_capability_token, sha256_digest, sha256_hex, validate_manifest,
 };
 pub use filters::{
-    FilterError, FilterPadding, FilterSpec, IDENTITY_COLOR_MATRIX, MAX_FILTER_PIXELS,
-    MAX_OBJECT_FILTERS, adjust_color_matrix, filter_padding, filter_rgba, validate_filters,
+    DisplacementSpec, FilterError, FilterPadding, FilterSpec, IDENTITY_COLOR_MATRIX,
+    MAX_FILTER_PIXELS, MAX_OBJECT_FILTERS, RuntimeFilter, adjust_color_matrix, filter_padding,
+    filter_rgba, filter_rgba_resolved, validate_filters,
 };
 pub use geometry::{
     FlattenOptions, FlattenedContour, GeometryError, MAX_PATH_COMMANDS, PathBounds,
@@ -136,10 +142,11 @@ pub use geometry::{
     evaluate_element_appearance, expand_pattern_brush_stroke, expand_variable_width_stroke,
     flatten_path, hit_test_path, invert_affine_matrix, nearest_path_segment, oval_path_commands,
     path_bounds, path_commands_fingerprint, paths_have_same_topology, polystar_path_commands,
-    rectangle_path_commands, solve_ik_armature, subdivide_path_at, validate_path_commands,
+    rectangle_path_commands, solve_ik_armature, subdivide_path_at, try_apply_asset_warp_to_element,
+    try_expand_pattern_brush_stroke, validate_path_commands,
 };
 pub use history::{
-    AuthoringCommandStep, AuthoringExtensionManifest, ExtensionPermission, History,
+    AuthoringCommandStep, AuthoringExtensionManifest, CommitBaseline, ExtensionPermission, History,
     MAX_COMMAND_STEPS, SavedCommand, apply_command_steps_to_elements,
 };
 pub use i18n::{
@@ -150,6 +157,7 @@ pub use i18n::{
     builtin_ru_ru_catalog, extract_placeholders, interpolate_template, is_valid_translation_key,
     required_plural_categories_for_language, select_plural_category, verify_catalog_completeness,
 };
+pub use ik::bake_armature_to_keyframes;
 pub use ik_puppet_3d::{
     DecoEffectKind, IkBoneWeight, IkJointSpec, IkShapeSkin, IkVertexBinding, SprayBrushConfig,
     WarpMesh, auto_bind_shape_to_armature, bind_vertices_to_bone, build_asset_warp_mesh,
@@ -161,9 +169,11 @@ pub use jsfl::{
     BatchRenameOptions, BatchRenameReport, BatchRenameScope, CHANGE_COLOR_JSFL_SCRIPT,
     ChangeColorOptions, ChangeColorReport, DocHandle, ElementHandle, FlFileCapabilities,
     FrameHandle, ItemHandle, JsflAuthoringState, JsflDiagnostic, JsflFileSystem, JsflLimits,
-    JsflResult, JsflSandbox, JsflValue, LayerHandle, MemoryJsflFileSystem, ProjectColorEntry,
-    StdJsflFileSystem, TimelineHandle, batch_rename_library_and_instances, change_project_color,
-    collect_project_colors, collect_project_colors_scoped, run_change_color_jsfl,
+    JsflResult, JsflSandbox, JsflValue, KeyframeColorSideIndex, LayerHandle, MemoryJsflFileSystem,
+    ProjectColorCache, ProjectColorEntry, StdJsflFileSystem, TimelineHandle,
+    batch_rename_library_and_instances, change_project_color, collect_element_colors_with_cache,
+    collect_project_colors, collect_project_colors_scoped, element_uses_color_with_cache,
+    run_change_color_jsfl,
 };
 pub use library_folders::valid_library_folder;
 pub use merge_drawing::{
@@ -176,6 +186,7 @@ pub use merge_drawing::{
     point_in_rings, remerge_moved_elements_in_keyframe, slice_fill_rings_with_polylines,
     slice_fill_with_stroke, split_bezier_path_with_segments, split_merge_geometry_by_polygon,
     split_polyline_with_segments, sub_arc_bezier_command, trim_polyline_inside_fill,
+    try_combine_elements_boolean,
 };
 pub use model::*;
 pub use motion_tools::{
@@ -193,8 +204,8 @@ pub use resources::{
     BitmapCompression, BitmapExportSettings, MAX_BUNDLE_RESOURCE_BYTES,
     MAX_BUNDLE_RESOURCE_TOTAL_BYTES, MAX_BUNDLE_RESOURCES, MAX_NFLASH_BUNDLE_BYTES,
     MAX_PROJECT_JSON_BYTES, MAX_RESOURCE_BYTES, MAX_RESOURCE_TOTAL_BYTES, MAX_RESOURCES,
-    ResourceError, ResourceUnit, SoundCompression, SoundExportQuality, SoundExportSettings,
-    VALID_AUDIO_BIT_RATES_KBPS, VALID_JPEG_QUALITY_RANGE,
+    ResourceError, ResourceUnit, ResourceVideoSource, SoundCompression, SoundExportQuality,
+    SoundExportSettings, VALID_AUDIO_BIT_RATES_KBPS, VALID_JPEG_QUALITY_RANGE,
 };
 pub use runtime::{
     AccessibleNode, DisplayNode, FrameLabel, PlaybackCommand, Player, ScriptDispatch, ScriptEvent,
@@ -225,11 +236,15 @@ pub use shape_tween::{
     active_shape_hint_labels, default_shape_hint_uv, is_default_unplaced_uv, shape_tween_elements,
     shape_tween_elements_with_hints, weld_merge_strokes_for_tween,
 };
+pub use swf_jpeg::{
+    DecodedSwfBitmap, MAX_SWF_BITMAP_DIMENSION, MAX_SWF_BITMAP_RAW_BYTES,
+    decode_swf_jpeg_bitmap_tag, decode_swf_jpeg_with_alpha, normalize_swf_image_stream,
+};
 pub use text::*;
 pub use timeline_edit::{
     FrameClipboard, FrameLayerClip, FrameRange, TimelineEdit, copy_frames, edit_frames,
-    frame_delta_ms, split_stream_sound_at, split_video_span_at, sync_layer_symbol,
-    sync_layer_symbols,
+    frame_delta_ms, sample_keyframe_for_conversion_in_at_fps, split_stream_sound_at,
+    split_video_span_at, sync_layer_symbol, sync_layer_symbols,
 };
 pub use timeline_sound::{
     MAX_WAVEFORM_BUCKETS, ScrubSoundSlice, SoundCommand, WaveformPeaks, compute_lip_sync_keyframes,
@@ -239,19 +254,21 @@ pub use timeline_sound::{
 pub use timeline_video::{
     ResolvedVideoPlacement, TimelineVideoSpan, TimelineVideoTracker, VideoCodecDiagnostic,
     VideoCommand, VideoCuePoint, VideoCuePointKind, VideoSyncMode, clamp_or_loop_video_time_ms,
-    collect_crossed_cue_points, compute_frame_video_time_ms, compute_trimmed_video_time_ms,
-    effective_video_span_at_frame, effective_video_span_for_element_at_frame,
-    inspect_video_resource, resolve_draw_item_video_placement, resolve_scene_video_placements,
+    collect_crossed_cue_points, collect_crossed_cue_points_wrapped, compute_frame_video_time_ms,
+    compute_trimmed_video_time_ms, effective_video_span_at_frame,
+    effective_video_span_for_element_at_frame, inspect_video_resource,
+    resolve_draw_item_video_placement, resolve_scene_video_placements,
+    try_collect_external_video_assets, try_strip_non_embedded_video_bytes,
 };
 pub use validation::{ProjectError, ValidationIssue, validate};
 pub use vector_effects::{
     ElementVectorEffects, EnvelopeWarp, EnvelopeWarpPreset, FreeformGradient, FreeformGradientLine,
-    FreeformGradientPoint, GradientMesh, GradientMeshPatchVertex, MAX_VECTOR_MESH_PATCHES,
-    MAX_VECTOR_MESH_TRIANGLES, PerspectiveGridSpec, PerspectivePlane, ProceduralVectorEffect,
-    TessellatedColorMesh, VectorBlendSpacing, VectorBlendSpec, VectorMeshPaint, VectorMeshPatch,
-    VectorMeshTriangle, apply_envelope_warp_to_path, apply_envelope_warp_to_point,
-    apply_procedural_effect_to_path, expand_vector_effects, generate_vector_blend_steps,
-    sample_freeform_gradient,
+    FreeformGradientPoint, GradientMesh, GradientMeshPatchVertex, MAX_PROCEDURAL_VECTOR_EFFECTS,
+    MAX_VECTOR_MESH_PATCHES, MAX_VECTOR_MESH_TRIANGLES, PerspectiveGridSpec, PerspectivePlane,
+    ProceduralVectorEffect, TessellatedColorMesh, VectorBlendSpacing, VectorBlendSpec,
+    VectorMeshPaint, VectorMeshPatch, VectorMeshTriangle, apply_envelope_warp_to_path,
+    apply_envelope_warp_to_point, apply_procedural_effect_to_path, expand_vector_effects,
+    generate_vector_blend_steps, sample_freeform_gradient, try_apply_procedural_effect_to_path,
 };
 pub use xml::{
     MAX_XML_ATTRIBUTES, MAX_XML_BYTES, MAX_XML_DEPTH, MAX_XML_ITEMS, MAX_XML_NAME_BYTES,
@@ -260,6 +277,6 @@ pub use xml::{
 };
 
 pub use amf::{
-    AmfDecoded, AmfError, AmfGraph, AmfNode, AmfValue, MAX_AMF_BYTES, MAX_AMF_JSON_BYTES,
-    amf_decode, amf_encode,
+    AmfDecoded, AmfError, AmfGraph, AmfNode, AmfValue, ExternalizableOffsetReader,
+    ExternalizableReader, MAX_AMF_BYTES, MAX_AMF_JSON_BYTES, amf_decode, amf_encode,
 };

@@ -246,7 +246,6 @@ pub fn split_merge_geometry_by_polygon(
             next_elements.push(existing.clone());
             continue;
         }
-        ensure_fragmentable_merge(existing)?;
         let Some((commands, fill_rule)) = element_world_commands(existing) else {
             next_elements.push(existing.clone());
             continue;
@@ -282,6 +281,7 @@ pub fn split_merge_geometry_by_polygon(
                 next_elements.push(existing.clone());
                 continue;
             }
+            ensure_fragmentable_merge(existing)?;
             validate_generated_pieces(&outside_pieces)?;
             validate_generated_pieces(&inside_pieces)?;
             let paint =
@@ -337,6 +337,7 @@ pub fn split_merge_geometry_by_polygon(
             next_elements.push(existing.clone());
             continue;
         }
+        ensure_fragmentable_merge(existing)?;
         let run_commands: Vec<_> = runs.iter().map(|(_, commands)| commands.clone()).collect();
         validate_generated_pieces(&run_commands)?;
         let mut paint =
@@ -609,7 +610,6 @@ pub fn erase_merge_geometry_with_shape(
             next_elements.push(existing.clone());
             continue;
         }
-        ensure_fragmentable_merge(existing)?;
         let Some((commands, fill_rule)) = element_world_commands(existing) else {
             next_elements.push(existing.clone());
             continue;
@@ -633,6 +633,7 @@ pub fn erase_merge_geometry_with_shape(
                 next_elements.push(existing.clone());
                 continue;
             }
+            ensure_fragmentable_merge(existing)?;
             validate_generated_pieces(&outside_pieces)?;
             changed = true;
             let paint =
@@ -672,6 +673,7 @@ pub fn erase_merge_geometry_with_shape(
             next_elements.push(existing.clone());
             continue;
         }
+        ensure_fragmentable_merge(existing)?;
         changed = true;
         let pieces = split_commands_into_contours(&result.commands);
         validate_generated_pieces(&pieces)?;

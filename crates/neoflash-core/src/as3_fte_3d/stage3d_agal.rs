@@ -302,7 +302,9 @@ pub(super) fn run_agal(
     varyings: &mut [[f32; 4]; 8],
     tex_slots: &[Option<u32>; 8],
     samplers: &[SamplerState; 8],
-    tex_arena: &BTreeMap<u32, TextureRecord>,
+    ctx_id: u32,
+    active_rtt_tid: Option<u32>,
+    tex_arena: &BTreeMap<u32, (u32, TextureRecord)>,
 ) -> Option<[f32; 4]> {
     let mut temps = [[0.0f32; 4]; 32];
     let mut out = [0.0f32, 0.0, 0.0, 1.0];
@@ -321,7 +323,10 @@ pub(super) fn run_agal(
             let coord = read_agal_src(inst.src1, is_vertex, attrs, consts, &temps, &out, varyings);
             let sampler_idx = (inst.src2 & 0xffff) as usize;
             let sampled = if let Some(Some(tid)) = tex_slots.get(sampler_idx)
-                && let Some(tex) = tex_arena.get(tid)
+                && active_rtt_tid != Some(*tid)
+                && let Some((owner, tex)) = tex_arena.get(tid)
+                && *owner == ctx_id
+                && !tex.disposed
             {
                 let st = &samplers[sampler_idx];
                 tex.sample_coord(coord, &st.wrap, &st.filter, &st.mipfilter)

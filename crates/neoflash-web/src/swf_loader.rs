@@ -409,6 +409,7 @@ pub fn decode_swf_bundle(bytes: &[u8]) -> Result<DecodedSwfBundle, String> {
         saw_do_action: false,
         saw_do_abc: false,
         bg_color: None,
+        jpeg_tables: None,
         resources: Vec::new(),
         symbols: Vec::new(),
         char_symbols: HashMap::new(),
@@ -489,11 +490,18 @@ pub fn decode_swf_bundle(bytes: &[u8]) -> Result<DecodedSwfBundle, String> {
             7 | 34 => {
                 let _ = decode_button_tag(&mut ctx, tag_bytes, tag_code == 34);
             }
+            8 => {
+                if !tag_bytes.is_empty() {
+                    ctx.jpeg_tables = Some(tag_bytes.to_vec());
+                }
+            }
             20 | 36 => {
                 let _ = decode_lossless_bitmap_tag(&mut ctx, tag_bytes, tag_code == 36);
             }
-            21 | 35 => {
-                let _ = decode_jpeg_bitmap_tag(&mut ctx, tag_bytes, tag_code == 35);
+            6 | 21 | 35 | 90 => {
+                if let Err(err) = decode_jpeg_bitmap_tag(&mut ctx, tag_code, tag_bytes) {
+                    ctx.warn(format!("SWF bitmap tag {tag_code} skipped: {err}"));
+                }
             }
             10 | 48 | 75 => {
                 let _ = decode_font_tag(&mut ctx, tag_bytes, tag_code);
@@ -625,6 +633,7 @@ pub(super) struct SwfDecodeCtx {
     pub(super) saw_do_action: bool,
     pub(super) saw_do_abc: bool,
     pub(super) bg_color: Option<u32>,
+    pub(super) jpeg_tables: Option<Vec<u8>>,
     pub(super) resources: Vec<ResourceUnit>,
     pub(super) symbols: Vec<Symbol>,
     pub(super) char_symbols: HashMap<u16, String>,
@@ -933,6 +942,14 @@ fn chain_segments_to_commands(segs: &[DirectedSeg], close_contours: bool) -> Vec
         return Vec::new();
     }
     let mut used = vec![false; segs.len()];
+    let mut by_start: HashMap<(i32, i32), (usize, Vec<usize>)> = HashMap::with_capacity(segs.len());
+    for (idx, seg) in segs.iter().enumerate() {
+        by_start
+            .entry(seg.start())
+            .or_insert_with(|| (0, Vec::new()))
+            .1
+            .push(idx);
+    }
     let mut commands = Vec::with_capacity(segs.len() + 4);
     for start_idx in 0..segs.len() {
         if used[start_idx] {
@@ -953,10 +970,14 @@ fn chain_segments_to_commands(segs: &[DirectedSeg], close_contours: bool) -> Vec
                 break;
             }
             let mut next_found = None;
-            for (i, candidate) in segs.iter().enumerate() {
-                if !used[i] && candidate.start() == cur_end {
-                    next_found = Some(i);
-                    break;
+            if let Some((cursor, bucket)) = by_start.get_mut(&cur_end) {
+                while *cursor < bucket.len() {
+                    let cand_idx = bucket[*cursor];
+                    *cursor += 1;
+                    if !used[cand_idx] {
+                        next_found = Some(cand_idx);
+                        break;
+                    }
                 }
             }
             if let Some(ni) = next_found {
@@ -1452,65 +1473,20 @@ fn unpremultiply_rgb(r: u8, g: u8, b: u8, a: u8, premul: bool) -> (u8, u8, u8) {
 
 fn decode_jpeg_bitmap_tag(
     ctx: &mut SwfDecodeCtx,
+    tag_code: u16,
     data: &[u8],
-    has_alpha: bool,
 ) -> Result<(), String> {
-    if data.len() < 6 {
-        return Err("Truncated DefineBitsJPEG".into());
-    }
-    let char_id = u16::from_le_bytes([data[0], data[1]]);
-    let img_slice = if has_alpha {
-        if data.len() < 10 {
-            return Err("Truncated DefineBitsJPEG3".into());
-        }
-        let alpha_off = u32::from_le_bytes([data[2], data[3], data[4], data[5]]) as usize;
-        &data[6..(6 + alpha_off).min(data.len())]
-    } else {
-        &data[2..]
-    };
-    let clean = if img_slice.len() >= 4 && img_slice[0..4] == [0xFF, 0xD9, 0xFF, 0xD8] {
-        &img_slice[4..]
-    } else {
-        img_slice
-    };
-    let (mime, ext, w, h) = sniff_image_dimensions(clean);
-    register_bitmap_resource_and_symbol(ctx, char_id, w, h, mime, ext, clean)
-}
-
-fn sniff_image_dimensions(bytes: &[u8]) -> (&'static str, &'static str, u32, u32) {
-    if bytes.len() >= 24 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]).max(1);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]).max(1);
-        return ("image/png", "png", w, h);
-    }
-    if bytes.len() >= 10 && &bytes[0..3] == b"GIF" {
-        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]])).max(1);
-        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]])).max(1);
-        return ("image/gif", "gif", w, h);
-    }
-    let mut pos = 2usize;
-    while pos + 9 < bytes.len() {
-        if bytes[pos] != 0xFF {
-            pos += 1;
-            continue;
-        }
-        let marker = bytes[pos + 1];
-        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
-            let h = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]])).max(1);
-            let w = u32::from(u16::from_be_bytes([bytes[pos + 7], bytes[pos + 8]])).max(1);
-            return ("image/jpeg", "jpg", w, h);
-        }
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            pos += 2;
-            continue;
-        }
-        let seg_len = usize::from(u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]));
-        if seg_len < 2 {
-            break;
-        }
-        pos += 2 + seg_len;
-    }
-    ("image/jpeg", "jpg", 64, 64)
+    let (char_id, decoded) =
+        neoflash_core::decode_swf_jpeg_bitmap_tag(tag_code, data, ctx.jpeg_tables.as_deref())?;
+    register_bitmap_resource_and_symbol(
+        ctx,
+        char_id,
+        decoded.width,
+        decoded.height,
+        decoded.media_type,
+        decoded.extension,
+        &decoded.bytes,
+    )
 }
 
 fn register_bitmap_resource_and_symbol(

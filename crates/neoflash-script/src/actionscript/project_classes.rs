@@ -125,14 +125,19 @@ fn parse_namespace_uri_literal(
     match p.token().kind.clone() {
         Kind::String(_) => {
             let lit = p.token_text();
+            let decoded = match super::super::decode_as_string_literal(&lit) {
+                Ok(uri) => uri,
+                Err(super::super::StringDecodeError::LoneSurrogate) => {
+                    return Err(p.error(
+                        "Namespace URIs containing lone UTF-16 surrogates are not supported.",
+                    ));
+                }
+                Err(super::super::StringDecodeError::Syntax) => {
+                    return Err(p.error("Invalid escaped namespace URI string literal."));
+                }
+            };
             p.pos += 1;
-            let unquoted = lit
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| lit.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(&lit)
-                .to_owned();
-            Ok(unquoted)
+            Ok(decoded)
         }
         Kind::Ident(_) => {
             let ref_name = qualified(p)?;
@@ -178,14 +183,7 @@ pub(super) fn header(
             "A source unit is limited to 1 MiB.",
         ));
     }
-    let expanded = if (raw_script.language == ScriptLanguage::ActionScript2
-        && raw_script.source.contains("#include"))
-        || (raw_script.language == ScriptLanguage::ActionScript3
-            && (raw_script.source.contains("include ")
-                || raw_script.source.contains("include\"")
-                || raw_script.source.contains("include'")
-                || raw_script.source.contains("#include")))
-    {
+    let expanded = if super::includes::has_directive(raw_script.language, &raw_script.source) {
         Some(super::includes::expand_at(
             &raw_script,
             &source.path,

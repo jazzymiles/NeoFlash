@@ -334,6 +334,7 @@ fn annotate_fmt_roles(toks: &mut [FmtTok], src: &str) {
                             can_precede_regex_or_unary(Some((
                                 &toks[pi].kind,
                                 &src[toks[pi].range.clone()],
+                                toks[pi].role,
                             )))
                         }
                     }
@@ -543,7 +544,15 @@ fn space_between(prev: &FmtTok, next: &FmtTok, src: &str, had_space: bool) -> bo
         return !matches!(nt, ";" | ")");
     }
 
-    // Member access & namespace qualifiers.
+    // Member access & namespace qualifiers: preserve a separating space after a bare decimal
+    // integer literal before `.` (`1 .toString()`) so JS never collapses it into invalid `1.toString()`.
+    if nt == "."
+        && prev.kind == FmtKind::Number
+        && !pt.is_empty()
+        && pt.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
+        return true;
+    }
     if matches!(pt, "." | "?." | "::") || matches!(nt, "." | "?." | "::") {
         return false;
     }

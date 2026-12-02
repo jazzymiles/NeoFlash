@@ -148,9 +148,25 @@ pub(super) struct TimelineSampleContext<'a> {
     pub(super) fps: f64,
 }
 
+/// Sample a standalone [`Keyframe`] at `frame` for `ConvertToKeyframes` / stepped conversion
+/// (`ED-35`), baking tween poses, motion guides, and property expressions while keeping live
+/// `element_parents`, `asset_warps`, `vector_effects`, `appearances`, and frame/layer `filters`
+/// unbaked so subsequent evaluation never applies them twice.
+pub fn sample_keyframe_for_conversion_in_at_fps(
+    timeline: &Timeline,
+    layer: &Layer,
+    frame: u32,
+    fps: f64,
+) -> Keyframe {
+    sampled_key(timeline, layer, frame, fps)
+}
+
 fn sampled_key(timeline: &Timeline, layer: &Layer, frame: u32, fps: f64) -> Keyframe {
     let mut key = blank(frame);
-    key.elements = sample_layer_in_at_fps(timeline, layer, frame, fps);
+    let (elements, key_filters, interpolated_warps) =
+        crate::evaluate::sample_layer_for_conversion_parts_in_at_fps(timeline, layer, frame, fps);
+    key.elements = elements;
+    key.filters = key_filters;
     if let Some(span_key) = layer
         .keyframes
         .iter()
@@ -176,11 +192,9 @@ fn sampled_key(timeline: &Timeline, layer: &Layer, frame: u32, fps: f64) -> Keyf
             .filter(|bf| present.contains(bf.element_id.as_str()))
             .cloned()
             .collect();
-        key.asset_warps = span_key
-            .asset_warps
-            .iter()
+        key.asset_warps = interpolated_warps
+            .into_iter()
             .filter(|w| present.contains(w.element_id.as_str()))
-            .cloned()
             .collect();
         key.element_parents = span_key
             .element_parents
@@ -220,6 +234,9 @@ fn sampled_key(timeline: &Timeline, layer: &Layer, frame: u32, fps: f64) -> Keyf
         key.label = original.label.clone();
         key.label_type = original.label_type;
         key.video = original.video.clone();
+        if original.keyed_properties.is_none() {
+            key.sound = original.sound.clone();
+        }
     }
     key
 }
@@ -369,6 +386,100 @@ fn video_cut_on_layer(
     }
     let (left, right) = split_video_span_at(video, start_key.frame, cut_frame, fps)?;
     Ok((Some((start_key.frame, left)), Some(right)))
+}
+
+type SoundLayerCut = (Option<(u32, FrameSound)>, Option<FrameSound>);
+
+/// Inspect `original` for an active `SoundSync::Stream` `Keyframe.sound` span at `cut_frame` (`ED-119`).
+/// Returns `(Some((span_start_frame, left_sound)), Some(right_sound))` when `cut_frame` splits the
+/// interior of a stream sound span, `(None, Some(exact_sound))` when `cut_frame` lands on the
+/// stream keyframe's start, or `(None, None)` when no stream sound span covers `cut_frame`.
+fn stream_sound_cut_on_layer(
+    original: &Layer,
+    effective_end: u32,
+    cut_frame: u32,
+    fps: f64,
+) -> SoundLayerCut {
+    if cut_frame >= effective_end {
+        return (None, None);
+    }
+    let Some(start_pos) = original
+        .keyframes
+        .iter()
+        .rposition(|k| k.frame <= cut_frame)
+    else {
+        return (None, None);
+    };
+    let start_key = &original.keyframes[start_pos];
+    let span_end = original.keyframes[start_pos + 1..]
+        .iter()
+        .map(|k| k.frame)
+        .min()
+        .unwrap_or(effective_end)
+        .min(effective_end);
+    if cut_frame >= span_end {
+        return (None, None);
+    }
+    let Some(sound) = start_key
+        .sound
+        .as_ref()
+        .filter(|s| s.sync == SoundSync::Stream)
+    else {
+        return (None, None);
+    };
+    if cut_frame == start_key.frame {
+        return (None, Some(sound.clone()));
+    }
+    let (left, right) = split_stream_sound_at(sound, start_key.frame, cut_frame, fps);
+    (Some((start_key.frame, left)), Some(right))
+}
+
+/// Resolve the `Keyframe.sound` to place on a single converted frame `frame` during non-blank
+/// `ConvertToKeyframes` (`ED-119`): preserves discrete (`Event`/`Start`/`Stop`) cues strictly on
+/// their original authored `frame`, and slices active `SoundSync::Stream` spans to `[frame .. frame + 1]`.
+fn converted_frame_sound_on_layer(
+    original: &Layer,
+    effective_end: u32,
+    frame: u32,
+    fps: f64,
+) -> Option<FrameSound> {
+    if frame >= effective_end {
+        return None;
+    }
+    if let Some(exact) = original
+        .keyframes
+        .iter()
+        .find(|k| k.frame == frame && k.keyed_properties.is_none())
+        .and_then(|k| k.sound.as_ref())
+        .filter(|s| s.sync != SoundSync::Stream)
+    {
+        return Some(exact.clone());
+    }
+    let start_pos = original.keyframes.iter().rposition(|k| k.frame <= frame)?;
+    let start_key = &original.keyframes[start_pos];
+    let span_end = original.keyframes[start_pos + 1..]
+        .iter()
+        .map(|k| k.frame)
+        .min()
+        .unwrap_or(effective_end)
+        .min(effective_end);
+    if frame >= span_end {
+        return None;
+    }
+    let sound = start_key
+        .sound
+        .as_ref()
+        .filter(|s| s.sync == SoundSync::Stream)?;
+    let from_frame = if frame == start_key.frame {
+        sound.clone()
+    } else {
+        split_stream_sound_at(sound, start_key.frame, frame, fps).1
+    };
+    if frame + 1 < span_end {
+        Some(split_stream_sound_at(&from_frame, frame, frame + 1, fps).0)
+    } else {
+        Some(from_frame)
+    }
 }
 
 mod clipboard_sync;

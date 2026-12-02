@@ -83,7 +83,7 @@ mod window_process;
 pub use encrypted_store::*;
 pub use filesystem::*;
 pub use network_security::*;
-use sql_parser::SqlConnState;
+use sql_parser::{SharedSqlFileState, SqlConnState};
 pub use sql_parser::{SqlColumnDef, SqlUpdateRecord, SqlValue};
 pub use window_process::*;
 
@@ -96,6 +96,7 @@ pub struct AirRuntime {
     pub net: AirNetworkKernel,
     pub xml_sig: AirXmlSigEngine,
     conns: BTreeMap<u32, SqlConnState>,
+    shared_sql_files: BTreeMap<String, SharedSqlFileState>,
     next_conn_id: u32,
     enc_nonce_counter: u64,
 }
@@ -117,6 +118,7 @@ impl AirRuntime {
             net: AirNetworkKernel::default(),
             xml_sig: AirXmlSigEngine::default(),
             conns: BTreeMap::new(),
+            shared_sql_files: BTreeMap::new(),
             next_conn_id: 1,
             enc_nonce_counter: 1,
         })

@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
-    io::Write as _,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// The folder where `eframe` will store its state.
@@ -101,6 +104,8 @@ pub struct FileStorage {
     ron_filepath: PathBuf,
     kv: HashMap<String, String>,
     dirty: bool,
+    current_revision: u64,
+    persisted_revision: Arc<AtomicU64>,
     last_save_join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -123,6 +128,8 @@ impl FileStorage {
             kv: read_ron(&ron_filepath).unwrap_or_default(),
             ron_filepath,
             dirty: false,
+            current_revision: 0,
+            persisted_revision: Arc::new(AtomicU64::new(0)),
             last_save_join_handle: None,
         }
     }
@@ -155,33 +162,41 @@ impl crate::Storage for FileStorage {
     fn set_string(&mut self, key: &str, value: String) {
         if self.kv.get(key) != Some(&value) {
             self.kv.insert(key.to_owned(), value);
+            self.current_revision = self.current_revision.wrapping_add(1);
+            self.dirty = true;
+        } else if self.persisted_revision.load(Ordering::Acquire) != self.current_revision {
             self.dirty = true;
         }
     }
 
     fn flush(&mut self) {
+        if let Some(join_handle) = self.last_save_join_handle.take() {
+            // Wait for previous save to complete so failed writes remain dirty for retry.
+            join_handle.join().ok();
+        }
+        self.dirty = self.current_revision != self.persisted_revision.load(Ordering::Acquire);
         if self.dirty {
             profiling::scope!("FileStorage::flush");
-            self.dirty = false;
 
             let file_path = self.ron_filepath.clone();
             let kv = self.kv.clone();
-
-            if let Some(join_handle) = self.last_save_join_handle.take() {
-                // wait for previous save to complete.
-                join_handle.join().ok();
-            }
+            let target_revision = self.current_revision;
+            let persisted_revision = Arc::clone(&self.persisted_revision);
 
             let result = std::thread::Builder::new()
                 .name("eframe_persist".to_owned())
                 .spawn(move || {
-                    save_to_disk(&file_path, &kv);
+                    if save_to_disk(&file_path, &kv) {
+                        persisted_revision.store(target_revision, Ordering::Release);
+                    }
                 });
             match result {
                 Ok(join_handle) => {
+                    self.dirty = false;
                     self.last_save_join_handle = Some(join_handle);
                 }
                 Err(err) => {
+                    self.dirty = true;
                     log::warn!("Failed to spawn thread to save app state: {err}");
                 }
             }
@@ -189,35 +204,72 @@ impl crate::Storage for FileStorage {
     }
 }
 
-fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
+fn save_to_disk(file_path: &Path, kv: &HashMap<String, String>) -> bool {
     profiling::function_scope!();
 
-    if let Some(parent_dir) = file_path.parent()
-        && !parent_dir.exists()
+    let parent_dir = match file_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    if !parent_dir.exists()
         && let Err(err) = std::fs::create_dir_all(parent_dir)
     {
         log::warn!("Failed to create directory {}: {err}", parent_dir.display());
+        return false;
     }
 
-    match std::fs::File::create(file_path) {
-        Ok(file) => {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = file_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("app.ron");
+    let temp_path = parent_dir.join(format!(".{base_name}.{pid}.{seq}.tmp"));
+
+    let write_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|file| {
             let mut writer = std::io::BufWriter::new(file);
             let config = Default::default();
-
             profiling::scope!("ron::serialize");
-            if let Err(err) = ron::Options::default()
-                .to_io_writer_pretty(&mut writer, &kv, config)
-                .and_then(|_| writer.flush().map_err(|err| err.into()))
-            {
-                log::warn!("Failed to serialize app state: {err}");
-            } else {
-                log::trace!("Persisted to {}", file_path.display());
-            }
-        }
-        Err(err) => {
-            log::warn!("Failed to create file {}: {err}", file_path.display());
-        }
+            ron::Options::default()
+                .to_io_writer_pretty(&mut writer, kv, config)
+                .map_err(std::io::Error::other)?;
+            let file = writer
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            file.sync_all()
+        });
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        log::warn!(
+            "Failed to write temporary app state {}: {err}",
+            temp_path.display()
+        );
+        return false;
     }
+
+    if let Err(err) = std::fs::rename(&temp_path, file_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        log::warn!(
+            "Failed to atomically replace app state {} from {}: {err}",
+            file_path.display(),
+            temp_path.display()
+        );
+        return false;
+    }
+
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent_dir) {
+        let _ = dir.sync_all();
+    }
+
+    log::trace!("Persisted to {}", file_path.display());
+    true
 }
 
 // ----------------------------------------------------------------------------
@@ -262,5 +314,88 @@ mod tests {
         ] {
             assert_eq!(directories_storage_dir(app_id), storage_dir(app_id));
         }
+    }
+
+    #[test]
+    fn failed_flush_preserves_prior_file_and_retries_unchanged_revision() {
+        use crate::Storage as _;
+
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eframe_file_storage_test_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let ron_path = dir.join("app.ron");
+        {
+            let mut initial = FileStorage::from_ron_filepath(&ron_path);
+            initial.set_string("theme", "light".to_owned());
+            initial.flush();
+        }
+        let initial_bytes = std::fs::read(&ron_path).expect("initial app.ron must exist");
+
+        // Block replacement by pointing a second storage at a path whose parent is a regular file,
+        // and also verify an existing app.ron is never truncated when rename fails (replace target is a dir).
+        let blocked_parent = dir.join("blocked_parent");
+        std::fs::write(&blocked_parent, b"not a directory").expect("write blocking file");
+        let retry_ron_path = blocked_parent.join("app.ron");
+        let mut storage = FileStorage::from_ron_filepath(&retry_ron_path);
+        storage.set_string("theme", "dark".to_owned());
+        storage.flush();
+        // Force join of the first failed attempt while still blocked.
+        storage.flush();
+
+        // Replace blocking file with a real directory and verify setting the SAME value (or flushing directly)
+        // retries and persists the unapplied revision.
+        std::fs::remove_file(&blocked_parent).expect("remove blocking file");
+        std::fs::create_dir_all(&blocked_parent).expect("create real parent dir");
+        storage.set_string("theme", "dark".to_owned());
+        storage.flush();
+        drop(storage);
+
+        let reloaded = FileStorage::from_ron_filepath(&retry_ron_path);
+        assert_eq!(
+            reloaded.get_string("theme").as_deref(),
+            Some("dark"),
+            "transient write failure must retry and persist unchanged value once unblocked"
+        );
+
+        // Also check atomic preservation when destination cannot be replaced on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&dir).expect("dir metadata").permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&dir, perms).expect("set read-only dir");
+
+            let mut ro_storage = FileStorage::from_ron_filepath(&ron_path);
+            ro_storage.set_string("theme", "dark".to_owned());
+            ro_storage.flush();
+            ro_storage.flush();
+
+            let mut restore = std::fs::metadata(&dir).expect("dir metadata").permissions();
+            restore.set_mode(0o755);
+            std::fs::set_permissions(&dir, restore).expect("restore writable dir");
+
+            assert_eq!(
+                std::fs::read(&ron_path).expect("prior app.ron still readable"),
+                initial_bytes,
+                "failed temp-file write must never truncate prior app.ron"
+            );
+
+            ro_storage.flush();
+            drop(ro_storage);
+            let after_retry = FileStorage::from_ron_filepath(&ron_path);
+            assert_eq!(
+                after_retry.get_string("theme").as_deref(),
+                Some("dark"),
+                "subsequent flush after permission recovery must persist revision"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

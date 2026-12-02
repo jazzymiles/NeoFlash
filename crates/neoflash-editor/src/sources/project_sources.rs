@@ -502,9 +502,9 @@ impl Editor {
             }
             Some(ScriptLocation::Object {
                 symbol,
+                frame,
                 element,
                 event,
-                ..
             }) => {
                 if self.actions_ui.active_pinned.is_none() && !self.selected_editable() {
                     return false;
@@ -516,7 +516,7 @@ impl Editor {
                         sym.timeline
                             .layers
                             .iter()
-                            .flat_map(|l| &l.keyframes)
+                            .filter_map(|l| l.key_at(frame))
                             .flat_map(|k| &k.elements)
                             .find(|e| e.id == element)
                     })
@@ -540,13 +540,12 @@ impl Editor {
                     editor.project.script_language.get_or_insert(proj_lang);
                     if let Some(sym_mut) = editor.project.symbol_mut(&symbol) {
                         for l in &mut sym_mut.timeline.layers {
-                            for k in &mut l.keyframes {
-                                if let Some(el) = k.elements.iter_mut().find(|e| e.id == element)
-                                    && let Some(os) =
-                                        el.scripts.iter_mut().find(|os| os.event == event)
-                                {
-                                    os.script.language = proj_lang;
-                                }
+                            if let Some(k) = l.key_at_mut(frame)
+                                && let Some(el) = k.elements.iter_mut().find(|e| e.id == element)
+                                && let Some(os) = el.scripts.iter_mut().find(|os| os.event == event)
+                            {
+                                os.script.language = proj_lang;
+                                break;
                             }
                         }
                     }
@@ -590,5 +589,102 @@ impl Editor {
             })
             .inner;
         crate::ui_icons::hover_tooltip(resp, "Set in Document settings", Some("⌘J"), None)
+    }
+}
+
+#[cfg(test)]
+mod ed109_tests {
+    use crate::app::Editor;
+    use crate::panels::actions_sidebar::ScriptLocation;
+    use eframe::egui;
+    use neoflash_core::{
+        BlendMode, Element, ElementKind, Keyframe, ObjectEvent, ObjectScript, Project, Script,
+        ScriptLanguage, Transform,
+    };
+
+    #[test]
+    fn ed109_retag_object_script_only_updates_target_keyframe_and_supports_single_undo() {
+        let mut project = Project::blank();
+        project.script_language = Some(ScriptLanguage::JavaScript);
+        let root_id = project.root.clone();
+        let make_el = |lang: ScriptLanguage, src: &str| Element {
+            id: "shared_btn_el".to_owned(),
+            name: "btn_shared".to_owned(),
+            transform: Transform::default(),
+            kind: ElementKind::Rectangle {
+                width: 20.0,
+                height: 20.0,
+                fill: [255, 0, 0, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            },
+            scripts: vec![ObjectScript {
+                event: ObjectEvent::Click,
+                script: Script {
+                    language: lang,
+                    source: src.to_owned(),
+                },
+            }],
+            accessibility: None,
+            visible: true,
+            cache_as_bitmap: false,
+            blend_mode: BlendMode::default(),
+            filters: Vec::new(),
+            merge: false,
+            instance_behavior: None,
+        };
+        {
+            let sym = project.symbol_mut(&root_id).unwrap();
+            sym.timeline.frame_count = 10;
+            let layer = &mut sym.timeline.layers[0];
+            layer.keyframes[0]
+                .elements
+                .push(make_el(ScriptLanguage::ActionScript2, "trace('frame0');"));
+            let kf5 = Keyframe {
+                frame: 5,
+                elements: vec![make_el(ScriptLanguage::ActionScript3, "trace('frame5');")],
+                ..Keyframe::default()
+            };
+            layer.keyframes.push(kf5);
+        }
+
+        let ctx = egui::Context::default();
+        let mut editor = Editor::from_project(&ctx, project);
+        editor.actions_ui.active_pinned = Some(ScriptLocation::Object {
+            symbol: root_id.clone(),
+            frame: 2, // held exposure frame inside `[0..5)` span!
+            element: "shared_btn_el".to_owned(),
+            event: ObjectEvent::Click,
+        });
+
+        assert!(editor.mark_current_script_as_project_language());
+        editor.project.validate().expect("project must stay valid");
+
+        let sym = editor.project.symbol(&root_id).unwrap();
+        let kf0_lang = sym.timeline.layers[0].key_at(0).unwrap().elements[0].scripts[0]
+            .script
+            .language;
+        let kf5_lang = sym.timeline.layers[0].key_at(5).unwrap().elements[0].scripts[0]
+            .script
+            .language;
+        assert_eq!(kf0_lang, ScriptLanguage::JavaScript);
+        assert_eq!(
+            kf5_lang,
+            ScriptLanguage::ActionScript3,
+            "later keyframe sharing element.id must keep its own script language"
+        );
+
+        editor.undo();
+        let sym_after_undo = editor.project.symbol(&root_id).unwrap();
+        assert_eq!(
+            sym_after_undo.timeline.layers[0]
+                .key_at(0)
+                .unwrap()
+                .elements[0]
+                .scripts[0]
+                .script
+                .language,
+            ScriptLanguage::ActionScript2
+        );
     }
 }

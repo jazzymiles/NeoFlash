@@ -390,6 +390,230 @@ fn resolve_bitmap_element_depth(
     }
 }
 
+fn is_potential_bitmap_element(project: &Project, source: &Element, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match &source.kind {
+        ElementKind::Bitmap { .. } => true,
+        ElementKind::Instance {
+            symbol_id,
+            playback,
+        } => {
+            let Some(symbol) = project.symbol(symbol_id) else {
+                return false;
+            };
+            let Some(single_frame) = (match playback {
+                InstancePlayback::SingleFrame(f) => {
+                    Some((*f).min(symbol.timeline.frame_count.saturating_sub(1)))
+                }
+                _ if symbol.timeline.frame_count == 1 => Some(0),
+                _ => None,
+            }) else {
+                return false;
+            };
+            if symbol.class_name.is_some()
+                || !symbol.timeline.scripts.is_empty()
+                || symbol
+                    .timeline
+                    .layers
+                    .iter()
+                    .any(|l| !l.visible || l.locked || l.properties != LayerProperties::default())
+            {
+                return false;
+            }
+            let mut candidate_child: Option<&Element> = None;
+            for layer in &symbol.timeline.layers {
+                let Some(kf) = layer.key_at(single_frame) else {
+                    continue;
+                };
+                for el in &kf.elements {
+                    if candidate_child.is_some() {
+                        return false;
+                    }
+                    candidate_child = Some(el);
+                }
+            }
+            candidate_child
+                .is_some_and(|child| is_potential_bitmap_element(project, child, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn signed_commands_area(commands: &[PathCommand]) -> f64 {
+    let mut area_sum = 0.0;
+    let mut start = [0.0, 0.0];
+    let mut prev = [0.0, 0.0];
+    let mut in_sub = false;
+    let mut sub_area2 = 0.0;
+    for cmd in commands {
+        match *cmd {
+            PathCommand::MoveTo { x, y } => {
+                if in_sub {
+                    sub_area2 += prev[0] * start[1] - start[0] * prev[1];
+                    area_sum += 0.5 * sub_area2;
+                }
+                start = [x, y];
+                prev = [x, y];
+                sub_area2 = 0.0;
+                in_sub = true;
+            }
+            PathCommand::LineTo { x, y } => {
+                if in_sub {
+                    sub_area2 += prev[0] * y - x * prev[1];
+                    prev = [x, y];
+                }
+            }
+            PathCommand::QuadraticTo { cx, cy, x, y } => {
+                if in_sub {
+                    let mx = 0.25 * prev[0] + 0.5 * cx + 0.25 * x;
+                    let my = 0.25 * prev[1] + 0.5 * cy + 0.25 * y;
+                    sub_area2 += prev[0] * my - mx * prev[1];
+                    sub_area2 += mx * y - x * my;
+                    prev = [x, y];
+                }
+            }
+            PathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } => {
+                if in_sub {
+                    let mx = 0.125 * (prev[0] + x) + 0.375 * (cx1 + cx2);
+                    let my = 0.125 * (prev[1] + y) + 0.375 * (cy1 + cy2);
+                    sub_area2 += prev[0] * my - mx * prev[1];
+                    sub_area2 += mx * y - x * my;
+                    prev = [x, y];
+                }
+            }
+            PathCommand::Close => {
+                if in_sub {
+                    sub_area2 += prev[0] * start[1] - start[0] * prev[1];
+                    area_sum += 0.5 * sub_area2;
+                    sub_area2 = 0.0;
+                    prev = start;
+                    in_sub = false;
+                }
+            }
+        }
+    }
+    if in_sub {
+        sub_area2 += prev[0] * start[1] - start[0] * prev[1];
+        area_sum += 0.5 * sub_area2;
+    }
+    area_sum.abs()
+}
+
+/// Shared connected-region bitmap vectorizer for headless/Library `Trace Bitmap` (`ED-88`).
+/// Honors `color_threshold`, `min_area_px`, and source pixel alpha while delegating contour
+/// extraction to `neoflash_core::bitmap_trace::trace_bitmap`.
+pub(crate) fn trace_rgba_to_elements(
+    decoded: &DecodedImage,
+    color_threshold: u8,
+    min_area_px: u32,
+) -> Result<Vec<Element>, String> {
+    if decoded.width == 0 || decoded.height == 0 {
+        return Err("Bitmap produced no traceable vector regions.".into());
+    }
+    let max_dim = decoded.width.max(decoded.height);
+    let (work_image, scale_back, area_scale) = if max_dim <= MAX_TRACE_DIMENSION {
+        (Arc::new(decoded.clone()), [1.0, 1.0], 1.0_f64)
+    } else {
+        let ratio = f64::from(MAX_TRACE_DIMENSION) / f64::from(max_dim);
+        let w = (f64::from(decoded.width) * ratio).round().max(1.0) as u32;
+        let h = (f64::from(decoded.height) * ratio).round().max(1.0) as u32;
+        let raw = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba.to_vec())
+            .ok_or_else(|| "Invalid bitmap pixels.".to_owned())?;
+        let scaled = image::imageops::resize(&raw, w, h, image::imageops::FilterType::Triangle);
+        (
+            Arc::new(DecodedImage {
+                width: w,
+                height: h,
+                rgba: scaled.into_raw().into(),
+            }),
+            [
+                f64::from(decoded.width) / f64::from(w),
+                f64::from(decoded.height) / f64::from(h),
+            ],
+            (f64::from(w) * f64::from(h)) / (f64::from(decoded.width) * f64::from(decoded.height)),
+        )
+    };
+
+    let has_translucent = work_image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[3] > 0 && px[3] < 255);
+    let scaled_min_area = (f64::from(min_area_px) * area_scale).round().max(1.0) as u32;
+
+    let mut options = TraceOptions::default();
+    if color_threshold <= 1 {
+        options.palette = TracePalette::Full;
+        options.colours = 30;
+    } else {
+        options.palette = TracePalette::Limited;
+        options.colours = ((256.0 / f64::from(color_threshold)).round() as u8).clamp(2, 30);
+    }
+    options.noise = scaled_min_area.clamp(1, 100);
+    options.corners = 85.0;
+    options.paths = 80.0;
+    if has_translucent {
+        options.method = TraceMethod::Abutting;
+    }
+
+    let trace_res = match trace_bitmap(&work_image, &options, |_| true) {
+        Ok(Some(trace)) => trace,
+        Ok(None) => return Err("Bitmap trace was cancelled.".into()),
+        Err(err) => {
+            if err.contains("no visible pixels") {
+                return Err("Bitmap produced no traceable vector regions.".into());
+            }
+            return Err(err);
+        }
+    };
+
+    let min_area_f64 = f64::from(min_area_px);
+    let mut elements = Vec::with_capacity(trace_res.shapes.len());
+    for mut shape in trace_res.shapes {
+        if scale_back != [1.0, 1.0] {
+            scale_commands(&mut shape.commands, scale_back);
+        }
+        if min_area_px > 1 && signed_commands_area(&shape.commands) + 1e-6 < min_area_f64 {
+            continue;
+        }
+        validate_path_commands(&shape.commands).map_err(|e| e.to_string())?;
+        let idx = elements.len() + 1;
+        elements.push(Element {
+            id: new_id("traced-region"),
+            name: format!("Region {idx}"),
+            transform: Transform::default(),
+            kind: ElementKind::Path {
+                commands: shape.commands,
+                fill_rule: shape.fill_rule,
+                fill: shape.colour,
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            },
+            merge: false,
+            blend_mode: BlendMode::Normal,
+            filters: Vec::new(),
+            cache_as_bitmap: false,
+            scripts: Vec::new(),
+            accessibility: None,
+            ..Element::default()
+        });
+    }
+    if elements.is_empty() {
+        return Err("Bitmap produced no traceable vector regions.".into());
+    }
+    Ok(elements)
+}
+
 fn resolve_bitmap_element(
     project: &Project,
     source: &Element,
@@ -401,6 +625,9 @@ fn resolve_bitmap_element(
 impl Editor {
     fn resolve_trace_target(&self) -> Option<(SelectionTarget, Element, Element, bool)> {
         if !self.selection.is_empty() {
+            if self.selection.symbol != self.symbol_id() {
+                return None;
+            }
             let mut targets = self.sampled_targets();
             if targets.len() != 1 {
                 return None;
@@ -419,36 +646,43 @@ impl Editor {
             return Some((target, source_element, resolved, opaque));
         }
         let timeline = &self.symbol().timeline;
+        let has_disambiguator =
+            self.library_selected.is_some() || self.resource_panel.selected.is_some();
         let mut candidates = Vec::new();
         for layer in &timeline.layers {
-            if layer.properties.role == LayerRole::Folder
-                || !layer_effectively_visible(timeline, layer)
-                || layer_effectively_locked(timeline, layer)
-            {
+            if !self.layer_is_selectable(layer) {
                 continue;
             }
             let Some(key) = layer.key_at(self.frame) else {
                 continue;
             };
+            let mut source_by_id: std::collections::HashMap<&str, &Element> =
+                std::collections::HashMap::new();
+            for el in &key.elements {
+                if is_potential_bitmap_element(&self.project, el, 0) {
+                    source_by_id.insert(el.id.as_str(), el);
+                }
+            }
+            if source_by_id.is_empty() {
+                continue;
+            }
             for sampled in
                 sample_layer_in_at_fps(timeline, layer, self.frame, f64::from(self.project.fps))
             {
-                let target = SelectionTarget {
-                    layer: layer.id.clone(),
-                    element: sampled.id.clone(),
-                };
-                if !self.target_editable(&target) {
-                    continue;
-                }
-                let Some(source_element) =
-                    key.elements.iter().find(|e| e.id == sampled.id).cloned()
-                else {
+                let Some(&source_element) = source_by_id.get(sampled.id.as_str()) else {
                     continue;
                 };
                 if let Some((resolved, opaque)) =
-                    resolve_bitmap_element(&self.project, &source_element, &sampled)
+                    resolve_bitmap_element(&self.project, source_element, &sampled)
                 {
-                    candidates.push((target, source_element, resolved, opaque));
+                    let target = SelectionTarget {
+                        layer: layer.id.clone(),
+                        element: sampled.id,
+                    };
+                    candidates.push((target, source_element.clone(), resolved, opaque));
+                    if !has_disambiguator && candidates.len() > 1 {
+                        return None;
+                    }
                 }
             }
         }

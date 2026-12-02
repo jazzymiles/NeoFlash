@@ -258,10 +258,26 @@ impl Player {
         let mut linked_roots = HashMap::new();
         let mut promoted_symbol_draws: HashMap<ObjectRef, Vec<DrawItem<ElementKind>>> =
             HashMap::new();
-        for (reference, (sym_id, sym_frame)) in &self.graph.promoted_symbols {
+        for (reference, state) in &self.graph.promoted_symbols {
             if !self.graph.namespaces.contains_key(reference) {
-                let eval =
-                    crate::evaluate::snapshot(project, sym_id, *sym_frame, &|_| Some(0), &|_| None);
+                let eval = crate::evaluate::snapshot(
+                    project,
+                    &state.symbol_id,
+                    state.frame,
+                    &|sub_path| {
+                        state
+                            .sub_clocks
+                            .iter()
+                            .find_map(|(p, c)| (p.as_slice() == sub_path).then_some(c.frame))
+                            .or(Some(0))
+                    },
+                    &|sub_path| {
+                        state
+                            .sub_overrides
+                            .iter()
+                            .find_map(|(p, ov)| (p.as_slice() == sub_path).then(|| ov.clone()))
+                    },
+                );
                 if !eval.items.is_empty() {
                     promoted_symbol_draws.insert(reference.clone(), eval.items);
                 }

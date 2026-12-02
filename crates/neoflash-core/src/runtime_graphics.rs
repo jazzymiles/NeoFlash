@@ -1426,6 +1426,245 @@ fn point_in_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool
     (c1 >= -eps && c2 >= -eps && c3 >= -eps) || (c1 <= eps && c2 <= eps && c3 <= eps)
 }
 
+#[derive(Clone, Copy)]
+struct PreparedStrokeSeg {
+    a: [f64; 2],
+    b: [f64; 2],
+    u: [f64; 2],
+    len: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+#[derive(Clone)]
+struct PreparedStrokeContour {
+    segs: Vec<PreparedStrokeSeg>,
+    degenerate_pt: Option<[f64; 2]>,
+    closed: bool,
+    join_tris: Vec<([f64; 2], [f64; 2], [f64; 2])>,
+    round_joins: Vec<[f64; 2]>,
+}
+
+/// Pre-flattened styled stroke geometry hoisted outside per-pixel rasterization loops (`RT-78`).
+#[derive(Clone)]
+pub(crate) struct PreparedStyledStroke {
+    half_width: f64,
+    hw_sq: f64,
+    caps: LineCaps,
+    contours: Vec<PreparedStrokeContour>,
+}
+
+impl PreparedStyledStroke {
+    pub(crate) fn from_contours(
+        contours: &[crate::FlattenedContour],
+        half_width: f64,
+        caps: LineCaps,
+        joints: LineJoints,
+        miter_limit: f64,
+    ) -> Option<Self> {
+        if !half_width.is_finite() || half_width <= 0.0 {
+            return None;
+        }
+        let hw_sq = half_width * half_width;
+        let eps = 1e-9;
+        let pad = half_width + eps;
+        let miter_limit_sq = miter_limit.max(1.0).powi(2);
+        let mut prepared = Vec::with_capacity(contours.len());
+
+        for contour in contours {
+            if contour.points.len() < 2 {
+                continue;
+            }
+            let mut segs: Vec<PreparedStrokeSeg> = Vec::with_capacity(contour.points.len());
+            for edge in contour.points.windows(2) {
+                let dx = edge[1][0] - edge[0][0];
+                let dy = edge[1][1] - edge[0][1];
+                let len = dx.hypot(dy);
+                if len > 1e-12 {
+                    segs.push(PreparedStrokeSeg {
+                        a: edge[0],
+                        b: edge[1],
+                        u: [dx / len, dy / len],
+                        len,
+                        min_x: edge[0][0].min(edge[1][0]) - pad,
+                        min_y: edge[0][1].min(edge[1][1]) - pad,
+                        max_x: edge[0][0].max(edge[1][0]) + pad,
+                        max_y: edge[0][1].max(edge[1][1]) + pad,
+                    });
+                }
+            }
+            if contour.closed
+                && let Some(&last) = contour.points.last()
+            {
+                let first = contour.points[0];
+                let dx = first[0] - last[0];
+                let dy = first[1] - last[1];
+                let len = dx.hypot(dy);
+                if len > 1e-12 {
+                    segs.push(PreparedStrokeSeg {
+                        a: last,
+                        b: first,
+                        u: [dx / len, dy / len],
+                        len,
+                        min_x: last[0].min(first[0]) - pad,
+                        min_y: last[1].min(first[1]) - pad,
+                        max_x: last[0].max(first[0]) + pad,
+                        max_y: last[1].max(first[1]) + pad,
+                    });
+                }
+            }
+            if segs.is_empty() {
+                if matches!(caps, LineCaps::Round | LineCaps::Square) {
+                    prepared.push(PreparedStrokeContour {
+                        segs,
+                        degenerate_pt: Some(contour.points[0]),
+                        closed: contour.closed,
+                        join_tris: Vec::new(),
+                        round_joins: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let join_count = if contour.closed && segs.len() >= 2 {
+                segs.len()
+            } else {
+                segs.len().saturating_sub(1)
+            };
+            let mut join_tris = Vec::new();
+            let mut round_joins = Vec::new();
+            for idx in 0..join_count {
+                let v = segs[idx].b;
+                let u1 = segs[idx].u;
+                let u2 = segs[(idx + 1) % segs.len()].u;
+                match joints {
+                    LineJoints::Round => round_joins.push(v),
+                    LineJoints::Bevel | LineJoints::Miter => {
+                        let cross = u1[0] * u2[1] - u1[1] * u2[0];
+                        if cross.abs() <= 1e-9 {
+                            continue;
+                        }
+                        let sign = if cross > 0.0 { 1.0 } else { -1.0 };
+                        let n1 = [sign * u1[1], -sign * u1[0]];
+                        let n2 = [sign * u2[1], -sign * u2[0]];
+                        let p1 = [v[0] + half_width * n1[0], v[1] + half_width * n1[1]];
+                        let p2 = [v[0] + half_width * n2[0], v[1] + half_width * n2[1]];
+                        let denom = 1.0 + n1[0] * n2[0] + n1[1] * n2[1];
+                        if joints == LineJoints::Miter
+                            && denom > 1e-9
+                            && (2.0 / denom) <= miter_limit_sq + 1e-9
+                        {
+                            let scale = half_width / denom;
+                            let pm = [
+                                v[0] + scale * (n1[0] + n2[0]),
+                                v[1] + scale * (n1[1] + n2[1]),
+                            ];
+                            join_tris.push((v, p1, pm));
+                            join_tris.push((v, pm, p2));
+                        } else {
+                            join_tris.push((v, p1, p2));
+                        }
+                    }
+                }
+            }
+            prepared.push(PreparedStrokeContour {
+                segs,
+                degenerate_pt: None,
+                closed: contour.closed,
+                join_tris,
+                round_joins,
+            });
+        }
+        Some(Self {
+            half_width,
+            hw_sq,
+            caps,
+            contours: prepared,
+        })
+    }
+
+    pub(crate) fn contains(&self, point: [f64; 2]) -> bool {
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return false;
+        }
+        let eps = 1e-9;
+        let half_width = self.half_width;
+        let hw_sq = self.hw_sq;
+        let dist_sq = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+
+        for contour in &self.contours {
+            if let Some(p0) = contour.degenerate_pt {
+                match self.caps {
+                    LineCaps::Round if dist_sq(point, p0) <= hw_sq + eps => return true,
+                    LineCaps::Square
+                        if (point[0] - p0[0]).abs() <= half_width + eps
+                            && (point[1] - p0[1]).abs() <= half_width + eps =>
+                    {
+                        return true;
+                    }
+                    _ => continue,
+                }
+            }
+            for seg in &contour.segs {
+                if point[0] < seg.min_x
+                    || point[0] > seg.max_x
+                    || point[1] < seg.min_y
+                    || point[1] > seg.max_y
+                {
+                    continue;
+                }
+                let rx = point[0] - seg.a[0];
+                let ry = point[1] - seg.a[1];
+                let along = rx * seg.u[0] + ry * seg.u[1];
+                let perp = (-rx * seg.u[1] + ry * seg.u[0]).abs();
+                if along >= -eps && along <= seg.len + eps && perp <= half_width + eps {
+                    return true;
+                }
+            }
+            if !contour.closed && !contour.segs.is_empty() {
+                let seg0 = contour.segs[0];
+                let seg_last = *contour.segs.last().unwrap();
+                for (origin, out_dir) in
+                    [(seg0.a, [-seg0.u[0], -seg0.u[1]]), (seg_last.b, seg_last.u)]
+                {
+                    match self.caps {
+                        LineCaps::None => {}
+                        LineCaps::Round => {
+                            if dist_sq(point, origin) <= hw_sq + eps {
+                                return true;
+                            }
+                        }
+                        LineCaps::Square => {
+                            let rx = point[0] - origin[0];
+                            let ry = point[1] - origin[1];
+                            let along = rx * out_dir[0] + ry * out_dir[1];
+                            let perp = (-rx * out_dir[1] + ry * out_dir[0]).abs();
+                            if along >= -eps
+                                && along <= half_width + eps
+                                && perp <= half_width + eps
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            for &v in &contour.round_joins {
+                if dist_sq(point, v) <= hw_sq + eps {
+                    return true;
+                }
+            }
+            for &(a, b, c) in &contour.join_tris {
+                if point_in_triangle(point, a, b, c) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Exact 2D stroke hit-test supporting caps (`none`/`round`/`square`), joints
 /// (`round`/`bevel`/`miter`), and `miter_limit` bevel fallback.
 pub fn hit_test_styled_stroke(
@@ -1446,150 +1685,8 @@ pub fn hit_test_styled_stroke(
     let Ok(contours) = crate::flatten_path(commands, crate::FlattenOptions::default()) else {
         return false;
     };
-    let hw_sq = half_width * half_width;
-    let eps = 1e-9;
-    let dist_sq = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
-
-    #[derive(Clone, Copy)]
-    struct StrokeSeg {
-        a: [f64; 2],
-        b: [f64; 2],
-        u: [f64; 2],
-        len: f64,
-    }
-
-    for contour in &contours {
-        if contour.points.len() < 2 {
-            continue;
-        }
-        let mut segs: Vec<StrokeSeg> = Vec::new();
-        for edge in contour.points.windows(2) {
-            let dx = edge[1][0] - edge[0][0];
-            let dy = edge[1][1] - edge[0][1];
-            let len = dx.hypot(dy);
-            if len > 1e-12 {
-                segs.push(StrokeSeg {
-                    a: edge[0],
-                    b: edge[1],
-                    u: [dx / len, dy / len],
-                    len,
-                });
-            }
-        }
-        if contour.closed
-            && let Some(&last) = contour.points.last()
-        {
-            let first = contour.points[0];
-            let dx = first[0] - last[0];
-            let dy = first[1] - last[1];
-            let len = dx.hypot(dy);
-            if len > 1e-12 {
-                segs.push(StrokeSeg {
-                    a: last,
-                    b: first,
-                    u: [dx / len, dy / len],
-                    len,
-                });
-            }
-        }
-        if segs.is_empty() {
-            let p0 = contour.points[0];
-            match caps {
-                LineCaps::Round if dist_sq(point, p0) <= hw_sq + eps => return true,
-                LineCaps::Square
-                    if (point[0] - p0[0]).abs() <= half_width + eps
-                        && (point[1] - p0[1]).abs() <= half_width + eps =>
-                {
-                    return true;
-                }
-                _ => continue,
-            }
-        }
-
-        for seg in &segs {
-            let rx = point[0] - seg.a[0];
-            let ry = point[1] - seg.a[1];
-            let along = rx * seg.u[0] + ry * seg.u[1];
-            let perp = (-rx * seg.u[1] + ry * seg.u[0]).abs();
-            if along >= -eps && along <= seg.len + eps && perp <= half_width + eps {
-                return true;
-            }
-        }
-
-        if !contour.closed {
-            let seg0 = segs[0];
-            let seg_last = *segs.last().unwrap();
-            for (origin, out_dir) in [(seg0.a, [-seg0.u[0], -seg0.u[1]]), (seg_last.b, seg_last.u)]
-            {
-                match caps {
-                    LineCaps::None => {}
-                    LineCaps::Round => {
-                        if dist_sq(point, origin) <= hw_sq + eps {
-                            return true;
-                        }
-                    }
-                    LineCaps::Square => {
-                        let rx = point[0] - origin[0];
-                        let ry = point[1] - origin[1];
-                        let along = rx * out_dir[0] + ry * out_dir[1];
-                        let perp = (-rx * out_dir[1] + ry * out_dir[0]).abs();
-                        if along >= -eps && along <= half_width + eps && perp <= half_width + eps {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        let join_count = if contour.closed && segs.len() >= 2 {
-            segs.len()
-        } else {
-            segs.len().saturating_sub(1)
-        };
-        let miter_limit_sq = miter_limit.max(1.0).powi(2);
-        for idx in 0..join_count {
-            let v = segs[idx].b;
-            let u1 = segs[idx].u;
-            let u2 = segs[(idx + 1) % segs.len()].u;
-            match joints {
-                LineJoints::Round => {
-                    if dist_sq(point, v) <= hw_sq + eps {
-                        return true;
-                    }
-                }
-                LineJoints::Bevel | LineJoints::Miter => {
-                    let cross = u1[0] * u2[1] - u1[1] * u2[0];
-                    if cross.abs() <= 1e-9 {
-                        continue;
-                    }
-                    let sign = if cross > 0.0 { 1.0 } else { -1.0 };
-                    let n1 = [sign * u1[1], -sign * u1[0]];
-                    let n2 = [sign * u2[1], -sign * u2[0]];
-                    let p1 = [v[0] + half_width * n1[0], v[1] + half_width * n1[1]];
-                    let p2 = [v[0] + half_width * n2[0], v[1] + half_width * n2[1]];
-                    let denom = 1.0 + n1[0] * n2[0] + n1[1] * n2[1];
-                    if joints == LineJoints::Miter
-                        && denom > 1e-9
-                        && (2.0 / denom) <= miter_limit_sq + 1e-9
-                    {
-                        let scale = half_width / denom;
-                        let pm = [
-                            v[0] + scale * (n1[0] + n2[0]),
-                            v[1] + scale * (n1[1] + n2[1]),
-                        ];
-                        if point_in_triangle(point, v, p1, pm)
-                            || point_in_triangle(point, v, pm, p2)
-                        {
-                            return true;
-                        }
-                    } else if point_in_triangle(point, v, p1, p2) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    PreparedStyledStroke::from_contours(&contours, half_width, caps, joints, miter_limit)
+        .is_some_and(|prepared| prepared.contains(point))
 }
 
 #[cfg(test)]

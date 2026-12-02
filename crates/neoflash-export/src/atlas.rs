@@ -5,7 +5,7 @@
 //! deterministically via MaxRects Best-Short-Side-Fit (`BSSF`), and emits a PNG sheet alongside
 //! TexturePacker-compatible JSON Array, JSON Hash (PixiJS / Phaser), or Starling XML metadata.
 
-use crate::{ExportError, atomic_write, video::render_authored_scene_rgba};
+use crate::{ExportError, video::render_authored_scene_rgba};
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use neoflash_core::{Project, evaluate_scene, flatten_scenes_with_ranges};
 use serde::{Deserialize, Serialize};
@@ -822,19 +822,32 @@ pub fn render_project_atlas(
         p
     });
 
-    let mut previous_draws = None;
+    type ResolvedFilterList = Vec<(
+        Vec<neoflash_core::Id>,
+        Vec<neoflash_core::FilterSpec>,
+        Vec<String>,
+        neoflash_core::BlendMode,
+    )>;
+    let mut previous_state: Option<(Vec<neoflash_core::AuthoredDraw>, ResolvedFilterList)> = None;
     for f in start_f..=clamped_end_f {
         if f > start_f
             && let Some(p) = &mut playback
         {
             p.tick(&eval_project);
         }
-        let scene = if let Some(p) = &playback {
-            p.scene(&eval_project, false, true)
+        let (scene, filter_nodes) = if let Some(p) = &playback {
+            let s = p.scene(&eval_project, false, true);
+            let f_nodes =
+                s.resolve_node_filters_for_scene(&eval_project, p.symbol(), Some(p.frame()));
+            (s, f_nodes)
         } else {
-            evaluate_scene(&eval_project, target_symbol_id, f, false, true)
+            let s = evaluate_scene(&eval_project, target_symbol_id, f, false, true);
+            let f_nodes =
+                s.resolve_node_filters_for_scene(&eval_project, target_symbol_id, Some(f));
+            (s, f_nodes)
         };
-        // A held still can cover hundreds of frames. Keep one raster while preserving every frame name.
+        // A held still can cover hundreds of frames. Keep one raster while preserving every frame name,
+        // comparing both evaluated draws and effective per-frame display filters (`IO-72`).
         let cacheable = scene.clips.is_empty()
             && scene.mask_groups.is_empty()
             && !scene
@@ -843,7 +856,11 @@ pub fn render_project_atlas(
                 .any(|d| matches!(d.item.kind, neoflash_core::ElementKind::Video { .. }));
         let name = format!("{prefix}_{:04}", f + 1);
         if cacheable
-            && previous_draws.as_ref() == Some(&scene.draws)
+            && previous_state
+                .as_ref()
+                .is_some_and(|(prev_draws, prev_filters)| {
+                    prev_draws == &scene.draws && prev_filters == &filter_nodes
+                })
             && let Some(previous) = trimmed_frames.last()
         {
             let mut held: TrimmedFrame = TrimmedFrame::clone(previous);
@@ -861,7 +878,7 @@ pub fn render_project_atlas(
             options.transparent_background,
             &mut bitmap_cache,
         )?;
-        previous_draws = cacheable.then_some(scene.draws);
+        previous_state = cacheable.then_some((scene.draws, filter_nodes));
         let (tx, ty, tw, th, trimmed, pixels) = trim_rgba(&rgba, fw, fh, options.trim);
         trimmed_frames.push(TrimmedFrame {
             name,
@@ -1131,19 +1148,11 @@ pub fn render_project_atlas(
     })
 }
 
-/// Export a sprite-sheet image (`.png`/`.webp`/`.jpg`) and its metadata file (`.json`/`.xml`/`.css`) to disk.
-pub fn export_project_atlas(
-    project: &Project,
-    metadata_output_path: impl AsRef<Path>,
+/// Resolve `(image_path, metadata_path, stem, image_extension)` for [`export_project_atlas`].
+pub fn resolve_atlas_output_paths(
+    requested: &Path,
     options: &AtlasOptions,
-) -> Result<AtlasExportReport, ExportError> {
-    let requested = metadata_output_path.as_ref();
-    let parent = requested
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
+) -> (PathBuf, PathBuf, String, &'static str) {
     let img_ext = options.image_format.extension();
     let requested_image = requested
         .extension()
@@ -1161,6 +1170,29 @@ pub fn export_project_atlas(
     } else {
         (requested.with_extension(img_ext), requested.to_owned())
     };
+    let stem = image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("spritesheet")
+        .to_owned();
+    (image_path, metadata_path, stem, img_ext)
+}
+
+/// Export a sprite-sheet image (`.png`/`.webp`/`.jpg`) and its metadata file (`.json`/`.xml`/`.css`) to disk.
+pub fn export_project_atlas(
+    project: &Project,
+    metadata_output_path: impl AsRef<Path>,
+    options: &AtlasOptions,
+) -> Result<AtlasExportReport, ExportError> {
+    let requested = metadata_output_path.as_ref();
+    let parent = requested
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let (image_path, metadata_path, _stem, img_ext) =
+        resolve_atlas_output_paths(requested, options);
     let default_name = format!("spritesheet.{img_ext}");
     let image_filename = image_path
         .file_name()
@@ -1168,17 +1200,42 @@ pub fn export_project_atlas(
         .unwrap_or(&default_name);
 
     let rendered = render_project_atlas(project, image_filename, options)?;
+
+    let mut created_dirs = Vec::new();
+    crate::ensure_export_dir_tracked(parent, &mut created_dirs)?;
+
     let mut page_paths = Vec::with_capacity(rendered.pages.len());
-    for page in &rendered.pages {
-        let p_path = if page.page_index == 0 {
-            image_path.clone()
-        } else {
-            parent.join(&page.image_filename)
-        };
-        atomic_write(&p_path, &page.image_bytes)?;
-        page_paths.push(p_path);
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(rendered.pages.len() + 1);
+    let stage_result = (|| -> std::io::Result<()> {
+        for page in &rendered.pages {
+            let p_path = if page.page_index == 0 {
+                image_path.clone()
+            } else {
+                parent.join(&page.image_filename)
+            };
+            let temp = crate::reserve_temp_file(&p_path, &page.image_bytes)?;
+            staged.push((temp, p_path.clone()));
+            page_paths.push(p_path);
+        }
+        let meta_temp =
+            crate::reserve_temp_file(&metadata_path, rendered.metadata_text.as_bytes())?;
+        staged.push((meta_temp, metadata_path.clone()));
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        for (temp, _) in &staged {
+            let _ = fs::remove_file(temp);
+        }
+        crate::cleanup_created_export_dirs(&mut created_dirs);
+        return Err(ExportError::Io(err));
     }
-    atomic_write(&metadata_path, rendered.metadata_text.as_bytes())?;
+    if let Err(err) = crate::commit_staged_files_atomically(&staged) {
+        for (temp, _) in &staged {
+            let _ = fs::remove_file(temp);
+        }
+        crate::cleanup_created_export_dirs(&mut created_dirs);
+        return Err(ExportError::Io(err));
+    }
 
     Ok(AtlasExportReport {
         image_path,

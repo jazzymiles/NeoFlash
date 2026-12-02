@@ -58,6 +58,7 @@ struct CachedLayout {
     kind: ElementKind,
     family: FontFamily,
     ppp: u32,
+    font_generation: u64,
     layout: Arc<TextLayout>,
     bytes: usize,
 }
@@ -293,9 +294,11 @@ impl crate::app::Editor {
         let (mut f_resp, _) = nf::Select::new("text_box_font", &current_font)
             .width(ui.available_width())
             .show(ui, |ui| {
-                ui.add(
-                    nf::Search::new(&mut self.font_filter, "Find font")
-                        .width(neoflash_ui::metrics::menu_width()),
+                crate::panels::dialog_helpers::show_search_field(
+                    ui,
+                    &mut self.font_filter,
+                    "Find font",
+                    Some(neoflash_ui::metrics::menu_width()),
                 );
                 for family in &self.fonts.families {
                     if (self.font_filter.is_empty()
@@ -1169,7 +1172,7 @@ impl crate::app::Editor {
                                     .prefix("Leading")
                                     .unit(lead_unit)
                                     .decimals(1)
-                                    .range(min_leading..=10000.0)
+                                    .range(min_leading..=10000.0_f64.max(min_leading))
                                     .width(width),
                             )
                         },
@@ -2206,6 +2209,7 @@ pub(crate) fn layout(p: &egui::Painter, kind: &ElementKind) -> Result<Arc<TextLa
     };
     let top_family = family(p, format);
     let ppp = p.ctx().pixels_per_point().to_bits();
+    let font_generation = crate::fonts::context_font_generation(p.ctx());
     let cache = p.ctx().data_mut(|data| {
         data.get_temp_mut_or_default::<Arc<Mutex<LayoutCache>>>(egui::Id::new(
             "native-text-layouts",
@@ -2214,11 +2218,12 @@ pub(crate) fn layout(p: &egui::Painter, kind: &ElementKind) -> Result<Arc<TextLa
     });
     {
         let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(index) = cache
-            .entries
-            .iter()
-            .position(|entry| entry.kind == *kind && entry.family == top_family && entry.ppp == ppp)
-        {
+        if let Some(index) = cache.entries.iter().position(|entry| {
+            entry.kind == *kind
+                && entry.family == top_family
+                && entry.ppp == ppp
+                && entry.font_generation == font_generation
+        }) {
             let entry = cache.entries.remove(index).expect("cached layout index");
             let result = entry.layout.clone();
             cache.entries.push_back(entry);
@@ -2263,6 +2268,7 @@ pub(crate) fn layout(p: &egui::Painter, kind: &ElementKind) -> Result<Arc<TextLa
             kind: kind.clone(),
             family: top_family,
             ppp,
+            font_generation,
             layout: result.clone(),
             bytes,
         });

@@ -12,6 +12,29 @@ impl AuthoredPlayback {
         base_line: usize,
         local_fns: &HashMap<String, (usize, String)>,
     ) {
+        let stmts = split_script_statements(source);
+        self.execute_block_statements(
+            project,
+            path,
+            current_event,
+            &stmts,
+            origin,
+            base_line,
+            local_fns,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_block_statements(
+        &mut self,
+        project: &Project,
+        path: &[Id],
+        current_event: &ScriptEvent,
+        stmts: &[(usize, &str)],
+        origin: &str,
+        base_line: usize,
+        local_fns: &HashMap<String, (usize, String)>,
+    ) {
         if self.call_depth >= MAX_PREVIEW_CALL_DEPTH {
             self.record_diagnostic(
                 origin,
@@ -25,7 +48,7 @@ impl AuthoredPlayback {
             project,
             path,
             current_event,
-            source,
+            stmts,
             origin,
             base_line,
             local_fns,
@@ -39,12 +62,12 @@ impl AuthoredPlayback {
         project: &Project,
         path: &[Id],
         current_event: &ScriptEvent,
-        source: &str,
+        stmts: &[(usize, &str)],
         origin: &str,
         base_line: usize,
         local_fns: &HashMap<String, (usize, String)>,
     ) {
-        for (rel_line, raw_stmt) in split_script_statements(source) {
+        for &(rel_line, raw_stmt) in stmts {
             let line = base_line + rel_line.saturating_sub(1);
             if self.steps_remaining == 0 {
                 self.record_diagnostic(
@@ -57,8 +80,13 @@ impl AuthoredPlayback {
                 return;
             }
             self.steps_remaining -= 1;
-            let stmt = strip_comments_and_trim(raw_stmt);
-            let stmt = stmt.trim();
+            let stripped: std::borrow::Cow<'_, str> =
+                if raw_stmt.contains("//") || raw_stmt.contains("/*") {
+                    std::borrow::Cow::Owned(strip_comments_and_trim(raw_stmt))
+                } else {
+                    std::borrow::Cow::Borrowed(raw_stmt.trim())
+                };
+            let stmt = stripped.trim();
             if stmt.is_empty() || stmt == ";" || stmt == "\"use strict\"" || stmt == "'use strict'"
             {
                 continue;
@@ -294,8 +322,9 @@ impl AuthoredPlayback {
                             )
                         {
                             if !name.is_empty() {
-                                self.vars.insert(
-                                    (scope_path.clone(), name.to_owned()),
+                                self.set_scoped_var(
+                                    scope_path.clone(),
+                                    name.to_owned(),
                                     PreviewValue::Bool(removed),
                                 );
                             }
@@ -317,14 +346,12 @@ impl AuthoredPlayback {
                             } else {
                                 PreviewValue::Undefined
                             };
-                            self.vars.insert((scope_path.clone(), name.to_owned()), val);
+                            self.set_scoped_var(scope_path.clone(), name.to_owned(), val);
                         }
                     } else {
                         let name = decl.split(':').next().unwrap_or(decl).trim();
                         if !name.is_empty() {
-                            self.vars
-                                .entry((scope_path.clone(), name.to_owned()))
-                                .or_insert(PreviewValue::Undefined);
+                            self.ensure_scoped_var_default(&scope_path, name);
                         }
                     }
                 }
@@ -658,6 +685,7 @@ impl AuthoredPlayback {
                     &effective_path,
                     PlaybackCommand::GotoAndStop(cur + 1),
                 );
+                self.reconcile_var_lifetimes();
                 if effective_path.is_empty() {
                     self.script_halted_root = true;
                 }
@@ -673,6 +701,7 @@ impl AuthoredPlayback {
                     &effective_path,
                     PlaybackCommand::GotoAndStop(cur.saturating_sub(1)),
                 );
+                self.reconcile_var_lifetimes();
                 if effective_path.is_empty() {
                     self.script_halted_root = true;
                 }
@@ -692,10 +721,12 @@ impl AuthoredPlayback {
             }
             "gotoAndStop" => {
                 self.apply_goto(project, path, &effective_path, arg, false);
+                self.reconcile_var_lifetimes();
                 true
             }
             "gotoAndPlay" => {
                 self.apply_goto(project, path, &effective_path, arg, true);
+                self.reconcile_var_lifetimes();
                 true
             }
             _ => false,
@@ -1156,8 +1187,7 @@ impl AuthoredPlayback {
             let Some(next_val) = apply_compound_var_op(op, &cur_val, &rhs_val, lang) else {
                 return false;
             };
-            self.vars
-                .insert((scope_path, prop_raw.to_owned()), next_val);
+            self.set_scoped_var(scope_path, prop_raw.to_owned(), next_val);
             return true;
         }
 
@@ -1196,8 +1226,7 @@ impl AuthoredPlayback {
                     let Some(next_val) = apply_compound_var_op(op, &cur_val, &rhs_val, lang) else {
                         return false;
                     };
-                    self.vars
-                        .insert((target_path, prop_raw.to_owned()), next_val);
+                    self.set_scoped_var(target_path, prop_raw.to_owned(), next_val);
                     return true;
                 }
                 return false;

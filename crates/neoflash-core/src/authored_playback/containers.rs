@@ -27,12 +27,16 @@ impl AuthoredPlayback {
                 .or_else(|| {
                     is_as1
                         .then(|| {
-                            let low = parts[0].to_ascii_lowercase();
-                            low.starts_with("_level").then_some(&parts[0][6..])
+                            parts[0]
+                                .get(..6)
+                                .filter(|pfx| pfx.eq_ignore_ascii_case("_level"))
+                                .map(|_| &parts[0][6..])
                         })
                         .flatten()
                 })
-                .is_some_and(|rest| rest != "0" && rest.chars().all(|c| c.is_ascii_digit()))
+                .is_some_and(|rest| {
+                    !rest.is_empty() && rest != "0" && rest.chars().all(|c| c.is_ascii_digit())
+                })
         {
             return PreviewValue::Undefined;
         }
@@ -322,7 +326,7 @@ impl AuthoredPlayback {
         let key = self
             .find_var_key_in_scope(&mc_path, last, is_as1)
             .unwrap_or_else(|| last.clone());
-        self.vars.insert((mc_path, key), rhs_val);
+        self.set_scoped_var(mc_path, key, rhs_val);
         true
     }
 

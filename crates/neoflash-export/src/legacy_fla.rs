@@ -959,7 +959,13 @@ fn write_legacy_cfb_archive(
 
     for (idx, scene) in scenes.iter().enumerate() {
         let stream_path = format!("/Page {}", idx + 1);
-        let bytes = build_timeline_stream(&scene.timeline, &symbol_lib_ids, &symbol_kinds, &media)?;
+        let bytes = build_timeline_stream(
+            project,
+            &scene.timeline,
+            &symbol_lib_ids,
+            &symbol_kinds,
+            &media,
+        )?;
         let mut stream = comp
             .create_stream(&stream_path)
             .map_err(|e| ExportError::Io(std::io::Error::other(e.to_string())))?;
@@ -968,7 +974,13 @@ fn write_legacy_cfb_archive(
 
     for (idx, (_, sym)) in library_symbols.iter().enumerate() {
         let stream_path = format!("/Symbol {}", idx + 1);
-        let bytes = build_timeline_stream(&sym.timeline, &symbol_lib_ids, &symbol_kinds, &media)?;
+        let bytes = build_timeline_stream(
+            project,
+            &sym.timeline,
+            &symbol_lib_ids,
+            &symbol_kinds,
+            &media,
+        )?;
         let mut stream = comp
             .create_stream(&stream_path)
             .map_err(|e| ExportError::Io(std::io::Error::other(e.to_string())))?;
@@ -2278,17 +2290,47 @@ fn write_cpic_text_object(
     } else if let Some(o) = &opts
         && !o.format_runs.is_empty()
     {
-        for run in &o.format_runs {
-            let start = usize::try_from(run.start).unwrap_or(0).min(units.len());
-            let end = usize::try_from(run.end).unwrap_or(0).min(units.len());
+        let snap_boundary = |idx: usize| -> usize {
+            let clamped = idx.min(units.len());
+            if clamped > 0
+                && clamped < units.len()
+                && (0xD800..=0xDBFF).contains(&units[clamped - 1])
+                && (0xDC00..=0xDFFF).contains(&units[clamped])
+            {
+                clamped - 1
+            } else {
+                clamped
+            }
+        };
+        let mut normalized_runs: Vec<(usize, usize, &TextFormat)> = o
+            .format_runs
+            .iter()
+            .filter_map(|run| {
+                let start = snap_boundary(usize::try_from(run.start).unwrap_or(0));
+                let end = snap_boundary(usize::try_from(run.end).unwrap_or(0));
+                (start < end).then_some((start, end, &run.format))
+            })
+            .collect();
+        normalized_runs.sort_by_key(|&(start, end, _)| (start, end));
+
+        let mut cursor = 0usize;
+        for (raw_start, end, raw_fmt) in normalized_runs {
+            let start = raw_start.max(cursor);
             if start >= end {
                 continue;
             }
-            let mut run_fmt = run.format.clone();
+            if start > cursor {
+                write_utf16_style_chunks(w, &units[cursor..start], format, opts.as_ref(), alpha);
+            }
+            let mut run_fmt = raw_fmt.clone();
             if format.align_mode() == Some("justify") && run_fmt.align_mode().is_none() {
                 run_fmt.set_align_mode(Some("justify".into()));
             }
             write_utf16_style_chunks(w, &units[start..end], &run_fmt, opts.as_ref(), alpha);
+            cursor = end;
+        }
+        if cursor < units.len() {
+            write_utf16_style_chunks(w, &units[cursor..], format, opts.as_ref(), alpha);
         }
     } else {
         write_utf16_style_chunks(w, &units, format, opts.as_ref(), alpha);
@@ -2303,12 +2345,185 @@ fn write_cpic_text_object(
     w.u16(0); // selected_effect_index (revision >= 13)
 }
 
+fn transform_aabb(m: [f64; 6], local: [f64; 4], pad: f64) -> [f64; 4] {
+    if local[0] > local[2] || local[1] > local[3] {
+        return local;
+    }
+    let [x0, y0, x1, y1] = [
+        local[0] - pad,
+        local[1] - pad,
+        local[2] + pad,
+        local[3] + pad,
+    ];
+    let corners = [
+        transform_point(m, [x0, y0]),
+        transform_point(m, [x1, y0]),
+        transform_point(m, [x1, y1]),
+        transform_point(m, [x0, y1]),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for [cx, cy] in corners {
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+fn element_world_aabb(project: &Project, el: &Element, depth: u8) -> Option<[f64; 4]> {
+    let m = neoflash_core::transform_matrix(el.transform);
+    let filter_pad: f64 =
+        el.filters
+            .iter()
+            .filter(|f| f.is_enabled())
+            .map(|f| match f {
+                FilterSpec::DropShadow {
+                    distance,
+                    blur_x,
+                    blur_y,
+                    ..
+                }
+                | FilterSpec::Bevel {
+                    distance,
+                    blur_x,
+                    blur_y,
+                    ..
+                }
+                | FilterSpec::GradientGlow {
+                    distance,
+                    blur_x,
+                    blur_y,
+                    ..
+                }
+                | FilterSpec::GradientBevel {
+                    distance,
+                    blur_x,
+                    blur_y,
+                    ..
+                } => blur_x.abs().max(blur_y.abs()) + distance.abs(),
+                FilterSpec::Blur { blur_x, blur_y, .. }
+                | FilterSpec::Glow { blur_x, blur_y, .. } => blur_x.abs().max(blur_y.abs()),
+                _ => 0.0,
+            })
+            .fold(0.0_f64, f64::max);
+
+    let (local, stroke_pad) = match &el.kind {
+        ElementKind::Rectangle {
+            width,
+            height,
+            stroke_width,
+            ..
+        }
+        | ElementKind::Ellipse {
+            width,
+            height,
+            stroke_width,
+            ..
+        } => (
+            [0.0, 0.0, width.max(0.0), height.max(0.0)],
+            stroke_width.max(0.0) * 0.5,
+        ),
+        ElementKind::Path {
+            commands,
+            stroke_width,
+            ..
+        }
+        | ElementKind::PaintedPath {
+            commands,
+            stroke_width,
+            ..
+        } => {
+            if commands.is_empty() {
+                return Some([
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ]);
+            }
+            let b = neoflash_core::path_bounds(commands).ok()??;
+            (
+                [b.x_min, b.y_min, b.x_max, b.y_max],
+                stroke_width.max(0.0) * 0.5,
+            )
+        }
+        ElementKind::TextBox { width, height, .. } => {
+            ([0.0, 0.0, width.max(0.0), height.max(0.0)], 2.0)
+        }
+        ElementKind::Text {
+            text, font_size, ..
+        } => {
+            let s = font_size.max(12.0);
+            let w = ((text.chars().count().max(1) as f64) * s).max(120.0);
+            ([0.0, 0.0, w, (s * 1.5).max(20.0)], 2.0)
+        }
+        ElementKind::Bitmap { width, height, .. } => {
+            ([0.0, 0.0, f64::from(*width), f64::from(*height)], 0.0)
+        }
+        ElementKind::Video { width, height, .. } => {
+            ([0.0, 0.0, width.max(0.0), height.max(0.0)], 0.0)
+        }
+        ElementKind::Instance { symbol_id, .. } => {
+            if depth >= 8 {
+                return None;
+            }
+            let sym = project.symbol(symbol_id)?;
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for layer in &sym.timeline.layers {
+                for kf in &layer.keyframes {
+                    for child in &kf.elements {
+                        let cb = element_world_aabb(project, child, depth + 1)?;
+                        if cb[0] <= cb[2] && cb[1] <= cb[3] {
+                            min_x = min_x.min(cb[0]);
+                            min_y = min_y.min(cb[1]);
+                            max_x = max_x.max(cb[2]);
+                            max_y = max_y.max(cb[3]);
+                        }
+                    }
+                }
+            }
+            ([min_x, min_y, max_x, max_y], 0.0)
+        }
+    };
+
+    let mut out = transform_aabb(m, local, stroke_pad);
+    if filter_pad > 0.0 && out[0] <= out[2] && out[1] <= out[3] {
+        out[0] -= filter_pad;
+        out[1] -= filter_pad;
+        out[2] += filter_pad;
+        out[3] += filter_pad;
+    }
+    Some(out)
+}
+
+fn aabb_overlaps(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> bool {
+    match (a, b) {
+        (Some([ax0, ay0, ax1, ay1]), Some([bx0, by0, bx1, by1])) => {
+            if ax0 > ax1 || ay0 > ay1 || bx0 > bx1 || by0 > by1 {
+                return false;
+            }
+            ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1
+        }
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serialize_layer(
     w: &mut MfcWriter,
+    project: &Project,
     timeline: &Timeline,
+    total_frames: u32,
     layer_idx: usize,
     layer_id_to_idx: &BTreeMap<String, usize>,
+    layer_scripts: &BTreeMap<usize, BTreeMap<u32, Vec<String>>>,
     serialized_layers: &mut BTreeMap<usize, u16>,
     symbol_lib_ids: &BTreeMap<String, u32>,
     symbol_kinds: &BTreeMap<String, SymbolKind>,
@@ -2325,19 +2540,7 @@ fn serialize_layer(
 
     write_cpic_obj_base_header(w);
 
-    let total_frames = timeline.frame_count.max(1);
-    let max_script_frame = timeline
-        .scripts
-        .iter()
-        .map(|s| s.frame.saturating_add(1))
-        .max()
-        .unwrap_or(1)
-        .min(total_frames);
-    let script_layer_idx = timeline.layers.iter().position(|l| {
-        l.properties.role != LayerRole::Folder
-            && l.properties.end_frame.unwrap_or(total_frames) >= max_script_frame
-    });
-    let is_script_layer = Some(layer_idx) == script_layer_idx;
+    let scripts_for_layer = layer_scripts.get(&layer_idx);
     if layer.properties.role != LayerRole::Folder {
         let effective_end = layer
             .properties
@@ -2356,25 +2559,35 @@ fn serialize_layer(
             kfs.sort_by_key(|k| k.frame);
             kfs
         };
-        if is_script_layer && !timeline.scripts.is_empty() {
-            for fs in &timeline.scripts {
-                if fs.frame < effective_end
-                    && !effective_keyframes.iter().any(|k| k.frame == fs.frame)
+        if let Some(scripts_map) = scripts_for_layer {
+            for &script_frame in scripts_map.keys() {
+                if script_frame < effective_end
+                    && !effective_keyframes.iter().any(|k| k.frame == script_frame)
                 {
-                    let base_elements = effective_keyframes
+                    let base_held = effective_keyframes
                         .iter()
-                        .rfind(|k| k.frame < fs.frame)
-                        .map(|k| k.elements.clone())
+                        .rfind(|k| k.frame < script_frame)
+                        .map(|k| (k.elements.clone(), k.bitmap_fills.clone()))
                         .unwrap_or_default();
                     effective_keyframes.push(Keyframe {
-                        frame: fs.frame,
-                        elements: base_elements,
+                        frame: script_frame,
+                        elements: base_held.0,
+                        bitmap_fills: base_held.1,
                         ..Default::default()
                     });
                     effective_keyframes.sort_by_key(|k| k.frame);
                 }
             }
         }
+        let is_unscripted_raw_shape = |el: &Element| -> bool {
+            matches!(
+                el.kind,
+                ElementKind::Rectangle { .. }
+                    | ElementKind::Ellipse { .. }
+                    | ElementKind::Path { .. }
+                    | ElementKind::PaintedPath { .. }
+            ) && el.scripts.is_empty()
+        };
         for (k_idx, kf) in effective_keyframes.iter().enumerate() {
             if kf.frame >= effective_end {
                 break;
@@ -2389,26 +2602,76 @@ fn serialize_layer(
                     layer.name, kf.frame, raw_duration
                 ))
             })?;
-            let joined_scripts: Option<String> = if is_script_layer {
-                let matching: Vec<&str> = timeline
-                    .scripts
-                    .iter()
-                    .filter(|fs| fs.frame == kf.frame)
-                    .map(|fs| fs.script.source.as_str())
-                    .collect();
-                (!matching.is_empty()).then(|| matching.join("\n"))
-            } else {
-                None
-            };
+            let joined_scripts: Option<String> = scripts_for_layer
+                .and_then(|m| m.get(&kf.frame))
+                .filter(|v| !v.is_empty())
+                .map(|v| v.join("\n"));
             let frame_script = joined_scripts.as_deref();
+
+            let elem_count = kf.elements.len();
+            let mut in_cpic_obj = vec![false; elem_count];
+            let mut must_stay_below_boxes: Vec<Option<[f64; 4]>> = Vec::new();
+            for i in (0..elem_count).rev() {
+                let el = &kf.elements[i];
+                let box_i = element_world_aabb(project, el, 0);
+                if !is_unscripted_raw_shape(el)
+                    || must_stay_below_boxes
+                        .iter()
+                        .any(|&upper| aabb_overlaps(box_i, upper))
+                {
+                    in_cpic_obj[i] = true;
+                    must_stay_below_boxes.push(box_i);
+                }
+            }
 
             w.begin_object("CPicFrame");
             write_cpic_obj_base_header(w);
-            for el in &kf.elements {
-                write_display_element(w, el, symbol_lib_ids, symbol_kinds, media);
+            let mut idx = 0usize;
+            while idx < elem_count {
+                if !in_cpic_obj[idx] {
+                    idx += 1;
+                    continue;
+                }
+                if is_unscripted_raw_shape(&kf.elements[idx]) {
+                    let mut group_shapes = vec![kf.elements[idx].clone()];
+                    let mut scan = idx + 1;
+                    while scan < elem_count {
+                        if !in_cpic_obj[scan] {
+                            scan += 1;
+                            continue;
+                        }
+                        if is_unscripted_raw_shape(&kf.elements[scan]) {
+                            group_shapes.push(kf.elements[scan].clone());
+                            scan += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    w.begin_object("CPicShape");
+                    write_cpic_obj_base_header(w);
+                    write_cpic_obj_base_footer(w);
+                    write_frame_shape(w, &group_shapes, &kf.bitmap_fills, media)?;
+                    idx = scan;
+                } else {
+                    write_display_element(
+                        w,
+                        &kf.elements[idx],
+                        symbol_lib_ids,
+                        symbol_kinds,
+                        media,
+                    );
+                    idx += 1;
+                }
             }
             write_cpic_obj_base_footer(w);
-            write_frame_shape(w, &kf.elements, &kf.bitmap_fills, media)?;
+            let frame_raw_shapes: Vec<Element> = kf
+                .elements
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !in_cpic_obj[i])
+                .map(|(_, el)| el.clone())
+                .collect();
+            write_frame_shape(w, &frame_raw_shapes, &kf.bitmap_fills, media)?;
             write_cpic_frame_payload(w, duration, Some(kf), frame_script, media);
         }
     }
@@ -2458,9 +2721,12 @@ fn serialize_layer(
     if let Some(target_idx) = related_idx {
         serialize_layer(
             w,
+            project,
             timeline,
+            total_frames,
             target_idx,
             layer_id_to_idx,
+            layer_scripts,
             serialized_layers,
             symbol_lib_ids,
             symbol_kinds,
@@ -2572,30 +2838,85 @@ fn write_cpic_frame_payload(
 }
 
 fn build_timeline_stream(
+    project: &Project,
     timeline: &Timeline,
     symbol_lib_ids: &BTreeMap<String, u32>,
     symbol_kinds: &BTreeMap<String, SymbolKind>,
     media: &MediaExportCatalog,
 ) -> Result<Vec<u8>, ExportError> {
-    let total_frames = timeline.frame_count.max(1);
     let max_script_frame = timeline
         .scripts
         .iter()
         .map(|s| s.frame.saturating_add(1))
         .max()
-        .unwrap_or(1)
-        .min(total_frames);
+        .unwrap_or(1);
+    let total_frames = timeline.frame_count.max(max_script_frame).max(1);
+    let layer_can_host_script = |layer: &Layer, frame: u32| -> bool {
+        if layer.properties.role == LayerRole::Folder {
+            return false;
+        }
+        let effective_end = layer
+            .properties
+            .end_frame
+            .unwrap_or(total_frames)
+            .min(total_frames)
+            .max(1);
+        if frame >= effective_end {
+            return false;
+        }
+        if layer.keyframes.iter().any(|k| k.frame == frame) {
+            return true;
+        }
+        layer
+            .keyframes
+            .iter()
+            .filter(|k| k.frame < frame)
+            .max_by_key(|k| k.frame)
+            .is_none_or(|prev| prev.tween.is_none())
+    };
+    let existing_actions_idx = timeline.layers.iter().position(|l| {
+        l.name.eq_ignore_ascii_case("actions")
+            && l.properties.role == LayerRole::Normal
+            && l.properties.end_frame.is_none()
+            && l.keyframes.iter().all(|k| {
+                k.elements.is_empty() && k.tween.is_none() && k.sound.is_none() && k.video.is_none()
+            })
+    });
+    let mut layer_scripts: BTreeMap<usize, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
+    let mut synth_actions_scripts: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for fs in &timeline.scripts {
+        let owned_idx = fs.layer.as_deref().and_then(|lid| {
+            timeline
+                .layers
+                .iter()
+                .position(|l| l.id == lid && layer_can_host_script(l, fs.frame))
+        });
+        if let Some(idx) = owned_idx.or(existing_actions_idx) {
+            layer_scripts
+                .entry(idx)
+                .or_default()
+                .entry(fs.frame)
+                .or_default()
+                .push(fs.script.source.clone());
+        } else {
+            synth_actions_scripts
+                .entry(fs.frame)
+                .or_default()
+                .push(fs.script.source.clone());
+        }
+    }
+
     let mut synthesized_timeline: Option<Timeline> = None;
-    if !timeline.scripts.is_empty()
-        && !timeline.layers.iter().any(|l| {
-            l.properties.role != LayerRole::Folder
-                && l.properties.end_frame.unwrap_or(total_frames) >= max_script_frame
-        })
-    {
+    if !synth_actions_scripts.is_empty() || timeline.layers.is_empty() {
         let mut copy = timeline.clone();
+        let synth_idx = copy.layers.len();
         copy.layers.push(Layer {
             id: "__nf_synth_actions_layer__".to_owned(),
-            name: "Actions".to_owned(),
+            name: if synth_actions_scripts.is_empty() {
+                "Layer 1".to_owned()
+            } else {
+                "Actions".to_owned()
+            },
             visible: true,
             locked: false,
             keyframes: vec![Keyframe {
@@ -2605,6 +2926,9 @@ fn build_timeline_stream(
             }],
             properties: LayerProperties::default(),
         });
+        if !synth_actions_scripts.is_empty() {
+            layer_scripts.insert(synth_idx, synth_actions_scripts);
+        }
         synthesized_timeline = Some(copy);
     }
     let effective_timeline = synthesized_timeline.as_ref().unwrap_or(timeline);
@@ -2630,9 +2954,12 @@ fn build_timeline_stream(
     for layer_idx in 0..effective_timeline.layers.len() {
         serialize_layer(
             &mut w,
+            project,
             effective_timeline,
+            total_frames,
             layer_idx,
             &layer_id_to_idx,
+            &layer_scripts,
             &mut serialized_layers,
             symbol_lib_ids,
             symbol_kinds,

@@ -371,6 +371,27 @@ fn error(message: &str) -> DisplayError {
     DisplayError(message.into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthoredLeafKind {
+    ContainerOrShape,
+    PointText,
+    TextBox,
+    Video,
+    Bitmap,
+}
+
+impl AuthoredLeafKind {
+    pub(crate) fn from_element_kind(kind: Option<&ElementKind>) -> Self {
+        match kind {
+            Some(ElementKind::Text { .. }) => Self::PointText,
+            Some(ElementKind::TextBox { .. }) => Self::TextBox,
+            Some(ElementKind::Video { .. }) => Self::Video,
+            Some(ElementKind::Bitmap { .. }) => Self::Bitmap,
+            _ => Self::ContainerOrShape,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AuthoredPlacement {
     pub path: Vec<Id>,
@@ -378,6 +399,17 @@ pub(crate) struct AuthoredPlacement {
     pub blend_mode: BlendMode,
     pub cache_as_bitmap: bool,
     pub filters: Vec<FilterSpec>,
+    pub leaf_kind: AuthoredLeafKind,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PromotedSymbolState {
+    pub symbol_id: Id,
+    pub frame: u32,
+    pub playing: bool,
+    pub programmatically_played: bool,
+    pub sub_clocks: Vec<(Vec<Id>, crate::runtime::Clock)>,
+    pub sub_overrides: Vec<(Vec<Id>, crate::evaluate::DisplayPatch)>,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +420,16 @@ pub(crate) struct PromotedAuthoredMeta {
     pub kind: Option<ElementKind>,
     pub symbol_id: Option<Id>,
     pub frame: u32,
+    pub playing: bool,
+    pub programmatically_played: bool,
+    pub sub_clocks: Vec<(Vec<Id>, crate::runtime::Clock)>,
+    pub sub_overrides: Vec<(Vec<Id>, crate::evaluate::DisplayPatch)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MountedPublicationIds {
+    pub symbol_ids: BTreeSet<Id>,
+    pub resource_ids: BTreeSet<Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -422,12 +464,12 @@ pub(crate) struct ButtonRuntimeState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct SourceAddress {
-    namespace: ObjectRef,
-    path: Vec<Id>,
+pub(crate) struct SourceAddress {
+    pub(crate) namespace: ObjectRef,
+    pub(crate) path: Vec<Id>,
 }
-struct LinkedNamespace {
-    player: Box<Player>,
+pub(crate) struct LinkedNamespace {
+    pub(crate) player: Box<Player>,
     nodes: usize,
     depth: usize,
     mounted_prefix: Option<String>,
@@ -438,6 +480,7 @@ pub(crate) struct RuntimeGraph {
     generation: u64,
     next_id: u64,
     retired_published_prefixes: BTreeSet<String>,
+    mounted_publications: BTreeMap<String, MountedPublicationIds>,
     pixels: crate::pixels::PixelArena,
     resource_pixels: HashMap<Id, PixelRef>,
     hydrated_bitmaps: HashMap<Id, crate::resource_image::DecodedImage>,
@@ -447,6 +490,7 @@ pub(crate) struct RuntimeGraph {
     fte_draws: HashMap<ObjectRef, Vec<crate::as3_fte_3d::FteDrawRunOut>>,
     video_states: HashMap<ObjectRef, VideoState>,
     input_states: HashMap<ObjectRef, DisplayInputState>,
+    authored_leaf_kinds: HashMap<ObjectRef, AuthoredLeafKind>,
     pub(crate) button_states: BTreeMap<ObjectRef, ButtonRuntimeState>,
     movieclip_pointer: input::MovieClipPointer,
     text_bytes: usize,
@@ -460,7 +504,7 @@ pub(crate) struct RuntimeGraph {
     masks: BTreeMap<ObjectRef, ObjectRef>,
     scroll_rects: BTreeMap<ObjectRef, ScrollRect>,
     authored: BTreeMap<Vec<Id>, Authored>,
-    paths: HashMap<ObjectRef, Vec<Id>>,
+    pub(crate) paths: HashMap<ObjectRef, Vec<Id>>,
     prefix: HashMap<ObjectRef, Vec<ObjectRef>>,
     suffix: HashMap<ObjectRef, Vec<ObjectRef>>,
     parent_overrides: HashMap<ObjectRef, Option<ObjectRef>>,
@@ -468,9 +512,9 @@ pub(crate) struct RuntimeGraph {
     stage_order: Vec<ObjectRef>,
     dynamic: BTreeMap<ObjectRef, DynamicObject>,
     as2_depths: HashMap<ObjectRef, (ObjectRef, i32)>,
-    as2_promoted: BTreeMap<ObjectRef, PromotedAuthoredMeta>,
+    pub(crate) as2_promoted: BTreeMap<ObjectRef, PromotedAuthoredMeta>,
     retired_promoted_slots: BTreeSet<RetiredAuthoredSlot>,
-    promoted_symbols: BTreeMap<ObjectRef, (Id, u32)>,
+    pub(crate) promoted_symbols: BTreeMap<ObjectRef, PromotedSymbolState>,
     as2_removed_shells: VecDeque<ObjectRef>,
     as2_settings: as2_input::As2Settings,
     as2_input_states: HashMap<ObjectRef, as2_input::As2Input>,
@@ -484,9 +528,9 @@ pub(crate) struct RuntimeGraph {
     omit_authored_events: bool,
     lifecycle_mode: bool,
     graphics_cost: usize,
-    namespaces: BTreeMap<ObjectRef, LinkedNamespace>,
+    pub(crate) namespaces: BTreeMap<ObjectRef, LinkedNamespace>,
     linked_authored: BTreeMap<SourceAddress, Authored>,
-    linked_paths: HashMap<ObjectRef, SourceAddress>,
+    pub(crate) linked_paths: HashMap<ObjectRef, SourceAddress>,
 }
 
 impl RuntimeGraph {
@@ -499,12 +543,14 @@ impl RuntimeGraph {
             .expect("runtime generation exhausted");
         self.pixels.reset();
         self.resource_pixels.clear();
+        self.hydrated_bitmaps.clear();
         self.bitmap_states.clear();
         self.bitmap_error = None;
         self.text_states.clear();
         self.fte_draws.clear();
         self.video_states.clear();
         self.input_states.clear();
+        self.authored_leaf_kinds.clear();
         self.button_states.clear();
         self.movieclip_pointer = input::MovieClipPointer::default();
         self.text_bytes = 0;
@@ -541,8 +587,47 @@ impl RuntimeGraph {
         self.graphics_cost = 0;
         self.namespaces.clear();
         self.retired_published_prefixes.clear();
+        self.mounted_publications.clear();
         self.linked_authored.clear();
         self.linked_paths.clear();
+    }
+    pub(crate) fn sync_authored_leaf_kind(
+        &mut self,
+        reference: &ObjectRef,
+        leaf_kind: AuthoredLeafKind,
+    ) {
+        let prev = self
+            .authored_leaf_kinds
+            .insert(reference.clone(), leaf_kind);
+        let changed = prev.is_some_and(|old| old != leaf_kind);
+        if changed
+            || !matches!(
+                leaf_kind,
+                AuthoredLeafKind::PointText | AuthoredLeafKind::TextBox
+            )
+        {
+            if (changed
+                && matches!(
+                    prev,
+                    Some(AuthoredLeafKind::PointText | AuthoredLeafKind::TextBox)
+                ))
+                || (!matches!(
+                    leaf_kind,
+                    AuthoredLeafKind::PointText | AuthoredLeafKind::TextBox
+                ) && self.text_states.contains_key(reference))
+            {
+                let single = BTreeSet::from([reference.clone()]);
+                self.retire_text(&single);
+                self.as2_snapshot_selection.remove(reference);
+            }
+            if changed && prev == Some(AuthoredLeafKind::Video) {
+                let single = BTreeSet::from([reference.clone()]);
+                self.retire_video(&single);
+            }
+            if changed && prev == Some(AuthoredLeafKind::Bitmap) {
+                self.bitmap_states.remove(reference);
+            }
+        }
     }
     fn allocate(&mut self) -> ObjectRef {
         self.next_id = self
@@ -580,6 +665,7 @@ impl RuntimeGraph {
             if let Some(addr) = self.linked_paths.remove(id) {
                 self.linked_authored.remove(&addr);
             }
+            self.authored_leaf_kinds.remove(id);
             self.as2_depths.remove(id);
             self.as2_promoted.remove(id);
             self.promoted_symbols.remove(id);
@@ -610,6 +696,7 @@ impl RuntimeGraph {
 
     pub(crate) fn convert_removed_target_to_shell(&mut self, reference: &ObjectRef) {
         let single = BTreeSet::from([reference.clone()]);
+        self.authored_leaf_kinds.remove(reference);
         self.bitmap_states.remove(reference);
         self.fte_draws.remove(reference);
         self.retire_text(&single);
@@ -661,7 +748,7 @@ impl RuntimeGraph {
     pub(crate) fn reconcile(
         &mut self,
         placements: &[AuthoredPlacement],
-    ) -> Vec<crate::SoundCommand> {
+    ) -> (Vec<crate::SoundCommand>, Vec<crate::VideoCommand>) {
         let raw_active: HashMap<&[Id], u64> = placements
             .iter()
             .map(|p| (p.path.as_slice(), p.lifetime))
@@ -713,10 +800,20 @@ impl RuntimeGraph {
                 .expect("promoted metadata");
             self.authored.remove(&path);
             self.paths.remove(&reference);
+            self.authored_leaf_kinds.remove(&reference);
             self.parent_overrides.remove(&reference);
             if let Some(ref sym_id) = meta.symbol_id {
-                self.promoted_symbols
-                    .insert(reference.clone(), (sym_id.clone(), meta.frame));
+                self.promoted_symbols.insert(
+                    reference.clone(),
+                    PromotedSymbolState {
+                        symbol_id: sym_id.clone(),
+                        frame: meta.frame,
+                        playing: meta.playing,
+                        programmatically_played: meta.programmatically_played,
+                        sub_clocks: meta.sub_clocks,
+                        sub_overrides: meta.sub_overrides,
+                    },
+                );
             }
             self.dynamic.insert(
                 reference.clone(),
@@ -726,7 +823,7 @@ impl RuntimeGraph {
                     transform: meta.transform,
                     visible: meta.visible,
                     name: meta.name,
-                    playing: true,
+                    playing: meta.playing,
                     graphics: GraphicsState::default(),
                     authored_kind: meta.kind,
                 },
@@ -765,7 +862,8 @@ impl RuntimeGraph {
             .iter()
             .map(|(_, reference, _, _)| reference.clone())
             .collect();
-        let retired_sound_commands = self.retire_loader_children(&retired);
+        let (retired_sound_commands, retired_video_commands) =
+            self.retire_loader_children(&retired);
         self.retire_hierarchy(&retired);
         for (_, reference, route, was_on_stage) in retired_info {
             self.push_timeline_event(DisplayEvent {
@@ -786,6 +884,8 @@ impl RuntimeGraph {
         self.authored
             .retain(|path, node| active.get(path.as_slice()) == Some(&node.lifetime));
         self.paths
+            .retain(|reference, _| !retired.contains(reference));
+        self.authored_leaf_kinds
             .retain(|reference, _| !retired.contains(reference));
         self.bitmap_states
             .retain(|reference, _| !retired.contains(reference));
@@ -815,6 +915,7 @@ impl RuntimeGraph {
                 added_paths.push(p.path.clone());
             }
             let reference = self.authored[&p.path].reference.clone();
+            self.sync_authored_leaf_kind(&reference, p.leaf_kind);
             self.sync_authored_render(&reference, p.blend_mode, p.cache_as_bitmap, &p.filters);
         }
         self.prefix.retain(|reference, _| {
@@ -856,7 +957,7 @@ impl RuntimeGraph {
                 });
             }
         }
-        retired_sound_commands
+        (retired_sound_commands, retired_video_commands)
     }
     pub(crate) fn set_lifecycle_mode(&mut self, enabled: bool) {
         self.lifecycle_mode = enabled;
@@ -1038,6 +1139,21 @@ impl Player {
     }
 
     pub fn object_ref(&self, path: &[Id]) -> Option<ObjectRef> {
+        if path.len() >= 3 && path[0] == "__nflink__" {
+            let ns_ref = ObjectRef {
+                id: path[1].clone(),
+                generation: path[2].clone(),
+            };
+            let rest = &path[3..];
+            if rest.len() >= 3 && rest[0] == "__nflink__" {
+                return self
+                    .graph
+                    .namespaces
+                    .get(&ns_ref)
+                    .and_then(|ns| ns.player.object_ref(rest));
+            }
+            return self.graph.linked_ref(&ns_ref, rest);
+        }
         self.graph
             .authored
             .get(path)
@@ -1078,6 +1194,34 @@ impl Player {
                 .insert(reference.clone(), TextFieldState::default());
         }
         Ok(reference)
+    }
+    /// Roll back a provisional dynamic or linked display object allocation (`RT-28`) when an
+    /// ActionScript constructor throws before attaching `this` to any container, `Stage`, or
+    /// `SimpleButton` state. Returns `true` if `reference` was still detached and retired.
+    pub fn discard_provisional_display(&mut self, reference: &ObjectRef) -> bool {
+        if self.object_ref(&[]).as_ref() == Some(reference)
+            || !self.graph.dynamic.contains_key(reference)
+            || self.graph.paths.contains_key(reference)
+            || self.graph.linked_paths.contains_key(reference)
+            || self.graph.parent(reference).is_some()
+            || self.graph.stage_order.contains(reference)
+            || self.graph.on_stage(reference)
+            || self.graph.button_states.values().any(|s| {
+                s.slots
+                    .iter()
+                    .any(|slot| slot.as_ref() == Some(&Some(reference.clone())))
+            })
+        {
+            return false;
+        }
+        let subtree: BTreeSet<ObjectRef> = self.graph.subtree(reference).into_iter().collect();
+        let _ = self.graph.retire_objects(&subtree);
+        self.graph
+            .as2_removed_shells
+            .retain(|id| !subtree.contains(id));
+        self.runtime_scripts
+            .retain(|item| !subtree.contains(&item.target_ref));
+        true
     }
     pub fn set_text_line_draws(
         &mut self,

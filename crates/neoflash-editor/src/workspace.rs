@@ -257,7 +257,7 @@ impl WorkspacePrefs {
         }
         g.autosave_minutes = g.autosave_minutes.clamp(1, 120);
         let c = &mut self.code_editor;
-        c.font.truncate(256);
+        prefs::truncate_utf8(&mut c.font, 256);
         c.font_size = finite_or(c.font_size, 13.0).clamp(8.0, 32.0);
         c.line_height = finite_or(c.line_height, 1.6).clamp(1.0, 3.0);
         c.hint_delay_ms = c.hint_delay_ms.min(2000);
@@ -614,7 +614,7 @@ impl WorkspacePrefs {
         self.text_size = self
             .text_size
             .clamp(*Self::TEXT_SIZES.start(), *Self::TEXT_SIZES.end());
-        self.text_font.truncate(256);
+        prefs::truncate_utf8(&mut self.text_font, 256);
         self.sanitize_preference_groups();
         self.ai.sanitize();
         if let Some(view) = &mut self.view_defaults {

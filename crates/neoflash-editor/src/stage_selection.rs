@@ -438,6 +438,69 @@ impl Editor {
         if any_remerged {
             self.set_selection(new_selection);
         }
+        // ED-52: When Edit Multiple Frames dragged other keyframes inside this gesture, also
+        // reconcile ungrouped Merge Drawing overlaps on each affected `(layer_id, key_frame)`
+        // inside the same open history transaction.
+        if !gesture.duplicated && !gesture.other_keyframes.is_empty() {
+            let mut other_order: Vec<(Id, u32)> = Vec::new();
+            let mut other_moved: HashMap<(Id, u32), Vec<Id>> = HashMap::new();
+            for (layer_id, key_frame, elem_id, _) in &gesture.other_keyframes {
+                if *key_frame == frame {
+                    continue;
+                }
+                let pair = (layer_id.clone(), *key_frame);
+                if !other_moved.contains_key(&pair) {
+                    other_order.push(pair.clone());
+                }
+                other_moved.entry(pair).or_default().push(elem_id.clone());
+            }
+            for (layer_id, key_frame) in other_order {
+                let Some(moved_ids) = other_moved.get(&(layer_id.clone(), key_frame)) else {
+                    continue;
+                };
+                let Some(layer_idx) = self
+                    .symbol()
+                    .timeline
+                    .layers
+                    .iter()
+                    .position(|l| l.id == layer_id)
+                else {
+                    continue;
+                };
+                let grouped: HashSet<Id> = self.symbol().timeline.layers[layer_idx]
+                    .properties
+                    .groups
+                    .iter()
+                    .filter(|g| !g.members.is_empty())
+                    .flat_map(|g| g.members.iter().cloned())
+                    .collect();
+                let merge_eligible: HashSet<&Id> = self.symbol().timeline.layers[layer_idx]
+                    .keyframes
+                    .iter()
+                    .find(|k| k.frame == key_frame)
+                    .map(|k| {
+                        k.elements
+                            .iter()
+                            .filter(|e| e.merge && !grouped.contains(&e.id))
+                            .map(|e| &e.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let merge_moved: Vec<Id> = moved_ids
+                    .iter()
+                    .filter(|id| merge_eligible.contains(id))
+                    .cloned()
+                    .collect();
+                if merge_moved.is_empty() {
+                    continue;
+                }
+                let _ = edit_ungrouped_merge_shapes(
+                    &mut self.symbol_mut().timeline.layers[layer_idx],
+                    key_frame,
+                    |elements| remerge_moved_elements_in_keyframe(elements, &merge_moved),
+                );
+            }
+        }
     }
     /// Ensure a keyframe on `layer_id` at `self.frame` for a stage drag/transform (respecting
     /// `auto_keyframe`), and when a new keyframe is created on an untweened in-between frame,
@@ -766,6 +829,17 @@ impl Editor {
         point: Pos2,
         mapping: StageMapping,
     ) -> Option<SelectionTarget> {
+        self.pick_placement_with_hit_index(scene, p, point, mapping, None)
+    }
+
+    pub(crate) fn pick_placement_with_hit_index(
+        &self,
+        scene: &[DrawItem],
+        p: &egui::Painter,
+        point: Pos2,
+        mapping: StageMapping,
+        prebuilt_index: Option<&neoflash_core::AuthoredHitIndex<'_>>,
+    ) -> Option<SelectionTarget> {
         const EMPTY_INSTANCE_HIT_RADIUS_PT: f32 = 10.0;
         let editable = self.editable_targets();
         let eligible: HashSet<&str> = editable.iter().map(|t| t.element.as_str()).collect();
@@ -788,23 +862,32 @@ impl Editor {
                 .map(|(t, el)| (t.element, el))
                 .collect()
         };
-        let authored = self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx()));
+        let owned_authored;
+        let owned_index;
+        let hit_index = if let Some(idx) = prebuilt_index {
+            idx
+        } else {
+            owned_authored =
+                self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx()));
+            owned_index = owned_authored.hit_index_with_coverage(&self.project);
+            &owned_index
+        };
         let context_point = mapping.edit_to_stage_pos(point);
         let zoom = self.zoom.max(0.01);
+        let pt_f64 = [point.x as f64, point.y as f64];
 
         for target in editable.iter().rev() {
             if let Some(items) = items_by_root.get(target.element.as_str()) {
                 let hit = items.iter().rev().any(|item| {
-                    let mut mapped = (*item).clone();
-                    mapped.transform = mapping.map_matrix(mapped.transform);
-                    authored.contains_point(&item.instance_path, [point.x as f64, point.y as f64])
-                        && crate::stage::hit_item_with_slop(
-                            &mapped,
-                            p,
-                            context_point,
-                            self.zoom,
-                            0.0,
-                        )
+                    let mapped_transform = mapping.map_matrix(item.transform);
+                    crate::stage::hit_item_mapped_with_slop(
+                        item,
+                        mapped_transform,
+                        p,
+                        context_point,
+                        self.zoom,
+                        0.0,
+                    ) && hit_index.contains_point(&item.instance_path, pt_f64)
                 });
                 if hit {
                     return Some(target.clone());
@@ -828,17 +911,15 @@ impl Editor {
             for target in editable.iter().rev() {
                 if let Some(items) = items_by_root.get(target.element.as_str()) {
                     let hit = items.iter().rev().any(|item| {
-                        let mut mapped = (*item).clone();
-                        mapped.transform = mapping.map_matrix(mapped.transform);
-                        authored
-                            .contains_point(&item.instance_path, [point.x as f64, point.y as f64])
-                            && crate::stage::hit_item_with_slop(
-                                &mapped,
-                                p,
-                                context_point,
-                                self.zoom,
-                                slop,
-                            )
+                        let mapped_transform = mapping.map_matrix(item.transform);
+                        crate::stage::hit_item_mapped_with_slop(
+                            item,
+                            mapped_transform,
+                            p,
+                            context_point,
+                            self.zoom,
+                            slop,
+                        ) && hit_index.contains_point(&item.instance_path, pt_f64)
                     });
                     if hit {
                         return Some(target.clone());
@@ -849,7 +930,8 @@ impl Editor {
         None
     }
 
-    pub(crate) fn pick_reshape_target(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pick_reshape_target_with_hit_index(
         &self,
         scene: &[DrawItem],
         p: &egui::Painter,
@@ -857,6 +939,7 @@ impl Editor {
         mapping: StageMapping,
         pos: Pos2,
         alt: bool,
+        prebuilt_index: Option<&neoflash_core::AuthoredHitIndex<'_>>,
     ) -> Option<(Cursor, Pos2, SelectionTarget, Vec<ReshapeEntry>)> {
         if self.tool != Tool::Select {
             return None;
@@ -893,7 +976,16 @@ impl Editor {
                     .map(move |element| (element.id.as_str(), (layer, element)))
             })
             .collect();
-        let authored = self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx()));
+        let owned_authored;
+        let owned_index;
+        let hit_index = if let Some(idx) = prebuilt_index {
+            idx
+        } else {
+            owned_authored =
+                self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx()));
+            owned_index = owned_authored.hit_index_with_coverage(&self.project);
+            &owned_index
+        };
         let element_stroke_width = |el: &Element| -> f64 {
             match &el.kind {
                 ElementKind::Rectangle {
@@ -920,6 +1012,7 @@ impl Editor {
             }
         };
 
+        let local_f64 = [local.x as f64, local.y as f64];
         for item in scene.iter().rev() {
             let Some(root_id) = item.instance_path.first() else {
                 continue;
@@ -927,11 +1020,15 @@ impl Editor {
             let Some(target) = eligible.get(root_id) else {
                 continue;
             };
-            let mut mapped = item.clone();
-            mapped.transform = mapping.map_matrix(mapped.transform);
-            let item_hit = authored
-                .contains_point(&item.instance_path, [local.x as f64, local.y as f64])
-                && crate::stage::hit_item_with_slop(&mapped, p, context_point, self.zoom, 0.0);
+            let mapped_transform = mapping.map_matrix(item.transform);
+            let item_hit = crate::stage::hit_item_mapped_with_slop(
+                item,
+                mapped_transform,
+                p,
+                context_point,
+                self.zoom,
+                0.0,
+            ) && hit_index.contains_point(&item.instance_path, local_f64);
             if selected_ids.contains(root_id.as_str())
                 || grouped.contains(root_id.as_str())
                 || item.instance_path.len() != 1
@@ -957,7 +1054,7 @@ impl Editor {
             let stroke_w = element_stroke_width(element);
             if let Some((action, cursor, edit_anchor)) = crate::vector::hit_reshape_on_commands(
                 &commands, stroke_w, m, mapping, origin, self.zoom, pos, alt,
-            ) && authored.contains_point(
+            ) && hit_index.contains_point(
                 &item.instance_path,
                 [edit_anchor.x as f64, edit_anchor.y as f64],
             ) {
@@ -1736,18 +1833,31 @@ impl Editor {
                             }
                         }
                     }
+                    let mut restore_other_by_keyframe: HashMap<
+                        (&str, u32),
+                        HashMap<&str, Transform>,
+                    > = HashMap::new();
                     for (layer_id, key_frame, elem_id, orig_t) in &gesture.other_keyframes {
-                        if let Some(layer) = self
-                            .symbol_mut()
-                            .timeline
-                            .layers
-                            .iter_mut()
-                            .find(|l| &l.id == layer_id)
-                            && let Some(key) =
-                                layer.keyframes.iter_mut().find(|k| k.frame == *key_frame)
-                            && let Some(elem) = key.elements.iter_mut().find(|e| &e.id == elem_id)
-                        {
-                            elem.transform = *orig_t;
+                        restore_other_by_keyframe
+                            .entry((layer_id.as_str(), *key_frame))
+                            .or_default()
+                            .insert(elem_id.as_str(), *orig_t);
+                    }
+                    if !restore_other_by_keyframe.is_empty() {
+                        for layer in &mut self.symbol_mut().timeline.layers {
+                            let layer_id = layer.id.as_str();
+                            for key in &mut layer.keyframes {
+                                if let Some(elem_transforms) =
+                                    restore_other_by_keyframe.get(&(layer_id, key.frame))
+                                {
+                                    for elem in &mut key.elements {
+                                        if let Some(orig_t) = elem_transforms.get(elem.id.as_str())
+                                        {
+                                            elem.transform = *orig_t;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     let sampled_map: HashMap<SelectionTarget, Element> =
@@ -1831,21 +1941,32 @@ impl Editor {
                     if !gesture.duplicated
                         && let Some(other_transforms) = other_transforms
                     {
+                        let mut other_by_keyframe: HashMap<(&str, u32), HashMap<&str, Transform>> =
+                            HashMap::new();
                         for ((layer_id, key_frame, elem_id, _), new_transform) in
                             gesture.other_keyframes.iter().zip(other_transforms)
                         {
-                            if let Some(layer) = self
-                                .symbol_mut()
-                                .timeline
-                                .layers
-                                .iter_mut()
-                                .find(|l| &l.id == layer_id)
-                                && let Some(key) =
-                                    layer.keyframes.iter_mut().find(|k| k.frame == *key_frame)
-                                && let Some(elem) =
-                                    key.elements.iter_mut().find(|e| &e.id == elem_id)
-                            {
-                                elem.transform = new_transform;
+                            other_by_keyframe
+                                .entry((layer_id.as_str(), *key_frame))
+                                .or_default()
+                                .insert(elem_id.as_str(), new_transform);
+                        }
+                        if !other_by_keyframe.is_empty() {
+                            for layer in &mut self.symbol_mut().timeline.layers {
+                                let layer_id = layer.id.as_str();
+                                for key in &mut layer.keyframes {
+                                    if let Some(elem_transforms) =
+                                        other_by_keyframe.get(&(layer_id, key.frame))
+                                    {
+                                        for elem in &mut key.elements {
+                                            if let Some(new_transform) =
+                                                elem_transforms.get(elem.id.as_str())
+                                            {
+                                                elem.transform = *new_transform;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2530,14 +2651,28 @@ impl Editor {
                 *cursor
             } else if transform_frame.is_some_and(|frame| frame.contains(pos)) {
                 move_cursor
-            } else if let Some((reshape_cursor, ..)) =
-                self.pick_reshape_target(scene, p, origin, mapping, pos, alt)
-            {
-                reshape_cursor
-            } else if self.pick_placement(scene, p, local, mapping).is_some() {
-                move_cursor
             } else {
-                nf::ARROW
+                let authored =
+                    self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx()));
+                let hit_index = authored.hit_index_with_coverage(&self.project);
+                if let Some((reshape_cursor, ..)) = self.pick_reshape_target_with_hit_index(
+                    scene,
+                    p,
+                    origin,
+                    mapping,
+                    pos,
+                    alt,
+                    Some(&hit_index),
+                ) {
+                    reshape_cursor
+                } else if self
+                    .pick_placement_with_hit_index(scene, p, local, mapping, Some(&hit_index))
+                    .is_some()
+                {
+                    move_cursor
+                } else {
+                    nf::ARROW
+                }
             });
         }
         let events = ui.input(|input| input.events.clone());
@@ -2590,12 +2725,29 @@ impl Editor {
                         ui.ctx()
                             .data_mut(|d| d.insert_temp(pivot_click_id, (now, pos)));
                     }
+                    let press_authored =
+                        self.presented_interactive_authored_scene(self.show_layer_masking(p.ctx()));
+                    let press_hit_index = press_authored.hit_index_with_coverage(&self.project);
                     let reshape_pick = (!modifiers.shift)
                         .then(|| {
-                            self.pick_reshape_target(scene, p, origin, mapping, pos, modifiers.alt)
+                            self.pick_reshape_target_with_hit_index(
+                                scene,
+                                p,
+                                origin,
+                                mapping,
+                                pos,
+                                modifiers.alt,
+                                Some(&press_hit_index),
+                            )
                         })
                         .flatten();
-                    let hit = self.pick_placement(scene, p, local, mapping);
+                    let hit = self.pick_placement_with_hit_index(
+                        scene,
+                        p,
+                        local,
+                        mapping,
+                        Some(&press_hit_index),
+                    );
                     // Preferences ▸ Shift-select off: clicking an object adds it without ⇧.
                     let additive =
                         modifiers.shift || (!self.workspace.shift_select && hit.is_some());
@@ -2675,8 +2827,10 @@ impl Editor {
                     };
                     let other_keyframes = if self.timeline_edit.edit_multiple {
                         let (start, end) = self.onion_range();
-                        let selected_set: HashSet<&SelectionTarget> =
-                            targets.iter().map(|(t, _)| t).collect();
+                        let selected_set: HashSet<(&str, &str)> = targets
+                            .iter()
+                            .map(|(t, _)| (t.layer.as_str(), t.element.as_str()))
+                            .collect();
                         let mut others = Vec::new();
                         let sym = self.symbol();
                         for layer in &sym.timeline.layers {
@@ -2687,16 +2841,13 @@ impl Editor {
                             {
                                 continue;
                             }
+                            let layer_id = layer.id.as_str();
                             for key in &layer.keyframes {
                                 if !(start..=end).contains(&key.frame) || key.frame == self.frame {
                                     continue;
                                 }
                                 for elem in &key.elements {
-                                    let candidate = SelectionTarget {
-                                        layer: layer.id.clone(),
-                                        element: elem.id.clone(),
-                                    };
-                                    if selected_set.contains(&candidate) {
+                                    if selected_set.contains(&(layer_id, elem.id.as_str())) {
                                         others.push((
                                             layer.id.clone(),
                                             key.frame,
@@ -3057,7 +3208,7 @@ impl Editor {
                                     stroke_width: self.stroke_width,
                                 }
                             };
-                            self.add_element_transformed(kind, transform);
+                            self.add_shape_with_active_paint(kind, transform, true);
                             self.authoring_tools.primitive_drawn_selection = true;
                         } else {
                             self.clear_selection();

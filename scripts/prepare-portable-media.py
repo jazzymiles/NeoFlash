@@ -57,6 +57,7 @@ CACHE_ENTRY = re.compile(
     r"^[A-Za-z0-9_.+-]+(?:_[0-9a-f]{64})?\.tar\.xz$"
 )
 CACHE_STAGE = re.compile(r"^([A-Za-z0-9_.+-]+)_[0-9a-f]{64}\.tar\.xz$")
+HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 SCRIPT_SOURCE_REFERENCE = re.compile(
     r"(?:^|[;&(]\s*)(?:source|\.)\s+[\"']?(scripts\.d/[^\"'\s;)]+\.sh)",
     re.MULTILINE,
@@ -486,10 +487,70 @@ def pinned_dockerfile_sources(
     return selected_names, dockerfile_records
 
 
+def validate_dependency_source_archive(source: Path, spec: object) -> None:
+    if not isinstance(spec, dict):
+        raise MediaPreparationError(
+            f"selected BtbN dependency source is unpinned in portable-media-pins.json: {source.name}"
+        )
+    expected_bytes = spec.get("bytes")
+    expected_sha256 = spec.get("sha256")
+    if (
+        not isinstance(expected_bytes, int)
+        or isinstance(expected_bytes, bool)
+        or expected_bytes <= 0
+        or not isinstance(expected_sha256, str)
+        or not HEX_SHA256.fullmatch(expected_sha256)
+    ):
+        raise MediaPreparationError(
+            f"pinned dependency source entry is malformed in portable-media-pins.json: {source.name}"
+        )
+    actual_bytes = source.stat().st_size
+    if actual_bytes != expected_bytes:
+        raise MediaPreparationError(
+            f"pinned dependency source size mismatch for {source.name}; "
+            f"expected {expected_bytes} bytes, got {actual_bytes} bytes"
+        )
+    actual_sha256 = sha256_file(source)
+    if actual_sha256 != expected_sha256:
+        raise MediaPreparationError(
+            f"pinned dependency source SHA-256 mismatch for {source.name}; "
+            f"expected {expected_sha256}, got {actual_sha256}"
+        )
+    try:
+        with lzma.open(source, "rb") as raw_xz:
+            with tarfile.open(fileobj=raw_xz, mode="r|") as archive:
+                member_count = 0
+                for member in archive:
+                    normalized = member.name.replace("\\", "/").rstrip("/")
+                    if normalized not in ("", "."):
+                        safe_member(member.name)
+                    if member.isfile():
+                        handle = archive.extractfile(member)
+                        if handle is not None:
+                            for _ in iter(lambda: handle.read(1024 * 1024), b""):
+                                pass
+                    member_count += 1
+            while raw_xz.read(1024 * 1024):
+                pass
+    except (OSError, lzma.LZMAError, tarfile.TarError, EOFError) as error:
+        raise MediaPreparationError(
+            f"corrupted BtbN dependency source archive {source.name}: {error}"
+        ) from error
+    if member_count == 0:
+        raise MediaPreparationError(
+            f"pinned dependency source archive has no tar members: {source.name}"
+        )
+
+
 def selected_cache_sources(
     dockerfiles: list[Path], dependency_downloads: Path
 ) -> tuple[list[Path], list[dict[str, object]]]:
     selected_names, dockerfile_records = pinned_dockerfile_sources(dockerfiles)
+    dependency_pins = PINS.get("dependency_sources")
+    if not isinstance(dependency_pins, dict):
+        raise MediaPreparationError(
+            "portable-media-pins.json lacks independent dependency_sources pins"
+        )
     selected: list[Path] = []
     for name in sorted(selected_names):
         source = dependency_downloads / name
@@ -497,6 +558,7 @@ def selected_cache_sources(
             raise MediaPreparationError(
                 f"required content-addressed BtbN source is absent or an alias: {source}"
             )
+        validate_dependency_source_archive(source, dependency_pins.get(name))
         selected.append(source)
     return selected, dockerfile_records
 

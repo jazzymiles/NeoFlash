@@ -88,6 +88,18 @@ struct Running {
     result: Receiver<Outcome>,
 }
 
+struct PreparedProjectCache {
+    raw: Arc<Project>,
+    render_mode: neoflash_core::HtmlRenderMode,
+    prepared: Arc<Project>,
+}
+
+struct NativeBannerCache {
+    raw: Arc<Project>,
+    options: neoflash_export::BannerOptions,
+    result: Result<neoflash_export::BannerEstimate, String>,
+}
+
 /// At most one worker and one replacement snapshot. Rapid edits replace the pending request;
 /// cancellation does not join the worker on the UI thread or start unbounded concurrent work.
 #[derive(Default)]
@@ -98,6 +110,8 @@ pub(crate) struct PublishController {
     state: EstimateState,
     /// None until the approved UI requests an estimate; ordinary editor frames do no size work.
     demand: Option<Demand>,
+    prepared_cache: Option<PreparedProjectCache>,
+    native_banner_cache: Option<NativeBannerCache>,
 }
 
 impl Drop for PublishController {
@@ -107,6 +121,53 @@ impl Drop for PublishController {
 }
 
 impl PublishController {
+    fn prepare_project_for_prefs(
+        &mut self,
+        project: &Project,
+        render_mode: neoflash_core::HtmlRenderMode,
+    ) -> Arc<Project> {
+        if let Some(cached) = &self.prepared_cache
+            && cached.render_mode == render_mode
+            && cached.raw.as_ref() == project
+        {
+            return Arc::clone(&cached.prepared);
+        }
+        let raw = Arc::new(project.clone());
+        let mut resolved = project.with_resolved_script_language().into_owned();
+        if resolved.html_render_mode() != render_mode {
+            resolved.set_html_render_mode(render_mode);
+        }
+        let prepared = Arc::new(resolved);
+        self.prepared_cache = Some(PreparedProjectCache {
+            raw,
+            render_mode,
+            prepared: Arc::clone(&prepared),
+        });
+        prepared
+    }
+
+    pub(crate) fn estimate_native_banner_cached(
+        &mut self,
+        project: &Project,
+        options: &neoflash_export::BannerOptions,
+    ) -> Result<neoflash_export::BannerEstimate, String> {
+        if let Some(cached) = &self.native_banner_cache
+            && &cached.options == options
+            && cached.raw.as_ref() == project
+        {
+            return cached.result.clone();
+        }
+        let raw = Arc::new(project.clone());
+        let result = neoflash_export::estimate_native_banner(project, options)
+            .map_err(|err| err.to_string());
+        self.native_banner_cache = Some(NativeBannerCache {
+            raw,
+            options: options.clone(),
+            result: result.clone(),
+        });
+        result
+    }
+
     /// Refresh before reading `state`: compares the full authored snapshot, including pending
     /// edits that have not yet acquired a History revision, Undo, and document replacement.
     pub(crate) fn refresh(
@@ -116,8 +177,7 @@ impl PublishController {
         runtime: &Path,
         ctx: &egui::Context,
     ) -> &EstimateState {
-        let resolved = project.with_resolved_script_language();
-        let project = resolved.as_ref();
+        let prepared = self.prepare_project_for_prefs(project, prefs.render_mode);
         self.demand = Some(Demand {
             runtime: runtime.to_owned(),
             preferences: prefs.clone(),
@@ -126,7 +186,7 @@ impl PublishController {
         let stamp = RuntimeStamp::read(runtime);
         let html_config = prefs.publish_html_config();
         let matches = self.current.as_ref().is_some_and(|request| {
-            request.project.as_ref() == project
+            (Arc::ptr_eq(&request.project, &prepared) || request.project == prepared)
                 && request.criteo_budget == criteo_budget
                 && request.options == prefs.options
                 && request.html_config == html_config
@@ -138,7 +198,7 @@ impl PublishController {
                 running.cancel.store(true, Ordering::Relaxed);
             }
             let request = Arc::new(Request {
-                project: Arc::new(project.clone()),
+                project: Arc::clone(&prepared),
                 options: prefs.options.clone(),
                 html_config,
                 warnings_as_errors: prefs.warnings_as_errors,
@@ -146,11 +206,11 @@ impl PublishController {
                 runtime: stamp,
             });
             self.current = Some(request.clone());
-            // Validate synchronously so an invalid URL never displays a previous valid total.
+            // Validate synchronously against the render-mode-synced prepared project (`ED-123`).
             let validation = if criteo_budget.is_some() {
                 Ok(())
             } else {
-                prefs.export_options(project).map(|_| ())
+                prefs.export_options(&prepared).map(|_| ())
             };
             match validation {
                 Ok(_) => {
@@ -176,6 +236,8 @@ impl PublishController {
         self.current = None;
         self.pending = None;
         self.demand = None;
+        self.prepared_cache = None;
+        self.native_banner_cache = None;
         self.state = EstimateState::Idle;
     }
 
@@ -292,9 +354,27 @@ impl Editor {
         ctx: &egui::Context,
         draft: &PublishPrefs,
     ) -> &EstimateState {
-        let hydrated = self.project_with_hydrated_includes().into_owned();
-        self.publish_controller
-            .refresh(&hydrated, draft, &Self::runtime_dir(), ctx)
+        let runtime_dir = Self::runtime_dir();
+        let mut controller = std::mem::take(&mut self.publish_controller);
+        {
+            let hydrated = self.project_with_hydrated_includes();
+            let _ = controller.refresh(&hydrated, draft, &runtime_dir, ctx);
+        }
+        self.publish_controller = controller;
+        &self.publish_controller.state
+    }
+
+    pub(crate) fn estimate_native_banner_for_draft(
+        &mut self,
+        options: &neoflash_export::BannerOptions,
+    ) -> Result<neoflash_export::BannerEstimate, String> {
+        let mut controller = std::mem::take(&mut self.publish_controller);
+        let res = {
+            let hydrated = self.project_with_hydrated_includes();
+            controller.estimate_native_banner_cached(&hydrated, options)
+        };
+        self.publish_controller = controller;
+        res
     }
 
     pub(crate) fn update_publish_estimate(&mut self, ctx: &egui::Context) {
@@ -306,11 +386,17 @@ impl Editor {
         {
             self.publish_controller.cancel();
         }
-        if let Some(demand) = self.publish_controller.demand.clone() {
+        if self.publish_settings.is_some() {
+            // `publish_settings_dialog` already refreshed the controller on this frame (`ED-123`).
+            self.publish_controller.poll(ctx);
+        } else if let Some(demand) = self.publish_controller.demand.clone() {
             // The dialog owns a draft: saved workspace defaults must not replace its selection.
-            let hydrated = self.project_with_hydrated_includes().into_owned();
-            self.publish_controller
-                .refresh(&hydrated, &demand.preferences, &demand.runtime, ctx);
+            let mut controller = std::mem::take(&mut self.publish_controller);
+            {
+                let hydrated = self.project_with_hydrated_includes();
+                let _ = controller.refresh(&hydrated, &demand.preferences, &demand.runtime, ctx);
+            }
+            self.publish_controller = controller;
         } else {
             // Drain a cancelled worker without resurrecting an estimate after the dialog closes.
             self.publish_controller.poll(ctx);
@@ -889,5 +975,76 @@ mod t414_publish_controller_tests {
 
         editor.publish_controller.cancel();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn t511_ed123_prepared_project_syncs_render_mode_and_caches_native_banner_across_repaints() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::from_project(&ctx, Project::blank());
+        assert_eq!(
+            editor.project.html_render_mode(),
+            neoflash_core::HtmlRenderMode::Canvas
+        );
+
+        let draft = PublishPrefs {
+            render_mode: neoflash_core::HtmlRenderMode::Dom,
+            ..PublishPrefs::default()
+        };
+        let _ = editor.request_publish_estimate(&ctx, &draft);
+        let req1 = editor
+            .publish_controller
+            .current
+            .as_ref()
+            .expect("estimate request created")
+            .clone();
+        assert_eq!(
+            req1.project.html_render_mode(),
+            neoflash_core::HtmlRenderMode::Dom,
+            "ED-123: prepared estimate project must apply draft.render_mode before preflight/estimation"
+        );
+        let prep1 = editor
+            .publish_controller
+            .prepared_cache
+            .as_ref()
+            .map(|c| Arc::clone(&c.prepared))
+            .unwrap();
+        let _ = editor.request_publish_estimate(&ctx, &draft);
+        let prep2 = editor
+            .publish_controller
+            .prepared_cache
+            .as_ref()
+            .map(|c| Arc::clone(&c.prepared))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&prep1, &prep2),
+            "ED-123: idle repaint must reuse cached prepared Arc<Project> without cloning"
+        );
+
+        let banner_opts = neoflash_export::BannerOptions::default();
+        let b1 = editor
+            .estimate_native_banner_for_draft(&banner_opts)
+            .unwrap();
+        let raw_ptr_1 = Arc::clone(
+            &editor
+                .publish_controller
+                .native_banner_cache
+                .as_ref()
+                .unwrap()
+                .raw,
+        );
+        let b2 = editor
+            .estimate_native_banner_for_draft(&banner_opts)
+            .unwrap();
+        let raw_ptr_2 = Arc::clone(
+            &editor
+                .publish_controller
+                .native_banner_cache
+                .as_ref()
+                .unwrap()
+                .raw,
+        );
+        assert_eq!(b1.raw_bytes, b2.raw_bytes);
+        assert!(Arc::ptr_eq(&raw_ptr_1, &raw_ptr_2));
+        editor.publish_controller.cancel();
     }
 }

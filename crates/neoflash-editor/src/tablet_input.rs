@@ -13,7 +13,6 @@ const DEVICE: TouchDeviceId = TouchDeviceId(0x4e46_5441_424c_4554);
 const MAX_SAMPLES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum TabletPointerKind {
     #[default]
     PenTip,
@@ -23,7 +22,6 @@ pub(crate) enum TabletPointerKind {
 /// Maps normalized tablet tilt (`tilt_x`, `tilt_y` in `-1.0..=1.0`) to a calligraphic nib
 /// azimuth angle in radians (`[-PI, PI]`). Returns `None` when the stylus is upright or inputs
 /// are non-finite.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tilt_to_nib_angle_rad(tilt_x: f32, tilt_y: f32) -> Option<f32> {
     if !tilt_x.is_finite() || !tilt_y.is_finite() {
         return None;
@@ -38,14 +36,12 @@ pub(crate) fn tilt_to_nib_angle_rad(tilt_x: f32, tilt_y: f32) -> Option<f32> {
 
 /// Maps normalized tablet tilt (`tilt_x`, `tilt_y` in `-1.0..=1.0`) to a nib angle in degrees
 /// (`[0.0, 360.0)`). Returns `None` when the stylus is upright or inputs are non-finite.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tilt_to_nib_angle_deg(tilt_x: f32, tilt_y: f32) -> Option<f32> {
     tilt_to_nib_angle_rad(tilt_x, tilt_y).map(|rad| rad.to_degrees().rem_euclid(360.0))
 }
 
 /// Maps normalized tablet tilt (`tilt_x`, `tilt_y`) to the nearest NF2 calligraphic brush nib
 /// orientation, falling back to `BrushShapeKind::Round` when the pen is held upright.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tilt_to_brush_shape(
     tilt_x: f32,
     tilt_y: f32,
@@ -73,9 +69,7 @@ struct Sample {
     /// Top-left content-view coordinates, in native logical points (before egui UI zoom).
     position: Pos2,
     force: f32,
-    #[cfg_attr(not(test), allow(dead_code))]
     tilt: [f32; 2],
-    #[cfg_attr(not(test), allow(dead_code))]
     pointer_kind: TabletPointerKind,
 }
 
@@ -83,11 +77,12 @@ struct Sample {
 struct Samples {
     queued: Vec<Sample>,
     contact: Option<Sample>,
+    proximity_pointer_kind: TabletPointerKind,
     next_id: u64,
 }
 
 impl Samples {
-    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record(&mut self, phase: TouchPhase, position: Pos2, force: f32) {
         self.record_with_pen_state(
             phase,
@@ -98,7 +93,23 @@ impl Samples {
         );
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    fn set_proximity_pointer_kind(&mut self, kind: TabletPointerKind) {
+        self.proximity_pointer_kind = kind;
+    }
+
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    fn update_contact_pen_state(&mut self, force: f32, tilt: [f32; 2]) {
+        if !force.is_finite() || !tilt[0].is_finite() || !tilt[1].is_finite() {
+            return;
+        }
+        if let Some(contact) = &mut self.contact {
+            contact.force = force.clamp(0., 1.);
+            contact.tilt = [tilt[0].clamp(-1., 1.), tilt[1].clamp(-1., 1.)];
+        }
+    }
+
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     fn record_with_pen_state(
         &mut self,
         phase: TouchPhase,
@@ -194,7 +205,6 @@ impl TabletInput {
         input
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_tilt(&self) -> Option<[f32; 2]> {
         self.forwarded_contact
             .or_else(|| self.samples.borrow().contact)
@@ -207,20 +217,40 @@ impl TabletInput {
         tilt_to_nib_angle_deg(tx, ty)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_pointer_kind(&self) -> TabletPointerKind {
         self.forwarded_contact
             .or_else(|| self.samples.borrow().contact)
-            .map_or(TabletPointerKind::PenTip, |c| c.pointer_kind)
+            .map_or_else(
+                || self.samples.borrow().proximity_pointer_kind,
+                |c| c.pointer_kind,
+            )
     }
 
     /// Maps the tablet's active pointer end (`PenTip` vs `Eraser`) to the matching drawing tool.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn tool_for_pointer_kind(kind: TabletPointerKind) -> crate::app::Tool {
         match kind {
             TabletPointerKind::PenTip => crate::app::Tool::Brush,
             TabletPointerKind::Eraser => crate::app::Tool::Eraser,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proximity_pointer_kind_for_test(&mut self, kind: TabletPointerKind) {
+        self.samples.borrow_mut().set_proximity_pointer_kind(kind);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_pen_state_for_test(
+        &mut self,
+        phase: TouchPhase,
+        position: Pos2,
+        force: f32,
+        tilt: [f32; 2],
+        pointer_kind: TabletPointerKind,
+    ) {
+        self.samples
+            .borrow_mut()
+            .record_with_pen_state(phase, position, force, tilt, pointer_kind);
     }
 
     /// Called from eframe::App::raw_input_hook, before egui processes this frame's input.
@@ -231,6 +261,7 @@ impl TabletInput {
         let mut samples = self.samples.borrow_mut();
         if !raw.focused {
             samples.cancel();
+            samples.set_proximity_pointer_kind(TabletPointerKind::PenTip);
         }
         let pending = std::mem::take(&mut samples.queued);
         drop(samples);
@@ -240,7 +271,36 @@ impl TabletInput {
             ctx.zoom_factor(),
             &mut self.forwarded_contact,
         );
+        let kind = self.active_pointer_kind();
+        let tilt = self.active_tilt();
+        store_ctx_tablet_pen_state(ctx, kind, tilt);
     }
+}
+
+fn tablet_ctx_state_id() -> egui::Id {
+    egui::Id::new("nf2-tablet-pen-state")
+}
+
+pub(crate) fn store_ctx_tablet_pen_state(
+    ctx: &egui::Context,
+    pointer_kind: TabletPointerKind,
+    tilt: Option<[f32; 2]>,
+) {
+    ctx.data_mut(|d| d.insert_temp(tablet_ctx_state_id(), (pointer_kind, tilt)));
+}
+
+pub(crate) fn ctx_active_pointer_kind(ctx: &egui::Context) -> TabletPointerKind {
+    ctx.data(|d| {
+        d.get_temp::<(TabletPointerKind, Option<[f32; 2]>)>(tablet_ctx_state_id())
+            .map_or(TabletPointerKind::PenTip, |(kind, _)| kind)
+    })
+}
+
+pub(crate) fn ctx_active_tilt(ctx: &egui::Context) -> Option<[f32; 2]> {
+    ctx.data(|d| {
+        d.get_temp::<(TabletPointerKind, Option<[f32; 2]>)>(tablet_ctx_state_id())
+            .and_then(|(_, tilt)| tilt)
+    })
 }
 
 fn touch(sample: Sample, zoom: f32) -> Event {
@@ -373,12 +433,24 @@ fn insert_samples(
     }
 }
 
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn pointer_kind_from_proximity(entering: bool, is_eraser_end: bool) -> TabletPointerKind {
+    if entering && is_eraser_end {
+        TabletPointerKind::Eraser
+    } else {
+        TabletPointerKind::PenTip
+    }
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 mod native {
     use super::*;
     use block2::RcBlock;
     use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventSubtype, NSEventType};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventMask, NSEventSubtype, NSEventType, NSPointingDeviceType,
+    };
+    use std::cell::Cell;
     use std::ptr::NonNull;
 
     pub(super) struct Monitor {
@@ -399,19 +471,60 @@ mod native {
         let app = NSApplication::sharedApplication(main_thread);
         let root = app.windows().iter().next()?;
         let root_number = root.windowNumber();
+        let active_pointer_kind = Cell::new(TabletPointerKind::PenTip);
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit supplies a live NSEvent for this synchronous local callback.
             let native = unsafe { event.as_ref() };
-            if native.windowNumber() == root_number
-                && native.subtype() == NSEventSubtype::TabletPoint
+            let event_type = native.r#type();
+            if event_type == NSEventType::TabletProximity {
+                // Standalone proximity events: `isEnteringProximity` and `pointingDeviceType` are
+                // valid here; do NOT call `subtype` or `tilt` on `TabletProximity` (`ED-125`).
+                let next_kind = pointer_kind_from_proximity(
+                    native.isEnteringProximity(),
+                    native.pointingDeviceType() == NSPointingDeviceType::Eraser,
+                );
+                active_pointer_kind.set(next_kind);
+                samples.borrow_mut().set_proximity_pointer_kind(next_kind);
+                return event.as_ptr();
+            }
+            if event_type == NSEventType::TabletPoint {
+                // Standalone `TabletPoint` events: `tilt` and `pressure` are valid; do NOT call
+                // `subtype` or `pointingDeviceType`.
+                if native.windowNumber() == root_number {
+                    let tilt = native.tilt();
+                    samples.borrow_mut().update_contact_pen_state(
+                        native.pressure(),
+                        [tilt.x as f32, tilt.y as f32],
+                    );
+                }
+                return event.as_ptr();
+            }
+            let phase = match event_type {
+                NSEventType::LeftMouseDown => Some(TouchPhase::Start),
+                NSEventType::LeftMouseDragged => Some(TouchPhase::Move),
+                NSEventType::LeftMouseUp => Some(TouchPhase::End),
+                _ => None,
+            };
+            if let Some(phase) = phase
+                && native.windowNumber() == root_number
             {
-                let phase = match native.r#type() {
-                    NSEventType::LeftMouseDown => Some(TouchPhase::Start),
-                    NSEventType::LeftMouseDragged => Some(TouchPhase::Move),
-                    NSEventType::LeftMouseUp => Some(TouchPhase::End),
-                    _ => None,
+                // `subtype` is strictly valid on mouse events (`LeftMouseDown`/`Dragged`/`Up`).
+                let subtype = native.subtype();
+                let tilt = if subtype == NSEventSubtype::TabletProximity {
+                    let next_kind = pointer_kind_from_proximity(
+                        native.isEnteringProximity(),
+                        native.pointingDeviceType() == NSPointingDeviceType::Eraser,
+                    );
+                    active_pointer_kind.set(next_kind);
+                    samples.borrow_mut().set_proximity_pointer_kind(next_kind);
+                    Some([0.0_f32, 0.0_f32])
+                } else if subtype == NSEventSubtype::TabletPoint {
+                    let raw_tilt = native.tilt();
+                    Some([raw_tilt.x as f32, raw_tilt.y as f32])
+                } else {
+                    None
                 };
-                if let Some(phase) = phase
+                if let Some(tilt) = tilt
                     && let Some(window) = native.window(main_thread)
                     && let Some(view) = window.contentView()
                 {
@@ -423,16 +536,23 @@ mod native {
                         bounds.origin.y + bounds.size.height - point.y
                     };
                     let position = egui::pos2((point.x - bounds.origin.x) as f32, y as f32);
-                    samples
-                        .borrow_mut()
-                        .record(phase, position, native.pressure());
+                    samples.borrow_mut().record_with_pen_state(
+                        phase,
+                        position,
+                        native.pressure(),
+                        tilt,
+                        active_pointer_kind.get(),
+                    );
                 }
             }
             // Pass the original event back unchanged; winit still owns pointer/button handling.
             event.as_ptr()
         });
-        let mask =
-            NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+        let mask = NSEventMask::LeftMouseDown
+            | NSEventMask::LeftMouseDragged
+            | NSEventMask::LeftMouseUp
+            | NSEventMask::TabletPoint
+            | NSEventMask::TabletProximity;
         // SAFETY: the block returns its original live NSEvent pointer, never a borrowed temporary.
         // AppKit copies the block; Monitor owns and removes its returned registration token.
         let token =
@@ -1079,5 +1199,138 @@ mod tests {
 
         let reopened_editor = crate::app::Editor::from_project(&ctx, reopened_project.clone());
         assert_eq!(reopened_editor.project, reopened_project);
+    }
+
+    #[test]
+    fn ed125_proximity_eraser_temporarily_overrides_brush_and_preserves_stationary_tilt() {
+        assert_eq!(
+            pointer_kind_from_proximity(true, true),
+            TabletPointerKind::Eraser
+        );
+        assert_eq!(
+            pointer_kind_from_proximity(true, false),
+            TabletPointerKind::PenTip
+        );
+        assert_eq!(
+            pointer_kind_from_proximity(false, true),
+            TabletPointerKind::PenTip
+        );
+
+        let (mut editor, ctx, page) = crate::tests::rectangle_stage();
+        editor.workspace.drawing.object_drawing = false;
+        editor.set_tool(crate::app::Tool::Brush);
+        editor.authoring_tools.brush_size = 16.0;
+        editor.authoring_tools.brush_tilt = true;
+        editor.fill = [30, 90, 210, 255];
+        let count_before_draw = editor.symbol().timeline.layers[0].keyframes[0]
+            .elements
+            .len();
+
+        let mut input = TabletInput::default();
+
+        // 1. Draw a tilted calligraphic stroke with `PenTip` + stationary tilt update.
+        let p0 = page.min + egui::vec2(80.0, 120.0);
+        let p1 = page.min + egui::vec2(220.0, 120.0);
+        input.set_proximity_pointer_kind_for_test(TabletPointerKind::PenTip);
+        input.record_pen_state_for_test(
+            TouchPhase::Start,
+            p0,
+            0.7,
+            [0.6, 0.2],
+            TabletPointerKind::PenTip,
+        );
+        input
+            .samples
+            .borrow_mut()
+            .update_contact_pen_state(0.85, [0.75, 0.35]);
+        assert_eq!(input.active_tilt(), Some([0.75, 0.35]));
+        input.record_pen_state_for_test(
+            TouchPhase::Move,
+            p1,
+            0.85,
+            [0.75, 0.35],
+            TabletPointerKind::PenTip,
+        );
+        input.record_pen_state_for_test(
+            TouchPhase::End,
+            p1,
+            0.1,
+            [0.75, 0.35],
+            TabletPointerKind::PenTip,
+        );
+        let mut draw_raw = egui::RawInput {
+            events: vec![
+                Event::PointerMoved(p0),
+                pointer(p0, true),
+                Event::PointerMoved(p1),
+                pointer(p1, false),
+            ],
+            ..Default::default()
+        };
+        input.append_events(&ctx, &mut draw_raw);
+        crate::tests::stage_input_frame(&mut editor, &ctx, 0.1, draw_raw.events);
+        assert_eq!(
+            editor.symbol().timeline.layers[0].keyframes[0]
+                .elements
+                .len(),
+            count_before_draw + 1
+        );
+        assert_eq!(editor.tool, crate::app::Tool::Brush);
+
+        // 2. Enter proximity with stylus `Eraser` end WITHOUT changing permanent `editor.tool`:
+        // contact temporarily erases across the stroke while `editor.tool` remains `Tool::Brush`!
+        let before_erase = editor.project.clone();
+        input.set_proximity_pointer_kind_for_test(TabletPointerKind::Eraser);
+        let e0 = page.min + egui::vec2(150.0, 90.0);
+        let e1 = page.min + egui::vec2(150.0, 150.0);
+        input.record_pen_state_for_test(
+            TouchPhase::Start,
+            e0,
+            0.9,
+            [0.0, 0.0],
+            TabletPointerKind::Eraser,
+        );
+        input.record_pen_state_for_test(
+            TouchPhase::Move,
+            e1,
+            0.9,
+            [0.0, 0.0],
+            TabletPointerKind::Eraser,
+        );
+        input.record_pen_state_for_test(
+            TouchPhase::End,
+            e1,
+            0.2,
+            [0.0, 0.0],
+            TabletPointerKind::Eraser,
+        );
+        let mut erase_raw = egui::RawInput {
+            events: vec![
+                Event::PointerMoved(e0),
+                pointer(e0, true),
+                Event::PointerMoved(e1),
+                pointer(e1, false),
+            ],
+            ..Default::default()
+        };
+        input.append_events(&ctx, &mut erase_raw);
+        assert_eq!(ctx_active_pointer_kind(&ctx), TabletPointerKind::Eraser);
+        crate::tests::stage_input_frame(&mut editor, &ctx, 0.2, erase_raw.events);
+        assert_ne!(
+            editor.project, before_erase,
+            "temporary stylus eraser override must erase artwork"
+        );
+        assert_eq!(
+            editor.tool,
+            crate::app::Tool::Brush,
+            "permanent selected tool must remain Brush"
+        );
+
+        // 3. Leaving proximity resets `ctx_active_pointer_kind` back to `PenTip`.
+        input.set_proximity_pointer_kind_for_test(TabletPointerKind::PenTip);
+        let mut leave_raw = egui::RawInput::default();
+        input.append_events(&ctx, &mut leave_raw);
+        assert_eq!(ctx_active_pointer_kind(&ctx), TabletPointerKind::PenTip);
+        assert_eq!(editor.tool, crate::app::Tool::Brush);
     }
 }

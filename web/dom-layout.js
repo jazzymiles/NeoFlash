@@ -1074,9 +1074,20 @@
     return { begin, end: beforeEnd, text: after.slice(begin, afterEnd) };
   }
 
+  function maskPasswordText(raw) {
+    let out = '';
+    for (const ch of String(raw ?? '')) {
+      out += ch === '\n' ? '\n' : '*'.repeat(ch.length);
+    }
+    return out;
+  }
+
   function displayedFieldText(field) {
     const raw = String(field?.text ?? '');
-    return field?.multiline ? raw : raw.replace(/\n/g, ' ');
+    if (field?.multiline) {
+      return field.display_as_password ? maskPasswordText(raw) : raw;
+    }
+    return raw.replace(/\n/g, ' ');
   }
 
   function rgbIntToCss(rgbInt, fallback = '#000000') {
@@ -1906,8 +1917,26 @@
         }
       });
 
+      const onBeforeInput = ev => guardedCall(() => {
+        if (disposed || rec.syncingValue) return;
+        const begin = Number.isInteger(el.selectionStart) ? el.selectionStart : 0;
+        const end = Number.isInteger(el.selectionEnd) ? el.selectionEnd : begin;
+        rec.preEditSelection = {
+          begin: Math.min(begin, end),
+          end: Math.max(begin, end),
+          data: typeof ev?.data === 'string' ? ev.data : null,
+          inputType: typeof ev?.inputType === 'string' ? ev.inputType : '',
+        };
+      });
+
+      const onCopyOrCut = ev => {
+        if (rec.isPassword) ev?.preventDefault?.();
+      };
+
       const onInput = () => guardedCall(() => {
         if (disposed || rec.syncingValue) return;
+        const preSel = rec.preEditSelection;
+        rec.preEditSelection = null;
         const textHost = getTextHost();
         const disp = getDisplay();
         const receiver = resolveReceiver();
@@ -1919,7 +1948,23 @@
         const normalizedCaret = Number.isInteger(el.selectionEnd)
           ? rawValue.slice(0, el.selectionEnd).replace(/\r\n?|\n/g, '\n').length
           : undefined;
-        const edit = computeTextDiff(before, normalized, normalizedCaret);
+        let edit;
+        if (
+          base.multiline
+          && base.display_as_password
+          && preSel
+          && preSel.begin < preSel.end
+          && typeof preSel.data === 'string'
+        ) {
+          const ins = preSel.data.replace(/\r\n?|\n/g, '\n');
+          edit = {
+            begin: Math.max(0, Math.min(before.length, preSel.begin)),
+            end: Math.max(0, Math.min(before.length, preSel.end)),
+            text: ins,
+          };
+        } else {
+          edit = computeTextDiff(before, normalized, normalizedCaret);
+        }
         const insert = base.multiline ? edit.text : edit.text.replace(/\n/g, '');
         if (!edit.text.length && edit.begin === edit.end) return;
 
@@ -2000,6 +2045,9 @@
       el.addEventListener('keyup', syncSelection);
       el.addEventListener('mouseup', syncSelection);
       el.addEventListener('select', syncSelection);
+      el.addEventListener('beforeinput', onBeforeInput);
+      el.addEventListener('copy', onCopyOrCut);
+      el.addEventListener('cut', onCopyOrCut);
       el.addEventListener('input', onInput);
       el.addEventListener('click', stopClick);
 
@@ -2007,6 +2055,8 @@
         kind: 'input',
         ownerKey,
         element: el,
+        isPassword: false,
+        preEditSelection: null,
         syncingValue: false,
         syncingFocus: false,
         cleanup() {
@@ -2018,6 +2068,9 @@
           el.removeEventListener('keyup', syncSelection);
           el.removeEventListener('mouseup', syncSelection);
           el.removeEventListener('select', syncSelection);
+          el.removeEventListener('beforeinput', onBeforeInput);
+          el.removeEventListener('copy', onCopyOrCut);
+          el.removeEventListener('cut', onCopyOrCut);
           el.removeEventListener('input', onInput);
           el.removeEventListener('click', stopClick);
           inputRecordsByRef.delete(ownerKey);
@@ -2032,9 +2085,15 @@
 
     function updateInputElement(rec, field, localTransform, alpha, semanticMeta, nodeInput) {
       const el = rec.element;
+      const isPassword = Boolean(field.display_as_password);
+      rec.isPassword = isPassword;
       if (el.tagName.toUpperCase() === 'INPUT') {
-        const wantType = field.display_as_password ? 'password' : 'text';
+        const wantType = isPassword ? 'password' : 'text';
         if (el.type !== wantType) el.type = wantType;
+      } else if (isPassword) {
+        el.setAttribute('data-nf-password', 'true');
+      } else {
+        el.removeAttribute?.('data-nf-password');
       }
       const box = field.box || { width: 160, height: Math.max(22, (field.format?.size || 14) * 1.5) };
       const fmt = field.format || {};
@@ -2084,7 +2143,8 @@
     }
 
     function renderTextRunsInto(container, field, ownerKey) {
-      const fullText = String(field.text ?? '');
+      const rawText = String(field.text ?? '');
+      const fullText = field.display_as_password ? maskPasswordText(rawText) : rawText;
       const runs = Array.isArray(field.format_runs) && field.format_runs.length
         ? field.format_runs
         : [{ begin: 0, end: fullText.length, format: field.format || {} }];
@@ -2202,6 +2262,8 @@
       }
 
       const field = kind.field;
+      const isPassword = Boolean(field.display_as_password);
+      rec.isPassword = isPassword;
       const fmt = field.format || {};
       const fontSize = Number(fmt.size) || 14;
       const fontFamily = global.NeoFlashText?.cssFontFamily
@@ -2212,7 +2274,7 @@
       const bgRgb = vp.backgroundColor ?? field.background_color ?? 0xffffff;
       const hasBorder = Boolean(vp.border ?? field.border);
       const borderRgb = vp.borderColor ?? field.border_color ?? 0x000000;
-      const selectable = !insideInteractiveButton && field.selectable !== false;
+      const selectable = !insideInteractiveButton && !isPassword && field.selectable !== false;
       const leading = Number(fmt.leading) || 0;
       const box = field.box;
       Object.assign(el.style, {
@@ -2242,12 +2304,13 @@
         pointerEvents: selectable ? 'auto' : 'none',
         cursor: selectable ? 'text' : 'inherit',
       });
-      const sig = JSON.stringify([field.revision, field.text, fmt, field.format_runs]);
+      const displayedSigText = isPassword ? maskPasswordText(field.text) : field.text;
+      const sig = JSON.stringify([field.revision, displayedSigText, isPassword, fmt, field.format_runs]);
       if (rec.signature !== sig) {
         rec.signature = sig;
         renderTextRunsInto(el, field, rec.ownerKey);
       }
-      a11yApi?.applyDomAccessibility?.(el, semanticMeta, { autoLabel: field.text || '', isInteractive: false });
+      a11yApi?.applyDomAccessibility?.(el, semanticMeta, { autoLabel: isPassword ? '' : (field.text || ''), isInteractive: false });
     }
 
     function updateSvgElement(rec, item, localTransform, clipsById) {
@@ -2917,7 +2980,7 @@
               }
             }
             const drawTextLabel = entry.draws
-              .map(d => d.kind?.type === 'text' ? d.kind.text : (d.kind?.type === 'text_field' ? d.kind.field?.text : ''))
+              .map(d => d.kind?.type === 'text' ? d.kind.text : (d.kind?.type === 'text_field' && !d.kind.field?.display_as_password ? d.kind.field?.text : ''))
               .filter(Boolean)
               .join(' ')
               .trim();
@@ -3057,7 +3120,19 @@
             el.className = 'nf-dom-text';
             el.setAttribute('data-nf-id', leafKey);
             el.setAttribute('data-nf-kind', 'text');
-            rec = { kind: 'text', ownerKey, element: el, signature: null, cleanup() { el.remove(); } };
+            const onCopy = ev => { if (rec.isPassword) ev?.preventDefault?.(); };
+            el.addEventListener('copy', onCopy);
+            rec = {
+              kind: 'text',
+              ownerKey,
+              element: el,
+              isPassword: false,
+              signature: null,
+              cleanup() {
+                el.removeEventListener('copy', onCopy);
+                el.remove();
+              },
+            };
             leafRecords.set(leafKey, rec);
           }
           seenLeaves.add(leafKey);
@@ -3197,7 +3272,7 @@
               height: `${localBounds.bottom - localBounds.top}px`,
             });
             const autoLabel = (drawsByOwnerAndAncestors.get(key) || [])
-              .map(d => d.kind?.type === 'text' ? d.kind.text : (d.kind?.type === 'text_field' ? d.kind.field?.text : ''))
+              .map(d => d.kind?.type === 'text' ? d.kind.text : (d.kind?.type === 'text_field' && !d.kind.field?.display_as_password ? d.kind.field?.text : ''))
               .filter(Boolean)
               .join(' ')
               .trim() || node.name || '';

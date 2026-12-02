@@ -174,27 +174,78 @@ pub fn build_flash_sound_cache(bytes: &[u8]) -> Option<FlashSoundCache> {
         if wav.audio_format != 1
             || !matches!(wav.bits_per_sample, 8 | 16)
             || !matches!(wav.channels, 1 | 2)
+            || wav.sample_rate == 0
         {
             return None;
         }
-        let (rate_code, rate_label): (u16, &str) = if wav.sample_rate <= 6000 {
-            (0, "5kHz")
+        let (rate_code, rate_label, target_rate_hz): (u16, &str, u32) = if wav.sample_rate <= 6000 {
+            (0, "5kHz", 5512)
         } else if wav.sample_rate <= 12000 {
-            (1, "11kHz")
+            (1, "11kHz", 11025)
         } else if wav.sample_rate <= 24000 {
-            (2, "22kHz")
+            (2, "22kHz", 22050)
         } else {
-            (3, "44kHz")
+            (3, "44kHz", 44100)
         };
         let size_bit = u16::from(wav.bits_per_sample >= 16);
         let stereo_bit = u16::from(wav.channels >= 2);
         let format_flags = (rate_code << 2) | (size_bit << 1) | stereo_bit;
-        let frame_bytes = usize::from(1 + stereo_bit) * usize::from(1 + size_bit);
-        let sample_count = (wav.data.len() / frame_bytes.max(1)) as u32;
-        if sample_count == 0 {
+        let channels = usize::from(1 + stereo_bit);
+        let sample_bytes = usize::from(1 + size_bit);
+        let dst_frame_bytes = channels * sample_bytes;
+        let src_frame_bytes = usize::from(wav.block_align).max(dst_frame_bytes);
+        let src_frames = wav.data.len() / src_frame_bytes.max(1);
+        if src_frames == 0 {
             return None;
         }
-        let exact_pcm_len = (sample_count as usize).checked_mul(frame_bytes)?;
+        let (sample_count, cache_bytes) = if wav.sample_rate == target_rate_hz
+            && src_frame_bytes == dst_frame_bytes
+        {
+            let sc = u32::try_from(src_frames).ok()?;
+            let exact_pcm_len = src_frames.checked_mul(dst_frame_bytes)?;
+            (sc, wav.data[..exact_pcm_len].to_vec())
+        } else {
+            let dst_frames_u128 = ((src_frames as u128)
+                .saturating_mul(u128::from(target_rate_hz))
+                .saturating_add(u128::from(wav.sample_rate) / 2))
+                / u128::from(wav.sample_rate);
+            let dst_frames = usize::try_from(dst_frames_u128.max(1)).ok()?;
+            let sc = u32::try_from(dst_frames).ok()?;
+            let out_len = dst_frames.checked_mul(dst_frame_bytes)?;
+            if out_len > 64 * 1024 * 1024 {
+                return None;
+            }
+            let mut resampled = Vec::with_capacity(out_len);
+            let rate_ratio = f64::from(wav.sample_rate) / f64::from(target_rate_hz);
+            let max_src = (src_frames - 1) as f64;
+            for out_idx in 0..dst_frames {
+                let src_pos = ((out_idx as f64) * rate_ratio).clamp(0.0, max_src);
+                let idx0 = (src_pos.floor() as usize).min(src_frames - 1);
+                let idx1 = (idx0 + 1).min(src_frames - 1);
+                let frac = src_pos - (idx0 as f64);
+                let base0 = idx0 * src_frame_bytes;
+                let base1 = idx1 * src_frame_bytes;
+                for ch in 0..channels {
+                    if sample_bytes == 2 {
+                        let o0 = base0 + ch * 2;
+                        let o1 = base1 + ch * 2;
+                        let s0 = f64::from(i16::from_le_bytes([wav.data[o0], wav.data[o0 + 1]]));
+                        let s1 = f64::from(i16::from_le_bytes([wav.data[o1], wav.data[o1 + 1]]));
+                        let val = (s0 + (s1 - s0) * frac)
+                            .round()
+                            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                            as i16;
+                        resampled.extend_from_slice(&val.to_le_bytes());
+                    } else {
+                        let s0 = f64::from(wav.data[base0 + ch]);
+                        let s1 = f64::from(wav.data[base1 + ch]);
+                        let val = (s0 + (s1 - s0) * frac).round().clamp(0.0, 255.0) as u8;
+                        resampled.push(val);
+                    }
+                }
+            }
+            (sc, resampled)
+        };
         let bits_label = if size_bit == 1 { "16bit" } else { "8bit" };
         let ch_label = if stereo_bit == 1 { "Stereo" } else { "Mono" };
         return Some(FlashSoundCache {
@@ -202,7 +253,7 @@ pub fn build_flash_sound_cache(bytes: &[u8]) -> Option<FlashSoundCache> {
             format_label: format!("{rate_label} {bits_label} {ch_label}"),
             sample_count,
             data_length: None,
-            cache_bytes: wav.data[..exact_pcm_len].to_vec(),
+            cache_bytes,
         });
     }
     if looks_like_mp3(bytes) && !bytes.is_empty() {

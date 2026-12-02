@@ -151,16 +151,29 @@ impl Editor {
             .frames
             .entry(frame)
             .or_insert_with(|| evaluate_scene(project, &symbol, frame, !context, true));
-        let mut scene = full.clone();
-        if !context {
-            // The layer alone: draws whose top-level object sits on this layer.
-            scene.draws.retain(|draw| {
-                draw.item
-                    .instance_path
-                    .first()
-                    .is_some_and(|id| key_element_ids.contains(id))
-            });
-        }
+        let scene = if context {
+            full.clone()
+        } else {
+            // The layer alone: filter draws whose top-level object sits on this layer in O(D)
+            // without cloning the full scene first (`ED-61`).
+            let id_set: std::collections::HashSet<&str> =
+                key_element_ids.iter().map(Id::as_str).collect();
+            AuthoredScene {
+                draws: full
+                    .draws
+                    .iter()
+                    .filter(|draw| {
+                        draw.item
+                            .instance_path
+                            .first()
+                            .is_some_and(|id| id_set.contains(id.as_str()))
+                    })
+                    .cloned()
+                    .collect(),
+                clips: full.clips.clone(),
+                mask_groups: full.mask_groups.clone(),
+            }
+        };
         let bounds = if context && self.editing_scene() {
             Rect::from_min_size(
                 egui::Pos2::ZERO,

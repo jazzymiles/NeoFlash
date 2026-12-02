@@ -14,3 +14,4 @@ quick-xml = { version = "=0.41.0", default-features = false }
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 encoding_rs = { version = "=0.8.35", default-features = false, features = ["alloc"] }
 unicode-segmentation = "=1.13.3"
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "pcm", "wav"] }

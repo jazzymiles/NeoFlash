@@ -658,11 +658,8 @@ pub fn import_fxg_into_project(
     let root_id = project.root.clone();
     if let Some(root_symbol) = project.symbol_mut(&root_id) {
         if !created_layers.is_empty() {
-            let root_is_empty_default = root_symbol.timeline.layers.len() == 1
-                && root_symbol.timeline.layers[0]
-                    .keyframes
-                    .iter()
-                    .all(|k| k.elements.is_empty());
+            let root_is_empty_default =
+                crate::timeline_has_single_pristine_blank_layer(&root_symbol.timeline);
             if root_is_empty_default {
                 root_symbol.timeline.layers = created_layers;
             } else {

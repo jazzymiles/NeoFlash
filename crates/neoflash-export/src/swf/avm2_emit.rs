@@ -7,6 +7,8 @@ pub(super) fn compile_avm2_closure_value(
     pool: &mut AbcPoolBuilder,
     self_name: Option<&str>,
     params: &[String],
+    param_types: &[Option<String>],
+    return_type: Option<&str>,
     opt_defaults: &[AbcOptDefault],
     rest_param: Option<String>,
     body: &[SwfStmt],
@@ -16,13 +18,23 @@ pub(super) fn compile_avm2_closure_value(
 ) -> Result<(), String> {
     let param_name_indices: Vec<u32> = params.iter().map(|p| pool.add_string(p)).collect();
     let encoded_opts: Vec<(u32, u8)> = opt_defaults.iter().map(|d| d.encode(pool)).collect();
-    let m_idx = state.alloc_method_sig(param_name_indices, encoded_opts, rest_param);
+    let m_idx = state.alloc_method_typed_sig(
+        pool,
+        param_name_indices,
+        param_types,
+        return_type,
+        encoded_opts,
+        rest_param,
+    );
 
     let mut child_outer = env.outer_slots.clone();
     if env.needs_activation {
         let own_outer_idx = env.init_scope_depth + 1;
         for (vname, &slot_id) in &env.own_slots {
-            child_outer.insert(vname.clone(), (own_outer_idx, slot_id));
+            child_outer.insert(
+                vname.clone(),
+                (own_outer_idx, slot_id, env.var_types.get(vname).cloned()),
+            );
         }
     }
 
@@ -36,16 +48,16 @@ pub(super) fn compile_avm2_closure_value(
         collect_refs_and_child_free_in_stmts(body, &mut d_refs, &mut c_free);
         if d_refs.contains(sn) || c_free.contains(sn) {
             let qn = pool.add_qname("", sn);
-            let slot_id = if let Some(&(_, existing_slot)) =
-                env.activation_traits.iter().find(|&&(q, _)| q == qn)
+            let slot_id = if let Some(&(_, existing_slot, _)) =
+                env.activation_traits.iter().find(|&&(q, _, _)| q == qn)
             {
                 existing_slot
             } else {
                 let sid = (env.activation_traits.len() + 1) as u32;
-                env.activation_traits.push((qn, sid));
+                env.activation_traits.push((qn, sid, 0));
                 sid
             };
-            child_outer.insert(sn.to_owned(), (env.init_scope_depth + 1, slot_id));
+            child_outer.insert(sn.to_owned(), (env.init_scope_depth + 1, slot_id, None));
             self_slot_to_bind = Some(slot_id);
         }
     }
@@ -95,7 +107,7 @@ pub(super) fn emit_avm2_load_ident(
         code.u8(0x01);
         code.u8(0x6C); // getslot
         code.u32_v(slot_id);
-    } else if let Some(&(outer_idx, slot_id)) = env.outer_slots.get(name) {
+    } else if let Some(&(outer_idx, slot_id, _)) = env.outer_slots.get(name) {
         code.u8(0x67); // getouterscope
         code.u32_v(outer_idx);
         code.u8(0x6C); // getslot
@@ -254,6 +266,8 @@ fn compile_avm2_expr_inner(
         SwfExpr::Function {
             name,
             params,
+            param_types,
+            return_type,
             opt_defaults,
             rest_param,
             body,
@@ -262,6 +276,8 @@ fn compile_avm2_expr_inner(
                 pool,
                 name.as_deref(),
                 params,
+                param_types,
+                return_type.as_deref(),
                 opt_defaults,
                 rest_param.clone(),
                 body,
@@ -825,13 +841,15 @@ where
     match target {
         SwfLValue::Ident(name) => {
             if let Some(&reg) = env.local_regs.get(name) {
+                let var_ty = env.var_types.get(name).cloned();
                 if read_previous {
                     emit_avm2_getlocal(code, reg);
                 }
                 emit_rhs(pool, code, state, env)?;
-                code.u8(0x82); // coerce_a
+                emit_avm2_type_coercion(code, var_ty.as_deref(), true);
                 emit_avm2_setlocal(code, reg);
             } else if let Some(&slot_id) = env.own_slots.get(name) {
+                let var_ty = env.var_types.get(name).cloned();
                 code.u8(0x65); // getscopeobject 1
                 code.u8(0x01);
                 if read_previous {
@@ -840,9 +858,11 @@ where
                     code.u32_v(slot_id);
                 }
                 emit_rhs(pool, code, state, env)?;
+                emit_avm2_type_coercion(code, var_ty.as_deref(), false);
                 code.u8(0x6D); // setslot
                 code.u32_v(slot_id);
-            } else if let Some(&(outer_idx, slot_id)) = env.outer_slots.get(name) {
+            } else if let Some((outer_idx, slot_id, outer_ty)) = env.outer_slots.get(name).cloned()
+            {
                 code.u8(0x67); // getouterscope
                 code.u32_v(outer_idx);
                 if read_previous {
@@ -851,9 +871,15 @@ where
                     code.u32_v(slot_id);
                 }
                 emit_rhs(pool, code, state, env)?;
+                emit_avm2_type_coercion(code, outer_ty.as_deref(), false);
                 code.u8(0x6D); // setslot
                 code.u32_v(slot_id);
             } else {
+                let prop_ty = env.var_types.get(name).cloned().or_else(|| {
+                    (!env.declared_names.contains(name))
+                        .then(|| env.imports.member_types.get(name).cloned())
+                        .flatten()
+                });
                 let prop_mn = pool.add_qname("", name);
                 code.u8(0x5E); // findproperty
                 code.u32_v(prop_mn);
@@ -863,12 +889,27 @@ where
                     code.u32_v(prop_mn);
                 }
                 emit_rhs(pool, code, state, env)?;
+                emit_avm2_type_coercion(code, prop_ty.as_deref(), false);
                 code.u8(0x61); // setproperty
                 code.u32_v(prop_mn);
             }
         }
         SwfLValue::Member(obj, _) | SwfLValue::Index(obj, _) => {
             let super_ref = matches!(obj.as_ref(), SwfExpr::Ident(id) if id == "super");
+            let member_ty = if let SwfLValue::Member(_, name) = target {
+                if super_ref || matches!(obj.as_ref(), SwfExpr::Ident(id) if id == "this") {
+                    env.imports.member_types.get(name).cloned()
+                } else if let SwfExpr::Ident(cls_id) = obj.as_ref()
+                    && !env.declared_names.contains(cls_id)
+                {
+                    env.resolve_static_field_type(cls_id, name)
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if super_ref {
                 code.u8(0xD0); // getlocal_0
             } else {
@@ -903,6 +944,7 @@ where
                 code.u32_v(property);
             }
             emit_rhs(pool, code, state, env)?;
+            emit_avm2_type_coercion(code, member_ty.as_deref(), false);
             code.u8(if super_ref { 0x05 } else { 0x61 }); // setsuper / setproperty
             code.u32_v(property);
         }
@@ -942,6 +984,8 @@ pub(super) fn compile_avm2_function_decl_binding(
     pool: &mut AbcPoolBuilder,
     name: &str,
     params: &[String],
+    param_types: &[Option<String>],
+    return_type: Option<&str>,
     opt_defaults: &[AbcOptDefault],
     rest_param: Option<String>,
     body: &[SwfStmt],
@@ -954,6 +998,8 @@ pub(super) fn compile_avm2_function_decl_binding(
             pool,
             None,
             params,
+            param_types,
+            return_type,
             opt_defaults,
             rest_param,
             body,
@@ -970,6 +1016,8 @@ pub(super) fn compile_avm2_function_decl_binding(
             pool,
             None,
             params,
+            param_types,
+            return_type,
             opt_defaults,
             rest_param,
             body,
@@ -987,6 +1035,8 @@ pub(super) fn compile_avm2_function_decl_binding(
             pool,
             None,
             params,
+            param_types,
+            return_type,
             opt_defaults,
             rest_param,
             body,
@@ -1011,6 +1061,8 @@ pub(super) fn compile_avm2_stmt_list(
         if let SwfStmt::FunctionDecl {
             name,
             params,
+            param_types,
+            return_type,
             opt_defaults,
             rest_param,
             body,
@@ -1020,6 +1072,8 @@ pub(super) fn compile_avm2_stmt_list(
                 pool,
                 name,
                 params,
+                param_types,
+                return_type.as_deref(),
                 opt_defaults,
                 rest_param.clone(),
                 body,
@@ -1093,7 +1147,7 @@ fn emit_avm2_catch_prologue(
             code.u32_v(1);
             code.u8(0x6D); // setslot
             code.u32_v(slot_id);
-        } else if let Some(&(outer_idx, slot_id)) = env.outer_slots.get(cname) {
+        } else if let Some(&(outer_idx, slot_id, _)) = env.outer_slots.get(cname) {
             code.u8(0x67); // getouterscope
             code.u32_v(outer_idx);
             emit_avm2_getlocal(code, catch_reg);
@@ -1133,23 +1187,47 @@ fn compile_avm2_stmt_inner(
     env: &mut Avm2LexicalEnv,
 ) -> Result<(), String> {
     match stmt {
-        SwfStmt::VarDecl { name, init } => {
+        SwfStmt::VarDecl {
+            name,
+            type_ann,
+            init,
+        } => {
+            let eff_ty = type_ann
+                .clone()
+                .or_else(|| env.var_types.get(name).cloned())
+                .or_else(|| {
+                    (!env.declared_names.contains(name))
+                        .then(|| env.imports.member_types.get(name).cloned())
+                        .flatten()
+                });
+            if let Some(ref ty) = eff_ty
+                && (env.local_regs.contains_key(name) || env.own_slots.contains_key(name))
+            {
+                env.var_types
+                    .entry(name.clone())
+                    .or_insert_with(|| ty.clone());
+            }
             if let Some(&reg) = env.local_regs.get(name) {
                 if let Some(rhs) = init {
                     compile_avm2_expr(pool, rhs, code, state, env)?;
+                } else if let Some(def_expr) = default_expr_for_as3_type(eff_ty.as_deref()) {
+                    compile_avm2_expr(pool, &def_expr, code, state, env)?;
                 } else {
                     code.u8(0x21); // pushundefined
                 }
-                code.u8(0x82); // coerce_a
+                emit_avm2_type_coercion(code, eff_ty.as_deref(), true);
                 emit_avm2_setlocal(code, reg);
             } else if let Some(&slot_id) = env.own_slots.get(name) {
                 code.u8(0x65); // getscopeobject 1
                 code.u8(0x01);
                 if let Some(rhs) = init {
                     compile_avm2_expr(pool, rhs, code, state, env)?;
+                } else if let Some(def_expr) = default_expr_for_as3_type(eff_ty.as_deref()) {
+                    compile_avm2_expr(pool, &def_expr, code, state, env)?;
                 } else {
                     code.u8(0x21); // pushundefined
                 }
+                emit_avm2_type_coercion(code, eff_ty.as_deref(), false);
                 code.u8(0x6D); // setslot
                 code.u32_v(slot_id);
             } else {
@@ -1158,9 +1236,12 @@ fn compile_avm2_stmt_inner(
                 code.u32_v(prop_mn);
                 if let Some(rhs) = init {
                     compile_avm2_expr(pool, rhs, code, state, env)?;
+                } else if let Some(def_expr) = default_expr_for_as3_type(eff_ty.as_deref()) {
+                    compile_avm2_expr(pool, &def_expr, code, state, env)?;
                 } else {
                     code.u8(0x21); // pushundefined
                 }
+                emit_avm2_type_coercion(code, eff_ty.as_deref(), false);
                 code.u8(0x61); // setproperty
                 code.u32_v(prop_mn);
             }
@@ -1757,6 +1838,8 @@ fn compile_avm2_stmt_inner(
         SwfStmt::FunctionDecl {
             name,
             params,
+            param_types,
+            return_type,
             opt_defaults,
             rest_param,
             body,
@@ -1765,6 +1848,8 @@ fn compile_avm2_stmt_inner(
                 pool,
                 name,
                 params,
+                param_types,
+                return_type.as_deref(),
                 opt_defaults,
                 rest_param.clone(),
                 body,
@@ -1781,10 +1866,11 @@ fn compile_avm2_stmt_inner(
         }
         SwfStmt::Return(expr_opt) => {
             if let Some(expr) = expr_opt {
+                let ret_ty = env.return_type.clone();
                 compile_avm2_expr(pool, expr, code, state, env)?;
                 if !env.finally_stack.is_empty() {
                     let ret_reg = env.alloc_temp_reg();
-                    code.u8(0x82); // coerce_a
+                    emit_avm2_type_coercion(code, ret_ty.as_deref(), true);
                     emit_avm2_setlocal(code, ret_reg);
                     let top_fin = env.finally_stack.last_mut().expect("checked finally_stack");
                     emit_avm2_pop_catch_scopes(
@@ -1798,6 +1884,7 @@ fn compile_avm2_stmt_inner(
                         ret_reg,
                     });
                 } else {
+                    emit_avm2_type_coercion(code, ret_ty.as_deref(), false);
                     emit_avm2_pop_catch_scopes(code, env.active_catch_regs.len(), 0);
                     code.u8(0x48); // returnvalue
                 }

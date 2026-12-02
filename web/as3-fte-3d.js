@@ -1150,6 +1150,7 @@
     // =========================================================================
 
     const stage3dToken = Symbol('stage3d internal');
+    let stage3dResetGeneration = 1;
     const vertexBufferMap = new WeakMap();
     const indexBufferMap = new WeakMap();
     const program3dMap = new WeakMap();
@@ -1157,16 +1158,20 @@
     const context3dMap = new WeakMap();
     const stage3dMap = new WeakMap();
 
+    function isLiveStage3dResource(st) {
+      return Boolean(st && !disposed && kernel && !st.disposed && st.generation === stage3dResetGeneration);
+    }
+
     class VertexBuffer3D {
       constructor(secret, info) {
         if (secret !== stage3dToken) {
           throw argError('ArgumentError: Error #2012: VertexBuffer3D$ class cannot be instantiated.', 2012);
         }
-        vertexBufferMap.set(this, info);
+        vertexBufferMap.set(this, { ...info, generation: info?.generation ?? stage3dResetGeneration });
       }
       uploadFromByteArray(data, byteArrayOffset, startVertex, numVertices) {
         const st = vertexBufferMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: VertexBuffer3D is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: VertexBuffer3D is disposed.');
         const sv = Number(startVertex) | 0;
         const nv = Number(numVertices) | 0;
         if (sv < 0 || nv < 0) throw rangeError('RangeError: VertexBuffer3D upload range is negative.');
@@ -1175,7 +1180,7 @@
       }
       uploadFromVector(data, startVertex, numVertices) {
         const st = vertexBufferMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: VertexBuffer3D is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: VertexBuffer3D is disposed.');
         if (!data || typeof data.length !== 'number') {
           throw new TypeError('VertexBuffer3D.uploadFromVector requires a Vector.<Number>.');
         }
@@ -1189,7 +1194,9 @@
         const st = vertexBufferMap.get(this);
         if (st && !st.disposed) {
           st.disposed = true;
-          kernel.dispose_vertex_buffer(st.id);
+          if (!disposed && kernel && st.generation === stage3dResetGeneration) {
+            kernel.dispose_vertex_buffer(st.id);
+          }
         }
       }
     }
@@ -1200,11 +1207,11 @@
         if (secret !== stage3dToken) {
           throw argError('ArgumentError: Error #2012: IndexBuffer3D$ class cannot be instantiated.', 2012);
         }
-        indexBufferMap.set(this, info);
+        indexBufferMap.set(this, { ...info, generation: info?.generation ?? stage3dResetGeneration });
       }
       uploadFromByteArray(data, byteArrayOffset, startOffset, count) {
         const st = indexBufferMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: IndexBuffer3D is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: IndexBuffer3D is disposed.');
         const so = Number(startOffset) | 0;
         const cnt = Number(count) | 0;
         if (so < 0 || cnt < 0) throw rangeError('RangeError: IndexBuffer3D upload range is negative.');
@@ -1217,7 +1224,7 @@
       }
       uploadFromVector(data, startOffset, count) {
         const st = indexBufferMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: IndexBuffer3D is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: IndexBuffer3D is disposed.');
         if (!data || typeof data.length !== 'number') {
           throw new TypeError('IndexBuffer3D.uploadFromVector requires a Vector.<uint>.');
         }
@@ -1231,7 +1238,9 @@
         const st = indexBufferMap.get(this);
         if (st && !st.disposed) {
           st.disposed = true;
-          kernel.dispose_index_buffer(st.id);
+          if (!disposed && kernel && st.generation === stage3dResetGeneration) {
+            kernel.dispose_index_buffer(st.id);
+          }
         }
       }
     }
@@ -1242,11 +1251,11 @@
         if (secret !== stage3dToken) {
           throw argError('ArgumentError: Error #2012: Program3D$ class cannot be instantiated.', 2012);
         }
-        program3dMap.set(this, info);
+        program3dMap.set(this, { ...info, generation: info?.generation ?? stage3dResetGeneration });
       }
       upload(vertexProgram, fragmentProgram) {
         const st = program3dMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: Program3D is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: Program3D is disposed.');
         const vs = readByteArraySlice(vertexProgram, 0);
         const fs = readByteArraySlice(fragmentProgram, 0);
         kcall(() => kernel.upload_program(st.id, vs, fs));
@@ -1255,7 +1264,9 @@
         const st = program3dMap.get(this);
         if (st && !st.disposed) {
           st.disposed = true;
-          kernel.dispose_program(st.id);
+          if (!disposed && kernel && st.generation === stage3dResetGeneration) {
+            kernel.dispose_program(st.id);
+          }
         }
       }
     }
@@ -1267,13 +1278,15 @@
         if (secret !== stage3dToken) {
           throw argError('ArgumentError: Error #2012: TextureBase$ class cannot be instantiated.', 2012);
         }
-        textureBaseMap.set(this, info);
+        textureBaseMap.set(this, { ...info, generation: info?.generation ?? stage3dResetGeneration });
       }
       dispose() {
         const st = textureBaseMap.get(this);
         if (st && !st.disposed) {
           st.disposed = true;
-          kernel.dispose_texture(st.id);
+          if (!disposed && kernel && st.generation === stage3dResetGeneration) {
+            kernel.dispose_texture(st.id);
+          }
         }
       }
     }
@@ -1281,7 +1294,7 @@
 
     function uploadTextureFromBitmapDataInternal(tex, source, side, miplevel) {
       const st = textureBaseMap.get(tex);
-      if (!st || st.disposed) throw illegalOpError('IllegalOperationError: Texture is disposed.');
+      if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: Texture is disposed.');
       const bmpHost = getBitmap();
       if (!bmpHost?.BitmapData?.__nfIs?.(source)) {
         throw new TypeError('Texture uploadFromBitmapData requires a non-null BitmapData.');
@@ -1306,7 +1319,7 @@
 
     function uploadTextureFromByteArrayInternal(tex, data, byteArrayOffset, side, miplevel) {
       const st = textureBaseMap.get(tex);
-      if (!st || st.disposed) throw illegalOpError('IllegalOperationError: Texture is disposed.');
+      if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: Texture is disposed.');
       const mip = Number(miplevel) >>> 0;
       const expectedW = Math.max(1, st.width >>> mip);
       const expectedH = Math.max(1, st.height >>> mip);
@@ -1338,14 +1351,15 @@
       }
       uploadCompressedTextureFromByteArray(data, byteArrayOffset, async = false) {
         const st = textureBaseMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: Texture is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: Texture is disposed.');
         const bytes = readByteArraySlice(data, 0);
         const off = Number(byteArrayOffset) >>> 0;
         kcall(() => kernel.upload_compressed_texture(st.id, bytes, off));
         if (Boolean(async)) {
           const myGen = generation;
+          const myS3dGen = stage3dResetGeneration;
           schedule(() => {
-            if (disposed || myGen !== generation || st.disposed) return;
+            if (disposed || myGen !== generation || myS3dGen !== stage3dResetGeneration || st.disposed) return;
             try {
               this.dispatchEvent(new events.Event('textureReady'));
               afterEvent();
@@ -1377,14 +1391,15 @@
       }
       uploadCompressedTextureFromByteArray(data, byteArrayOffset, async = false) {
         const st = textureBaseMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: CubeTexture is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: CubeTexture is disposed.');
         const bytes = readByteArraySlice(data, 0);
         const off = Number(byteArrayOffset) >>> 0;
         kcall(() => kernel.upload_compressed_texture(st.id, bytes, off));
         if (Boolean(async)) {
           const myGen = generation;
+          const myS3dGen = stage3dResetGeneration;
           schedule(() => {
-            if (disposed || myGen !== generation || st.disposed) return;
+            if (disposed || myGen !== generation || myS3dGen !== stage3dResetGeneration || st.disposed) return;
             try {
               this.dispatchEvent(new events.Event('textureReady'));
               afterEvent();
@@ -1424,15 +1439,16 @@
       get videoHeight() { return textureBaseMap.get(this).videoHeight || 0; }
       attachCamera(theCamera) {
         const st = textureBaseMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: VideoTexture is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: VideoTexture is disposed.');
         st.camera = theCamera ?? null;
         st.netStream = null;
         if (theCamera) {
           st.videoWidth = Number(theCamera.width) > 0 ? Number(theCamera.width) | 0 : 320;
           st.videoHeight = Number(theCamera.height) > 0 ? Number(theCamera.height) | 0 : 240;
           const myGen = generation;
+          const myS3dGen = stage3dResetGeneration;
           schedule(() => {
-            if (disposed || myGen !== generation || st.disposed) return;
+            if (disposed || myGen !== generation || myS3dGen !== stage3dResetGeneration || st.disposed) return;
             try {
               this.dispatchEvent(new events.Event('textureReady'));
               afterEvent();
@@ -1444,15 +1460,16 @@
       }
       attachNetStream(netStream) {
         const st = textureBaseMap.get(this);
-        if (!st || st.disposed) throw illegalOpError('IllegalOperationError: VideoTexture is disposed.');
+        if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: VideoTexture is disposed.');
         st.netStream = netStream ?? null;
         st.camera = null;
         if (netStream) {
           st.videoWidth = 320;
           st.videoHeight = 240;
           const myGen = generation;
+          const myS3dGen = stage3dResetGeneration;
           schedule(() => {
-            if (disposed || myGen !== generation || st.disposed) return;
+            if (disposed || myGen !== generation || myS3dGen !== stage3dResetGeneration || st.disposed) return;
             try {
               this.dispatchEvent(new events.Event('textureReady'));
               afterEvent();
@@ -1468,8 +1485,14 @@
     function requireContext3D(ctx) {
       const st = context3dMap.get(ctx);
       if (!st) throw new TypeError('Invalid Context3D receiver.');
-      if (st.disposed) throw illegalOpError('IllegalOperationError: Context3D is disposed.');
+      if (!isLiveStage3dResource(st)) throw illegalOpError('IllegalOperationError: Context3D is disposed.');
       return st;
+    }
+
+    function requireBoundResource(resSt, ctxSt, label) {
+      if (!isLiveStage3dResource(resSt) || resSt.generation !== ctxSt.generation || resSt.ctxId !== ctxSt.id) {
+        throw illegalOpError(`IllegalOperationError: ${label} is disposed or belongs to another Context3D.`);
+      }
     }
 
     class Context3D extends events.EventDispatcher {
@@ -1480,6 +1503,7 @@
           info = {
             id: ctxId,
             ctxId,
+            generation: stage3dResetGeneration,
             renderMode: 'auto',
             profile: 'baseline',
             driverInfo: 'Software Hw_disabled=user (DirectBlit)',
@@ -1491,13 +1515,21 @@
             disposed: false,
             fillRate: 0,
           };
+        } else {
+          info = { ...info, generation: info?.generation ?? stage3dResetGeneration };
         }
         context3dMap.set(this, info);
       }
       static get supportsVideoTexture() { return true; }
       static get SupportsVideoTexture() { return true; }
-      get backBufferWidth() { return context3dMap.get(this).backBufferWidth; }
-      get backBufferHeight() { return context3dMap.get(this).backBufferHeight; }
+      get backBufferWidth() {
+        const st = context3dMap.get(this);
+        return isLiveStage3dResource(st) ? st.backBufferWidth : 0;
+      }
+      get backBufferHeight() {
+        const st = context3dMap.get(this);
+        return isLiveStage3dResource(st) ? st.backBufferHeight : 0;
+      }
       get maxBackBufferWidth() { return context3dMap.get(this).maxBackBufferWidth; }
       set maxBackBufferWidth(v) {
         const st = requireContext3D(this);
@@ -1514,7 +1546,7 @@
       }
       get driverInfo() {
         const st = context3dMap.get(this);
-        if (st.disposed) return 'Disposed';
+        if (!isLiveStage3dResource(st)) return 'Disposed';
         return st.renderMode === 'software' ? 'Software Hw_disabled=user' : 'NeoFlash Stage3D Software/WebGL Rasterizer';
       }
       get enableErrorChecking() { return context3dMap.get(this).enableErrorChecking; }
@@ -1525,7 +1557,7 @@
       get profile() { return context3dMap.get(this).profile; }
       get totalGPUMemory() {
         const st = context3dMap.get(this);
-        if (st.disposed) return 0;
+        if (!isLiveStage3dResource(st)) return 0;
         return kernel.total_gpu_memory(st.id);
       }
       configureBackBuffer(width, height, antiAlias, enableDepthAndStencil = true, wantsBestResolution = false, wantsBestResolutionOnBrowserZoom = false) {
@@ -1553,19 +1585,19 @@
         const d32 = Number(data32PerVertex) | 0;
         const usage = String(bufferUsage);
         const id = kcall(() => kernel.create_vertex_buffer(st.id, nv, d32, usage));
-        return new VertexBuffer3D(stage3dToken, { id, ctxId: st.id, numVertices: nv, data32PerVertex: d32, usage, disposed: false });
+        return new VertexBuffer3D(stage3dToken, { id, ctxId: st.id, generation: st.generation, numVertices: nv, data32PerVertex: d32, usage, disposed: false });
       }
       createIndexBuffer(numIndices, bufferUsage = 'staticDraw') {
         const st = requireContext3D(this);
         const ni = Number(numIndices) | 0;
         const usage = String(bufferUsage);
         const id = kcall(() => kernel.create_index_buffer(st.id, ni, usage));
-        return new IndexBuffer3D(stage3dToken, { id, ctxId: st.id, numIndices: ni, usage, disposed: false });
+        return new IndexBuffer3D(stage3dToken, { id, ctxId: st.id, generation: st.generation, numIndices: ni, usage, disposed: false });
       }
       createProgram() {
         const st = requireContext3D(this);
         const id = kcall(() => kernel.create_program(st.id));
-        return new Program3D(stage3dToken, { id, ctxId: st.id, disposed: false });
+        return new Program3D(stage3dToken, { id, ctxId: st.id, generation: st.generation, disposed: false });
       }
       createTexture(width, height, format, optimizeForRenderToTexture, streamingLevels = 0) {
         const st = requireContext3D(this);
@@ -1575,7 +1607,7 @@
         const rtt = Boolean(optimizeForRenderToTexture);
         const sl = Number(streamingLevels) | 0;
         const id = kcall(() => kernel.create_texture(st.id, '2d', w, h, fmt, rtt, sl));
-        return new Texture(stage3dToken, { id, ctxId: st.id, kind: '2d', width: w, height: h, format: fmt, rtt, disposed: false });
+        return new Texture(stage3dToken, { id, ctxId: st.id, generation: st.generation, kind: '2d', width: w, height: h, format: fmt, rtt, disposed: false });
       }
       createCubeTexture(size, format, optimizeForRenderToTexture, streamingLevels = 0) {
         const st = requireContext3D(this);
@@ -1584,7 +1616,7 @@
         const rtt = Boolean(optimizeForRenderToTexture);
         const sl = Number(streamingLevels) | 0;
         const id = kcall(() => kernel.create_texture(st.id, 'cube', sz, sz, fmt, rtt, sl));
-        return new CubeTexture(stage3dToken, { id, ctxId: st.id, kind: 'cube', width: sz, height: sz, format: fmt, rtt, disposed: false });
+        return new CubeTexture(stage3dToken, { id, ctxId: st.id, generation: st.generation, kind: 'cube', width: sz, height: sz, format: fmt, rtt, disposed: false });
       }
       createRectangleTexture(width, height, format, optimizeForRenderToTexture) {
         const st = requireContext3D(this);
@@ -1593,12 +1625,12 @@
         const fmt = String(format);
         const rtt = Boolean(optimizeForRenderToTexture);
         const id = kcall(() => kernel.create_texture(st.id, 'rectangle', w, h, fmt, rtt, 0));
-        return new RectangleTexture(stage3dToken, { id, ctxId: st.id, kind: 'rectangle', width: w, height: h, format: fmt, rtt, disposed: false });
+        return new RectangleTexture(stage3dToken, { id, ctxId: st.id, generation: st.generation, kind: 'rectangle', width: w, height: h, format: fmt, rtt, disposed: false });
       }
       createVideoTexture() {
         const st = requireContext3D(this);
         const id = kcall(() => kernel.create_texture(st.id, 'video', 320, 240, 'bgra', false, 0));
-        return new VideoTexture(stage3dToken, { id, ctxId: st.id, kind: 'video', width: 320, height: 240, format: 'bgra', rtt: false, videoWidth: 320, videoHeight: 240, disposed: false });
+        return new VideoTexture(stage3dToken, { id, ctxId: st.id, generation: st.generation, kind: 'video', width: 320, height: 240, format: 'bgra', rtt: false, videoWidth: 320, videoHeight: 240, disposed: false });
       }
       setProgram(program) {
         const st = requireContext3D(this);
@@ -1606,6 +1638,7 @@
         if (program !== null && program !== undefined) {
           const pst = program3dMap.get(program);
           if (!pst) throw new TypeError('Context3D.setProgram requires a Program3D or null.');
+          requireBoundResource(pst, st, 'Program3D');
           pid = pst.id;
         }
         kcall(() => kernel.set_state_json(st.id, 'setProgram', JSON.stringify({ programId: pid })));
@@ -1681,6 +1714,7 @@
         if (buffer !== null && buffer !== undefined) {
           const bst = vertexBufferMap.get(buffer);
           if (!bst) throw new TypeError('Context3D.setVertexBufferAt requires a VertexBuffer3D or null.');
+          requireBoundResource(bst, st, 'VertexBuffer3D');
           bid = bst.id;
         }
         kcall(() =>
@@ -1702,6 +1736,7 @@
         if (texture !== null && texture !== undefined) {
           const tst = textureBaseMap.get(texture);
           if (!tst) throw new TypeError('Context3D.setTextureAt requires a TextureBase or null.');
+          requireBoundResource(tst, st, 'Texture');
           tid = tst.id;
         }
         kcall(() =>
@@ -1836,6 +1871,7 @@
         const st = requireContext3D(this);
         const tst = textureBaseMap.get(texture);
         if (!tst) throw new TypeError('Context3D.setRenderToTexture requires a TextureBase.');
+        requireBoundResource(tst, st, 'Texture');
         kcall(() =>
           kernel.set_state_json(
             st.id,
@@ -1858,6 +1894,7 @@
         const st = requireContext3D(this);
         const ibSt = indexBufferMap.get(indexBuffer);
         if (!ibSt) throw new TypeError('Context3D.drawTriangles requires a non-null IndexBuffer3D.');
+        requireBoundResource(ibSt, st, 'IndexBuffer3D');
         kcall(() =>
           kernel.draw_triangles(st.id, ibSt.id, Number(firstIndex) | 0, Number(numTriangles) | 0)
         );
@@ -1885,10 +1922,11 @@
         st.disposed = true;
         st.backBufferWidth = 0;
         st.backBufferHeight = 0;
+        if (disposed || !kernel || st.generation !== stage3dResetGeneration) return;
         kernel.dispose_context(st.id);
         if (st.stage3d) {
           const s3dSt = stage3dMap.get(st.stage3d);
-          if (s3dSt && s3dSt.context3D === this) {
+          if (s3dSt && s3dSt.generation === stage3dResetGeneration && s3dSt.context3D === this) {
             s3dSt.context3D = null;
             if (Boolean(recreate)) {
               st.stage3d.requestContext3D(st.renderMode, st.profile);
@@ -1907,6 +1945,7 @@
         }
         stage3dMap.set(this, {
           slotIndex,
+          generation: stage3dResetGeneration,
           context3D: null,
           visible: true,
           x: 0,
@@ -1914,7 +1953,12 @@
           reqToken: 0,
         });
       }
-      get context3D() { return stage3dMap.get(this).context3D; }
+      get context3D() {
+        const st = stage3dMap.get(this);
+        if (!st || disposed || st.generation !== stage3dResetGeneration) return null;
+        const ctxSt = st.context3D ? context3dMap.get(st.context3D) : null;
+        return (ctxSt && !ctxSt.disposed && ctxSt.generation === stage3dResetGeneration) ? st.context3D : null;
+      }
       get visible() { return stage3dMap.get(this).visible; }
       set visible(v) { stage3dMap.get(this).visible = Boolean(v); }
       get x() { return stage3dMap.get(this).x; }
@@ -1931,23 +1975,31 @@
       }
       requestContext3D(context3DRenderMode = 'auto', profile = 'baseline') {
         const st = stage3dMap.get(this);
+        if (disposed || !kernel || !st || st.generation !== stage3dResetGeneration) {
+          throw illegalOpError('IllegalOperationError: Stage3D belongs to a previous reset session.');
+        }
         const rm = String(context3DRenderMode);
         const prof = String(profile);
         kcall(() => kernel.validate_stage3d_enum('renderMode', rm));
         kcall(() => kernel.validate_stage3d_enum('profile', prof));
         const myGen = generation;
+        const myS3dGen = stage3dResetGeneration;
         const tok = ++st.reqToken;
         if (st.context3D) {
           const oldSt = context3dMap.get(st.context3D);
           if (oldSt && !oldSt.disposed) {
             oldSt.disposed = true;
-            kernel.dispose_context(oldSt.id);
+            if (oldSt.generation === stage3dResetGeneration) {
+              kernel.dispose_context(oldSt.id);
+            }
           }
         }
         const ctxId = kcall(() => kernel.create_context(rm, prof));
         const maxDim = prof.endsWith('Extended') || prof.startsWith('standard') ? 4096 : 2048;
         const ctx = new Context3D(stage3dToken, {
           id: ctxId,
+          ctxId,
+          generation: stage3dResetGeneration,
           stage3d: this,
           renderMode: rm,
           profile: prof,
@@ -1964,7 +2016,7 @@
           afterEvent();
         } else {
           schedule(() => {
-            if (disposed || myGen !== generation || st.reqToken !== tok) return;
+            if (disposed || myGen !== generation || myS3dGen !== stage3dResetGeneration || st.reqToken !== tok) return;
             try {
               if (this.hasEventListener('context3DCreate')) {
                 this.dispatchEvent(new events.Event('context3DCreate'));
@@ -2007,13 +2059,13 @@
     }
 
     function paintStage3Ds(ctx2d) {
-      if (!ctx2d || !stage3DList) return false;
+      if (!ctx2d || !stage3DList || disposed || !kernel) return false;
       let painted = false;
       for (const s3d of stage3DList) {
         const s3dSt = stage3dMap.get(s3d);
-        if (!s3dSt || !s3dSt.visible || !s3dSt.context3D) continue;
+        if (!s3dSt || s3dSt.generation !== stage3dResetGeneration || !s3dSt.visible || !s3dSt.context3D) continue;
         const ctxSt = context3dMap.get(s3dSt.context3D);
-        if (!ctxSt || ctxSt.disposed) continue;
+        if (!isLiveStage3dResource(ctxSt)) continue;
         let pw = 0;
         let ph = 0;
         try {
@@ -2714,6 +2766,64 @@
     }
     tagType(GraphicElement, 'GraphicElement', v => contentElemMap.get(v)?.kind === 'graphic');
 
+    function validateAndReplaceGroupRange(group, beginIndex, endIndex, newElements, isSetAll = false) {
+      const st = contentElemMap.get(group);
+      const nb = Number(beginIndex);
+      const ne = Number(endIndex);
+      if (!Number.isFinite(nb) || !Number.isFinite(ne)) {
+        throw rangeError('RangeError: GroupElement.replaceElements range out of bounds.');
+      }
+      const b = Math.trunc(nb);
+      const e = Math.trunc(ne);
+      if (b < 0 || e < b || e > st.elements.length) {
+        throw rangeError('RangeError: GroupElement.replaceElements range out of bounds.');
+      }
+      const incoming = [];
+      const seenIncoming = new Set();
+      const beingRemoved = new Set(st.elements.slice(b, e));
+      if (newElements !== null && newElements !== undefined) {
+        if (typeof newElements[Symbol.iterator] !== 'function') {
+          throw new TypeError(
+            isSetAll
+              ? 'GroupElement.setElements requires a Vector.<ContentElement> or null.'
+              : 'GroupElement.replaceElements requires a Vector.<ContentElement> or null.'
+          );
+        }
+        for (const item of newElements) {
+          const ist = contentElemMap.get(item);
+          if (!ist) {
+            throw new TypeError(
+              isSetAll
+                ? 'GroupElement elements must be ContentElement instances.'
+                : 'GroupElement.replaceElements requires ContentElement items.'
+            );
+          }
+          for (let anc = group; anc; anc = contentElemMap.get(anc)?.groupElement || null) {
+            if (item === anc) {
+              throw argError('ArgumentError: GroupElement cannot contain itself or an ancestor GroupElement.');
+            }
+          }
+          if (seenIncoming.has(item)) {
+            throw argError('ArgumentError: GroupElement cannot contain duplicate ContentElement instances.');
+          }
+          const isDirectRemovedChild = ist.groupElement === group && beingRemoved.has(item);
+          if ((ist.groupElement || ist.textBlock) && !isDirectRemovedChild) {
+            throw argError('ArgumentError: ContentElement already belongs to a GroupElement or TextBlock.');
+          }
+          seenIncoming.add(item);
+          incoming.push(item);
+        }
+      }
+      const removed = st.elements.splice(b, e - b, ...incoming);
+      for (const old of removed) {
+        if (!seenIncoming.has(old)) {
+          recomputeTreeIndices(old, null);
+        }
+      }
+      notifyHierarchyChange(group);
+      return removed;
+    }
+
     class GroupElement extends ContentElement {
       constructor(elements = null, elementFormat = null, eventMirror = null, textRotation = 'rotate0') {
         if (new.target !== GroupElement) {
@@ -2757,53 +2867,10 @@
       }
       setElements(value) {
         const st = contentElemMap.get(this);
-        for (const old of st.elements) {
-          const ost = contentElemMap.get(old);
-          ost.groupElement = null;
-          ost.textBlock = null;
-          ost.textBlockBeginIndex = -1;
-        }
-        st.elements = [];
-        if (value !== null && value !== undefined) {
-          if (typeof value[Symbol.iterator] !== 'function') {
-            throw new TypeError('GroupElement.setElements requires a Vector.<ContentElement> or null.');
-          }
-          for (const item of value) {
-            const ist = contentElemMap.get(item);
-            if (!ist) throw new TypeError('GroupElement elements must be ContentElement instances.');
-            if (ist.groupElement || ist.textBlock) {
-              throw argError('ArgumentError: ContentElement already belongs to a GroupElement or TextBlock.');
-            }
-            st.elements.push(item);
-          }
-        }
-        notifyHierarchyChange(this);
+        validateAndReplaceGroupRange(this, 0, st.elements.length, value, true);
       }
       replaceElements(beginIndex, endIndex, newElements) {
-        const st = contentElemMap.get(this);
-        const b = Number(beginIndex) | 0;
-        const e = Number(endIndex) | 0;
-        if (b < 0 || e < b || e > st.elements.length) {
-          throw rangeError('RangeError: GroupElement.replaceElements range out of bounds.');
-        }
-        const incoming = [];
-        if (newElements !== null && newElements !== undefined) {
-          for (const item of newElements) {
-            const ist = contentElemMap.get(item);
-            if (!ist) throw new TypeError('GroupElement.replaceElements requires ContentElement items.');
-            incoming.push(item);
-          }
-        }
-        const removed = st.elements.splice(b, e - b, ...incoming);
-        for (const old of removed) {
-          const ost = contentElemMap.get(old);
-          if (!st.elements.includes(old)) {
-            ost.groupElement = null;
-            ost.textBlock = null;
-            ost.textBlockBeginIndex = -1;
-          }
-        }
-        notifyHierarchyChange(this);
+        const removed = validateAndReplaceGroupRange(this, beginIndex, endIndex, newElements, false);
         return makeVector('flash.text.engine.ContentElement', removed);
       }
       splitTextElement(elementIndex, splitIndex) {
@@ -2880,16 +2947,19 @@
       }
       groupElements(beginIndex, endIndex) {
         const st = contentElemMap.get(this);
-        const b = Number(beginIndex) | 0;
-        const e = Number(endIndex) | 0;
+        const nb = Number(beginIndex);
+        const ne = Number(endIndex);
+        if (!Number.isFinite(nb) || !Number.isFinite(ne)) {
+          throw rangeError('RangeError: GroupElement.groupElements range out of bounds.');
+        }
+        const b = Math.trunc(nb);
+        const e = Math.trunc(ne);
         if (b < 0 || e < b || e > st.elements.length) {
           throw rangeError('RangeError: GroupElement.groupElements range out of bounds.');
         }
         const slice = st.elements.splice(b, e - b);
         for (const item of slice) {
-          const ist = contentElemMap.get(item);
-          ist.groupElement = null;
-          ist.textBlock = null;
+          recomputeTreeIndices(item, null);
         }
         const sub = new GroupElement(slice, st.elementFormat, st.eventMirror, st.textRotation);
         st.elements.splice(b, 0, sub);
@@ -2898,7 +2968,11 @@
       }
       ungroupElements(groupIndex) {
         const st = contentElemMap.get(this);
-        const gi = Number(groupIndex) | 0;
+        const ng = Number(groupIndex);
+        if (!Number.isFinite(ng)) {
+          throw rangeError('RangeError: GroupElement.ungroupElements index out of bounds.');
+        }
+        const gi = Math.trunc(ng);
         if (gi < 0 || gi >= st.elements.length) {
           throw rangeError('RangeError: GroupElement.ungroupElements index out of bounds.');
         }
@@ -2909,8 +2983,7 @@
         }
         const children = sst.elements.slice();
         sst.elements = [];
-        sst.groupElement = null;
-        sst.textBlock = null;
+        recomputeTreeIndices(sub, null);
         st.elements.splice(gi, 1, ...children);
         notifyHierarchyChange(this);
       }
@@ -4115,6 +4188,9 @@
           domEvent?.preventDefault?.();
           return false;
         }
+        if (activeImeSession?.cancelled && activeImeSession.target === target) {
+          return false;
+        }
         if (!activeImeSession || !activeImeSession.composing) {
           const started = beginImeCompositionSession(target, text, domEvent);
           if (!started) return false;
@@ -4299,6 +4375,7 @@
             cleanups: activeImeSession?.cleanups || [],
           };
         } else {
+          activeImeSession.cancelled = false;
           activeImeSession.compositionText = text;
         }
         if (activeImeSession.input) {
@@ -4340,9 +4417,9 @@
       abandon() {
         const session = activeImeSession;
         if (!session) return;
-        const wasComposing = session.composing;
+        const wasComposing = Boolean(session.composing);
         session.composing = false;
-        session.cancelled = true;
+        session.cancelled = Boolean(wasComposing || session.cancelled);
         session.compositionText = '';
         if (session.input) session.input.value = '';
         if (wasComposing && session.client && IIMEClient.__nfIs(session.client)) {
@@ -4350,7 +4427,6 @@
           session.client.updateComposition('', emptyVec, session.baseStart, session.baseStart);
           syncImeInputGeometryAndAttrs(session);
         }
-        session.cancelled = false;
       },
       confirmForDoConversion(text) {
         const stg = getStage();
@@ -4948,6 +5024,7 @@
 
     function reset() {
       teardownImeSession(false);
+      stage3dResetGeneration++;
       if (kernel) kernel.reset();
       stage3DList = null;
       stageVideoList = null;

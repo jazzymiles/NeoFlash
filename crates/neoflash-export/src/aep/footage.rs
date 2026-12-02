@@ -2,7 +2,7 @@ use super::*;
 
 type ExtractedAepFootage = (
     Vec<AeFootageItem>,
-    Vec<PathBuf>,
+    Vec<(PathBuf, Vec<u8>)>,
     BTreeMap<String, AeFootageItem>,
 );
 
@@ -14,7 +14,7 @@ pub(super) fn extract_aep_footage(
     diagnostics: &mut Vec<AepDiagnostic>,
 ) -> Result<ExtractedAepFootage, ExportError> {
     let mut items = Vec::new();
-    let mut written_files = Vec::new();
+    let mut staged_files = Vec::new();
     let mut map = BTreeMap::new();
     let mut used_filenames_lower = BTreeSet::new();
 
@@ -45,7 +45,6 @@ pub(super) fn extract_aep_footage(
             (safe_stem, candidate)
         };
 
-    let mut ensured_dir = false;
     for (idx, res) in project.resources.iter().enumerate() {
         if res.data_base64.is_empty() {
             continue;
@@ -94,14 +93,7 @@ pub(super) fn extract_aep_footage(
             .unwrap_or(&res.id);
         let (safe_stem, file_name) = alloc_safe_filename(raw_stem, &ext, &mut used_filenames_lower);
 
-        if !ensured_dir {
-            fs::create_dir_all(footage_dir)?;
-            ensured_dir = true;
-        }
         let dest = footage_dir.join(&file_name);
-        atomic_write(&dest, &bytes)?;
-        written_files.push(dest);
-
         let (w, h) = if effective_media_type.starts_with("image/") {
             image::load_from_memory(&bytes)
                 .ok()
@@ -110,6 +102,7 @@ pub(super) fn extract_aep_footage(
         } else {
             (None, None)
         };
+        staged_files.push((dest, bytes));
 
         let ft_item = AeFootageItem {
             id: format!("ft_{idx}_{safe_stem}"),
@@ -145,13 +138,8 @@ pub(super) fn extract_aep_footage(
                                 .unwrap_or("video");
                             let (safe_stem, file_name) =
                                 alloc_safe_filename(raw_stem, &ext, &mut used_filenames_lower);
-                            if !ensured_dir {
-                                fs::create_dir_all(footage_dir)?;
-                                ensured_dir = true;
-                            }
                             let dest = footage_dir.join(&file_name);
-                            atomic_write(&dest, &bytes)?;
-                            written_files.push(dest);
+                            staged_files.push((dest, bytes));
                             let idx = items.len();
                             let ft_item = AeFootageItem {
                                 id: format!("ft_ext_{idx}_{safe_stem}"),
@@ -173,7 +161,7 @@ pub(super) fn extract_aep_footage(
         }
     }
 
-    Ok((items, written_files, map))
+    Ok((items, staged_files, map))
 }
 
 fn extension_for_media_type(media_type: &str, fallback_path: &str) -> String {

@@ -2272,43 +2272,50 @@ fn t382_multilayer_tetris_safari_error_and_preflight_compile_error_highlight_exa
         "Actions must highlight Line 19 on pre-flight compile failure, got: {compile_lines:?}"
     );
 
-    // 3. Verify Safari `Reflect.apply` and V8 `Function.prototype.apply` internal errors on non-Array
-    //    `.length()` (`"abc".length()`, `{ length: 3 }.length()`) and non-function member calls (`mc.foo()`)
-    //    are humanized cleanly without leaking `Reflect.apply` or `Function.prototype.apply`.
-    let safari_str_len = crate::output_pipeline::humanize_script_error_reason_with_snippet(
+    // 3. Verify Safari `Reflect.apply` and V8 `Function.prototype.apply` internal errors are
+    //    humanized cleanly without leaking internal apply wrappers OR falsely blaming valid E4X
+    //    `xml.item.length()` / helper arguments on the same line (`ED-93`).
+    let safari_e4x_len = crate::output_pipeline::humanize_script_error_reason_with_snippet(
         "TypeError: Reflect.apply requires the first argument be a function",
-        Some("var k = \"abc\".length();"),
+        Some("state.refresh(xml.item.length());"),
     );
     assert!(
-        !safari_str_len.contains("Reflect.apply"),
-        "{safari_str_len}"
+        !safari_e4x_len.contains("Reflect.apply"),
+        "{safari_e4x_len}"
     );
     assert!(
-        safari_str_len.contains("'length' is a property — use '.length' without '()'"),
-        "{safari_str_len}"
+        !safari_e4x_len.contains("without '()'"),
+        "ambiguous Reflect.apply must never blame E4X xml.item.length(): {safari_e4x_len}"
     );
-
-    let v8_obj_len = crate::output_pipeline::humanize_script_error_reason_with_snippet(
-        "TypeError: Function.prototype.apply was called on 3, which is a number and not a function",
-        Some("var k = ({ length: 3 }).length();"),
-    );
-    assert!(
-        !v8_obj_len.contains("Function.prototype.apply"),
-        "{v8_obj_len}"
-    );
-    assert!(
-        v8_obj_len.contains("'length' is a property — use '.length' without '()'"),
-        "{v8_obj_len}"
-    );
-
-    let safari_mc_foo = crate::output_pipeline::humanize_script_error_reason_with_snippet(
-        "TypeError: Reflect.apply requires the first argument be a function",
-        Some("mc.foo();"),
-    );
-    assert!(!safari_mc_foo.contains("Reflect.apply"), "{safari_mc_foo}");
     assert_eq!(
-        safari_mc_foo,
-        "TypeError: 'foo' is not a function (attempted to call a non-function value)"
+        safari_e4x_len,
+        "TypeError: Attempted to call a non-function value"
+    );
+
+    let v8_nested_arg = crate::output_pipeline::humanize_script_error_reason_with_snippet(
+        "TypeError: Function.prototype.apply was called on 3, which is a number and not a function",
+        Some("badFn(helper.ok());"),
+    );
+    assert!(
+        !v8_nested_arg.contains("Function.prototype.apply") && !v8_nested_arg.contains("'ok'"),
+        "{v8_nested_arg}"
+    );
+
+    let typed_arr_len = crate::output_pipeline::humanize_script_error_reason_with_snippet(
+        "Array/custom member 'length' is not callable.",
+        Some("var k = arr.length();"),
+    );
+    assert!(
+        typed_arr_len.contains("use '.length' without '()'"),
+        "{typed_arr_len}"
+    );
+    let typed_str_len = crate::output_pipeline::humanize_script_error_reason_with_snippet(
+        "String member 'length' is not callable.",
+        Some("var k = s.length();"),
+    );
+    assert!(
+        typed_str_len.contains("use '.length' without '()'"),
+        "{typed_str_len}"
     );
 }
 
@@ -2514,4 +2521,170 @@ fn t412_hydrated_includes_check_play_export_live_tab_override_and_output_jump() 
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ed91_ed92_output_compacts_4mib_allocations_caps_total_bytes_and_navigates_after_layer_reorder() {
+    use crate::output_pipeline::{MAX_OUTPUT_EVENT_BYTES, MAX_OUTPUT_PIPELINE_BYTES};
+    use crate::panels::actions_sidebar::ScriptLocation;
+    use neoflash_core::{
+        Element, ElementKind, FrameScript, Keyframe, Layer, ObjectEvent, ObjectScript, Script,
+        ScriptLanguage, Transform,
+    };
+
+    // ED-91: 4 MiB multi-byte UTF-8 message shrinks its heap allocation to <= MAX_OUTPUT_EVENT_BYTES.
+    let mut pipeline = OutputPipeline::new();
+    let four_mib = "я".repeat(2 * 1024 * 1024); // 4 MiB of 2-byte UTF-8 characters
+    assert_eq!(four_mib.len(), 4 * 1024 * 1024);
+    pipeline.push(four_mib);
+    let stored = &pipeline.events()[0];
+    assert!(stored.message.len() <= MAX_OUTPUT_EVENT_BYTES);
+    assert!(stored.message.capacity() <= MAX_OUTPUT_EVENT_BYTES);
+    assert!(stored.message.ends_with('…'));
+
+    // Coalescing repeated max-size events bumps repeat_count without exceeding byte budget.
+    for i in 0..320 {
+        let msg = format!("{i:04}-") + &"x".repeat(MAX_OUTPUT_EVENT_BYTES + 128);
+        pipeline.push_coalesced(OutputEvent::trace(msg.clone()));
+        pipeline.push_coalesced(OutputEvent::trace(msg));
+    }
+    assert!(pipeline.retained_bytes() <= MAX_OUTPUT_PIPELINE_BYTES);
+    assert_eq!(pipeline.last_event().unwrap().repeat_count, 2);
+
+    // IndexMut replacement also compacts and clamps on reconciliation / next write.
+    pipeline[0] = "Ж".repeat(1024 * 1024);
+    pipeline.reconcile_dirty_slot();
+    assert!(pipeline.events()[0].message.len() <= MAX_OUTPUT_EVENT_BYTES);
+    assert!(pipeline.events()[0].message.capacity() <= MAX_OUTPUT_EVENT_BYTES);
+    assert!(pipeline.retained_bytes() <= MAX_OUTPUT_PIPELINE_BYTES);
+
+    // ED-92: Two Actions layers + object script survive layer reordering via stable layer_id.
+    let ctx = egui::Context::default();
+    let mut project = Project::blank();
+    let root_id = project.root.clone();
+    {
+        let sym = project.symbol_mut(&root_id).unwrap();
+        sym.timeline.layers.clear();
+        let layer_a = Layer {
+            id: "layer-actions-a".into(),
+            name: "Actions A".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                elements: Vec::new(),
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties::default(),
+        };
+        let btn = Element {
+            id: "el-cta".into(),
+            name: "ctaBtn".into(),
+            transform: Transform::default(),
+            kind: ElementKind::Rectangle {
+                width: 40.0,
+                height: 20.0,
+                fill: [255, 0, 0, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            },
+            scripts: vec![ObjectScript {
+                event: ObjectEvent::Click,
+                script: Script {
+                    language: ScriptLanguage::ActionScript2,
+                    source: "trace('obj-click');".into(),
+                },
+            }],
+            accessibility: None,
+            visible: true,
+            cache_as_bitmap: false,
+            blend_mode: BlendMode::default(),
+            filters: Vec::new(),
+            merge: false,
+            instance_behavior: None,
+        };
+        let layer_b = Layer {
+            id: "layer-actions-b".into(),
+            name: "Actions B".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                elements: vec![btn],
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties::default(),
+        };
+        sym.timeline.layers = vec![layer_a, layer_b];
+        sym.timeline.scripts = vec![
+            FrameScript {
+                frame: 0,
+                layer: Some("layer-actions-a".into()),
+                script: Script {
+                    language: ScriptLanguage::ActionScript2,
+                    source: "trace('from-A');".into(),
+                },
+            },
+            FrameScript {
+                frame: 0,
+                layer: Some("layer-actions-b".into()),
+                script: Script {
+                    language: ScriptLanguage::ActionScript2,
+                    source: "trace('from-B');".into(),
+                },
+            },
+        ];
+    }
+    let mut editor = Editor::from_project(&ctx, project);
+    let loc_a = editor.output_location_from_script(
+        &ScriptLocation::Frame {
+            symbol: root_id.clone(),
+            layer: Some("layer-actions-a".into()),
+            frame: 0,
+        },
+        Some(1),
+        Some(1),
+    );
+    let loc_b = editor.output_location_from_script(
+        &ScriptLocation::Frame {
+            symbol: root_id.clone(),
+            layer: Some("layer-actions-b".into()),
+            frame: 0,
+        },
+        Some(1),
+        Some(1),
+    );
+    let loc_obj = editor.output_location_from_script(
+        &ScriptLocation::Object {
+            symbol: root_id.clone(),
+            frame: 0,
+            element: "el-cta".into(),
+            event: ObjectEvent::Click,
+        },
+        Some(1),
+        Some(1),
+    );
+
+    // Swap the two layers so both `loc_a.layer_index` and `loc_obj.layer_index` are stale!
+    editor.symbol_mut().timeline.layers.swap(0, 1);
+
+    assert!(editor.navigate_to_output_location(&ctx, &loc_a));
+    assert_eq!(editor.layer, 1);
+    assert_eq!(
+        editor.current_script_location(),
+        Some(ScriptLocation::Frame {
+            symbol: root_id.clone(),
+            layer: Some("layer-actions-a".into()),
+            frame: 0,
+        })
+    );
+
+    assert!(editor.navigate_to_output_location(&ctx, &loc_b));
+    assert_eq!(editor.layer, 0);
+
+    assert!(editor.navigate_to_output_location(&ctx, &loc_obj));
+    assert_eq!(
+        editor.layer, 0,
+        "object navigation must follow the element's current layer"
+    );
 }

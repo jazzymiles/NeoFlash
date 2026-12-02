@@ -329,6 +329,28 @@
       const meta=JSON.parse(new TextDecoder().decode(packed.subarray(4,4+metaLen)));
       return {meta,pcm:packed.slice(4+metaLen)};
     }
+    function audioBufferToCanonicalPcm(buffer){
+      if(!buffer||typeof buffer.getChannelData!=='function')return null;
+      const inLen=buffer.length>>>0;
+      if(inLen===0)return new Uint8Array(0);
+      const inRate=Number(buffer.sampleRate)||44100;
+      const c0=buffer.getChannelData(0),c1=buffer.numberOfChannels>1?buffer.getChannelData(1):c0;
+      if(Math.abs(inRate-44100)<1e-3){
+        const pcm=new Uint8Array(inLen*8),dv=new DataView(pcm.buffer);
+        for(let i=0;i<inLen;i++){dv.setFloat32(i*8,c0[i]||0,true);dv.setFloat32(i*8+4,c1[i]||0,true);}
+        return pcm;
+      }
+      const outLen=Math.max(1,Math.min(16*1024*1024,Math.round(inLen*(44100/inRate))));
+      const pcm=new Uint8Array(outLen*8),dv=new DataView(pcm.buffer),ratio=inRate/44100;
+      for(let i=0;i<outLen;i++){
+        const srcPos=i*ratio,idx0=Math.min(inLen-1,Math.floor(srcPos)),idx1=Math.min(inLen-1,idx0+1),frac=srcPos-idx0;
+        const l=(c0[idx0]||0)*(1-frac)+(c0[idx1]||0)*frac;
+        const r=(c1[idx0]||0)*(1-frac)+(c1[idx1]||0)*frac;
+        dv.setFloat32(i*8,l,true);
+        dv.setFloat32(i*8+4,r,true);
+      }
+      return pcm;
+    }
     function createPcmAudioBuffer(pcm,sampleCount,sampleRate=44100){
       const duration=sampleCount/sampleRate;
       const view=new DataView(pcm.buffer,pcm.byteOffset,pcm.byteLength);
@@ -471,9 +493,6 @@
             }
           }catch(_){}
         }
-        if(!inaccessible&&typeof wasm?.as3_sound_decode_compressed==='function'){
-          try{token.sound.pcmBytes=unpackCompressed(wasm.as3_sound_decode_compressed(bytes)).pcm;}catch(_){}
-        }
         if(!Number.isSafeInteger(profile.decodedBytes)||profile.decodedBytes<1||profile.decodedBytes>maxDecodedBytes-decodedBytes)throw new RangeError('Decoded audio would exceed the publication PCM budget.');
         token.reserved=profile.decodedBytes;decodedBytes+=token.reserved;token.decoding=true;decodes.add(token);
         const buffer=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));
@@ -484,11 +503,10 @@
         if(inaccessible){
           token.sound.pcmBytes=null;
           token.sound.id3Info=createId3Info();
-        }else if(!token.sound.pcmBytes&&typeof buffer.getChannelData==='function'){
-          const len=buffer.length>>>0,c0=buffer.getChannelData(0),c1=buffer.numberOfChannels>1?buffer.getChannelData(1):c0;
-          const pcm=new Uint8Array(len*8),dv=new DataView(pcm.buffer);
-          for(let i=0;i<len;i++){dv.setFloat32(i*8,c0[i]||0,true);dv.setFloat32(i*8+4,c1[i]||0,true);}
-          token.sound.pcmBytes=pcm;
+        }else if(typeof buffer.getChannelData==='function'){
+          token.sound.pcmBytes=audioBufferToCanonicalPcm(buffer);
+        }else if(!token.sound.pcmBytes&&typeof wasm?.as3_sound_decode_compressed==='function'){
+          try{token.sound.pcmBytes=unpackCompressed(wasm.as3_sound_decode_compressed(bytes)).pcm;}catch(_){}
         }
         changed();
         if(emitId3&&!disposed&&token.generation===generation&&token.sound.loadEpoch===token.loadEpoch){
@@ -647,9 +665,39 @@
         let unpacked;try{unpacked=unpackCompressed(wasm.as3_sound_decode_compressed(slice));}catch(err){const e=new Error(message(err));e.name='IOError';throw e;}
         const pcm=unpacked.pcm,sampleCount=pcm.byteLength>>>3;
         cancelLoad(record);
+        const decodeEpoch=record.loadEpoch=(record.loadEpoch||0)+1;
         record.inaccessible=false;record.opaqueAudioUrl=null;record.opaqueDuration=0;
         record.pcmBytes=pcm;record.extractPosition=0;record.bytes=pcm.byteLength;record.loadedBytes=len;record.total=len;
         record.buffer=createPcmAudioBuffer(pcm,sampleCount,44100);
+        const isWav=slice.byteLength>=12&&slice[0]===0x52&&slice[1]===0x49&&slice[2]===0x46&&slice[3]===0x46&&slice[8]===0x57&&slice[9]===0x41&&slice[10]===0x56&&slice[11]===0x45;
+        if(!isWav){
+          let ctx=null;
+          try{ctx=ensureContext();}catch(_){ctx=null;}
+          if(ctx&&typeof ctx.decodeAudioData==='function'){
+            const abCopy=slice.buffer.slice(slice.byteOffset,slice.byteOffset+slice.byteLength);
+            const applyDecoded=decodedBuf=>{
+              if(disposed||record.generation!==generation||record.loadEpoch!==decodeEpoch)return;
+              if(!decodedBuf||!(decodedBuf.length>0)||!Number.isFinite(decodedBuf.duration)||decodedBuf.duration<=0)return;
+              record.buffer=decodedBuf;
+              const realPcm=audioBufferToCanonicalPcm(decodedBuf);
+              if(realPcm){record.pcmBytes=realPcm;record.bytes=realPcm.byteLength;}
+              for(const ch of playing){
+                if(ch.sound!==record||ch.stopped||!ch.started||!ch.source)continue;
+                const curPosSec=Math.min(decodedBuf.duration,Math.max(0,position(ch)/1000));
+                const oldSrc=ch.source;ch.source=null;ch.started=false;
+                oldSrc.onended=null;try{oldSrc.stop();oldSrc.disconnect();}catch(_){}
+                ch.offset=curPosSec;ch.position=curPosSec*1000;
+                startChannel(ch);
+              }
+              changed();
+            };
+            try{
+              const maybePromise=ctx.decodeAudioData(abCopy);
+              if(maybePromise&&typeof maybePromise.then==='function')maybePromise.then(applyDecoded,()=>{});
+              else if(maybePromise)applyDecoded(maybePromise);
+            }catch(_){}
+          }
+        }
         if(unpacked.meta?.id3){
           record.id3Info=createId3Info(unpacked.meta.id3);
           emit(this,new events.Event('id3'));

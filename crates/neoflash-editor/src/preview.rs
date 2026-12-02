@@ -3108,17 +3108,26 @@ fn format_preview_output_event(
         source_line_snippet_for_output_location,
     };
 
+    if matches!(item.kind, PreviewOutputKind::Restart) {
+        return (
+            OutputEvent::info(OutputSource::Runtime, "─── Test Movie restarted ───"),
+            None,
+            None,
+        );
+    }
+
+    let loc = resolve_runtime_output_location_with_snippet(
+        project,
+        document_id,
+        item.source_path.as_deref(),
+        item.line,
+        item.column,
+        &item.message,
+        item.source_line.as_deref(),
+    );
+
     match item.kind {
         PreviewOutputKind::Trace => {
-            let loc = resolve_runtime_output_location_with_snippet(
-                project,
-                document_id,
-                item.source_path.as_deref(),
-                item.line,
-                item.column,
-                &item.message,
-                item.source_line.as_deref(),
-            );
             let text = if item.message.starts_with("[trace]") {
                 item.message
             } else if item.message.is_empty() {
@@ -3133,15 +3142,6 @@ fn format_preview_output_event(
             )
         }
         PreviewOutputKind::Warning => {
-            let loc = resolve_runtime_output_location_with_snippet(
-                project,
-                document_id,
-                item.source_path.as_deref(),
-                item.line,
-                item.column,
-                &item.message,
-                item.source_line.as_deref(),
-            );
             let text = format_structured_script_diagnostic_message(
                 project,
                 OutputSeverity::Warning,
@@ -3158,15 +3158,6 @@ fn format_preview_output_event(
             )
         }
         PreviewOutputKind::Error => {
-            let loc = resolve_runtime_output_location_with_snippet(
-                project,
-                document_id,
-                item.source_path.as_deref(),
-                item.line,
-                item.column,
-                &item.message,
-                item.source_line.as_deref(),
-            );
             let clean_msg = item
                 .source_path
                 .as_deref()
@@ -3200,11 +3191,7 @@ fn format_preview_output_event(
                 Some(reason),
             )
         }
-        PreviewOutputKind::Restart => (
-            OutputEvent::info(OutputSource::Runtime, "─── Test Movie restarted ───"),
-            None,
-            None,
-        ),
+        PreviewOutputKind::Restart => unreachable!(),
     }
 }
 

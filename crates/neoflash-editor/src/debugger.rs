@@ -1,5 +1,7 @@
 //! Test Movie debugger lifecycle. Authored documents never store debugger state.
-use crate::app::{Editor, ScriptTarget};
+use crate::app::Editor;
+#[cfg(test)]
+use crate::app::ScriptTarget;
 use crate::debugger_protocol::{
     AuthoredBreakpoint, AuthoredLocation, DebugCommand, DebugInspection, DebugOutputKind,
     DebugProtocol, DebugSnapshot, DebugSource, DebugState, DebugWatchResult, WatchRequest,
@@ -11,7 +13,9 @@ use crate::output_pipeline::{OutputLocation, OutputSeverity, OutputSource};
 use crate::panels::actions_sidebar::ScriptLocation;
 use crate::workspace::PanelId;
 use eframe::egui;
-use neoflash_core::{Project, Script};
+use neoflash_core::Project;
+#[cfg(test)]
+use neoflash_core::Script;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -47,12 +51,20 @@ pub(crate) struct DebugInlineEdit {
     pub focus: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledScriptOrigin {
+    pub(crate) language: neoflash_core::ScriptLanguage,
+    pub(crate) source: String,
+    pub(crate) location: String,
+    pub(crate) script_location: Option<ScriptLocation>,
+}
+
 #[derive(Default)]
 pub(crate) struct Debugger {
     session: Option<DebugSession>,
     project: Option<Project>,
     pub(crate) breakpoints: Vec<AuthoredBreakpoint>,
-    scripts: Vec<ScriptOrigin>,
+    scripts: Vec<CompiledScriptOrigin>,
     last_status: String,
     last_messages: Vec<String>,
     last_message_seq: u64,
@@ -329,6 +341,105 @@ impl Debugger {
     pub(crate) fn has_presentation(&self) -> bool {
         self.active() || self.startup_status.is_some()
     }
+    pub(crate) fn index_script_origins(
+        project: &Project,
+        raw: Vec<ScriptOrigin>,
+    ) -> Vec<CompiledScriptOrigin> {
+        let mut candidates: Vec<(
+            String,
+            neoflash_core::ScriptLanguage,
+            String,
+            ScriptLocation,
+            bool,
+        )> = Vec::new();
+        for unit in &project.sources {
+            candidates.push((
+                unit.path.clone(),
+                unit.language,
+                unit.source.clone(),
+                ScriptLocation::Source(unit.id.clone()),
+                false,
+            ));
+        }
+        for symbol in &project.symbols {
+            for frame in &symbol.timeline.scripts {
+                let layer_id = frame.layer.clone().or_else(|| {
+                    symbol
+                        .timeline
+                        .action_layer_for_frame(frame.frame)
+                        .and_then(|idx| symbol.timeline.layers.get(idx))
+                        .map(|l| l.id.clone())
+                });
+                candidates.push((
+                    format!("{} / frame {}", symbol.name, frame.frame + 1),
+                    frame.script.language,
+                    frame.script.source.clone(),
+                    ScriptLocation::Frame {
+                        symbol: symbol.id.clone(),
+                        layer: layer_id,
+                        frame: frame.frame,
+                    },
+                    false,
+                ));
+            }
+            for layer in &symbol.timeline.layers {
+                for key in &layer.keyframes {
+                    for element in &key.elements {
+                        for handler in &element.scripts {
+                            candidates.push((
+                                format!(
+                                    "{} / {} / frame {} / {} / {:?}",
+                                    symbol.name,
+                                    layer.name,
+                                    key.frame + 1,
+                                    element.name,
+                                    handler.event
+                                ),
+                                handler.script.language,
+                                handler.script.source.clone(),
+                                ScriptLocation::Object {
+                                    symbol: symbol.id.clone(),
+                                    frame: key.frame,
+                                    element: element.id.clone(),
+                                    event: handler.event,
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        raw.into_iter()
+            .map(|origin| {
+                let matched_idx = candidates
+                    .iter()
+                    .position(|(loc, lang, src, _, used)| {
+                        !*used
+                            && *loc == origin.location
+                            && *lang == origin.language
+                            && *src == origin.source
+                    })
+                    .or_else(|| {
+                        candidates.iter().position(|(loc, lang, _, _, used)| {
+                            !*used && *loc == origin.location && *lang == origin.language
+                        })
+                    });
+                let script_location = matched_idx.map(|idx| {
+                    candidates[idx].4 = true;
+                    candidates[idx].3.clone()
+                });
+                CompiledScriptOrigin {
+                    language: origin.language,
+                    source: origin.source,
+                    location: origin.location,
+                    script_location,
+                }
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn install_test_session(
         &mut self,
@@ -338,8 +449,9 @@ impl Debugger {
         scripts: Vec<ScriptOrigin>,
     ) {
         self.stop();
+        let indexed = Self::index_script_origins(&project, scripts);
         self.project = Some(project);
-        self.scripts = scripts;
+        self.scripts = indexed;
         self.session = Some(DebugSession {
             snapshot,
             watch_results: Arc::new(Mutex::new(Vec::new())),
@@ -436,14 +548,15 @@ impl Editor {
                 })?;
             let (sources, scripts) =
                 read_export_sources(&index).map_err(DebuggerStartupStatus::Failed)?;
-            self.debugger.scripts = scripts;
+            self.debugger.scripts = Debugger::index_script_origins(&resolved_project, scripts);
             let initial_watches = self.build_debug_watch_requests();
+            let wire_breakpoints = self.cdp_wire_breakpoints();
             self.debugger.session = Some(
                 DebugSession::launch(
                     executable,
                     &index,
                     sources,
-                    self.debugger.breakpoints.clone(),
+                    wire_breakpoints,
                     initial_watches,
                     ctx.clone(),
                 )
@@ -659,16 +772,23 @@ impl Editor {
                         .and_then(|idx| snapshot.frames.get(idx))
                         .or_else(|| snapshot.frames.first())
                         .and_then(|f| f.location.as_ref());
-                    let at_breakpoint =
-                        paused_loc.is_some_and(|loc| self.has_breakpoint(&loc.source, loc.line));
+                    let matched_bp_source = paused_loc.and_then(|loc| {
+                        if self.has_breakpoint(&loc.source, loc.line) {
+                            return Some(loc.source.clone());
+                        }
+                        let resolved = self.resolve_debug_script_location(&loc.source)?;
+                        let (disambig, _) =
+                            self.authored_origin_label_for_script_location(&resolved)?;
+                        self.has_breakpoint(&disambig, loc.line).then_some(disambig)
+                    });
+                    let at_breakpoint = matched_bp_source.is_some();
                     if inspection.pending_scope_requests > 0 {
                         waiting_for_breakpoint_scopes = at_breakpoint;
                     } else if !snapshot.command_pending {
                         self.debugger.last_evaluated_pause = Some(pause_eval_key);
                         self.refresh_debugger_watches_local();
-                        if let Some(loc) = paused_loc
-                            && at_breakpoint
-                            && !self.should_pause_at_breakpoint(&loc.source, loc.line)
+                        if let (Some(loc), Some(bp_src)) = (paused_loc, matched_bp_source)
+                            && !self.should_pause_at_breakpoint(&bp_src, loc.line)
                         {
                             self.debug_command(DebugCommand::Resume);
                             auto_resumed = true;
@@ -1165,43 +1285,187 @@ impl Editor {
         });
     }
 
-    fn debug_source_at_caret(&self, ctx: &egui::Context) -> Option<AuthoredBreakpoint> {
-        let (source, name) = if self.script_target == ScriptTarget::Source {
-            let unit = self
-                .project
-                .sources
-                .iter()
-                .find(|unit| Some(&unit.id) == self.selected_source.as_ref())?;
-            (unit.source.as_str(), unit.path.clone())
-        } else {
-            let script: &Script = match self.script_target {
-                ScriptTarget::Frame => {
-                    &self
-                        .symbol()
-                        .timeline
-                        .frame_script_for_layer(self.layer, self.frame)?
-                        .script
+    pub(crate) fn active_debug_origin_label(&self) -> Option<String> {
+        let loc = self.effective_actions_location()?;
+        self.authored_origin_label_for_script_location(&loc)
+            .map(|(label, _)| label)
+    }
+
+    fn cdp_wire_breakpoints(&self) -> Vec<AuthoredBreakpoint> {
+        let mut wire = Vec::with_capacity(self.debugger.breakpoints.len());
+        for bp in &self.debugger.breakpoints {
+            let mut mapped_source = bp.source.clone();
+            if let Some(loc) = self.resolve_debug_script_location(&bp.source) {
+                let canon = self.canonical_script_location(&loc).unwrap_or(loc);
+                if let Some(origin) = self
+                    .debugger
+                    .scripts
+                    .iter()
+                    .find(|o| o.script_location.as_ref() == Some(&canon))
+                {
+                    mapped_source = origin.location.clone();
                 }
-                ScriptTarget::Object => {
-                    &self
-                        .selected_element()?
+            }
+            let wire_bp = AuthoredBreakpoint {
+                source: mapped_source,
+                line: bp.line,
+                column: bp.column,
+            };
+            if !wire.contains(&wire_bp) {
+                wire.push(wire_bp);
+            }
+        }
+        wire
+    }
+
+    fn authored_origin_label_for_script_location<'a>(
+        &'a self,
+        loc: &ScriptLocation,
+    ) -> Option<(String, &'a str)> {
+        let canon = self
+            .canonical_script_location(loc)
+            .unwrap_or_else(|| loc.clone());
+        match canon {
+            ScriptLocation::Source(ref src_id) => {
+                let unit = self.project.sources.iter().find(|u| &u.id == src_id)?;
+                Some((unit.path.clone(), unit.source.as_str()))
+            }
+            ScriptLocation::Frame {
+                ref symbol,
+                ref layer,
+                frame,
+            } => {
+                let sym = self.project.symbol(symbol)?;
+                let fs = if let Some(lid) = layer.as_deref() {
+                    sym.timeline
                         .scripts
                         .iter()
-                        .find(|handler| handler.event == self.script_event)?
-                        .script
+                        .find(|s| s.frame == frame && s.layer.as_deref() == Some(lid))
+                        .or_else(|| {
+                            let idx = sym.timeline.layers.iter().position(|l| l.id == lid)?;
+                            sym.timeline.frame_script_for_layer(idx, frame)
+                        })?
+                } else {
+                    sym.timeline
+                        .frame_script_for_layer(self.layer, frame)
+                        .or_else(|| sym.timeline.scripts.iter().find(|s| s.frame == frame))?
+                };
+                let scripts_on_frame = sym
+                    .timeline
+                    .scripts
+                    .iter()
+                    .filter(|s| s.frame == fs.frame)
+                    .count();
+                if scripts_on_frame <= 1
+                    && let Some(origin) = self
+                        .debugger
+                        .scripts
+                        .iter()
+                        .find(|o| o.script_location.as_ref() == Some(&canon))
+                    && self
+                        .debugger
+                        .scripts
+                        .iter()
+                        .filter(|o| o.location == origin.location)
+                        .count()
+                        == 1
+                {
+                    return Some((origin.location.clone(), fs.script.source.as_str()));
                 }
-                ScriptTarget::Source => unreachable!(),
-            };
-            let matched = self.debugger.scripts.iter().find(|origin| {
-                origin.language == script.language && origin.source == script.source
-            });
-            let location = if let Some(origin) = matched {
-                origin.location.clone()
-            } else {
-                self.authored_script_origin_label(self.script_target)?
-            };
-            (script.source.as_str(), location)
-        };
+                let effective_lid = layer.as_deref().or(fs.layer.as_deref());
+                let label = if scripts_on_frame > 1
+                    && let Some(lid) = effective_lid
+                    && let Some(layer_obj) = sym.timeline.layers.iter().find(|l| l.id == lid)
+                {
+                    let same_name_count = sym
+                        .timeline
+                        .layers
+                        .iter()
+                        .filter(|l| {
+                            l.name == layer_obj.name
+                                && sym.timeline.scripts.iter().any(|s| {
+                                    s.frame == fs.frame && s.layer.as_deref() == Some(&l.id)
+                                })
+                        })
+                        .count();
+                    if same_name_count > 1 {
+                        format!(
+                            "{} / {} ({}) / frame {}",
+                            sym.name,
+                            layer_obj.name,
+                            layer_obj.id,
+                            fs.frame + 1
+                        )
+                    } else {
+                        format!("{} / {} / frame {}", sym.name, layer_obj.name, fs.frame + 1)
+                    }
+                } else {
+                    format!("{} / frame {}", sym.name, fs.frame + 1)
+                };
+                Some((label, fs.script.source.as_str()))
+            }
+            ScriptLocation::Object {
+                ref symbol,
+                frame,
+                ref element,
+                event,
+            } => {
+                let sym = self.project.symbol(symbol)?;
+                let mut found = None;
+                for layer_obj in &sym.timeline.layers {
+                    if let Some(kf) = layer_obj.key_at(frame)
+                        && let Some(el) = kf.elements.iter().find(|e| &e.id == element)
+                        && let Some(handler) = el.scripts.iter().find(|h| h.event == event)
+                    {
+                        found = Some((layer_obj, kf, el, handler));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    'outer: for layer_obj in &sym.timeline.layers {
+                        for kf in &layer_obj.keyframes {
+                            if let Some(el) = kf.elements.iter().find(|e| &e.id == element)
+                                && let Some(handler) = el.scripts.iter().find(|h| h.event == event)
+                            {
+                                found = Some((layer_obj, kf, el, handler));
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                let (layer_obj, kf, el, handler) = found?;
+                let name_collides = el.name.is_empty()
+                    || kf
+                        .elements
+                        .iter()
+                        .filter(|other| {
+                            other.name == el.name && other.scripts.iter().any(|h| h.event == event)
+                        })
+                        .count()
+                        > 1;
+                let obj_tag = if !name_collides {
+                    el.name.clone()
+                } else if el.name.is_empty() {
+                    format!("#{}", el.id)
+                } else {
+                    format!("{}#{}", el.name, el.id)
+                };
+                let label = format!(
+                    "{} / {} / frame {} / {} / {:?}",
+                    sym.name,
+                    layer_obj.name,
+                    kf.frame + 1,
+                    obj_tag,
+                    event
+                );
+                Some((label, handler.script.source.as_str()))
+            }
+        }
+    }
+
+    fn debug_source_at_caret(&self, ctx: &egui::Context) -> Option<AuthoredBreakpoint> {
+        let loc = self.effective_actions_location()?;
+        let (name, source) = self.authored_origin_label_for_script_location(&loc)?;
         let offset = egui::text_edit::TextEditState::load(ctx, self.actions_editor_id())
             .and_then(|s| s.cursor.char_range())
             .map_or(0, |cursor| cursor.primary.index);
@@ -1213,78 +1477,70 @@ impl Editor {
         })
     }
 
-    fn authored_script_origin_label(&self, target: ScriptTarget) -> Option<String> {
-        match target {
-            ScriptTarget::Source => self
-                .project
-                .sources
-                .iter()
-                .find(|unit| Some(&unit.id) == self.selected_source.as_ref())
-                .map(|unit| unit.path.clone()),
-            ScriptTarget::Frame => self
-                .symbol()
-                .timeline
-                .frame_script_for_layer(self.layer, self.frame)
-                .map(|frame| format!("{} / frame {}", self.symbol().name, frame.frame + 1)),
-            ScriptTarget::Object => {
-                let element_id = self.selected_element()?.id.clone();
-                let symbol = self.symbol();
-                for layer in &symbol.timeline.layers {
-                    for keyframe in &layer.keyframes {
-                        for element in &keyframe.elements {
-                            if element.id == element_id
-                                && element
-                                    .scripts
-                                    .iter()
-                                    .any(|handler| handler.event == self.script_event)
-                            {
-                                return Some(format!(
-                                    "{} / {} / frame {} / {} / {:?}",
-                                    symbol.name,
-                                    layer.name,
-                                    keyframe.frame + 1,
-                                    element.name,
-                                    self.script_event
-                                ));
-                            }
-                        }
-                    }
-                }
-                None
-            }
-        }
-    }
-
     pub(crate) fn resolve_debug_script_location(&self, source: &str) -> Option<ScriptLocation> {
         if let Some(unit) = self.project.sources.iter().find(|unit| unit.path == source) {
             return Some(ScriptLocation::Source(unit.id.clone()));
         }
+        let matching_origins: Vec<&ScriptLocation> = self
+            .debugger
+            .scripts
+            .iter()
+            .filter(|o| o.location == source)
+            .filter_map(|o| o.script_location.as_ref())
+            .collect();
+        if matching_origins.len() == 1 {
+            return Some(matching_origins[0].clone());
+        }
+
         for symbol in &self.project.symbols {
+            // 1. Disambiguated multi-layer Frame labels (`Symbol / Layer (id) / frame N` or `Symbol / Layer / frame N`).
             for frame in &symbol.timeline.scripts {
                 let frame_no = frame.frame + 1;
-                if format!("{} / frame {}", symbol.name, frame_no) == source
-                    || format!("{} · Frame {}", symbol.name, frame_no) == source
-                    || format!("{} · frame {}", symbol.name, frame_no) == source
+                let layer_id = frame.layer.clone().or_else(|| {
+                    symbol
+                        .timeline
+                        .action_layer_for_frame(frame.frame)
+                        .and_then(|idx| symbol.timeline.layers.get(idx))
+                        .map(|l| l.id.clone())
+                });
+                if let Some(ref lid) = layer_id
+                    && let Some(layer_obj) = symbol.timeline.layers.iter().find(|l| &l.id == lid)
+                    && (format!(
+                        "{} / {} ({}) / frame {}",
+                        symbol.name, layer_obj.name, layer_obj.id, frame_no
+                    ) == source
+                        || format!("{} / {} / frame {}", symbol.name, layer_obj.name, frame_no)
+                            == source
+                        || format!("{} · {} · Frame {}", symbol.name, layer_obj.name, frame_no)
+                            == source)
                 {
                     return Some(ScriptLocation::Frame {
                         symbol: symbol.id.clone(),
-                        layer: frame.layer.clone(),
+                        layer: Some(layer_obj.id.clone()),
                         frame: frame.frame,
                     });
                 }
             }
+            // 2. Object script labels (including `#element.id` and `name#element.id` disambiguation).
             for layer in &symbol.timeline.layers {
                 for keyframe in &layer.keyframes {
                     for element in &keyframe.elements {
                         for handler in &element.scripts {
+                            let f_no = keyframe.frame + 1;
+                            let id_only = format!("#{}", element.id);
+                            let name_and_id = format!("{}#{}", element.name, element.id);
                             if format!(
                                 "{} / {} / frame {} / {} / {:?}",
-                                symbol.name,
-                                layer.name,
-                                keyframe.frame + 1,
-                                element.name,
-                                handler.event
+                                symbol.name, layer.name, f_no, element.name, handler.event
                             ) == source
+                                || format!(
+                                    "{} / {} / frame {} / {} / {:?}",
+                                    symbol.name, layer.name, f_no, id_only, handler.event
+                                ) == source
+                                || format!(
+                                    "{} / {} / frame {} / {} / {:?}",
+                                    symbol.name, layer.name, f_no, name_and_id, handler.event
+                                ) == source
                             {
                                 return Some(ScriptLocation::Object {
                                     symbol: symbol.id.clone(),
@@ -1296,6 +1552,42 @@ impl Editor {
                         }
                     }
                 }
+            }
+            // 3. Single-layer / legacy Frame labels (`Symbol / frame N`, `Symbol · Frame N`, `Symbol : Frame N`).
+            let matching_frames: Vec<&neoflash_core::FrameScript> = symbol
+                .timeline
+                .scripts
+                .iter()
+                .filter(|frame| {
+                    let frame_no = frame.frame + 1;
+                    format!("{} / frame {}", symbol.name, frame_no) == source
+                        || format!("{} · Frame {}", symbol.name, frame_no) == source
+                        || format!("{} · frame {}", symbol.name, frame_no) == source
+                        || format!("{} : Frame {}", symbol.name, frame_no) == source
+                })
+                .collect();
+            if let Some(chosen) = matching_frames
+                .iter()
+                .copied()
+                .find(|fs| {
+                    if let Some(ScriptLocation::Frame {
+                        symbol: ref act_sym,
+                        layer: ref act_layer,
+                        frame: act_frame,
+                    }) = self.effective_actions_location()
+                    {
+                        act_sym == &symbol.id && act_frame == fs.frame && *act_layer == fs.layer
+                    } else {
+                        false
+                    }
+                })
+                .or_else(|| matching_frames.first().copied())
+            {
+                return Some(ScriptLocation::Frame {
+                    symbol: symbol.id.clone(),
+                    layer: chosen.layer.clone(),
+                    frame: chosen.frame,
+                });
             }
         }
         None
@@ -1337,9 +1629,8 @@ impl Editor {
         };
         self.toggle_breakpoint(&point.source, point.line);
         if self.debugger.commandable() {
-            self.debug_command(DebugCommand::SetBreakpoints(
-                self.debugger.breakpoints.clone(),
-            ));
+            let wire = self.cdp_wire_breakpoints();
+            self.debug_command(DebugCommand::SetBreakpoints(wire));
         }
     }
 
@@ -1384,10 +1675,11 @@ mod tests {
             line: 1,
             column: None,
         }];
-        editor.debugger.scripts = vec![ScriptOrigin {
+        editor.debugger.scripts = vec![CompiledScriptOrigin {
             source: "trace('test');".into(),
             language: ScriptLanguage::ActionScript3,
             location: "Frame 1".into(),
+            script_location: None,
         }];
     }
 
@@ -3157,5 +3449,302 @@ while True:
         assert!(editor.debugger.active());
         assert!(!editor.has_authoring_state_for_session_key(&tab_b_session_key));
         assert!(editor.has_authoring_state_for_session_key(&tab_a_session_key));
+    }
+
+    #[test]
+    fn ed105_ed106_ed107_live_cdp_set_value_condition_errors_and_pinned_multilayer_navigation() {
+        use crate::debugger_protocol::{
+            DebugFrame, DebugInspectableLocal, DebugLocal, DebugObjectProperty,
+        };
+        use crate::sources::BreakpointSpec;
+        use neoflash_core::{
+            BlendMode, Element, ElementKind, FrameScript, Keyframe, Layer, LayerProperties,
+            ObjectEvent, ObjectScript, ScriptLanguage, Transform,
+        };
+
+        let ctx = egui::Context::default();
+        let mut project = Project::blank();
+        let root_id = project.root.clone();
+        {
+            let sym = project.symbol_mut(&root_id).unwrap();
+            let make_unnamed_btn = |id: &str, src: &str| Element {
+                id: id.into(),
+                name: String::new(), // unnamed clip/button!
+                transform: Transform::default(),
+                kind: ElementKind::Rectangle {
+                    width: 30.0,
+                    height: 20.0,
+                    fill: [200, 80, 80, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                scripts: vec![ObjectScript {
+                    event: ObjectEvent::Click,
+                    script: Script {
+                        language: ScriptLanguage::ActionScript2,
+                        source: src.into(),
+                    },
+                }],
+                accessibility: None,
+                visible: true,
+                cache_as_bitmap: false,
+                blend_mode: BlendMode::default(),
+                filters: Vec::new(),
+                merge: false,
+                instance_behavior: None,
+            };
+            sym.timeline.layers = vec![
+                Layer {
+                    id: "layer-a".into(),
+                    name: "Actions A".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: vec![
+                            make_unnamed_btn("btn-1", "stop();"),
+                            make_unnamed_btn("btn-2", "stop();"),
+                        ],
+                        ..Keyframe::default()
+                    }],
+                    properties: LayerProperties::default(),
+                },
+                Layer {
+                    id: "layer-b".into(),
+                    name: "Actions B".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe {
+                        frame: 0,
+                        elements: Vec::new(),
+                        ..Keyframe::default()
+                    }],
+                    properties: LayerProperties::default(),
+                },
+            ];
+            sym.timeline.scripts = vec![
+                FrameScript {
+                    frame: 0,
+                    layer: Some("layer-a".into()),
+                    script: Script {
+                        language: ScriptLanguage::ActionScript2,
+                        source: "var x = 1;\ntrace(x);".into(),
+                    },
+                },
+                FrameScript {
+                    frame: 0,
+                    layer: Some("layer-b".into()),
+                    script: Script {
+                        language: ScriptLanguage::ActionScript2,
+                        source: "var x = 1;\ntrace(x);".into(),
+                    },
+                },
+            ];
+        }
+
+        let mut editor = Editor::from_project(&ctx, project);
+        // Stage selection is on Layer B (`layer == 1`), while Actions pins Layer A!
+        editor.layer = 1;
+        editor.frame = 0;
+        let loc_a = ScriptLocation::Frame {
+            symbol: root_id.clone(),
+            layer: Some("layer-a".into()),
+            frame: 0,
+        };
+        let loc_b = ScriptLocation::Frame {
+            symbol: root_id.clone(),
+            layer: Some("layer-b".into()),
+            frame: 0,
+        };
+        editor.pin_script_tab(loc_a.clone());
+        crate::sources::jump_to(
+            &ctx,
+            editor.actions_editor_id(),
+            "var x = 1;\ntrace(x);",
+            2,
+            1,
+        );
+
+        // ED-107: F9 / toggle_debug_breakpoint honors pinned Layer A and round-trips distinctly from Layer B!
+        editor.toggle_debug_breakpoint(&ctx);
+        assert_eq!(editor.debugger.breakpoints.len(), 1);
+        let bp_a = editor.debugger.breakpoints[0].clone();
+        assert_eq!(bp_a.line, 2);
+        assert!(
+            bp_a.source.contains("Actions A"),
+            "multi-layer frame breakpoint must carry layer identity: {}",
+            bp_a.source
+        );
+        assert_eq!(
+            editor.resolve_debug_script_location(&bp_a.source),
+            Some(loc_a)
+        );
+        let (label_b, _) = editor
+            .authored_origin_label_for_script_location(&loc_b)
+            .unwrap();
+        assert_ne!(bp_a.source, label_b);
+        assert_eq!(editor.resolve_debug_script_location(&label_b), Some(loc_b));
+
+        // Two unnamed buttons on the same layer/frame also get distinct `#id` labels!
+        let obj1 = ScriptLocation::Object {
+            symbol: root_id.clone(),
+            frame: 0,
+            element: "btn-1".into(),
+            event: ObjectEvent::Click,
+        };
+        let obj2 = ScriptLocation::Object {
+            symbol: root_id.clone(),
+            frame: 0,
+            element: "btn-2".into(),
+            event: ObjectEvent::Click,
+        };
+        let (lbl1, _) = editor
+            .authored_origin_label_for_script_location(&obj1)
+            .unwrap();
+        let (lbl2, _) = editor
+            .authored_origin_label_for_script_location(&obj2)
+            .unwrap();
+        assert_ne!(lbl1, lbl2);
+        assert_eq!(editor.resolve_debug_script_location(&lbl1), Some(obj1));
+        assert_eq!(editor.resolve_debug_script_location(&lbl2), Some(obj2));
+
+        // ED-105 & ED-106: Paused CDP session with broken condition stays Paused & logs Warning,
+        // and `set_debugger_variable_value` sends `SetVariableValue` / `SetPropertyValue` over CDP!
+        editor.set_breakpoint_spec(
+            &bp_a.source,
+            BreakpointSpec::new(2).with_condition("broken ==="),
+        );
+        let mut snapshot =
+            DebugProtocol::new("file:///fixture.html".into(), vec![], vec![]).snapshot();
+        snapshot.state = DebugState::Paused;
+        snapshot.epoch = 1;
+        snapshot.frames.push(DebugFrame {
+            function_name: "frame1".into(),
+            location: Some(AuthoredLocation {
+                source: bp_a.source.clone(),
+                line: 2,
+                column: 1,
+            }),
+            generated_url: "bundle.js".into(),
+            generated_line: 2,
+            generated_column: 1,
+        });
+        snapshot.selected_frame = Some(0);
+        snapshot.locals = vec![DebugLocal {
+            scope: "local".into(),
+            name: "score".into(),
+            value: "1250".into(),
+            kind: "number".into(),
+            accessor: false,
+        }];
+        let mut object_properties = std::collections::BTreeMap::new();
+        object_properties.insert(
+            "obj-hero".into(),
+            vec![DebugObjectProperty {
+                name: "x".into(),
+                value: "240".into(),
+                kind: "number".into(),
+                subtype: None,
+                object_id: None,
+                accessor: false,
+                writable: true,
+            }],
+        );
+        let inspection = DebugInspection {
+            pause_epoch: 1,
+            pause_generation: 3,
+            vm_pause_generation: 3,
+            pending_scope_requests: 0,
+            locals: vec![
+                DebugInspectableLocal {
+                    scope_number: 0,
+                    scope: "local".into(),
+                    name: "score".into(),
+                    value: "1250".into(),
+                    kind: "number".into(),
+                    subtype: None,
+                    object_id: None,
+                    accessor: false,
+                    writable: true,
+                },
+                DebugInspectableLocal {
+                    scope_number: 0,
+                    scope: "local".into(),
+                    name: "hero".into(),
+                    value: "{ x: 240 }".into(),
+                    kind: "object".into(),
+                    subtype: None,
+                    object_id: Some("obj-hero".into()),
+                    accessor: false,
+                    writable: false,
+                },
+            ],
+            object_properties,
+            ..Default::default()
+        };
+        let (commands, rx) = mpsc::sync_channel(8);
+        editor.debugger.project = Some(editor.project.clone());
+        editor.debugger.session = Some(DebugSession {
+            snapshot: Arc::new(Mutex::new(snapshot)),
+            watch_results: Arc::new(Mutex::new(vec![])),
+            inspection: Arc::new(Mutex::new(inspection)),
+            commands,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            errors: Arc::new(Mutex::new(vec![])),
+        });
+
+        let out_before = editor.output.len();
+        editor.poll_debugger(&ctx);
+        assert!(
+            rx.try_recv().is_err(),
+            "breakpoint condition parse/eval error must NOT silently send DebugCommand::Resume"
+        );
+        assert!(
+            editor.output.events()[out_before..]
+                .iter()
+                .any(|e| e.message.contains("Breakpoint condition error")),
+            "breakpoint condition error must emit a diagnostic to Output"
+        );
+
+        assert_eq!(
+            editor
+                .set_debugger_variable_value(0, "score", "2000")
+                .unwrap(),
+            "2000"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DebugCommand::SetVariableValue {
+                pause_generation: 3,
+                frame: 0,
+                scope_number: 0,
+                ref variable_name,
+                ref new_value,
+            }) if variable_name == "score" && new_value == "2000"
+        ));
+
+        assert_eq!(
+            editor
+                .set_debugger_variable_value(0, "hero.x", "320")
+                .unwrap(),
+            "320"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DebugCommand::SetPropertyValue {
+                pause_generation: 3,
+                frame: 0,
+                ref object_id,
+                ref property_name,
+                ref new_value,
+            }) if object_id == "obj-hero" && property_name == "x" && new_value == "320"
+        ));
+
+        assert!(
+            editor
+                .set_debugger_variable_value(0, "missingVar", "1")
+                .is_err()
+        );
     }
 }

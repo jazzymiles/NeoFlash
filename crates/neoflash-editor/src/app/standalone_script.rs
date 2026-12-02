@@ -368,23 +368,33 @@ fn read_utf8_as_file_bounded(path: &Path, max_bytes: usize) -> Result<String, St
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if meta.len() > max_bytes as u64 {
+    // Allow raw on-disk overhead for BOM + CRLF or UTF-16 encoding while bounding raw disk I/O
+    // and strictly enforcing `decoded.len() <= max_bytes` on the normalized UTF-8 text (`ED-47`).
+    let raw_cap = max_bytes.saturating_mul(2).saturating_add(4);
+    if meta.len() > raw_cap as u64 {
         return Err(format!(
             "{} exceeds the 1 MiB ActionScript source file limit",
             path.display()
         ));
     }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    file.take(max_bytes as u64 + 1)
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(raw_cap));
+    file.take(raw_cap as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() > max_bytes {
+    if bytes.len() > raw_cap {
         return Err(format!(
             "{} exceeds the 1 MiB ActionScript source file limit",
             path.display()
         ));
     }
-    decode_actionscript_source_bytes(path, &bytes)
+    let decoded = decode_actionscript_source_bytes(path, &bytes)?;
+    if decoded.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds the 1 MiB ActionScript source file limit",
+            path.display()
+        ));
+    }
+    Ok(decoded)
 }
 
 pub(crate) fn has_actionscript_include_extension(path: &Path) -> bool {
@@ -1016,19 +1026,14 @@ pub(crate) fn standalone_script_include_context(
     ))
 }
 
-/// Recursively resolve `#include` / AS3 `include` directives across all `FrameScript`s,
-/// `ObjectScript`s, and `.as` `SourceUnit`s in `project` using the 4-tier priority order:
-/// 1. Open standalone `.as` session tabs (`open_as_tabs`: `(disk_path, live_source)`),
-/// 2. Existing `project.resources`,
-/// 3. Matching `.as` `project.sources`,
-/// 4. Relative `.as` files on disk under `base_dir` (up to 32 levels, `<= 1 MiB`).
-///
-/// Returns `(hydrated_project, hydration_fingerprint)` without mutating the authored `Project`.
-pub(crate) fn hydrate_project_includes_with_overrides<'a>(
-    project: &'a Project,
+type DiskIncludeStamp = (PathBuf, Option<std::time::SystemTime>, u64);
+type StagedIncludeOverrides = Vec<(String, Vec<u8>)>;
+
+fn resolve_project_include_overrides(
+    project: &Project,
     base_dir: Option<&Path>,
     open_as_tabs: &[(PathBuf, String)],
-) -> (Cow<'a, Project>, u64) {
+) -> (StagedIncludeOverrides, Vec<DiskIncludeStamp>, u64) {
     let mut queue: VecDeque<(String, Script, usize)> = VecDeque::new();
     let mut any_include_candidate = false;
 
@@ -1069,11 +1074,12 @@ pub(crate) fn hydrate_project_includes_with_overrides<'a>(
     }
 
     if !any_include_candidate {
-        return (Cow::Borrowed(project), 0);
+        return (Vec::new(), Vec::new(), 0);
     }
 
     let mut visited: HashSet<String> = HashSet::new();
     let mut staged_overrides: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut disk_stamps: Vec<DiskIncludeStamp> = Vec::new();
     let mut fp_hasher = std::collections::hash_map::DefaultHasher::new();
 
     let match_open_tab = |logical: &str| -> Option<&str> {
@@ -1196,8 +1202,15 @@ pub(crate) fn hydrate_project_includes_with_overrides<'a>(
 
             // Tier 4: Relative `.as` file on disk under `base_dir`.
             if let Some(dir) = base_dir
-                && let Some((_, bytes)) = read_raw_include_bytes_from_disk(dir, &logical)
+                && let Some((resolved_path, bytes)) =
+                    read_raw_include_bytes_from_disk(dir, &logical)
             {
+                let meta = std::fs::metadata(&resolved_path).ok();
+                disk_stamps.push((
+                    resolved_path,
+                    meta.as_ref().and_then(|m| m.modified().ok()),
+                    meta.map_or(bytes.len() as u64, |m| m.len()),
+                ));
                 "disk".hash(&mut fp_hasher);
                 logical.hash(&mut fp_hasher);
                 bytes.hash(&mut fp_hasher);
@@ -1216,35 +1229,64 @@ pub(crate) fn hydrate_project_includes_with_overrides<'a>(
                 }
                 staged_overrides.push((logical, bytes));
             } else {
+                if let Some(dir) = base_dir {
+                    disk_stamps.push((dir.join(&logical), None, 0));
+                }
                 "missing".hash(&mut fp_hasher);
                 logical.hash(&mut fp_hasher);
             }
         }
     }
 
-    let fingerprint = fp_hasher.finish();
-    if staged_overrides.is_empty() {
-        return (Cow::Borrowed(project), fingerprint);
-    }
+    (staged_overrides, disk_stamps, fp_hasher.finish())
+}
 
+fn apply_staged_include_overrides<'a>(
+    project: &'a Project,
+    staged_overrides: &[(String, Vec<u8>)],
+) -> Cow<'a, Project> {
+    if staged_overrides.is_empty() {
+        return Cow::Borrowed(project);
+    }
     let mut hydrated = project.clone();
     if hydrated.format_version < 3 {
         hydrated.format_version = 3;
     }
-    for (idx, (logical, bytes)) in staged_overrides.into_iter().enumerate() {
+    for (idx, (logical, bytes)) in staged_overrides.iter().enumerate() {
         hydrated
             .resources
-            .retain(|r| r.path != logical && !r.path.eq_ignore_ascii_case(&logical));
+            .retain(|r| &r.path != logical && !r.path.eq_ignore_ascii_case(logical));
         if let Ok(res) = ResourceUnit::from_bytes(
             format!("hydrated-include-{idx}"),
-            logical,
+            logical.clone(),
             "text/plain",
-            &bytes,
+            bytes,
         ) {
             hydrated.resources.push(res);
         }
     }
-    (Cow::Owned(hydrated), fingerprint)
+    Cow::Owned(hydrated)
+}
+
+/// Recursively resolve `#include` / AS3 `include` directives across all `FrameScript`s,
+/// `ObjectScript`s, and `.as` `SourceUnit`s in `project` using the 4-tier priority order:
+/// 1. Open standalone `.as` session tabs (`open_as_tabs`: `(disk_path, live_source)`),
+/// 2. Existing `project.resources`,
+/// 3. Matching `.as` `project.sources`,
+/// 4. Relative `.as` files on disk under `base_dir` (up to 32 levels, `<= 1 MiB`).
+///
+/// Returns `(hydrated_project, hydration_fingerprint)` without mutating the authored `Project`.
+pub(crate) fn hydrate_project_includes_with_overrides<'a>(
+    project: &'a Project,
+    base_dir: Option<&Path>,
+    open_as_tabs: &[(PathBuf, String)],
+) -> (Cow<'a, Project>, u64) {
+    let (staged_overrides, _, fingerprint) =
+        resolve_project_include_overrides(project, base_dir, open_as_tabs);
+    (
+        apply_staged_include_overrides(project, &staged_overrides),
+        fingerprint,
+    )
 }
 
 /// Convenience path-based helper for CLI (`--headless`) and batch exports.
@@ -1679,10 +1721,100 @@ struct StandaloneHydrationCacheKey {
     include_revision: u64,
 }
 
-pub(crate) struct StandaloneHydrationCache {
+struct StandaloneHydrationCacheEntry {
     key: StandaloneHydrationCacheKey,
     project: Project,
     fingerprint: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProjectIncludeHydrationCacheKey {
+    base_dir: Option<PathBuf>,
+    include_inputs_hash: u64,
+    open_tabs_digest: u64,
+    include_revision: u64,
+}
+
+struct ProjectIncludeHydrationCacheEntry {
+    key: ProjectIncludeHydrationCacheKey,
+    staged_overrides: Vec<(String, Vec<u8>)>,
+    disk_stamps: Vec<DiskIncludeStamp>,
+    last_disk_poll: std::time::Instant,
+    fingerprint: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CodeDependencyDigestCacheEntry {
+    pub history_revision: u64,
+    pub quick_probe: u64,
+    pub include_fingerprint: u64,
+    pub digest: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct StandaloneHydrationCache {
+    standalone: Option<StandaloneHydrationCacheEntry>,
+    project_includes: Option<ProjectIncludeHydrationCacheEntry>,
+    pub(crate) code_dep_digest: Option<CodeDependencyDigestCacheEntry>,
+}
+
+fn hash_project_include_inputs(project: &Project) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for unit in &project.sources {
+        if unit.language.is_actionscript()
+            && (unit.source.contains("include")
+                || unit.path.ends_with(".as")
+                || unit.path.ends_with(".asi"))
+        {
+            unit.path.hash(&mut h);
+            std::mem::discriminant(&unit.language).hash(&mut h);
+            unit.source.hash(&mut h);
+        }
+    }
+    for res in &project.resources {
+        if res.path.ends_with(".as") || res.path.ends_with(".asi") {
+            res.path.hash(&mut h);
+            res.data_base64.hash(&mut h);
+        }
+    }
+    for sym in &project.symbols {
+        for fs in &sym.timeline.scripts {
+            if fs.script.language.is_actionscript() && fs.script.source.contains("include") {
+                sym.id.hash(&mut h);
+                fs.frame.hash(&mut h);
+                fs.script.source.hash(&mut h);
+            }
+        }
+        for layer in &sym.timeline.layers {
+            for kf in &layer.keyframes {
+                for el in &kf.elements {
+                    for os in &el.scripts {
+                        if os.script.language.is_actionscript()
+                            && os.script.source.contains("include")
+                        {
+                            el.id.hash(&mut h);
+                            kf.frame.hash(&mut h);
+                            os.script.source.hash(&mut h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn disk_stamps_still_match(stamps: &[DiskIncludeStamp]) -> bool {
+    stamps.iter().all(
+        |(path, expected_mtime, expected_len)| match std::fs::metadata(path).ok() {
+            Some(meta) => {
+                expected_mtime.is_some()
+                    && meta.modified().ok() == *expected_mtime
+                    && meta.len() == *expected_len
+            }
+            None => expected_mtime.is_none() && *expected_len == 0,
+        },
+    )
 }
 
 /// Build a fast, side-effect-free signature stub for an external hydrated sibling `.as` class or
@@ -2566,6 +2698,21 @@ impl Editor {
             .map(|u| u.source.as_bytes().to_vec())
             .unwrap_or_default();
 
+        if source_bytes.len() > MAX_STANDALONE_AS_BYTES {
+            if format_on_save {
+                self.history.cancel(&mut self.project);
+            }
+            self.notify_with_output(
+                neoflash_ui::components::ToastType::Error,
+                format!(
+                    "Save failed: {} exceeds the 1 MiB ActionScript source file limit ({} bytes).",
+                    path.display(),
+                    source_bytes.len()
+                ),
+            );
+            return false;
+        }
+
         match atomic_save_file(&path, &source_bytes) {
             Ok(()) => {
                 self.project.name = new_file_name.clone();
@@ -2702,8 +2849,104 @@ impl Editor {
         self.hydrate_arbitrary_project_with_editor_context(&self.project)
     }
 
+    /// Return only the `#include` hydration fingerprint for the active session without cloning
+    /// `Project` on cache hits (`ED-104`).
+    pub(crate) fn hydrated_project_fingerprint(&self) -> u64 {
+        if self.is_standalone_script_session()
+            && self.project.sources.len() == 1
+            && let Some(tracked) = self.tracked_disk_path()
+            && !tracked.is_dir()
+        {
+            let unit = &self.project.sources[0];
+            let mut ph = std::collections::hash_map::DefaultHasher::new();
+            unit.source.hash(&mut ph);
+            let key = StandaloneHydrationCacheKey {
+                tracked_disk_path: tracked.to_path_buf(),
+                primary_path: unit.path.clone(),
+                primary_language: unit.language,
+                primary_len: unit.source.len(),
+                primary_hash: ph.finish(),
+                open_tabs_digest: self.open_standalone_as_tabs_digest(),
+                include_revision: self.include_hydration_revision,
+            };
+            if let Some(cached) = self
+                .standalone_hydration_cache
+                .borrow()
+                .as_ref()
+                .and_then(|c| c.standalone.as_ref())
+                && cached.key == key
+            {
+                return cached.fingerprint;
+            }
+            return self.hydrated_project_and_fingerprint().1;
+        }
+        self.cached_active_project_include_fingerprint_or_hydrate(false)
+            .1
+    }
+
     pub(crate) fn project_with_hydrated_includes(&self) -> Cow<'_, Project> {
         self.hydrated_project_and_fingerprint().0
+    }
+
+    fn cached_active_project_include_fingerprint_or_hydrate(
+        &self,
+        need_project: bool,
+    ) -> (Option<Cow<'_, Project>>, u64) {
+        const DISK_INCLUDE_POLL_INTERVAL: std::time::Duration =
+            std::time::Duration::from_millis(500);
+
+        let base_dir = self.active_project_include_base_dir();
+        let key = ProjectIncludeHydrationCacheKey {
+            base_dir: base_dir.clone(),
+            include_inputs_hash: hash_project_include_inputs(&self.project),
+            open_tabs_digest: self.open_standalone_as_tabs_digest(),
+            include_revision: self.include_hydration_revision,
+        };
+
+        {
+            let mut guard = self.standalone_hydration_cache.borrow_mut();
+            if let Some(entry) = guard.as_mut().and_then(|c| c.project_includes.as_mut())
+                && entry.key == key
+            {
+                let disk_fresh = entry.disk_stamps.is_empty()
+                    || entry.last_disk_poll.elapsed() < DISK_INCLUDE_POLL_INTERVAL
+                    || {
+                        let ok = disk_stamps_still_match(&entry.disk_stamps);
+                        if ok {
+                            entry.last_disk_poll = std::time::Instant::now();
+                        }
+                        ok
+                    };
+                if disk_fresh {
+                    let fp = entry.fingerprint;
+                    let proj = need_project.then(|| {
+                        apply_staged_include_overrides(&self.project, &entry.staged_overrides)
+                    });
+                    return (proj, fp);
+                }
+            }
+        }
+
+        let open_tabs = self.open_standalone_as_tab_buffers();
+        let (staged_overrides, disk_stamps, fp) =
+            resolve_project_include_overrides(&self.project, base_dir.as_deref(), &open_tabs);
+        #[cfg(test)]
+        if !disk_stamps.is_empty() {
+            self.standalone_hydration_disk_runs
+                .set(self.standalone_hydration_disk_runs.get() + 1);
+        }
+        let proj =
+            need_project.then(|| apply_staged_include_overrides(&self.project, &staged_overrides));
+        let mut guard = self.standalone_hydration_cache.borrow_mut();
+        let cache = guard.get_or_insert_with(StandaloneHydrationCache::default);
+        cache.project_includes = Some(ProjectIncludeHydrationCacheEntry {
+            key,
+            staged_overrides,
+            disk_stamps,
+            last_disk_poll: std::time::Instant::now(),
+            fingerprint: fp,
+        });
+        (proj, fp)
     }
 
     pub(crate) fn hydrate_arbitrary_project_with_editor_context<'a>(
@@ -2731,7 +2974,11 @@ impl Editor {
                 }
             });
             if let Some(ref key) = cache_key
-                && let Some(cached) = self.standalone_hydration_cache.borrow().as_ref()
+                && let Some(cached) = self
+                    .standalone_hydration_cache
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| c.standalone.as_ref())
                 && &cached.key == key
             {
                 return (Cow::Owned(cached.project.clone()), cached.fingerprint);
@@ -2790,15 +3037,26 @@ impl Editor {
                 }
                 let fp = h.finish();
                 if let Some(key) = cache_key {
-                    *self.standalone_hydration_cache.borrow_mut() =
-                        Some(StandaloneHydrationCache {
-                            key,
-                            project: hydrated_owned.clone(),
-                            fingerprint: fp,
-                        });
+                    let mut guard = self.standalone_hydration_cache.borrow_mut();
+                    let cache = guard.get_or_insert_with(StandaloneHydrationCache::default);
+                    cache.standalone = Some(StandaloneHydrationCacheEntry {
+                        key,
+                        project: hydrated_owned.clone(),
+                        fingerprint: fp,
+                    });
                 }
                 return (Cow::Owned(hydrated_owned), fp);
             }
+        }
+        if is_active_project {
+            let (proj, fp) = self.cached_active_project_include_fingerprint_or_hydrate(true);
+            return (
+                match proj {
+                    Some(Cow::Owned(owned)) => Cow::Owned(owned),
+                    _ => Cow::Borrowed(target_project),
+                },
+                fp,
+            );
         }
         let open_tabs = self.open_standalone_as_tab_buffers();
         let base_dir = self.active_project_include_base_dir();

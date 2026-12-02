@@ -940,8 +940,10 @@ fn font_policies_embed_subset_and_convert_static_text_to_outlines() {
     let out_embed = dir.join("out-embed");
     export_project_with_policy(&project, &out_embed, &rt, FontExportPolicy::Embed).unwrap();
     let html_embed = fs::read_to_string(out_embed.join("index.html")).unwrap();
-    assert!(html_embed.contains("@font-face"));
-    assert!(html_embed.contains("font-family: \"NeoFont\""));
+    let bundle_embed = fs::read_to_string(out_embed.join("bundle.js")).unwrap();
+    assert!(bundle_embed.contains("@font-face"));
+    assert!(bundle_embed.contains("font-family: \\\"NeoFont\\\""));
+    assert!(!html_embed.contains("data:font/"));
     assert!(html_embed.contains("src=\"dom-layout.js\""));
     assert!(
         fs::read_to_string(out_embed.join("dom-layout.js"))
@@ -1214,10 +1216,7 @@ fn selected_text_embedding_uses_authored_family_style_ranges_and_field_state() {
     let out = dir.join("out-selected-font");
     export_project_with_policy(&project, &out, &rt, FontExportPolicy::Embed).unwrap();
     let html = fs::read_to_string(out.join("index.html")).unwrap();
-    assert!(html.contains("font-family: \"Book Antiqua\""));
-    assert!(html.contains("font-style: normal"));
-    assert!(html.contains("font-weight: 700"));
-    assert!(!html.contains("font-family: \"Book Antiqua Bold\""));
+    assert!(!html.contains("data:font/"));
     let bundle: serde_json::Value = serde_json::from_str(
         fs::read_to_string(out.join("bundle.js"))
             .unwrap()
@@ -1227,6 +1226,11 @@ fn selected_text_embedding_uses_authored_family_style_ranges_and_field_state() {
             .unwrap(),
     )
     .unwrap();
+    let css_rules = bundle["fonts"]["css_rules"].as_str().unwrap();
+    assert!(css_rules.contains("font-family: \"Book Antiqua\""));
+    assert!(css_rules.contains("font-style: normal"));
+    assert!(css_rules.contains("font-weight: 700"));
+    assert!(!css_rules.contains("font-family: \"Book Antiqua Bold\""));
     let published: Project = serde_json::from_value(bundle["project"].clone()).unwrap();
     let ElementKind::TextBox { format, .. } = &published.symbols[0].timeline.layers[0].keyframes[0]
         .elements
@@ -2363,7 +2367,7 @@ fn t320_atomic_publish_and_secondary_exporters_edge_case_hardening() {
         &clean_app_parent,
         &rt,
         &PublishOptions::default(),
-        &HtmlPublishConfig::clean_publish_default(),
+        &HtmlPublishConfig::clean_publish_for_project(&dom_app_project),
     )
     .expect("DOM desktop app export succeeds");
     let app_html =

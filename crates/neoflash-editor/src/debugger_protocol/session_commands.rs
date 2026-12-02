@@ -824,6 +824,9 @@ impl DebugProtocol {
                 ancestor_object_ids,
                 release_object_id,
             } => {
+                let is_slice = release_object_id
+                    .as_ref()
+                    .is_some_and(|sid| sid != &object_id);
                 if let Some(sid) = release_object_id
                     && sid != object_id
                 {
@@ -847,10 +850,15 @@ impl DebugProtocol {
                     self.note("Chrome could not read paused object properties.");
                     return;
                 }
+                let entry_cap = if is_slice {
+                    MAX_OBJECT_PROPERTIES + 4
+                } else {
+                    MAX_OBJECT_PROPERTIES
+                };
                 let mut entries = Vec::new();
                 if let Some(properties) = result.get("result").and_then(Value::as_array) {
                     for property in properties.iter().take(MAX_OBJECT_PROPERTIES * 8) {
-                        if entries.len() >= MAX_OBJECT_PROPERTIES {
+                        if entries.len() >= entry_cap {
                             break;
                         }
                         if let Some(decoded) = decode_cdp_property(property) {

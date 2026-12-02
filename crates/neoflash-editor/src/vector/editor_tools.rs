@@ -541,13 +541,31 @@ impl Editor {
                 && draft.frame == self.frame
                 && target_layer == self.layer
             {
-                self.add_element(kind, x, y);
+                self.add_shape_with_active_paint(
+                    kind,
+                    Transform {
+                        x,
+                        y,
+                        ..Default::default()
+                    },
+                    true,
+                );
             } else {
                 self.with_temporary_symbol_target(
                     draft.symbol.clone(),
                     draft.frame,
                     target_layer,
-                    |editor| editor.add_element(kind, x, y),
+                    |editor| {
+                        editor.add_shape_with_active_paint(
+                            kind,
+                            Transform {
+                                x,
+                                y,
+                                ..Default::default()
+                            },
+                            true,
+                        )
+                    },
                 );
             }
             self.message(msg);
@@ -616,7 +634,7 @@ impl Editor {
                 closed_loop
             } else {
                 let commands = draft.commands(effective_closed);
-                editor.add_element(
+                editor.add_shape_with_active_paint(
                     ElementKind::Path {
                         commands,
                         fill_rule: FillRule::NonZero,
@@ -628,8 +646,8 @@ impl Editor {
                         stroke: editor.stroke,
                         stroke_width: editor.stroke_width,
                     },
-                    0.,
-                    0.,
+                    Transform::default(),
+                    effective_closed,
                 );
                 effective_closed
             }

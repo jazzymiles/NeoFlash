@@ -229,8 +229,8 @@ pub(super) fn layer_needs_baking(
         if kf.tween.is_some() && kf.tween_kind == TweenKind::Shape && profile.is_legacy_binary() {
             return true;
         }
-        if let Some(easing) = kf.tween
-            && matches!(easing, Easing::Bounce | Easing::Elastic)
+        if let Some(ref easing) = kf.tween
+            && super::preflight_timeline::classic_easing_needs_bake(easing, profile)
         {
             return true;
         }
@@ -457,6 +457,210 @@ pub(super) fn replace_staged_path_recoverably_with(
     }
 }
 
+fn collect_ancestor_dirs_lower(rel_path: &str, out: &mut BTreeSet<String>) {
+    let mut current = rel_path;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if parent.is_empty() {
+            break;
+        }
+        out.insert(parent.to_lowercase());
+        current = parent;
+    }
+}
+
+/// Verify that `target_path` is absent, an empty directory, or a NeoFlash-owned uncompressed XFL
+/// directory containing zero foreign user files before replacement (`IO-10`).
+pub fn preflight_xfl_output_dir(target_path: &Path) -> Result<(), ExportError> {
+    const MAX_XFL_PREFLIGHT_DEPTH: usize = 32;
+    const MAX_XFL_PREFLIGHT_ENTRIES: usize = 20_000;
+    const MAX_XFL_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+    match fs::symlink_metadata(target_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(ExportError::Io(err)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // `replace_staged_path_recoverably` renames and unlinks only the symlink entry itself,
+            // leaving its referent untouched.
+            return Ok(());
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(ExportError::Destination(target_path.display().to_string()));
+        }
+        Ok(_) => {}
+    }
+
+    struct XflWalkState<'a> {
+        root: &'a Path,
+        total_entries: usize,
+        has_manifest: bool,
+        actual_files: Vec<String>,
+        actual_dirs: Vec<String>,
+    }
+
+    impl XflWalkState<'_> {
+        fn walk(&mut self, dir: &Path, prefix: &str, depth: usize) -> Result<(), ExportError> {
+            if depth > MAX_XFL_PREFLIGHT_DEPTH {
+                return Err(ExportError::Destination(self.root.display().to_string()));
+            }
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                self.total_entries += 1;
+                if self.total_entries > MAX_XFL_PREFLIGHT_ENTRIES {
+                    return Err(ExportError::Destination(self.root.display().to_string()));
+                }
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    return Err(ExportError::Destination(self.root.display().to_string()));
+                }
+                let name_os = entry.file_name();
+                let Some(name) = name_os.to_str() else {
+                    return Err(ExportError::Destination(self.root.display().to_string()));
+                };
+                if name == ".DS_Store" {
+                    continue;
+                }
+                let rel = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if file_type.is_dir() {
+                    self.actual_dirs.push(rel.clone());
+                    self.walk(&entry.path(), &rel, depth + 1)?;
+                } else if file_type.is_file() {
+                    if depth == 0 && name.eq_ignore_ascii_case(XFL_EXPORT_MANIFEST_FILENAME) {
+                        self.has_manifest = true;
+                    } else {
+                        self.actual_files.push(rel);
+                    }
+                } else {
+                    return Err(ExportError::Destination(self.root.display().to_string()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut walk_state = XflWalkState {
+        root: target_path,
+        total_entries: 0,
+        has_manifest: false,
+        actual_files: Vec::new(),
+        actual_dirs: Vec::new(),
+    };
+    walk_state.walk(target_path, "", 0)?;
+    let XflWalkState {
+        has_manifest,
+        actual_files,
+        actual_dirs,
+        ..
+    } = walk_state;
+
+    // Empty directory (aside from optional .DS_Store) is safe to replace.
+    if !has_manifest && actual_files.is_empty() && actual_dirs.is_empty() {
+        return Ok(());
+    }
+
+    if has_manifest {
+        let manifest_path = target_path.join(XFL_EXPORT_MANIFEST_FILENAME);
+        let meta = fs::metadata(&manifest_path)?;
+        if !meta.is_file() || meta.len() > MAX_XFL_MANIFEST_BYTES {
+            return Err(ExportError::Destination(target_path.display().to_string()));
+        }
+        let raw = fs::read(&manifest_path)?;
+        let Ok(manifest) = serde_json::from_slice::<XflExportManifest>(&raw) else {
+            return Err(ExportError::Destination(target_path.display().to_string()));
+        };
+        if manifest.generator != "NeoFlash"
+            || manifest.format_version != 1
+            || manifest.files.is_empty()
+            || !manifest.files.iter().all(|f| is_safe_xfl_relative_path(f))
+            || !manifest
+                .files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("DOMDocument.xml"))
+            || !target_path.join("DOMDocument.xml").is_file()
+        {
+            return Err(ExportError::Destination(target_path.display().to_string()));
+        }
+        let mut allowed_files_lower = BTreeSet::new();
+        let mut allowed_dirs_lower = BTreeSet::new();
+        for rel in &manifest.files {
+            allowed_files_lower.insert(rel.to_lowercase());
+            collect_ancestor_dirs_lower(rel, &mut allowed_dirs_lower);
+        }
+        if actual_files
+            .iter()
+            .any(|rel| !allowed_files_lower.contains(&rel.to_lowercase()))
+            || actual_dirs
+                .iter()
+                .any(|dir| !allowed_dirs_lower.contains(&dir.to_lowercase()))
+        {
+            return Err(ExportError::Destination(target_path.display().to_string()));
+        }
+        return Ok(());
+    }
+
+    // Legacy NeoFlash uncompressed XFL directory (exported before `.neoflash-xfl.json`):
+    // accept ONLY when all required XFL markers exist and zero unreferenced/foreign files or
+    // subdirectories are present.
+    let dom_path = target_path.join("DOMDocument.xml");
+    let pub_path = target_path.join("PublishSettings.xml");
+    let meta_path = target_path.join("META-INF/metadata.xml");
+    let (Ok(dom_xml), Ok(pub_xml), Ok(meta_xml)) = (
+        fs::read_to_string(&dom_path),
+        fs::read_to_string(&pub_path),
+        fs::read_to_string(&meta_path),
+    ) else {
+        return Err(ExportError::Destination(target_path.display().to_string()));
+    };
+    if !dom_xml.contains("<DOMDocument")
+        || !pub_xml.contains("<flash_profiles>")
+        || !meta_xml.contains("<xmp:CreatorTool>Adobe ")
+    {
+        return Err(ExportError::Destination(target_path.display().to_string()));
+    }
+
+    let mut proxy_count = 0usize;
+    let mut allowed_dirs_lower = BTreeSet::new();
+    for rel in &actual_files {
+        let lower = rel.to_lowercase();
+        let ok = if lower == "domdocument.xml"
+            || lower == "publishsettings.xml"
+            || lower == "meta-inf/metadata.xml"
+        {
+            true
+        } else if !rel.contains('/') && lower.ends_with(".xfl") {
+            proxy_count += 1;
+            proxy_count == 1
+                && fs::read_to_string(target_path.join(rel)).is_ok_and(|s| s == "PROXY-CS5\n")
+        } else if let Some(lib_rel) = rel.strip_prefix("LIBRARY/") {
+            let quoted = format!("\"{}\"", xml_escape(lib_rel));
+            dom_xml.contains(&quoted)
+        } else if let Some(bin_rel) = rel.strip_prefix("bin/") {
+            let quoted = format!("\"{}\"", xml_escape(bin_rel));
+            dom_xml.contains(&quoted)
+        } else if lower.ends_with(".as") || lower.ends_with(".js") || lower.ends_with(".ts") {
+            fs::read_to_string(target_path.join(rel))
+                .is_ok_and(|src| src.starts_with("/* neoflash:language="))
+        } else {
+            false
+        };
+        if !ok {
+            return Err(ExportError::Destination(target_path.display().to_string()));
+        }
+        collect_ancestor_dirs_lower(rel, &mut allowed_dirs_lower);
+    }
+    if proxy_count != 1
+        || actual_dirs
+            .iter()
+            .any(|dir| !allowed_dirs_lower.contains(&dir.to_lowercase()))
+    {
+        return Err(ExportError::Destination(target_path.display().to_string()));
+    }
+    Ok(())
+}
+
 pub(super) fn replace_staged_path_recoverably(
     staged_path: &Path,
     target_path: &Path,
@@ -505,6 +709,7 @@ pub fn export_fla_with_profile(
         .unwrap_or(0);
 
     if profile.is_directory() {
+        preflight_xfl_output_dir(target_path)?;
         let temp_dir = parent_dir.join(format!(".{stem}.xfl-tmp-{pid}-{nanos}"));
         let backup_path = parent_dir.join(format!(".{stem}.xfl-backup-{pid}-{nanos}"));
         remove_path_if_exists(&temp_dir)?;
@@ -512,6 +717,7 @@ pub fn export_fla_with_profile(
         let _temp_guard = crate::TemporaryPathGuard::new(temp_dir.clone());
         write_uncompressed_xfl_dir(&derived, profile, stem, &temp_dir)?;
         verify_reimported_fla(&temp_dir, profile)?;
+        preflight_xfl_output_dir(target_path)?;
         replace_staged_path_recoverably(&temp_dir, target_path, &backup_path)?;
         return Ok(report);
     }

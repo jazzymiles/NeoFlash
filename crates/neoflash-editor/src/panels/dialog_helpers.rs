@@ -212,6 +212,98 @@ pub(crate) fn record_end_of_frame_focus(ctx: &egui::Context) {
     });
 }
 
+const SEARCH_ESC_CLEARED_PASS_ID: &str = "nf2-search-esc-cleared-pass";
+
+/// Shared unlocked wrapper around [`neoflash_ui::components::Search`] (`ED-15`).
+///
+/// `egui::Focus::begin_pass` clears `memory.focused()` on `Key::Escape` before widgets run in that
+/// pass, which previously prevented `Search`'s built-in `Escape` check from firing and allowed
+/// enclosing popovers/dialogs to close immediately. This helper tracks focus from the immediately
+/// preceding pass, clears a non-empty query on `Escape`, keeps focus on `edit_id`, marks the
+/// response changed, and consumes `Escape` so enclosing popovers/dialogs remain open (while still
+/// allowing `Escape` to dismiss normally once the search field is already empty).
+pub(crate) fn show_search_field(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    width: Option<f32>,
+) -> egui::Response {
+    show_search_field_inner(ui, text, hint, width, true)
+}
+
+/// Variant of [`show_search_field`] for the transient `F1` command palette (`FunctionSearch`),
+/// where `Escape` clears a focused search query AND dismisses the command palette in one step.
+pub(crate) fn show_command_palette_search_field(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    width: Option<f32>,
+) -> egui::Response {
+    show_search_field_inner(ui, text, hint, width, false)
+}
+
+fn show_search_field_inner(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    width: Option<f32>,
+    consume_escape: bool,
+) -> egui::Response {
+    let pass_nr = ui.ctx().cumulative_pass_nr();
+    let predicted_edit_id = ui.next_auto_id().with("edit");
+    let focused_pass_key = predicted_edit_id.with("nf2-search-focused-pass");
+    let had_focus = ui.memory(|m| m.has_focus(predicted_edit_id))
+        || ui.data(|d| d.get_temp::<u64>(focused_pass_key) == Some(pass_nr.saturating_sub(1)));
+    let esc_triggered = ui.is_enabled() && had_focus && !text.is_empty() && {
+        if consume_escape {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        } else {
+            ui.input(|i| i.key_pressed(egui::Key::Escape) && i.modifiers.is_none())
+        }
+    };
+    if esc_triggered {
+        text.clear();
+        if consume_escape {
+            ui.memory_mut(|m| m.request_focus(predicted_edit_id));
+        }
+        if let Some(mut edit_state) =
+            egui::text_edit::TextEditState::load(ui.ctx(), predicted_edit_id)
+        {
+            let zero = egui::text::CCursor::new(0);
+            edit_state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(zero)));
+            edit_state.store(ui.ctx(), predicted_edit_id);
+        }
+        if consume_escape {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_ESC_CLEARED_PASS_ID), pass_nr));
+        }
+    }
+
+    let mut search = c::Search::new(text, hint);
+    if let Some(w) = width {
+        search = search.width(w);
+    }
+    let mut resp = ui.add(search);
+    let actual_edit_id = resp.id.with("edit");
+    if esc_triggered {
+        if consume_escape {
+            ui.memory_mut(|m| m.request_focus(actual_edit_id));
+        }
+        resp.mark_changed();
+    }
+    let now_focused = ui.memory(|m| m.has_focus(actual_edit_id));
+    let actual_key = actual_edit_id.with("nf2-search-focused-pass");
+    ui.data_mut(|d| {
+        if now_focused {
+            d.insert_temp(actual_key, pass_nr);
+        } else {
+            d.remove::<u64>(actual_key);
+        }
+    });
+    resp
+}
+
 impl DialogKeyboardState {
     pub(crate) fn capture(ctx: &egui::Context) -> Self {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -227,6 +319,14 @@ impl DialogKeyboardState {
         modal: &egui::ModalResponse<R>,
         allow_confirm: bool,
     ) -> DialogKeyboardOutcome {
+        let search_cleared_this_pass = ctx.data(|d| {
+            d.get_temp::<u64>(egui::Id::new(SEARCH_ESC_CLEARED_PASS_ID))
+                == Some(ctx.cumulative_pass_nr())
+        });
+        if search_cleared_this_pass {
+            let _ = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            return DialogKeyboardOutcome::None;
+        }
         let popup_open = self.was_popup_open || is_any_popup_open(ctx);
         if popup_open {
             let _ = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));

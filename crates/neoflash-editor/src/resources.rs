@@ -402,6 +402,7 @@ impl Editor {
                 "Library bitmap trace target must be a Graphic or MovieClip symbol.".into(),
             );
         }
+        self.finish_edits();
         let unit = self
             .project
             .resources
@@ -413,106 +414,8 @@ impl Editor {
             return Err(format!("Resource '{}' is not a bitmap image.", unit.path));
         }
         let decoded = unit.decode_image().map_err(|e| e.to_string())?;
-        let w = decoded.width.max(1);
-        let h = decoded.height.max(1);
-        let step_x = (w / 64).max(1);
-        let step_y = (h / 64).max(1);
-        let q_step = u16::from(color_threshold.max(1));
-        let quant = |v: u8| -> u8 {
-            let bucket = (u16::from(v) / q_step) * q_step;
-            bucket.min(255) as u8
-        };
-
-        // Group quantized non-transparent pixels into merged horizontal run rectangles per color bucket.
-        let mut color_validate: std::collections::BTreeMap<
-            [u8; 4],
-            Vec<neoflash_core::PathCommand>,
-        > = std::collections::BTreeMap::new();
-        for y in (0..h).step_by(step_y as usize) {
-            let mut x = 0u32;
-            while x < w {
-                let idx = ((y * w + x) * 4) as usize;
-                if idx + 3 >= decoded.rgba.len() {
-                    break;
-                }
-                let a = decoded.rgba[idx + 3];
-                if a < 16 {
-                    x += step_x;
-                    continue;
-                }
-                let col = [
-                    quant(decoded.rgba[idx]),
-                    quant(decoded.rgba[idx + 1]),
-                    quant(decoded.rgba[idx + 2]),
-                    255,
-                ];
-                let start_x = x;
-                x += step_x;
-                while x < w {
-                    let n_idx = ((y * w + x) * 4) as usize;
-                    if n_idx + 3 >= decoded.rgba.len() || decoded.rgba[n_idx + 3] < 16 {
-                        break;
-                    }
-                    let n_col = [
-                        quant(decoded.rgba[n_idx]),
-                        quant(decoded.rgba[n_idx + 1]),
-                        quant(decoded.rgba[n_idx + 2]),
-                        255,
-                    ];
-                    if n_col != col {
-                        break;
-                    }
-                    x += step_x;
-                }
-                let run_w = (x - start_x).max(step_x);
-                let run_h = step_y.min(h - y).max(1);
-                if run_w * run_h < min_area_px.min(w * h) && (w * h) > min_area_px {
-                    // Still allow small bitmaps to produce regions; filter only tiny noise on larger images.
-                }
-                let x0 = f64::from(start_x);
-                let y0 = f64::from(y);
-                let x1 = f64::from((start_x + run_w).min(w));
-                let y1 = f64::from((y + run_h).min(h));
-                let cmds = color_validate.entry(col).or_default();
-                cmds.push(neoflash_core::PathCommand::MoveTo { x: x0, y: y0 });
-                cmds.push(neoflash_core::PathCommand::LineTo { x: x1, y: y0 });
-                cmds.push(neoflash_core::PathCommand::LineTo { x: x1, y: y1 });
-                cmds.push(neoflash_core::PathCommand::LineTo { x: x0, y: y1 });
-                cmds.push(neoflash_core::PathCommand::Close);
-            }
-        }
-
-        let template_el = neoflash_core::generate_deco_elements(
-            neoflash_core::DecoEffectKind::FlowerBrush,
-            [0.0, 0.0],
-            100.0,
-            20.0,
-            [0, 0, 0, 255],
-            [0, 0, 0, 255],
-        )
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Failed to allocate vector region element.".to_owned())?;
-
-        let mut elements = Vec::with_capacity(color_validate.len());
-        for (idx, (color, commands)) in color_validate.into_iter().enumerate() {
-            let mut el = template_el.clone();
-            el.id = new_id("traced-region");
-            el.name = format!("Region {}", idx + 1);
-            el.transform = neoflash_core::Transform::default();
-            el.merge = false;
-            el.kind = neoflash_core::ElementKind::Path {
-                commands,
-                fill_rule: neoflash_core::FillRule::NonZero,
-                fill: color,
-                stroke: [0, 0, 0, 0],
-                stroke_width: 0.0,
-            };
-            elements.push(el);
-        }
-        if elements.is_empty() {
-            return Err("Bitmap produced no traceable vector regions.".into());
-        }
+        let elements =
+            crate::bitmap_trace::trace_rgba_to_elements(&decoded, color_threshold, min_area_px)?;
 
         let base_stem = Path::new(&unit.path)
             .file_stem()
@@ -550,7 +453,6 @@ impl Editor {
         crate::timeline_commands::upgrade_all_format_versions(&mut candidate);
         candidate.validate().map_err(|e| e.to_string())?;
 
-        self.finish_edits();
         let created_id = sym_id.clone();
         self.transact_named("Trace bitmap", |editor| {
             editor.project = candidate;
@@ -725,12 +627,13 @@ fn fallback_family_and_style_from_stem(stem: &str) -> (String, String) {
         ("-Regular", "Regular"),
         ("_Regular", "Regular"),
     ] {
-        if trimmed.len() > suffix.len()
-            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        {
-            let fam = trimmed[..trimmed.len() - suffix.len()].trim();
-            if !fam.is_empty() {
-                return (fam.to_owned(), style.to_owned());
+        if trimmed.len() > suffix.len() {
+            let split = trimmed.len() - suffix.len();
+            if trimmed.is_char_boundary(split) && trimmed[split..].eq_ignore_ascii_case(suffix) {
+                let fam = trimmed[..split].trim();
+                if !fam.is_empty() {
+                    return (fam.to_owned(), style.to_owned());
+                }
             }
         }
     }

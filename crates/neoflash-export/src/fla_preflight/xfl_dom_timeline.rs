@@ -81,14 +81,56 @@ pub(super) fn write_dom_timeline_xml(
 
     // XFL lists topmost layers first; NeoFlash stores painter order (bottom-to-top).
     let xfl_layers: Vec<&Layer> = timeline.layers.iter().rev().collect();
-    let id_to_xfl_idx: BTreeMap<&str, usize> = xfl_layers
+    let max_script_end = timeline
+        .scripts
         .iter()
-        .enumerate()
-        .map(|(i, l)| (l.id.as_str(), i))
-        .collect();
+        .map(|fs| fs.frame.saturating_add(1))
+        .max()
+        .unwrap_or(1);
+    let effective_timeline_frames = timeline.frame_count.max(max_script_end).max(1);
 
-    // Map frame scripts by frame number so they can be attached to the first normal layer
-    let mut scripts_by_frame: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let layer_can_host_script = |layer: &Layer, frame: u32| -> bool {
+        if layer.properties.role == LayerRole::Folder {
+            return false;
+        }
+        let effective_end = layer
+            .properties
+            .end_frame
+            .unwrap_or(effective_timeline_frames)
+            .min(effective_timeline_frames)
+            .max(1);
+        if frame >= effective_end {
+            return false;
+        }
+        if layer.keyframes.iter().any(|k| k.frame == frame) {
+            return true;
+        }
+        layer
+            .keyframes
+            .iter()
+            .filter(|k| k.frame < frame)
+            .max_by_key(|k| k.frame)
+            .is_none_or(|prev| prev.tween.is_none())
+    };
+
+    let existing_actions_layer_id: Option<&str> = xfl_layers
+        .iter()
+        .copied()
+        .find(|l| {
+            l.name.eq_ignore_ascii_case("actions")
+                && l.properties.role == LayerRole::Normal
+                && l.properties.end_frame.is_none()
+                && l.keyframes.iter().all(|k| {
+                    k.elements.is_empty()
+                        && k.tween.is_none()
+                        && k.sound.is_none()
+                        && k.video.is_none()
+                })
+        })
+        .map(|l| l.id.as_str());
+
+    let mut per_layer_scripts: BTreeMap<&str, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
+    let mut synth_actions_scripts: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for fs in &timeline.scripts {
         let marker = match fs.script.language {
             ScriptLanguage::JavaScript => "/* neoflash:language=javascript */\n",
@@ -97,20 +139,48 @@ pub(super) fn write_dom_timeline_xml(
             ScriptLanguage::ActionScript2 => "/* neoflash:language=actionscript2 */\n",
             ScriptLanguage::ActionScript3 => "/* neoflash:language=actionscript3 */\n",
         };
-        scripts_by_frame
-            .entry(fs.frame)
-            .or_default()
-            .push(format!("{marker}{}", fs.script.source));
+        let encoded = format!("{marker}{}", fs.script.source);
+        let owned_target = fs.layer.as_deref().and_then(|lid| {
+            xfl_layers
+                .iter()
+                .copied()
+                .find(|l| l.id == lid && layer_can_host_script(l, fs.frame))
+                .map(|l| l.id.as_str())
+        });
+        if let Some(lid) = owned_target {
+            per_layer_scripts
+                .entry(lid)
+                .or_default()
+                .entry(fs.frame)
+                .or_default()
+                .push(encoded);
+        } else if let Some(act_id) = existing_actions_layer_id {
+            per_layer_scripts
+                .entry(act_id)
+                .or_default()
+                .entry(fs.frame)
+                .or_default()
+                .push(encoded);
+        } else {
+            synth_actions_scripts
+                .entry(fs.frame)
+                .or_default()
+                .push(encoded);
+        }
     }
 
-    let first_normal_idx = xfl_layers
+    let need_synth_layer = xfl_layers.is_empty() || !synth_actions_scripts.is_empty();
+    let xfl_offset = usize::from(need_synth_layer);
+    let id_to_xfl_idx: BTreeMap<&str, usize> = xfl_layers
         .iter()
-        .position(|l| l.properties.role != LayerRole::Folder);
+        .enumerate()
+        .map(|(i, l)| (l.id.as_str(), i + xfl_offset))
+        .collect();
 
-    if xfl_layers.is_empty() || (first_normal_idx.is_none() && !scripts_by_frame.is_empty()) {
+    if need_synth_layer {
         let synth_layer = Layer {
             id: "__nf_synth_actions_layer__".to_owned(),
-            name: if scripts_by_frame.is_empty() {
+            name: if synth_actions_scripts.is_empty() {
                 "Layer 1".to_owned()
             } else {
                 "Actions".to_owned()
@@ -126,9 +196,9 @@ pub(super) fn write_dom_timeline_xml(
         };
         out.push_str(&write_dom_layer_xml(
             &synth_layer,
-            timeline.frame_count.max(1),
+            effective_timeline_frames,
             &id_to_xfl_idx,
-            Some(&scripts_by_frame),
+            (!synth_actions_scripts.is_empty()).then_some(&synth_actions_scripts),
             project,
             symbol_lib_names,
             bitmap_names,
@@ -138,15 +208,11 @@ pub(super) fn write_dom_timeline_xml(
             &format!("{indent}    "),
         ));
     }
-    for (xfl_idx, layer) in xfl_layers.iter().copied().enumerate() {
-        let attach_scripts = if Some(xfl_idx) == first_normal_idx {
-            Some(&scripts_by_frame)
-        } else {
-            None
-        };
+    for layer in xfl_layers {
+        let attach_scripts = per_layer_scripts.get(layer.id.as_str());
         out.push_str(&write_dom_layer_xml(
             layer,
-            timeline.frame_count.max(1),
+            effective_timeline_frames,
             &id_to_xfl_idx,
             attach_scripts,
             project,

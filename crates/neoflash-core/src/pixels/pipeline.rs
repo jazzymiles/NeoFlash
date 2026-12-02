@@ -1,7 +1,7 @@
 //! Bulk transfer and original CPU image pipeline. All mutation remains in the
 //! premultiplied arena; temporary rasters and PNG output have separate bounds.
 use super::*;
-use crate::{ColorTransform, FilterSpec, filter_padding, filter_rgba};
+use crate::{ColorTransform, FilterSpec, filter_padding};
 use image::{ExtendedColorType, ImageEncoder};
 use std::io::Write;
 
@@ -202,26 +202,31 @@ impl PixelArena {
                 rgba[j..j + 4].copy_from_slice(&p);
             }
         }
-        let resolved_filter;
         let active_filter = if let Some(mut disp) = filter.as_displacement()
             && let Some(ref map_ref) = disp.map_bitmap
             && disp.map_rgba.is_empty()
         {
-            if let Ok(info) = self.info(map_ref)
+            let map_rgba: std::sync::Arc<[u8]> = if let Ok(info) = self.info(map_ref)
                 && !info.disposed
                 && let Ok(bytes) = self.pixels(map_ref)
             {
                 disp.map_width = info.width;
                 disp.map_height = info.height;
-                disp.map_rgba = bytes;
+                bytes.into()
+            } else {
+                (&[][..]).into()
+            };
+            crate::filters::RuntimeFilter::Displacement {
+                enabled: filter.is_enabled(),
+                spec: disp,
+                map_rgba,
             }
-            resolved_filter = FilterSpec::from_displacement(&disp);
-            &resolved_filter
         } else {
-            filter
+            crate::filters::RuntimeFilter::Spec(filter)
         };
-        let result = filter_rgba(w, h, &rgba, std::slice::from_ref(active_filter))
-            .map_err(|e| BitmapError(e.to_string()))?;
+        let result =
+            crate::filters::filter_rgba_resolved(w, h, &rgba, std::slice::from_ref(&active_filter))
+                .map_err(|e| BitmapError(e.to_string()))?;
         let b = self.live_mut(dst)?;
         let mut changed = false;
         for y in 0..affected.height {
@@ -660,6 +665,84 @@ fn invert_affine(m: [f64; 6]) -> Option<[f64; 6]> {
     ])
 }
 
+const MAX_RASTER_WORKING_BYTES: usize = 128 * 1024 * 1024;
+
+struct RasterWorkingBudget {
+    live_bytes: std::cell::Cell<usize>,
+    max_bytes: usize,
+}
+
+struct BudgetLease<'a> {
+    budget: &'a RasterWorkingBudget,
+    bytes: usize,
+}
+
+impl Drop for BudgetLease<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .live_bytes
+            .set(self.budget.live_bytes.get().saturating_sub(self.bytes));
+    }
+}
+
+struct TrackedCanvas<'a> {
+    buf: Vec<u8>,
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+    _lease: BudgetLease<'a>,
+}
+
+impl RasterWorkingBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            live_bytes: std::cell::Cell::new(0),
+            max_bytes,
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<BudgetLease<'_>, BitmapError> {
+        let next = self
+            .live_bytes
+            .get()
+            .checked_add(bytes)
+            .ok_or_else(|| error("image pipeline working memory overflow"))?;
+        if next > self.max_bytes {
+            return Err(error(
+                "image pipeline nested filter working memory exceeds 128 MiB budget",
+            ));
+        }
+        self.live_bytes.set(next);
+        Ok(BudgetLease {
+            budget: self,
+            bytes,
+        })
+    }
+
+    fn alloc_canvas(
+        &self,
+        x0: u32,
+        y0: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<TrackedCanvas<'_>, BitmapError> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| error("image pipeline canvas size overflow"))?;
+        let lease = self.reserve(len)?;
+        Ok(TrackedCanvas {
+            buf: vec![0u8; len],
+            x0,
+            y0,
+            width,
+            height,
+            _lease: lease,
+        })
+    }
+}
+
 impl crate::Player {
     /// Native CPU rasterizer for `RuntimeSnapshot` supporting dynamic `SimpleButton` states,
     /// rotated/skewed transforms, styled strokes (`hairline`, `caps`, `joints`, `miterLimit`,
@@ -682,8 +765,9 @@ impl crate::Player {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, BitmapError> {
+        use crate::geometry::hit_test_flattened_fill;
         use crate::runtime_graphics::{
-            BitmapPaint, LineCaps, LineJoints, LineScaleMode, hit_test_styled_stroke,
+            BitmapPaint, LineCaps, LineJoints, LineScaleMode, PreparedStyledStroke,
         };
         use crate::{ElementKind, MaskCoverage, RuntimeDrawItem, RuntimeDrawKind};
 
@@ -693,6 +777,45 @@ impl crate::Player {
         } else {
             MaskCoverage::new(project, &snapshot.clips).ok()
         };
+
+        // Pre-decode each referenced PixelRef once across all draws & alpha clips (`RT-78`).
+        let mut bitmap_cache: HashMap<PixelRef, std::sync::Arc<[u8]>> = HashMap::new();
+        let mut cache_pixel_ref = |pref: &PixelRef| {
+            if !bitmap_cache.contains_key(pref)
+                && let Ok(bytes) = self.bitmap_pixels(pref)
+            {
+                bitmap_cache.insert(pref.clone(), bytes.into());
+            }
+        };
+        for rc in &snapshot.clips {
+            if let Some(alpha_comps) = &rc.alpha_components {
+                for ac in alpha_comps {
+                    if let Some(bp) = &ac.fill_bitmap {
+                        cache_pixel_ref(&bp.pixel_ref);
+                    }
+                }
+            }
+        }
+        for draw in &snapshot.draws {
+            match &draw.item.kind {
+                RuntimeDrawKind::GradientPath {
+                    fill_bitmap,
+                    stroke_bitmap,
+                    ..
+                } => {
+                    if let Some(bp) = fill_bitmap {
+                        cache_pixel_ref(&bp.pixel_ref);
+                    }
+                    if let Some(bp) = stroke_bitmap {
+                        cache_pixel_ref(&bp.pixel_ref);
+                    }
+                }
+                RuntimeDrawKind::BitmapPixels { pixel_ref, .. } => {
+                    cache_pixel_ref(pixel_ref);
+                }
+                _ => {}
+            }
+        }
 
         let sample_rgba = |bytes: &[u8],
                            bw: u32,
@@ -759,19 +882,44 @@ impl crate::Player {
             [ch(0), ch(1), ch(2), a.round().clamp(0.0, 255.0) as u8]
         };
 
-        let sample_bitmap_paint = |bp: &BitmapPaint, lx: f64, ly: f64| -> [u8; 4] {
-            let Ok(bytes) = self.bitmap_pixels(&bp.pixel_ref) else {
-                return [0; 4];
-            };
+        #[derive(Clone)]
+        struct PreparedBitmapSampler {
+            bytes: std::sync::Arc<[u8]>,
+            width: u32,
+            height: u32,
+            inv: [f64; 6],
+            repeat: bool,
+            smoothing: bool,
+        }
+
+        let prepare_bitmap_paint = |bp: &BitmapPaint| -> Option<PreparedBitmapSampler> {
             if bp.width == 0 || bp.height == 0 {
-                return [0; 4];
+                return None;
             }
-            let Some(inv) = invert_affine(bp.matrix) else {
-                return [0; 4];
-            };
-            let bx = inv[0] * lx + inv[2] * ly + inv[4];
-            let by = inv[1] * lx + inv[3] * ly + inv[5];
-            sample_rgba(&bytes, bp.width, bp.height, bx, by, bp.repeat, bp.smoothing)
+            let bytes = bitmap_cache.get(&bp.pixel_ref)?.clone();
+            let inv = invert_affine(bp.matrix)?;
+            Some(PreparedBitmapSampler {
+                bytes,
+                width: bp.width,
+                height: bp.height,
+                inv,
+                repeat: bp.repeat,
+                smoothing: bp.smoothing,
+            })
+        };
+
+        let sample_prepared_bitmap = |pbp: &PreparedBitmapSampler, lx: f64, ly: f64| -> [u8; 4] {
+            let bx = pbp.inv[0] * lx + pbp.inv[2] * ly + pbp.inv[4];
+            let by = pbp.inv[1] * lx + pbp.inv[3] * ly + pbp.inv[5];
+            sample_rgba(
+                &pbp.bytes,
+                pbp.width,
+                pbp.height,
+                bx,
+                by,
+                pbp.repeat,
+                pbp.smoothing,
+            )
         };
 
         let paint_over_pixel = |dst: &mut [u8], straight_src: [u8; 4], clip_a: f64| {
@@ -789,8 +937,57 @@ impl crate::Player {
             blend_pixel(dst, sp, &raw, "normal", true);
         };
 
-        let clips_by_id: std::collections::HashMap<&str, &crate::RuntimeClip> =
-            snapshot.clips.iter().map(|c| (c.id.as_str(), c)).collect();
+        enum PreparedAlphaClipEntry {
+            Bitmap {
+                inv_m: Option<[f64; 6]>,
+                contours: Vec<crate::FlattenedContour>,
+                fill_rule: crate::FillRule,
+                sampler: Option<PreparedBitmapSampler>,
+                ct_mul_a: f64,
+                ct_off_a: f64,
+                alpha: f64,
+            },
+            CoverageFallback,
+        }
+
+        struct PreparedBitmapClip {
+            invert: bool,
+            entries: Vec<PreparedAlphaClipEntry>,
+        }
+
+        let mut prepared_bitmap_clips: HashMap<&str, PreparedBitmapClip> = HashMap::new();
+        for rc in &snapshot.clips {
+            if let Some(alpha_comps) = &rc.alpha_components
+                && alpha_comps.iter().any(|ac| ac.fill_bitmap.is_some())
+            {
+                let mut entries = Vec::with_capacity(alpha_comps.len());
+                for ac in alpha_comps {
+                    if let Some(bp) = &ac.fill_bitmap {
+                        let contours =
+                            crate::flatten_path(&ac.commands, crate::FlattenOptions::default())
+                                .unwrap_or_default();
+                        entries.push(PreparedAlphaClipEntry::Bitmap {
+                            inv_m: invert_affine(ac.matrix),
+                            contours,
+                            fill_rule: ac.fill_rule,
+                            sampler: prepare_bitmap_paint(bp),
+                            ct_mul_a: bp.color_transform.multipliers[3],
+                            ct_off_a: bp.color_transform.offsets[3],
+                            alpha: ac.alpha.clamp(0.0, 1.0),
+                        });
+                    } else {
+                        entries.push(PreparedAlphaClipEntry::CoverageFallback);
+                    }
+                }
+                prepared_bitmap_clips.insert(
+                    rc.id.as_str(),
+                    PreparedBitmapClip {
+                        invert: rc.invert,
+                        entries,
+                    },
+                );
+            }
+        }
 
         let clip_alpha_at = |clip_ids: &[String], deferred: &[String], px: f64, py: f64| -> f64 {
             if clip_ids.is_empty() {
@@ -801,48 +998,43 @@ impl crate::Player {
                 if deferred.contains(id) {
                     continue;
                 }
-                if let Some(rc) = clips_by_id.get(id.as_str())
-                    && let Some(alpha_comps) = &rc.alpha_components
-                    && alpha_comps.iter().any(|ac| ac.fill_bitmap.is_some())
-                {
+                if let Some(pbc) = prepared_bitmap_clips.get(id.as_str()) {
                     let mut comp_complement = 1.0;
-                    for ac in alpha_comps {
-                        let ca = if let Some(bp) = &ac.fill_bitmap {
-                            if let Some(inv_m) = invert_affine(ac.matrix) {
-                                let lx = inv_m[0] * px + inv_m[2] * py + inv_m[4];
-                                let ly = inv_m[1] * px + inv_m[3] * py + inv_m[5];
-                                if crate::hit_test_path(
-                                    &ac.commands,
-                                    ac.fill_rule,
-                                    [lx, ly],
-                                    true,
-                                    0.0,
-                                    Default::default(),
-                                )
-                                .unwrap_or(false)
-                                {
-                                    let rgba = sample_bitmap_paint(bp, lx, ly);
-                                    let ct_a = (f64::from(rgba[3])
-                                        * bp.color_transform.multipliers[3]
-                                        + bp.color_transform.offsets[3])
-                                        .clamp(0.0, 255.0)
-                                        / 255.0;
-                                    ct_a * ac.alpha.clamp(0.0, 1.0)
+                    for entry in &pbc.entries {
+                        let ca = match entry {
+                            PreparedAlphaClipEntry::Bitmap {
+                                inv_m,
+                                contours,
+                                fill_rule,
+                                sampler,
+                                ct_mul_a,
+                                ct_off_a,
+                                alpha,
+                            } => {
+                                if let (Some(inv), Some(pbp)) = (inv_m, sampler) {
+                                    let lx = inv[0] * px + inv[2] * py + inv[4];
+                                    let ly = inv[1] * px + inv[3] * py + inv[5];
+                                    if hit_test_flattened_fill(contours, *fill_rule, [lx, ly]) {
+                                        let rgba = sample_prepared_bitmap(pbp, lx, ly);
+                                        let ct_a = (f64::from(rgba[3]) * *ct_mul_a + *ct_off_a)
+                                            .clamp(0.0, 255.0)
+                                            / 255.0;
+                                        ct_a * *alpha
+                                    } else {
+                                        0.0
+                                    }
                                 } else {
                                     0.0
                                 }
-                            } else {
-                                0.0
                             }
-                        } else {
-                            coverage
+                            PreparedAlphaClipEntry::CoverageFallback => coverage
                                 .as_ref()
-                                .map_or(1.0, |cov| cov.alpha(std::slice::from_ref(id), [px, py]))
+                                .map_or(1.0, |cov| cov.alpha(std::slice::from_ref(id), [px, py])),
                         };
                         comp_complement *= 1.0 - ca.clamp(0.0, 1.0);
                     }
                     let union_a = 1.0 - comp_complement;
-                    total *= if rc.invert { 1.0 - union_a } else { union_a };
+                    total *= if pbc.invert { 1.0 - union_a } else { union_a };
                 } else {
                     total *= coverage
                         .as_ref()
@@ -877,16 +1069,70 @@ impl crate::Player {
                 (x0, y0, x1, y1)
             };
 
-        let paint_item = |buf: &mut [u8], item: &RuntimeDrawItem, deferred_clips: &[String]| {
+        enum PreparedDrawShape<'a> {
+            Skip,
+            Rect {
+                rw: f64,
+                rh: f64,
+                sw: f64,
+                fill: [u8; 4],
+                stroke: [u8; 4],
+            },
+            Ellipse {
+                cx: f64,
+                cy: f64,
+                sw: f64,
+                fill: [u8; 4],
+                stroke: [u8; 4],
+            },
+            VectorPath {
+                contours: Vec<crate::FlattenedContour>,
+                fill_rule: crate::FillRule,
+                has_fill: bool,
+                fill: [u8; 4],
+                fill_gradient: Option<&'a crate::GradientPaint>,
+                fill_bitmap: Option<PreparedBitmapSampler>,
+                stroke_geom: Option<PreparedStyledStroke>,
+                stroke: [u8; 4],
+                stroke_gradient: Option<&'a crate::GradientPaint>,
+                stroke_bitmap: Option<PreparedBitmapSampler>,
+                hint_dx: f64,
+                hint_dy: f64,
+            },
+            Bitmap {
+                bytes: std::sync::Arc<[u8]>,
+                bw: u32,
+                bh: u32,
+                smoothing: bool,
+                color_transform: crate::ColorTransform,
+            },
+        }
+
+        struct PreparedDrawItem<'a> {
+            item: &'a RuntimeDrawItem,
+            inv: [f64; 6],
+            bbox: (u32, u32, u32, u32),
+            shape: PreparedDrawShape<'a>,
+        }
+
+        let mut prepared_draws: Vec<PreparedDrawItem<'_>> =
+            Vec::with_capacity(snapshot.draws.len());
+        for item in &snapshot.draws {
             let m = item.item.transform;
             let Some(inv) = invert_affine(m) else {
-                return;
+                prepared_draws.push(PreparedDrawItem {
+                    item,
+                    inv: [0.0; 6],
+                    bbox: (0, 0, 0, 0),
+                    shape: PreparedDrawShape::Skip,
+                });
+                continue;
             };
             let sx = m[0].hypot(m[1]);
             let sy = m[2].hypot(m[3]);
             let avg_scale = ((sx + sy) * 0.5).max(1e-6);
 
-            match &item.item.kind {
+            let (bbox, shape) = match &item.item.kind {
                 RuntimeDrawKind::Element(el) => match el {
                     ElementKind::Rectangle {
                         width: rw,
@@ -900,32 +1146,16 @@ impl crate::Player {
                         } else {
                             0.0
                         };
-                        let (x0, y0, x1, y1) = world_bbox(m, -sw, -sw, *rw + sw, *rh + sw, 2.0);
-                        for py in y0..y1 {
-                            for px in x0..x1 {
-                                let wx = f64::from(px) + 0.5;
-                                let wy = f64::from(py) + 0.5;
-                                let ca = clip_alpha_at(&item.clip_ids, deferred_clips, wx, wy);
-                                if ca <= 0.0 {
-                                    continue;
-                                }
-                                let lx = inv[0] * wx + inv[2] * wy + inv[4];
-                                let ly = inv[1] * wx + inv[3] * wy + inv[5];
-                                let idx = (py as usize * width as usize + px as usize) * 4;
-                                if fill[3] > 0 && lx >= 0.0 && ly >= 0.0 && lx <= *rw && ly <= *rh {
-                                    paint_over_pixel(&mut buf[idx..idx + 4], *fill, ca);
-                                }
-                                if sw > 0.0
-                                    && lx >= -sw
-                                    && ly >= -sw
-                                    && lx <= *rw + sw
-                                    && ly <= *rh + sw
-                                    && !(lx > sw && ly > sw && lx < *rw - sw && ly < *rh - sw)
-                                {
-                                    paint_over_pixel(&mut buf[idx..idx + 4], *stroke, ca);
-                                }
-                            }
-                        }
+                        (
+                            world_bbox(m, -sw, -sw, *rw + sw, *rh + sw, 2.0),
+                            PreparedDrawShape::Rect {
+                                rw: *rw,
+                                rh: *rh,
+                                sw,
+                                fill: *fill,
+                                stroke: *stroke,
+                            },
+                        )
                     }
                     ElementKind::Ellipse {
                         width: ew,
@@ -935,41 +1165,23 @@ impl crate::Player {
                         stroke_width,
                     } => {
                         if *ew <= 0.0 || *eh <= 0.0 {
-                            return;
-                        }
-                        let sw = if *stroke_width > 0.0 && stroke[3] > 0 {
-                            *stroke_width * 0.5
+                            ((0, 0, 0, 0), PreparedDrawShape::Skip)
                         } else {
-                            0.0
-                        };
-                        let (x0, y0, x1, y1) = world_bbox(m, -sw, -sw, *ew + sw, *eh + sw, 2.0);
-                        let (cx, cy) = (*ew * 0.5, *eh * 0.5);
-                        let in_el = |lx: f64, ly: f64, rx: f64, ry: f64| {
-                            rx > 0.0
-                                && ry > 0.0
-                                && ((lx - cx) / rx).powi(2) + ((ly - cy) / ry).powi(2) <= 1.0
-                        };
-                        for py in y0..y1 {
-                            for px in x0..x1 {
-                                let wx = f64::from(px) + 0.5;
-                                let wy = f64::from(py) + 0.5;
-                                let ca = clip_alpha_at(&item.clip_ids, deferred_clips, wx, wy);
-                                if ca <= 0.0 {
-                                    continue;
-                                }
-                                let lx = inv[0] * wx + inv[2] * wy + inv[4];
-                                let ly = inv[1] * wx + inv[3] * wy + inv[5];
-                                let idx = (py as usize * width as usize + px as usize) * 4;
-                                if fill[3] > 0 && in_el(lx, ly, cx, cy) {
-                                    paint_over_pixel(&mut buf[idx..idx + 4], *fill, ca);
-                                }
-                                if sw > 0.0
-                                    && in_el(lx, ly, cx + sw, cy + sw)
-                                    && !in_el(lx, ly, cx - sw, cy - sw)
-                                {
-                                    paint_over_pixel(&mut buf[idx..idx + 4], *stroke, ca);
-                                }
-                            }
+                            let sw = if *stroke_width > 0.0 && stroke[3] > 0 {
+                                *stroke_width * 0.5
+                            } else {
+                                0.0
+                            };
+                            (
+                                world_bbox(m, -sw, -sw, *ew + sw, *eh + sw, 2.0),
+                                PreparedDrawShape::Ellipse {
+                                    cx: *ew * 0.5,
+                                    cy: *eh * 0.5,
+                                    sw,
+                                    fill: *fill,
+                                    stroke: *stroke,
+                                },
+                            )
                         }
                     }
                     ElementKind::Path {
@@ -979,50 +1191,42 @@ impl crate::Player {
                         stroke,
                         stroke_width,
                     } => {
-                        let Ok(Some(pb)) = crate::geometry::path_bounds(commands) else {
-                            return;
-                        };
-                        let pad = *stroke_width * sx.max(sy) + 2.0;
-                        let (x0, y0, x1, y1) =
-                            world_bbox(m, pb.x_min, pb.y_min, pb.x_max, pb.y_max, pad);
-                        for py in y0..y1 {
-                            for px in x0..x1 {
-                                let wx = f64::from(px) + 0.5;
-                                let wy = f64::from(py) + 0.5;
-                                let ca = clip_alpha_at(&item.clip_ids, deferred_clips, wx, wy);
-                                if ca <= 0.0 {
-                                    continue;
-                                }
-                                let lx = inv[0] * wx + inv[2] * wy + inv[4];
-                                let ly = inv[1] * wx + inv[3] * wy + inv[5];
-                                let idx = (py as usize * width as usize + px as usize) * 4;
-                                if fill[3] > 0
-                                    && crate::hit_test_path(
-                                        commands,
-                                        *fill_rule,
-                                        [lx, ly],
-                                        true,
-                                        0.0,
-                                        Default::default(),
-                                    )
-                                    .unwrap_or(false)
-                                {
-                                    paint_over_pixel(&mut buf[idx..idx + 4], *fill, ca);
-                                }
-                                if *stroke_width > 0.0
-                                    && stroke[3] > 0
-                                    && hit_test_styled_stroke(
-                                        commands,
-                                        [lx, ly],
-                                        *stroke_width,
-                                        LineCaps::Round,
-                                        LineJoints::Round,
-                                        3.0,
-                                    )
-                                {
-                                    paint_over_pixel(&mut buf[idx..idx + 4], *stroke, ca);
-                                }
-                            }
+                        if let Ok(Some(pb)) = crate::geometry::path_bounds(commands)
+                            && let Ok(contours) =
+                                crate::flatten_path(commands, crate::FlattenOptions::default())
+                        {
+                            let pad = *stroke_width * sx.max(sy) + 2.0;
+                            let has_fill = fill[3] > 0;
+                            let stroke_geom = if *stroke_width > 0.0 && stroke[3] > 0 {
+                                PreparedStyledStroke::from_contours(
+                                    &contours,
+                                    *stroke_width,
+                                    LineCaps::Round,
+                                    LineJoints::Round,
+                                    3.0,
+                                )
+                            } else {
+                                None
+                            };
+                            (
+                                world_bbox(m, pb.x_min, pb.y_min, pb.x_max, pb.y_max, pad),
+                                PreparedDrawShape::VectorPath {
+                                    contours,
+                                    fill_rule: *fill_rule,
+                                    has_fill,
+                                    fill: *fill,
+                                    fill_gradient: None,
+                                    fill_bitmap: None,
+                                    stroke_geom,
+                                    stroke: *stroke,
+                                    stroke_gradient: None,
+                                    stroke_bitmap: None,
+                                    hint_dx: 0.0,
+                                    hint_dy: 0.0,
+                                },
+                            )
+                        } else {
+                            ((0, 0, 0, 0), PreparedDrawShape::Skip)
                         }
                     }
                     ElementKind::PaintedPath {
@@ -1034,58 +1238,47 @@ impl crate::Player {
                         stroke_gradient,
                         stroke_width,
                     } => {
-                        let Ok(Some(pb)) = crate::geometry::path_bounds(commands) else {
-                            return;
-                        };
-                        let pad = *stroke_width * sx.max(sy) + 2.0;
-                        let (x0, y0, x1, y1) =
-                            world_bbox(m, pb.x_min, pb.y_min, pb.x_max, pb.y_max, pad);
-                        for py in y0..y1 {
-                            for px in x0..x1 {
-                                let wx = f64::from(px) + 0.5;
-                                let wy = f64::from(py) + 0.5;
-                                let ca = clip_alpha_at(&item.clip_ids, deferred_clips, wx, wy);
-                                if ca <= 0.0 {
-                                    continue;
-                                }
-                                let lx = inv[0] * wx + inv[2] * wy + inv[4];
-                                let ly = inv[1] * wx + inv[3] * wy + inv[5];
-                                let idx = (py as usize * width as usize + px as usize) * 4;
-                                if (fill[3] > 0 || fill_gradient.is_some())
-                                    && crate::hit_test_path(
-                                        commands,
-                                        *fill_rule,
-                                        [lx, ly],
-                                        true,
-                                        0.0,
-                                        Default::default(),
-                                    )
-                                    .unwrap_or(false)
-                                {
-                                    let c =
-                                        fill_gradient.as_ref().map_or(*fill, |g| g.sample(lx, ly));
-                                    paint_over_pixel(&mut buf[idx..idx + 4], c, ca);
-                                }
-                                if *stroke_width > 0.0
-                                    && (stroke[3] > 0 || stroke_gradient.is_some())
-                                    && hit_test_styled_stroke(
-                                        commands,
-                                        [lx, ly],
-                                        *stroke_width,
-                                        LineCaps::Round,
-                                        LineJoints::Round,
-                                        3.0,
-                                    )
-                                {
-                                    let c = stroke_gradient
-                                        .as_ref()
-                                        .map_or(*stroke, |g| g.sample(lx, ly));
-                                    paint_over_pixel(&mut buf[idx..idx + 4], c, ca);
-                                }
-                            }
+                        if let Ok(Some(pb)) = crate::geometry::path_bounds(commands)
+                            && let Ok(contours) =
+                                crate::flatten_path(commands, crate::FlattenOptions::default())
+                        {
+                            let pad = *stroke_width * sx.max(sy) + 2.0;
+                            let has_fill = fill[3] > 0 || fill_gradient.is_some();
+                            let stroke_geom = if *stroke_width > 0.0
+                                && (stroke[3] > 0 || stroke_gradient.is_some())
+                            {
+                                PreparedStyledStroke::from_contours(
+                                    &contours,
+                                    *stroke_width,
+                                    LineCaps::Round,
+                                    LineJoints::Round,
+                                    3.0,
+                                )
+                            } else {
+                                None
+                            };
+                            (
+                                world_bbox(m, pb.x_min, pb.y_min, pb.x_max, pb.y_max, pad),
+                                PreparedDrawShape::VectorPath {
+                                    contours,
+                                    fill_rule: *fill_rule,
+                                    has_fill,
+                                    fill: *fill,
+                                    fill_gradient: fill_gradient.as_ref(),
+                                    fill_bitmap: None,
+                                    stroke_geom,
+                                    stroke: *stroke,
+                                    stroke_gradient: stroke_gradient.as_ref(),
+                                    stroke_bitmap: None,
+                                    hint_dx: 0.0,
+                                    hint_dy: 0.0,
+                                },
+                            )
+                        } else {
+                            ((0, 0, 0, 0), PreparedDrawShape::Skip)
                         }
                     }
-                    _ => {}
+                    _ => ((0, 0, 0, 0), PreparedDrawShape::Skip),
                 },
                 RuntimeDrawKind::GradientPath {
                     commands,
@@ -1104,99 +1297,74 @@ impl crate::Player {
                     stroke_scale_mode,
                     stroke_hairline,
                 } => {
-                    let Ok(Some(pb)) = crate::geometry::path_bounds(commands) else {
-                        return;
-                    };
-                    let has_fill = fill[3] > 0 || fill_gradient.is_some() || fill_bitmap.is_some();
-                    let has_stroke = (*stroke_width > 0.0 || *stroke_hairline)
-                        && (stroke[3] > 0 || stroke_gradient.is_some() || stroke_bitmap.is_some());
-                    let eff_local_w = if *stroke_hairline {
-                        1.0 / avg_scale
-                    } else {
-                        match stroke_scale_mode {
-                            LineScaleMode::Normal => *stroke_width,
-                            LineScaleMode::None => *stroke_width / avg_scale,
-                            LineScaleMode::Horizontal => *stroke_width * sx / avg_scale,
-                            LineScaleMode::Vertical => *stroke_width * sy / avg_scale,
-                        }
-                    };
-                    let world_sw = eff_local_w * avg_scale;
-                    let pad = world_sw * (*stroke_miter_limit).max(1.5) + 2.0;
-                    let (x0, y0, x1, y1) =
-                        world_bbox(m, pb.x_min, pb.y_min, pb.x_max, pb.y_max, pad);
-
-                    // When pixelHinting is enabled and the matrix is axis-aligned, align odd integer
-                    // world stroke thickness to pixel centers (+0.5) so 1px lines hit a single row/column.
-                    let (hint_dx, hint_dy) =
-                        if *stroke_pixel_hinting && m[1].abs() < 1e-6 && m[2].abs() < 1e-6 {
-                            let odd = (world_sw.round() as i64) % 2 == 1;
-                            let snap_delta = |t: f64| {
-                                if odd {
-                                    t.floor() + 0.5 - t
-                                } else {
-                                    t.round() - t
-                                }
-                            };
-                            (snap_delta(m[4]), snap_delta(m[5]))
+                    if let Ok(Some(pb)) = crate::geometry::path_bounds(commands)
+                        && let Ok(contours) =
+                            crate::flatten_path(commands, crate::FlattenOptions::default())
+                    {
+                        let has_fill =
+                            fill[3] > 0 || fill_gradient.is_some() || fill_bitmap.is_some();
+                        let has_stroke = (*stroke_width > 0.0 || *stroke_hairline)
+                            && (stroke[3] > 0
+                                || stroke_gradient.is_some()
+                                || stroke_bitmap.is_some());
+                        let eff_local_w = if *stroke_hairline {
+                            1.0 / avg_scale
                         } else {
-                            (0.0, 0.0)
+                            match stroke_scale_mode {
+                                LineScaleMode::Normal => *stroke_width,
+                                LineScaleMode::None => *stroke_width / avg_scale,
+                                LineScaleMode::Horizontal => *stroke_width * sx / avg_scale,
+                                LineScaleMode::Vertical => *stroke_width * sy / avg_scale,
+                            }
                         };
-
-                    for py in y0..y1 {
-                        for px in x0..x1 {
-                            let wx = f64::from(px) + 0.5;
-                            let wy = f64::from(py) + 0.5;
-                            let ca = clip_alpha_at(&item.clip_ids, deferred_clips, wx, wy);
-                            if ca <= 0.0 {
-                                continue;
-                            }
-                            let lx = inv[0] * wx + inv[2] * wy + inv[4];
-                            let ly = inv[1] * wx + inv[3] * wy + inv[5];
-                            let idx = (py as usize * width as usize + px as usize) * 4;
-                            if has_fill
-                                && crate::hit_test_path(
-                                    commands,
-                                    *fill_rule,
-                                    [lx, ly],
-                                    true,
-                                    0.0,
-                                    Default::default(),
-                                )
-                                .unwrap_or(false)
-                            {
-                                let color = if let Some(grad) = fill_gradient {
-                                    grad.sample(lx, ly)
-                                } else if let Some(bp) = fill_bitmap {
-                                    sample_bitmap_paint(bp, lx, ly)
-                                } else {
-                                    *fill
-                                };
-                                paint_over_pixel(&mut buf[idx..idx + 4], color, ca);
-                            }
-                            if has_stroke {
-                                let slx =
-                                    inv[0] * (wx - hint_dx) + inv[2] * (wy - hint_dy) + inv[4];
-                                let sly =
-                                    inv[1] * (wx - hint_dx) + inv[3] * (wy - hint_dy) + inv[5];
-                                if hit_test_styled_stroke(
-                                    commands,
-                                    [slx, sly],
-                                    eff_local_w,
-                                    *stroke_caps,
-                                    *stroke_joints,
-                                    *stroke_miter_limit,
-                                ) {
-                                    let color = if let Some(grad) = stroke_gradient {
-                                        grad.sample(slx, sly)
-                                    } else if let Some(bp) = stroke_bitmap {
-                                        sample_bitmap_paint(bp, slx, sly)
+                        let world_sw = eff_local_w * avg_scale;
+                        let pad = world_sw * (*stroke_miter_limit).max(1.5) + 2.0;
+                        let (hint_dx, hint_dy) =
+                            if *stroke_pixel_hinting && m[1].abs() < 1e-6 && m[2].abs() < 1e-6 {
+                                let odd = (world_sw.round() as i64) % 2 == 1;
+                                let snap_delta = |t: f64| {
+                                    if odd {
+                                        t.floor() + 0.5 - t
                                     } else {
-                                        *stroke
-                                    };
-                                    paint_over_pixel(&mut buf[idx..idx + 4], color, ca);
-                                }
-                            }
-                        }
+                                        t.round() - t
+                                    }
+                                };
+                                (snap_delta(m[4]), snap_delta(m[5]))
+                            } else {
+                                (0.0, 0.0)
+                            };
+                        let stroke_geom = if has_stroke {
+                            PreparedStyledStroke::from_contours(
+                                &contours,
+                                eff_local_w,
+                                *stroke_caps,
+                                *stroke_joints,
+                                *stroke_miter_limit,
+                            )
+                        } else {
+                            None
+                        };
+                        (
+                            world_bbox(m, pb.x_min, pb.y_min, pb.x_max, pb.y_max, pad),
+                            PreparedDrawShape::VectorPath {
+                                contours,
+                                fill_rule: *fill_rule,
+                                has_fill,
+                                fill: *fill,
+                                fill_gradient: fill_gradient.as_ref(),
+                                fill_bitmap: fill_bitmap.as_ref().and_then(prepare_bitmap_paint),
+                                stroke_geom,
+                                stroke: *stroke,
+                                stroke_gradient: stroke_gradient.as_ref(),
+                                stroke_bitmap: stroke_bitmap
+                                    .as_deref()
+                                    .and_then(prepare_bitmap_paint),
+                                hint_dx,
+                                hint_dy,
+                            },
+                        )
+                    } else {
+                        ((0, 0, 0, 0), PreparedDrawShape::Skip)
                     }
                 }
                 RuntimeDrawKind::BitmapPixels {
@@ -1207,19 +1375,188 @@ impl crate::Player {
                     color_transform,
                     ..
                 } => {
-                    let Ok(bytes) = self.bitmap_pixels(pixel_ref) else {
-                        return;
-                    };
                     if *bw == 0 || *bh == 0 {
-                        return;
+                        ((0, 0, 0, 0), PreparedDrawShape::Skip)
+                    } else if let Some(bytes) = bitmap_cache.get(pixel_ref).cloned() {
+                        (
+                            world_bbox(m, 0.0, 0.0, f64::from(*bw), f64::from(*bh), 2.0),
+                            PreparedDrawShape::Bitmap {
+                                bytes,
+                                bw: *bw,
+                                bh: *bh,
+                                smoothing: *bmp_smooth,
+                                color_transform: *color_transform,
+                            },
+                        )
+                    } else {
+                        ((0, 0, 0, 0), PreparedDrawShape::Skip)
                     }
-                    let (x0, y0, x1, y1) =
-                        world_bbox(m, 0.0, 0.0, f64::from(*bw), f64::from(*bh), 2.0);
+                }
+                _ => ((0, 0, 0, 0), PreparedDrawShape::Skip),
+            };
+            prepared_draws.push(PreparedDrawItem {
+                item,
+                inv,
+                bbox,
+                shape,
+            });
+        }
+
+        let paint_prepared = |canvas: &mut TrackedCanvas<'_>,
+                              pdraw: &PreparedDrawItem<'_>,
+                              deferred_clips: &[String]| {
+            let (ix0, iy0, ix1, iy1) = pdraw.bbox;
+            let cx0 = canvas.x0;
+            let cy0 = canvas.y0;
+            let cx1 = cx0 + canvas.width;
+            let cy1 = cy0 + canvas.height;
+            let x0 = ix0.max(cx0);
+            let y0 = iy0.max(cy0);
+            let x1 = ix1.min(cx1);
+            let y1 = iy1.min(cy1);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let inv = pdraw.inv;
+            let stride = canvas.width as usize;
+
+            match &pdraw.shape {
+                PreparedDrawShape::Skip => {}
+                PreparedDrawShape::Rect {
+                    rw,
+                    rh,
+                    sw,
+                    fill,
+                    stroke,
+                } => {
                     for py in y0..y1 {
                         for px in x0..x1 {
                             let wx = f64::from(px) + 0.5;
                             let wy = f64::from(py) + 0.5;
-                            let ca = clip_alpha_at(&item.clip_ids, deferred_clips, wx, wy);
+                            let ca = clip_alpha_at(&pdraw.item.clip_ids, deferred_clips, wx, wy);
+                            if ca <= 0.0 {
+                                continue;
+                            }
+                            let lx = inv[0] * wx + inv[2] * wy + inv[4];
+                            let ly = inv[1] * wx + inv[3] * wy + inv[5];
+                            let idx = ((py - cy0) as usize * stride + (px - cx0) as usize) * 4;
+                            if fill[3] > 0 && lx >= 0.0 && ly >= 0.0 && lx <= *rw && ly <= *rh {
+                                paint_over_pixel(&mut canvas.buf[idx..idx + 4], *fill, ca);
+                            }
+                            if *sw > 0.0
+                                && lx >= -*sw
+                                && ly >= -*sw
+                                && lx <= *rw + *sw
+                                && ly <= *rh + *sw
+                                && !(lx > *sw && ly > *sw && lx < *rw - *sw && ly < *rh - *sw)
+                            {
+                                paint_over_pixel(&mut canvas.buf[idx..idx + 4], *stroke, ca);
+                            }
+                        }
+                    }
+                }
+                PreparedDrawShape::Ellipse {
+                    cx,
+                    cy,
+                    sw,
+                    fill,
+                    stroke,
+                } => {
+                    let in_el = |lx: f64, ly: f64, rx: f64, ry: f64| {
+                        rx > 0.0
+                            && ry > 0.0
+                            && ((lx - *cx) / rx).powi(2) + ((ly - *cy) / ry).powi(2) <= 1.0
+                    };
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let wx = f64::from(px) + 0.5;
+                            let wy = f64::from(py) + 0.5;
+                            let ca = clip_alpha_at(&pdraw.item.clip_ids, deferred_clips, wx, wy);
+                            if ca <= 0.0 {
+                                continue;
+                            }
+                            let lx = inv[0] * wx + inv[2] * wy + inv[4];
+                            let ly = inv[1] * wx + inv[3] * wy + inv[5];
+                            let idx = ((py - cy0) as usize * stride + (px - cx0) as usize) * 4;
+                            if fill[3] > 0 && in_el(lx, ly, *cx, *cy) {
+                                paint_over_pixel(&mut canvas.buf[idx..idx + 4], *fill, ca);
+                            }
+                            if *sw > 0.0
+                                && in_el(lx, ly, *cx + *sw, *cy + *sw)
+                                && !in_el(lx, ly, *cx - *sw, *cy - *sw)
+                            {
+                                paint_over_pixel(&mut canvas.buf[idx..idx + 4], *stroke, ca);
+                            }
+                        }
+                    }
+                }
+                PreparedDrawShape::VectorPath {
+                    contours,
+                    fill_rule,
+                    has_fill,
+                    fill,
+                    fill_gradient,
+                    fill_bitmap,
+                    stroke_geom,
+                    stroke,
+                    stroke_gradient,
+                    stroke_bitmap,
+                    hint_dx,
+                    hint_dy,
+                } => {
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let wx = f64::from(px) + 0.5;
+                            let wy = f64::from(py) + 0.5;
+                            let ca = clip_alpha_at(&pdraw.item.clip_ids, deferred_clips, wx, wy);
+                            if ca <= 0.0 {
+                                continue;
+                            }
+                            let lx = inv[0] * wx + inv[2] * wy + inv[4];
+                            let ly = inv[1] * wx + inv[3] * wy + inv[5];
+                            let idx = ((py - cy0) as usize * stride + (px - cx0) as usize) * 4;
+                            if *has_fill && hit_test_flattened_fill(contours, *fill_rule, [lx, ly])
+                            {
+                                let color = if let Some(grad) = fill_gradient {
+                                    grad.sample(lx, ly)
+                                } else if let Some(pbp) = fill_bitmap {
+                                    sample_prepared_bitmap(pbp, lx, ly)
+                                } else {
+                                    *fill
+                                };
+                                paint_over_pixel(&mut canvas.buf[idx..idx + 4], color, ca);
+                            }
+                            if let Some(sgeom) = stroke_geom {
+                                let slx =
+                                    inv[0] * (wx - *hint_dx) + inv[2] * (wy - *hint_dy) + inv[4];
+                                let sly =
+                                    inv[1] * (wx - *hint_dx) + inv[3] * (wy - *hint_dy) + inv[5];
+                                if sgeom.contains([slx, sly]) {
+                                    let color = if let Some(grad) = stroke_gradient {
+                                        grad.sample(slx, sly)
+                                    } else if let Some(pbp) = stroke_bitmap {
+                                        sample_prepared_bitmap(pbp, slx, sly)
+                                    } else {
+                                        *stroke
+                                    };
+                                    paint_over_pixel(&mut canvas.buf[idx..idx + 4], color, ca);
+                                }
+                            }
+                        }
+                    }
+                }
+                PreparedDrawShape::Bitmap {
+                    bytes,
+                    bw,
+                    bh,
+                    smoothing,
+                    color_transform,
+                } => {
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let wx = f64::from(px) + 0.5;
+                            let wy = f64::from(py) + 0.5;
+                            let ca = clip_alpha_at(&pdraw.item.clip_ids, deferred_clips, wx, wy);
                             if ca <= 0.0 {
                                 continue;
                             }
@@ -1227,29 +1564,28 @@ impl crate::Player {
                             let ly = inv[1] * wx + inv[3] * wy + inv[5];
                             if lx >= 0.0 && ly >= 0.0 && lx < f64::from(*bw) && ly < f64::from(*bh)
                             {
-                                let src = sample_rgba(&bytes, *bw, *bh, lx, ly, false, *bmp_smooth);
+                                let src = sample_rgba(bytes, *bw, *bh, lx, ly, false, *smoothing);
                                 let c = color_transform.apply(src);
-                                let idx = (py as usize * width as usize + px as usize) * 4;
-                                paint_over_pixel(&mut buf[idx..idx + 4], c, ca);
+                                let idx = ((py - cy0) as usize * stride + (px - cx0) as usize) * 4;
+                                paint_over_pixel(&mut canvas.buf[idx..idx + 4], c, ca);
                             }
                         }
                     }
                 }
-                _ => {}
             }
         };
 
+        let budget = RasterWorkingBudget::new(MAX_RASTER_WORKING_BYTES);
         let pixel_len = width as usize * height as usize * 4;
         if snapshot.filter_groups.is_empty() {
-            let mut root_buf = vec![0u8; pixel_len];
-            for item in &snapshot.draws {
-                paint_item(&mut root_buf, item, &[]);
+            let mut root_canvas = budget.alloc_canvas(0, 0, width, height)?;
+            for pdraw in &prepared_draws {
+                paint_prepared(&mut root_canvas, pdraw, &[]);
             }
-            let mut out = Vec::with_capacity(pixel_len);
-            for p in root_buf.as_chunks::<4>().0 {
-                out.extend_from_slice(&straight(p));
+            for p in root_canvas.buf.as_chunks_mut::<4>().0 {
+                *p = straight(p);
             }
-            return Ok(out);
+            return Ok(std::mem::take(&mut root_canvas.buf));
         }
 
         #[derive(Clone)]
@@ -1265,6 +1601,7 @@ impl crate::Player {
             composite_operation: String,
             opaque_background: Option<[u8; 4]>,
             entries: Vec<Entry>,
+            bounds: (u32, u32, u32, u32),
         }
 
         let mut nodes = vec![GroupNode {
@@ -1275,6 +1612,7 @@ impl crate::Player {
             composite_operation: "source-over".into(),
             opaque_background: None,
             entries: vec![],
+            bounds: (0, 0, width, height),
         }];
         let mut id_to_idx: HashMap<String, usize> = HashMap::new();
         for g in &snapshot.filter_groups {
@@ -1288,6 +1626,7 @@ impl crate::Player {
                 composite_operation: g.composite_operation.clone(),
                 opaque_background: g.opaque_background,
                 entries: vec![],
+                bounds: (width, height, 0, 0),
             });
         }
         let ancestry = |nodes: &[GroupNode], filter_id: Option<&String>| -> Vec<usize> {
@@ -1328,35 +1667,143 @@ impl crate::Player {
             previous = chain;
         }
 
-        type PaintItemFn<'a> = dyn Fn(&mut [u8], &RuntimeDrawItem, &[String]) + 'a;
+        // Compute tight geometry + filter-padding bounds bottom-up for every GroupNode (`RT-79`).
+        fn compute_group_bounds(
+            node_idx: usize,
+            nodes: &mut [GroupNode],
+            prepared_draws: &[PreparedDrawItem<'_>],
+            full_w: u32,
+            full_h: u32,
+        ) -> (u32, u32, u32, u32) {
+            let entries = nodes[node_idx].entries.clone();
+            let mut bx0 = full_w;
+            let mut by0 = full_h;
+            let mut bx1 = 0u32;
+            let mut by1 = 0u32;
+            for entry in &entries {
+                let (ex0, ey0, ex1, ey1) = match entry {
+                    Entry::Item(i) => prepared_draws[*i].bbox,
+                    Entry::Group(child_idx) => {
+                        compute_group_bounds(*child_idx, nodes, prepared_draws, full_w, full_h)
+                    }
+                };
+                if ex0 < ex1 && ey0 < ey1 {
+                    bx0 = bx0.min(ex0);
+                    by0 = by0.min(ey0);
+                    bx1 = bx1.max(ex1);
+                    by1 = by1.max(ey1);
+                }
+            }
+            if node_idx == 0 {
+                let full = (0, 0, full_w, full_h);
+                nodes[node_idx].bounds = full;
+                return full;
+            }
+            let node = &nodes[node_idx];
+            let needs_full_canvas = node.opaque_background.is_some()
+                || matches!(
+                    operation_to_blend_mode(&node.composite_operation),
+                    "alpha" | "erase"
+                )
+                || node.filters.iter().any(|f| {
+                    if !f.is_enabled() {
+                        return false;
+                    }
+                    if f.as_displacement().is_some() || f.as_shader().is_some() {
+                        return true;
+                    }
+                    match f {
+                        FilterSpec::ColorMatrix { matrix } => matrix[19] > 0.0,
+                        FilterSpec::Convolution {
+                            preserve_alpha,
+                            bias,
+                            alpha,
+                            ..
+                        } => !*preserve_alpha && (*bias > 0.0 || *alpha > 0.0),
+                        _ => false,
+                    }
+                });
+            let resolved = if needs_full_canvas {
+                (0, 0, full_w, full_h)
+            } else if bx0 >= bx1 || by0 >= by1 {
+                (0, 0, 0, 0)
+            } else {
+                let pad = crate::filters::filter_padding(&node.filters).unwrap_or_default();
+                let mut conv_pad_x = 0u32;
+                let mut conv_pad_y = 0u32;
+                for f in &node.filters {
+                    if f.is_enabled()
+                        && let FilterSpec::Convolution {
+                            matrix_x, matrix_y, ..
+                        } = f
+                    {
+                        conv_pad_x += u32::from(*matrix_x) / 2;
+                        conv_pad_y += u32::from(*matrix_y) / 2;
+                    }
+                }
+                (
+                    bx0.saturating_sub(pad.left.saturating_add(conv_pad_x)),
+                    by0.saturating_sub(pad.top.saturating_add(conv_pad_y)),
+                    bx1.saturating_add(pad.right.saturating_add(conv_pad_x))
+                        .min(full_w),
+                    by1.saturating_add(pad.bottom.saturating_add(conv_pad_y))
+                        .min(full_h),
+                )
+            };
+            nodes[node_idx].bounds = resolved;
+            resolved
+        }
+        compute_group_bounds(0, &mut nodes, &prepared_draws, width, height);
+
+        type PaintPreparedFn<'a, 'b> =
+            dyn Fn(&mut TrackedCanvas<'b>, &PreparedDrawItem<'a>, &[String]) + 'a;
         type ClipAlphaFn<'a> = dyn Fn(&[String], &[String], f64, f64) -> f64 + 'a;
 
-        struct RenderNodeCtx<'a> {
+        struct RenderNodeCtx<'a, 'b> {
             nodes: &'a [GroupNode],
-            draws: &'a [RuntimeDrawItem],
-            width: u32,
-            height: u32,
+            prepared_draws: &'a [PreparedDrawItem<'a>],
+            budget: &'b RasterWorkingBudget,
             player: &'a crate::Player,
-            paint_item: &'a PaintItemFn<'a>,
+            paint_prepared: &'a PaintPreparedFn<'a, 'b>,
             clip_alpha_at: &'a ClipAlphaFn<'a>,
         }
 
-        fn render_node(node_idx: usize, ctx: &RenderNodeCtx<'_>) -> Result<Vec<u8>, BitmapError> {
-            let pixel_len = ctx.width as usize * ctx.height as usize * 4;
+        fn render_node<'a, 'b>(
+            node_idx: usize,
+            ctx: &RenderNodeCtx<'a, 'b>,
+        ) -> Result<Option<TrackedCanvas<'b>>, BitmapError> {
             let node = &ctx.nodes[node_idx];
-            let mut buf = vec![0u8; pixel_len];
+            let (gx0, gy0, gx1, gy1) = node.bounds;
+            if gx0 >= gx1 || gy0 >= gy1 {
+                return Ok(None);
+            }
+            let gw = gx1 - gx0;
+            let gh = gy1 - gy0;
+            let mut canvas = ctx.budget.alloc_canvas(gx0, gy0, gw, gh)?;
             if let Some(bg) = node.opaque_background {
                 let p = premul(u32::from_be_bytes([bg[3], bg[0], bg[1], bg[2]]), true);
-                for px in buf.as_chunks_mut::<4>().0 {
+                for px in canvas.buf.as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&p);
                 }
             }
             for entry in &node.entries {
                 match entry {
-                    Entry::Item(i) => (ctx.paint_item)(&mut buf, &ctx.draws[*i], &node.clip_ids),
+                    Entry::Item(i) => {
+                        (ctx.paint_prepared)(&mut canvas, &ctx.prepared_draws[*i], &node.clip_ids);
+                    }
                     Entry::Group(child_idx) => {
-                        let child_buf = render_node(*child_idx, ctx)?;
+                        let Some(child_canvas) = render_node(*child_idx, ctx)? else {
+                            continue;
+                        };
                         let child = &ctx.nodes[*child_idx];
+                        let ix0 = gx0.max(child_canvas.x0);
+                        let iy0 = gy0.max(child_canvas.y0);
+                        let ix1 = gx1.min(child_canvas.x0 + child_canvas.width);
+                        let iy1 = gy1.min(child_canvas.y0 + child_canvas.height);
+                        if ix0 >= ix1 || iy0 >= iy1 {
+                            drop(child_canvas);
+                            continue;
+                        }
                         if let Some(spec_json) = child.composite_operation.strip_prefix("shader:") {
                             #[derive(serde::Deserialize)]
                             struct InlineShaderSpec {
@@ -1371,14 +1818,17 @@ impl crate::Player {
                                 serde_json::from_str(spec_json).map_err(|e| {
                                     BitmapError(format!("Invalid shader blend spec: {e}"))
                                 })?;
-                            let mut bx0 = ctx.width;
-                            let mut by0 = ctx.height;
-                            let mut bx1 = 0u32;
-                            let mut by1 = 0u32;
-                            for py in 0..ctx.height {
-                                for px in 0..ctx.width {
-                                    let i = (py as usize * ctx.width as usize + px as usize) * 4;
-                                    if child_buf[i + 3] == 0 {
+                            let mut bx0 = ix1;
+                            let mut by0 = iy1;
+                            let mut bx1 = ix0;
+                            let mut by1 = iy0;
+                            for py in iy0..iy1 {
+                                for px in ix0..ix1 {
+                                    let ci = ((py - child_canvas.y0) as usize
+                                        * child_canvas.width as usize
+                                        + (px - child_canvas.x0) as usize)
+                                        * 4;
+                                    if child_canvas.buf[ci + 3] == 0 {
                                         continue;
                                     }
                                     let ca = (ctx.clip_alpha_at)(
@@ -1400,14 +1850,21 @@ impl crate::Player {
                                 let bw = bx1 - bx0;
                                 let bh = by1 - by0;
                                 let sub_pixels = bw as usize * bh as usize;
+                                let _shader_lease = ctx.budget.reserve(sub_pixels * 16)?;
                                 let mut bg_straight = Vec::with_capacity(sub_pixels * 4);
                                 let mut fg_straight = Vec::with_capacity(sub_pixels * 4);
                                 let mut mask_alphas = Vec::with_capacity(sub_pixels);
                                 for py in by0..by1 {
                                     for px in bx0..bx1 {
-                                        let i =
-                                            (py as usize * ctx.width as usize + px as usize) * 4;
-                                        bg_straight.extend_from_slice(&straight(&buf[i..i + 4]));
+                                        let pi = ((py - gy0) as usize * gw as usize
+                                            + (px - gx0) as usize)
+                                            * 4;
+                                        let ci = ((py - child_canvas.y0) as usize
+                                            * child_canvas.width as usize
+                                            + (px - child_canvas.x0) as usize)
+                                            * 4;
+                                        bg_straight
+                                            .extend_from_slice(&straight(&canvas.buf[pi..pi + 4]));
                                         let ca = (ctx.clip_alpha_at)(
                                             &child.clip_ids,
                                             &node.clip_ids,
@@ -1417,8 +1874,9 @@ impl crate::Player {
                                         .clamp(0.0, 1.0);
                                         mask_alphas.push(ca);
                                         if ca > 0.0 {
-                                            fg_straight
-                                                .extend_from_slice(&straight(&child_buf[i..i + 4]));
+                                            fg_straight.extend_from_slice(&straight(
+                                                &child_canvas.buf[ci..ci + 4],
+                                            ));
                                         } else {
                                             fg_straight.extend_from_slice(&[0, 0, 0, 0]);
                                         }
@@ -1441,8 +1899,8 @@ impl crate::Player {
                                         if ca <= 0.0 || fg_straight[si * 4 + 3] == 0 {
                                             continue;
                                         }
-                                        let di = ((by0 as usize + sy) * ctx.width as usize
-                                            + (bx0 as usize + sx))
+                                        let di = (((by0 - gy0) as usize + sy) * gw as usize
+                                            + ((bx0 - gx0) as usize + sx))
                                             * 4;
                                         let p = &blended[si * 4..si * 4 + 4];
                                         let sh_pre = premul(
@@ -1450,12 +1908,13 @@ impl crate::Player {
                                             true,
                                         );
                                         if ca >= 1.0 {
-                                            buf[di..di + 4].copy_from_slice(&sh_pre);
+                                            canvas.buf[di..di + 4].copy_from_slice(&sh_pre);
                                         } else {
-                                            for c in 0..4 {
-                                                let b_val = f64::from(buf[di + c]);
-                                                let s_val = f64::from(sh_pre[c]);
-                                                buf[di + c] = (b_val * (1.0 - ca) + s_val * ca)
+                                            for (c, &s_byte) in sh_pre.iter().enumerate() {
+                                                let b_val = f64::from(canvas.buf[di + c]);
+                                                let s_val = f64::from(s_byte);
+                                                canvas.buf[di + c] = (b_val * (1.0 - ca)
+                                                    + s_val * ca)
                                                     .round()
                                                     .clamp(0.0, 255.0)
                                                     as u8;
@@ -1466,16 +1925,24 @@ impl crate::Player {
                             }
                         } else {
                             let mode = operation_to_blend_mode(&child.composite_operation);
-                            for py in 0..ctx.height {
-                                for px in 0..ctx.width {
-                                    let i = (py as usize * ctx.width as usize + px as usize) * 4;
+                            // Alpha and Erase modes affect pixels outside child_canvas if cropped,
+                            // which is why `needs_full_canvas` already gave them `(0, 0, full_w, full_h)`.
+                            for py in iy0..iy1 {
+                                for px in ix0..ix1 {
+                                    let pi = ((py - gy0) as usize * gw as usize
+                                        + (px - gx0) as usize)
+                                        * 4;
+                                    let ci = ((py - child_canvas.y0) as usize
+                                        * child_canvas.width as usize
+                                        + (px - child_canvas.x0) as usize)
+                                        * 4;
                                     let ca = (ctx.clip_alpha_at)(
                                         &child.clip_ids,
                                         &node.clip_ids,
                                         f64::from(px) + 0.5,
                                         f64::from(py) + 0.5,
                                     );
-                                    let s_straight = straight(&child_buf[i..i + 4]);
+                                    let s_straight = straight(&child_canvas.buf[ci..ci + 4]);
                                     let sa = (f64::from(s_straight[3]) * ca.clamp(0.0, 1.0))
                                         .round()
                                         .clamp(0.0, 255.0)
@@ -1485,52 +1952,54 @@ impl crate::Player {
                                         u32::from_be_bytes([sa, s_raw[0], s_raw[1], s_raw[2]]),
                                         true,
                                     );
-                                    blend_pixel(&mut buf[i..i + 4], sp, &s_raw, mode, true);
+                                    blend_pixel(
+                                        &mut canvas.buf[pi..pi + 4],
+                                        sp,
+                                        &s_raw,
+                                        mode,
+                                        true,
+                                    );
                                 }
                             }
                         }
+                        // Release child canvas working bytes immediately before the next sibling (`RT-79`).
+                        drop(child_canvas);
                     }
                 }
             }
             if node.id.is_some() && !node.filters.is_empty() {
-                let mut straight_in = Vec::with_capacity(pixel_len);
-                for p in buf.as_chunks::<4>().0 {
-                    straight_in.extend_from_slice(&straight(p));
+                let scratch_bytes = (gw as usize).saturating_mul(gh as usize).saturating_mul(8);
+                let _filter_lease = ctx.budget.reserve(scratch_bytes)?;
+                for p in canvas.buf.as_chunks_mut::<4>().0 {
+                    *p = straight(p);
                 }
-                let filtered = ctx
+                let mut filtered = ctx
                     .player
-                    .filter_rgba(ctx.width, ctx.height, &straight_in, &node.filters)
+                    .filter_rgba(gw, gh, &canvas.buf, &node.filters)
                     .map_err(|e| BitmapError(e.to_string()))?;
-                for (dst, src) in buf
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(filtered.as_chunks::<4>().0)
-                {
-                    dst.copy_from_slice(&premul(
-                        u32::from_be_bytes([src[3], src[0], src[1], src[2]]),
-                        true,
-                    ));
+                for px in filtered.as_chunks_mut::<4>().0 {
+                    *px = premul(u32::from_be_bytes([px[3], px[0], px[1], px[2]]), true);
                 }
+                canvas.buf = filtered;
             }
-            Ok(buf)
+            Ok(Some(canvas))
         }
 
         let render_ctx = RenderNodeCtx {
             nodes: &nodes,
-            draws: &snapshot.draws,
-            width,
-            height,
+            prepared_draws: &prepared_draws,
+            budget: &budget,
             player: self,
-            paint_item: &paint_item,
+            paint_prepared: &paint_prepared,
             clip_alpha_at: &clip_alpha_at,
         };
-        let root_buf = render_node(0, &render_ctx)?;
-        let mut out = Vec::with_capacity(pixel_len);
-        for p in root_buf.as_chunks::<4>().0 {
-            out.extend_from_slice(&straight(p));
+        let Some(mut root_canvas) = render_node(0, &render_ctx)? else {
+            return Ok(vec![0u8; pixel_len]);
+        };
+        for p in root_canvas.buf.as_chunks_mut::<4>().0 {
+            *p = straight(p);
         }
-        Ok(out)
+        Ok(std::mem::take(&mut root_canvas.buf))
     }
 }
 

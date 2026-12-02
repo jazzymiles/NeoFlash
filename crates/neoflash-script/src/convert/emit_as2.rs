@@ -33,7 +33,25 @@ struct DynamicSpritePlan {
     kind: DynamicDisplayKind,
     add_child_stmt_idx: usize,
     name_assign_stmt_idx: Option<usize>,
+    inlined: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BreakableKind {
+    Loop,
+    Switch,
+    LabelledBlock,
+}
+
+#[derive(Clone)]
+struct BreakableScope {
+    label: Option<String>,
+    kind: BreakableKind,
+    brk_flag: Option<String>,
+    cnt_flag: Option<String>,
+}
+
+type SavedFnControl = (Option<String>, Vec<BreakableScope>);
 
 struct As2Emitter<'a> {
     location: &'a str,
@@ -45,6 +63,15 @@ struct As2Emitter<'a> {
     declared_in_scope: Vec<BTreeSet<String>>,
     key_handler_fns: BTreeSet<String>,
     in_key_handler_param: Option<String>,
+    pending_label: Option<String>,
+    breakable_stack: Vec<BreakableScope>,
+    saved_fn_control: Vec<SavedFnControl>,
+    needs_event_shim: bool,
+    needs_staged_display_shim: bool,
+    needs_staged_bitmap: bool,
+    needs_staged_textfield: bool,
+    needs_error_shim: bool,
+    helper_call_prefix: String,
     helper_counter: usize,
     indent: usize,
 }
@@ -67,6 +94,15 @@ impl<'a> As2Emitter<'a> {
             declared_in_scope: vec![BTreeSet::new()],
             key_handler_fns: BTreeSet::new(),
             in_key_handler_param: None,
+            pending_label: None,
+            breakable_stack: Vec::new(),
+            saved_fn_control: Vec::new(),
+            needs_event_shim: false,
+            needs_staged_display_shim: false,
+            needs_staged_bitmap: false,
+            needs_staged_textfield: false,
+            needs_error_shim: false,
+            helper_call_prefix: String::new(),
             helper_counter: 0,
             indent: 0,
         }
@@ -88,6 +124,9 @@ impl<'a> As2Emitter<'a> {
     fn push_fn_scope(&mut self) {
         self.env.push_scope();
         self.declared_in_scope.push(BTreeSet::new());
+        let saved_lbl = self.pending_label.take();
+        let saved_brk = std::mem::take(&mut self.breakable_stack);
+        self.saved_fn_control.push((saved_lbl, saved_brk));
     }
 
     fn pop_fn_scope(&mut self) {
@@ -95,6 +134,16 @@ impl<'a> As2Emitter<'a> {
         if self.declared_in_scope.len() > 1 {
             self.declared_in_scope.pop();
         }
+        if let Some((saved_lbl, saved_brk)) = self.saved_fn_control.pop() {
+            self.pending_label = saved_lbl;
+            self.breakable_stack = saved_brk;
+        }
+    }
+
+    fn is_declared_in_current_fn(&self, name: &str) -> bool {
+        self.declared_in_scope
+            .last()
+            .is_some_and(|set| set.contains(name))
     }
 
     fn mark_declared(&mut self, name: &str) -> bool {
@@ -233,9 +282,33 @@ impl<'a> As2Emitter<'a> {
                 );
                 "Object".into()
             }
-            "Event" | "MouseEvent" | "KeyboardEvent" | "TimerEvent" | "FocusEvent"
-            | "ProgressEvent" | "IOErrorEvent" | "Stage" | "SoundChannel" | "SoundTransform"
-            | "URLRequest" | "URLLoader" | "Loader" | "RegExp" => "Object".into(),
+            "Event" | "CustomEvent" | "MouseEvent" | "KeyboardEvent" | "TimerEvent"
+            | "FocusEvent" | "ProgressEvent" | "IOErrorEvent" | "TextEvent" | "DataEvent"
+            | "ErrorEvent" | "Stage" | "SoundChannel" | "SoundTransform" | "URLRequest"
+            | "URLLoader" | "Loader" | "RegExp" | "Error" | "TypeError" | "RangeError"
+            | "ReferenceError" | "SyntaxError" | "EvalError" | "URIError" | "ArgumentError"
+            | "DefinitionError" | "SecurityError" | "VerifyError" => "Object".into(),
+            "IOError"
+            | "EOFError"
+            | "MemoryError"
+            | "IllegalOperationError"
+            | "StackOverflowError"
+            | "InvalidSWFError"
+            | "ScriptTimeoutError"
+            | "flash.errors.IOError"
+            | "flash.errors.EOFError"
+            | "flash.errors.MemoryError"
+            | "flash.errors.IllegalOperationError"
+            | "flash.errors.StackOverflowError"
+            | "flash.errors.InvalidSWFError"
+            | "flash.errors.ScriptTimeoutError" => {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    offset,
+                    format!("Approximated AS3 '{trimmed}' as AS2 'Error'/'Object'."),
+                );
+                "Object".into()
+            }
             other => {
                 let short = short_type_name(other);
                 if let Some(qname) = self.stage.project_classes.get(short) {
@@ -328,6 +401,7 @@ impl<'a> As2Emitter<'a> {
         let mut plans = BTreeMap::new();
         let mut candidates: BTreeMap<String, (usize, DynamicDisplayKind)> = BTreeMap::new();
         let mut name_assigns: BTreeMap<String, (usize, Expr)> = BTreeMap::new();
+        let mut materialized_before: BTreeMap<String, usize> = BTreeMap::new();
 
         for (idx, stmt) in stmts.iter().enumerate() {
             match stmt.unlocated() {
@@ -367,14 +441,25 @@ impl<'a> As2Emitter<'a> {
                         && let Some((decl_idx, kind)) = candidates.remove(vname)
                     {
                         let name_info = name_assigns.remove(vname);
+                        let custom_name = name_info.as_ref().map(|(_, e)| e.clone());
+                        let inlined = self.can_inline_dynamic_sprite(
+                            stmts,
+                            decl_idx,
+                            idx,
+                            &parent_expr,
+                            custom_name.as_ref(),
+                            &materialized_before,
+                        );
+                        materialized_before.insert(vname.clone(), idx);
                         plans.insert(
                             decl_idx,
                             DynamicSpritePlan {
                                 parent_expr,
-                                custom_name: name_info.as_ref().map(|(_, e)| e.clone()),
+                                custom_name,
                                 kind,
                                 add_child_stmt_idx: idx,
                                 name_assign_stmt_idx: name_info.map(|(i, _)| i),
+                                inlined,
                             },
                         );
                     }
@@ -382,16 +467,121 @@ impl<'a> As2Emitter<'a> {
                 _ => {}
             }
         }
+        // Remaining candidates without a direct top-level `addChild(c)` in this block
+        // (e.g. attached inside an `if`/`for` or returned by a factory) are staged
+        // so they do not prematurely attach to `this` at declaration time.
+        for (_vname, (decl_idx, kind)) in candidates {
+            plans.insert(
+                decl_idx,
+                DynamicSpritePlan {
+                    parent_expr: Expr::Name("this".into()),
+                    custom_name: None,
+                    kind,
+                    add_child_stmt_idx: usize::MAX,
+                    name_assign_stmt_idx: None,
+                    inlined: false,
+                },
+            );
+        }
         plans
+    }
+
+    fn can_inline_dynamic_sprite(
+        &self,
+        stmts: &[Stmt],
+        decl_idx: usize,
+        add_idx: usize,
+        parent_expr: &Expr,
+        custom_name: Option<&Expr>,
+        materialized_before: &BTreeMap<String, usize>,
+    ) -> bool {
+        let parent_ready = match parent_expr {
+            Expr::Name(n) if matches!(n.as_str(), "this" | "root" | "_root") => true,
+            Expr::Name(n) => {
+                // Ready only if `n` was already materialized strictly before `decl_idx`
+                // (or existed in outer scope before this statement list) and is not reassigned.
+                let avail = materialized_before
+                    .get(n)
+                    .is_some_and(|&mat_idx| mat_idx < decl_idx)
+                    || (self.is_declared_in_current_fn(n) && !materialized_before.contains_key(n));
+                avail && !stmts[..=add_idx].iter().any(|s| stmt_assigns_var(s, n))
+            }
+            _ => false,
+        };
+        if !parent_ready {
+            return false;
+        }
+        if custom_name.is_some_and(|e| !matches!(e, Expr::Literal(_))) {
+            return false;
+        }
+        !stmts[decl_idx + 1..add_idx]
+            .iter()
+            .any(stmt_touches_display_list_or_events)
+    }
+
+    fn emit_staged_display_rhs(
+        &mut self,
+        kind: &DynamicDisplayKind,
+        name_code: &str,
+        offset: usize,
+    ) -> String {
+        self.needs_staged_display_shim = true;
+        let pfx = self.helper_call_prefix.clone();
+        match kind {
+            DynamicDisplayKind::TextField => {
+                self.needs_staged_textfield = true;
+                format!("{pfx}_nfMakeStaged(\"tf\", {name_code}, undefined)")
+            }
+            DynamicDisplayKind::Bitmap(bargs) => {
+                self.needs_staged_bitmap = true;
+                let extra = if let Some(bmd_arg) = bargs.first() {
+                    let bmd = self.emit_expr_with_offset(bmd_arg, offset);
+                    let snap = bargs
+                        .get(1)
+                        .map(|a| self.emit_expr_with_offset(a, offset))
+                        .unwrap_or_else(|| "\"auto\"".into());
+                    let smooth = bargs
+                        .get(2)
+                        .map(|a| self.emit_expr_with_offset(a, offset))
+                        .unwrap_or_else(|| "false".into());
+                    format!("{{bmd: {bmd}, snap: {snap}, smooth: {smooth}}}")
+                } else {
+                    "undefined".into()
+                };
+                format!("{pfx}_nfMakeStaged(\"bmp\", {name_code}, {extra})")
+            }
+            DynamicDisplayKind::Loader => {
+                format!("{pfx}_nfMakeStaged(\"ldr\", {name_code}, undefined)")
+            }
+            DynamicDisplayKind::Video(voff) => {
+                self.record_issue(
+                    ConversionIssueKind::ManualAttention,
+                    *voff,
+                    "AS2 Video must be an authored Video symbol on the timeline; lowered dynamic new Video() to a MovieClip placeholder.",
+                );
+                format!(
+                    "/* FIXME [NeoFlash Convert]: AS2 Video must be an authored Video placement */ {pfx}_nfMakeStaged(\"vid\", {name_code}, undefined)"
+                )
+            }
+            DynamicDisplayKind::LinkedClip(linkage) => {
+                let link_lit = serde_json::to_string(linkage).unwrap();
+                format!("{pfx}_nfMakeStaged(\"link\", {name_code}, {link_lit})")
+            }
+            DynamicDisplayKind::EmptyClip => {
+                format!("{pfx}_nfMakeStaged(\"mc\", {name_code}, undefined)")
+            }
+        }
     }
 
     fn emit_stmt_list(&mut self, stmts: &[Stmt]) -> String {
         let plans = self.plan_dynamic_sprites(stmts);
         let mut skipped_indices = BTreeSet::new();
         for plan in plans.values() {
-            skipped_indices.insert(plan.add_child_stmt_idx);
-            if let Some(na_idx) = plan.name_assign_stmt_idx {
-                skipped_indices.insert(na_idx);
+            if plan.inlined {
+                skipped_indices.insert(plan.add_child_stmt_idx);
+                if let Some(na_idx) = plan.name_assign_stmt_idx {
+                    skipped_indices.insert(na_idx);
+                }
             }
         }
 
@@ -405,6 +595,22 @@ impl<'a> As2Emitter<'a> {
             {
                 let vname = &vars[0].0;
                 let pad = self.pad();
+                if !plan.inlined {
+                    let name_lit = serde_json::to_string(vname).unwrap();
+                    let hir_ty = match &plan.kind {
+                        DynamicDisplayKind::TextField => HirType::TextField,
+                        _ => HirType::MovieClip,
+                    };
+                    self.env.define(vname.clone(), hir_ty);
+                    let rhs = self.emit_staged_display_rhs(&plan.kind, &name_lit, 0);
+                    let first_decl = self.mark_declared(vname);
+                    if first_decl {
+                        lines.push(format!("{pad}var {vname}:Object = {rhs};"));
+                    } else {
+                        lines.push(format!("{pad}{vname} = {rhs};"));
+                    }
+                    continue;
+                }
                 let parent_code = self.emit_expr_with_offset(&plan.parent_expr, 0);
                 let name_code = match &plan.custom_name {
                     Some(ne) => self.emit_expr_with_offset(ne, 0),
@@ -652,22 +858,46 @@ impl<'a> As2Emitter<'a> {
                 self.emit_if(cond, yes, no.as_deref(), offset)
             }
             Stmt::While(cond, body) => {
+                let lbl = self.pending_label.take();
+                self.breakable_stack.push(BreakableScope {
+                    label: lbl,
+                    kind: BreakableKind::Loop,
+                    brk_flag: None,
+                    cnt_flag: None,
+                });
                 let c = self.emit_expr_with_offset(cond, offset);
                 let b = self.emit_block_body(body);
-                format!("{pad}while ({c}) {b}")
+                let popped = self.breakable_stack.pop().unwrap();
+                self.finalize_breakable_stmt(format!("{pad}while ({c}) {b}"), popped)
             }
             Stmt::DoWhile(body, cond) => {
+                let lbl = self.pending_label.take();
+                self.breakable_stack.push(BreakableScope {
+                    label: lbl,
+                    kind: BreakableKind::Loop,
+                    brk_flag: None,
+                    cnt_flag: None,
+                });
                 let b = self.emit_block_body(body);
                 let c = self.emit_expr_with_offset(cond, offset);
-                format!("{pad}do {b} while ({c});")
+                let popped = self.breakable_stack.pop().unwrap();
+                self.finalize_breakable_stmt(format!("{pad}do {b} while ({c});"), popped)
             }
             Stmt::For(init, cond, upd, body) => {
+                let lbl = self.pending_label.take();
+                let mut pre_lines = Vec::new();
                 let init_str = match init.unlocated() {
                     Stmt::Empty => String::new(),
-                    Stmt::Var(_) => self.emit_stmt(init).trim().trim_end_matches(';').to_owned(),
+                    Stmt::Var(vars) => self.emit_for_var_init(vars, offset, &pad, &mut pre_lines),
                     Stmt::Expr(e) => self.emit_expr_with_offset(e, offset),
                     _ => String::new(),
                 };
+                self.breakable_stack.push(BreakableScope {
+                    label: lbl,
+                    kind: BreakableKind::Loop,
+                    brk_flag: None,
+                    cnt_flag: None,
+                });
                 let cond_str = cond
                     .as_ref()
                     .map(|e| self.emit_expr_with_offset(e, offset))
@@ -677,9 +907,18 @@ impl<'a> As2Emitter<'a> {
                     .map(|e| self.emit_expr_with_offset(e, offset))
                     .unwrap_or_default();
                 let b = self.emit_block_body(body);
-                format!("{pad}for ({init_str}; {cond_str}; {upd_str}) {b}")
+                let popped = self.breakable_stack.pop().unwrap();
+                let loop_stmt = format!("{pad}for ({init_str}; {cond_str}; {upd_str}) {b}");
+                let finalized = self.finalize_breakable_stmt(loop_stmt, popped);
+                if pre_lines.is_empty() {
+                    finalized
+                } else {
+                    pre_lines.push(finalized);
+                    pre_lines.join("\n")
+                }
             }
             Stmt::ForIn(init, coll, each, body) => {
+                let lbl = self.pending_label.take();
                 if *each {
                     self.record_issue(
                         ConversionIssueKind::Approximated,
@@ -713,6 +952,12 @@ impl<'a> As2Emitter<'a> {
                         }
                         _ => String::new(),
                     };
+                    self.breakable_stack.push(BreakableScope {
+                        label: lbl,
+                        kind: BreakableKind::Loop,
+                        brk_flag: None,
+                        cnt_flag: None,
+                    });
                     self.indent += 1;
                     let inner_pad = self.pad();
                     let inner_body = match body.unlocated() {
@@ -720,9 +965,11 @@ impl<'a> As2Emitter<'a> {
                         _ => self.emit_stmt(body),
                     };
                     self.indent -= 1;
-                    return format!(
+                    let popped = self.breakable_stack.pop().unwrap();
+                    let loop_code = format!(
                         "{pad}var {coll_var}:Object = {coll_code};\n{pad}for (var {key_var}:String in {coll_var}) {{\n{inner_pad}{assign_line}\n{inner_body}\n{pad}}}"
                     );
+                    return self.finalize_breakable_stmt(loop_code, popped);
                 }
 
                 let init_str = match init.unlocated() {
@@ -745,10 +992,27 @@ impl<'a> As2Emitter<'a> {
                     _ => "var _k:String".into(),
                 };
                 let coll_str = self.emit_expr_with_offset(coll, offset);
+                self.breakable_stack.push(BreakableScope {
+                    label: lbl,
+                    kind: BreakableKind::Loop,
+                    brk_flag: None,
+                    cnt_flag: None,
+                });
                 let b = self.emit_block_body(body);
-                format!("{pad}for ({init_str} in {coll_str}) {b}")
+                let popped = self.breakable_stack.pop().unwrap();
+                self.finalize_breakable_stmt(
+                    format!("{pad}for ({init_str} in {coll_str}) {b}"),
+                    popped,
+                )
             }
             Stmt::Switch(disc, cases) => {
+                let lbl = self.pending_label.take();
+                self.breakable_stack.push(BreakableScope {
+                    label: lbl,
+                    kind: BreakableKind::Switch,
+                    brk_flag: None,
+                    cnt_flag: None,
+                });
                 let d = self.emit_expr_with_offset(disc, offset);
                 let mut out = format!("{pad}switch ({d}) {{\n");
                 self.indent += 1;
@@ -771,11 +1035,40 @@ impl<'a> As2Emitter<'a> {
                 }
                 self.indent -= 1;
                 out.push_str(&format!("{pad}}}"));
-                out
+                let popped = self.breakable_stack.pop().unwrap();
+                self.finalize_breakable_stmt(out, popped)
             }
-            Stmt::Break(_) => format!("{pad}break;"),
-            Stmt::Continue(_) => format!("{pad}continue;"),
-            Stmt::Label(_, body) => self.emit_stmt(body),
+            Stmt::Break(label_opt) => self.emit_break_stmt(label_opt.as_deref(), offset),
+            Stmt::Continue(label_opt) => self.emit_continue_stmt(label_opt.as_deref(), offset),
+            Stmt::Label(lbl, body) => {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    offset,
+                    format!("Lowered AS3 label '{lbl}' to AS2 control flow."),
+                );
+                let inner_unloc = body.unlocated();
+                if matches!(
+                    inner_unloc,
+                    Stmt::While(_, _)
+                        | Stmt::DoWhile(_, _)
+                        | Stmt::For(_, _, _, _)
+                        | Stmt::ForIn(_, _, _, _)
+                        | Stmt::Switch(_, _)
+                ) {
+                    self.pending_label = Some(lbl.clone());
+                    self.emit_stmt(body)
+                } else {
+                    self.breakable_stack.push(BreakableScope {
+                        label: Some(lbl.clone()),
+                        kind: BreakableKind::LabelledBlock,
+                        brk_flag: None,
+                        cnt_flag: None,
+                    });
+                    let blk = self.emit_block_body(body);
+                    let popped = self.breakable_stack.pop().unwrap();
+                    self.finalize_breakable_stmt(format!("{pad}do {blk} while (false);"), popped)
+                }
+            }
             Stmt::Throw(e) => {
                 let ec = self.emit_expr_with_offset(e, offset);
                 format!("{pad}throw {ec};")
@@ -785,15 +1078,96 @@ impl<'a> As2Emitter<'a> {
                 let b = self.emit_stmt_list(body);
                 self.indent -= 1;
                 let mut out = format!("{pad}try {{\n{b}\n{pad}}}");
-                if let Some(first_catch) = catches.first() {
-                    let cname = &first_catch.name;
-                    self.env.push_scope();
-                    self.env.define(cname.clone(), HirType::Object);
+                if !catches.is_empty() {
+                    let err_param = self.next_helper("nfErr");
+                    let single_catch_all = catches.len() == 1
+                        && catches[0]
+                            .ty
+                            .as_deref()
+                            .is_none_or(|t| matches!(t.trim(), "*" | "Object"));
                     self.indent += 1;
-                    let cb = self.emit_stmt_list(&first_catch.body);
-                    self.indent -= 1;
-                    self.env.pop_scope();
-                    out.push_str(&format!(" catch ({cname}) {{\n{cb}\n{pad}}}"));
+                    let cpad = self.pad();
+                    if single_catch_all {
+                        let first_catch = &catches[0];
+                        let cname = &first_catch.name;
+                        let first_decl = self.mark_declared(cname);
+                        let bind_line = if first_decl {
+                            format!("{cpad}var {cname}:Object = {err_param};")
+                        } else {
+                            format!("{cpad}{cname} = {err_param};")
+                        };
+                        self.env.push_scope();
+                        self.env.define(cname.clone(), HirType::Object);
+                        let cb = self.emit_stmt_list(&first_catch.body);
+                        self.env.pop_scope();
+                        self.indent -= 1;
+                        if cb.trim().is_empty() {
+                            out.push_str(&format!(" catch ({err_param}) {{\n{bind_line}\n{pad}}}"));
+                        } else {
+                            out.push_str(&format!(
+                                " catch ({err_param}) {{\n{bind_line}\n{cb}\n{pad}}}"
+                            ));
+                        }
+                    } else {
+                        let mut chain = String::new();
+                        let mut saw_catch_all = false;
+                        for (idx, c) in catches.iter().enumerate() {
+                            if saw_catch_all {
+                                break;
+                            }
+                            let guard_opt = c.ty.as_deref().and_then(|t| {
+                                self.emit_as2_catch_type_guard(&err_param, t, c.offset)
+                            });
+                            let cname = &c.name;
+                            let first_decl = self.mark_declared(cname);
+                            self.indent += 1;
+                            let bpad = self.pad();
+                            let bind_line = if first_decl {
+                                format!("{bpad}var {cname}:Object = {err_param};")
+                            } else {
+                                format!("{bpad}{cname} = {err_param};")
+                            };
+                            self.env.push_scope();
+                            self.env.define(cname.clone(), HirType::Object);
+                            let cb = self.emit_stmt_list(&c.body);
+                            self.env.pop_scope();
+                            self.indent -= 1;
+                            let inner_block = if cb.trim().is_empty() {
+                                bind_line
+                            } else {
+                                format!("{bind_line}\n{cb}")
+                            };
+                            match (idx, guard_opt) {
+                                (0, Some(g)) => {
+                                    chain.push_str(&format!(
+                                        "{cpad}if ({g}) {{\n{inner_block}\n{cpad}}}"
+                                    ));
+                                }
+                                (_, Some(g)) => {
+                                    chain.push_str(&format!(
+                                        " else if ({g}) {{\n{inner_block}\n{cpad}}}"
+                                    ));
+                                }
+                                (0, None) => {
+                                    saw_catch_all = true;
+                                    chain.push_str(&format!("{cpad}{{\n{inner_block}\n{cpad}}}"));
+                                }
+                                (_, None) => {
+                                    saw_catch_all = true;
+                                    chain.push_str(&format!(" else {{\n{inner_block}\n{cpad}}}"));
+                                }
+                            }
+                        }
+                        if !saw_catch_all {
+                            self.indent += 1;
+                            let rpad = self.pad();
+                            self.indent -= 1;
+                            chain
+                                .push_str(&format!(" else {{\n{rpad}throw {err_param};\n{cpad}}}"));
+                        }
+                        self.indent -= 1;
+                        out.push_str(&format!(" catch ({err_param}) {{\n{chain}\n{pad}}}"));
+                    }
                 }
                 if let Some(fin_stmts) = fin {
                     self.indent += 1;
@@ -861,6 +1235,248 @@ impl<'a> As2Emitter<'a> {
         }
     }
 
+    fn emit_for_var_init(
+        &mut self,
+        vars: &[(String, Option<String>, Option<Expr>)],
+        offset: usize,
+        pad: &str,
+        pre_lines: &mut Vec<String>,
+    ) -> String {
+        if vars.is_empty() {
+            return String::new();
+        }
+        let any_already = vars
+            .iter()
+            .any(|(name, _, _)| self.is_declared_in_current_fn(name));
+        let mut decl_parts = Vec::new();
+        let mut assign_parts = Vec::new();
+        for (name, ty_opt, val_opt) in vars {
+            let hir_ty = ty_opt
+                .as_deref()
+                .map(HirType::from_annotation)
+                .or_else(|| val_opt.as_ref().map(|e| self.env.infer_expr(e, self.stage)))
+                .unwrap_or(HirType::Unknown);
+            let as2_ty = match ty_opt {
+                Some(raw) => self.map_type_to_as2(raw, false, offset),
+                None => hir_ty.to_as2_annotation(),
+            };
+            let first_decl = self.mark_declared(name);
+            self.env.define(name.clone(), hir_ty);
+            if any_already {
+                if first_decl {
+                    pre_lines.push(format!("{pad}var {name}:{as2_ty};"));
+                }
+                if let Some(val) = val_opt {
+                    let vc = self.emit_expr_with_offset(val, offset);
+                    assign_parts.push(format!("{name} = {vc}"));
+                }
+            } else if let Some(val) = val_opt {
+                let vc = self.emit_expr_with_offset(val, offset);
+                decl_parts.push(format!("{name}:{as2_ty} = {vc}"));
+            } else {
+                decl_parts.push(format!("{name}:{as2_ty}"));
+            }
+        }
+        if any_already {
+            assign_parts.join(", ")
+        } else {
+            format!("var {}", decl_parts.join(", "))
+        }
+    }
+
+    fn finalize_breakable_stmt(&mut self, stmt_code: String, popped: BreakableScope) -> String {
+        let pad = self.pad();
+        let mut out_parts = Vec::new();
+        if let Some(bf) = &popped.brk_flag {
+            if self.mark_declared(bf) {
+                out_parts.push(format!("{pad}var {bf}:Boolean = false;"));
+            } else {
+                out_parts.push(format!("{pad}{bf} = false;"));
+            }
+        }
+        if let Some(cf) = &popped.cnt_flag {
+            if self.mark_declared(cf) {
+                out_parts.push(format!("{pad}var {cf}:Boolean = false;"));
+            } else {
+                out_parts.push(format!("{pad}{cf} = false;"));
+            }
+        }
+        out_parts.push(stmt_code);
+        let stack_len = self.breakable_stack.len();
+        for anc_idx in 0..stack_len {
+            let is_top = anc_idx + 1 == stack_len;
+            let has_inner_loop_or_block_above = self.breakable_stack[anc_idx + 1..]
+                .iter()
+                .any(|e| matches!(e.kind, BreakableKind::Loop | BreakableKind::LabelledBlock));
+            let brk_flag = self.breakable_stack[anc_idx].brk_flag.clone();
+            let cnt_flag = self.breakable_stack[anc_idx].cnt_flag.clone();
+            if let Some(bf) = brk_flag {
+                if is_top {
+                    out_parts.push(format!(
+                        "{pad}if ({bf}) {{\n{pad}    {bf} = false;\n{pad}    break;\n{pad}}}"
+                    ));
+                } else {
+                    out_parts.push(format!("{pad}if ({bf}) {{\n{pad}    break;\n{pad}}}"));
+                }
+            }
+            if let Some(cf) = cnt_flag {
+                if !has_inner_loop_or_block_above {
+                    out_parts.push(format!(
+                        "{pad}if ({cf}) {{\n{pad}    {cf} = false;\n{pad}    continue;\n{pad}}}"
+                    ));
+                } else {
+                    out_parts.push(format!("{pad}if ({cf}) {{\n{pad}    break;\n{pad}}}"));
+                }
+            }
+        }
+        out_parts.join("\n")
+    }
+
+    fn emit_break_stmt(&mut self, label_opt: Option<&str>, offset: usize) -> String {
+        let pad = self.pad();
+        let Some(target) = label_opt else {
+            return format!("{pad}break;");
+        };
+        let Some(target_idx) = self
+            .breakable_stack
+            .iter()
+            .rposition(|s| s.label.as_deref() == Some(target))
+        else {
+            self.record_issue(
+                ConversionIssueKind::ManualAttention,
+                offset,
+                format!("Unresolved break label '{target}' during AS2 conversion."),
+            );
+            return format!("{pad}break;");
+        };
+        if target_idx + 1 == self.breakable_stack.len() {
+            return format!("{pad}break;");
+        }
+        let flag = if let Some(existing) = &self.breakable_stack[target_idx].brk_flag {
+            existing.clone()
+        } else {
+            let fresh = self.next_helper(&format!("brk_{}", sanitize_ident_part(target)));
+            self.breakable_stack[target_idx].brk_flag = Some(fresh.clone());
+            fresh
+        };
+        format!("{pad}{flag} = true;\n{pad}break;")
+    }
+
+    fn emit_continue_stmt(&mut self, label_opt: Option<&str>, offset: usize) -> String {
+        let pad = self.pad();
+        let target_idx_opt = match label_opt {
+            Some(target) => self
+                .breakable_stack
+                .iter()
+                .rposition(|s| s.label.as_deref() == Some(target) && s.kind == BreakableKind::Loop),
+            None => self
+                .breakable_stack
+                .iter()
+                .rposition(|s| s.kind == BreakableKind::Loop),
+        };
+        let Some(target_idx) = target_idx_opt else {
+            if let Some(target) = label_opt {
+                self.record_issue(
+                    ConversionIssueKind::ManualAttention,
+                    offset,
+                    format!("Unresolved continue label '{target}' during AS2 conversion."),
+                );
+            }
+            return format!("{pad}continue;");
+        };
+        let crosses_loop_or_block = self.breakable_stack[target_idx + 1..]
+            .iter()
+            .any(|s| matches!(s.kind, BreakableKind::Loop | BreakableKind::LabelledBlock));
+        if !crosses_loop_or_block {
+            return format!("{pad}continue;");
+        }
+        let suffix = label_opt.map_or_else(|| "loop".to_owned(), sanitize_ident_part);
+        let flag = if let Some(existing) = &self.breakable_stack[target_idx].cnt_flag {
+            existing.clone()
+        } else {
+            let fresh = self.next_helper(&format!("cnt_{suffix}"));
+            self.breakable_stack[target_idx].cnt_flag = Some(fresh.clone());
+            fresh
+        };
+        format!("{pad}{flag} = true;\n{pad}break;")
+    }
+
+    fn emit_as2_catch_type_guard(
+        &mut self,
+        err_var: &str,
+        raw_ty: &str,
+        offset: usize,
+    ) -> Option<String> {
+        let trimmed = raw_ty.trim();
+        if matches!(trimmed, "" | "*" | "Object") {
+            return None;
+        }
+        let short = short_type_name(trimmed);
+        match short {
+            "String" => Some(format!(
+                "(typeof {err_var} == \"string\" || ({err_var} instanceof String))"
+            )),
+            "Boolean" => Some(format!(
+                "(typeof {err_var} == \"boolean\" || ({err_var} instanceof Boolean))"
+            )),
+            "int" => Some(format!(
+                "(typeof {err_var} == \"number\" && (({err_var} | 0) == {err_var}))"
+            )),
+            "uint" => Some(format!(
+                "(typeof {err_var} == \"number\" && (({err_var} >>> 0) == {err_var}))"
+            )),
+            "Number" => Some(format!(
+                "(typeof {err_var} == \"number\" || ({err_var} instanceof Number))"
+            )),
+            "Function" => Some(format!("(typeof {err_var} == \"function\")")),
+            "Array" => Some(format!("({err_var} instanceof Array)")),
+            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+            | "EvalError" | "URIError" | "ArgumentError" | "DefinitionError" | "SecurityError"
+            | "VerifyError" => Some(format!("({err_var} instanceof {short})")),
+            "IOError"
+            | "EOFError"
+            | "MemoryError"
+            | "IllegalOperationError"
+            | "StackOverflowError"
+            | "InvalidSWFError"
+            | "ScriptTimeoutError" => {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    offset,
+                    format!(
+                        "AS3 '{trimmed}' has no distinct AVM1 constructor; matched via Error.name == '{short}' in AS2 catch."
+                    ),
+                );
+                Some(format!(
+                    "(({err_var} instanceof Error) && {err_var}.name == \"{short}\")"
+                ))
+            }
+            _ if trimmed.starts_with("Vector.<") => {
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
+                    offset,
+                    format!("Approximated AS3 catch type '{trimmed}' as AS2 'Array'."),
+                );
+                Some(format!("({err_var} instanceof Array)"))
+            }
+            _ => {
+                let mapped = self.map_type_to_as2(trimmed, false, offset);
+                if mapped == "Object" {
+                    self.record_issue(
+                        ConversionIssueKind::Approximated,
+                        offset,
+                        format!(
+                            "AS3 catch type '{trimmed}' has no direct AS2 class; widened to Object check."
+                        ),
+                    );
+                    Some(format!("({err_var} != undefined)"))
+                } else {
+                    Some(format!("({err_var} instanceof {mapped})"))
+                }
+            }
+        }
+    }
+
     fn emit_block_body(&mut self, stmt: &Stmt) -> String {
         let pad = self.pad();
         match stmt.unlocated() {
@@ -900,6 +1516,16 @@ impl<'a> As2Emitter<'a> {
         out
     }
 
+    fn infer_as2_return_type(&mut self, f: &Function, offset: usize) -> String {
+        if let Some(r) = &f.returns {
+            self.map_type_to_as2(r, true, offset)
+        } else if stmts_return_value(&f.body) {
+            "Object".into()
+        } else {
+            "Void".into()
+        }
+    }
+
     fn emit_function_decl(&mut self, f: &Function, offset: usize) -> String {
         let pad = self.pad();
         let name = f.name.as_deref().unwrap_or("_anon");
@@ -914,11 +1540,7 @@ impl<'a> As2Emitter<'a> {
             self.in_key_handler_param = prev_key_param;
         }
 
-        let ret_as2 = f
-            .returns
-            .as_deref()
-            .map(|r| self.map_type_to_as2(r, true, offset))
-            .unwrap_or_else(|| "Void".into());
+        let ret_as2 = self.infer_as2_return_type(f, offset);
 
         self.push_fn_scope();
         let mut params_out = Vec::new();
@@ -1040,15 +1662,38 @@ impl<'a> As2Emitter<'a> {
                 return format!("{pad}{cc}.removeMovieClip();");
             }
 
-            // 5. Unmatched `addChild(c)` (e.g. non-var or already attached) -> omit invalid AS2 `addChild`
-            if match_add_child_call(callee).is_some() && !args.is_empty() {
-                let cc = self.emit_expr_with_offset(&args[0], *call_off);
-                return format!("{pad}/* [NeoFlash Convert] placed {cc} */");
+            // 5. Staged / non-inlined `addChild(c)` / `parent.addChild(c)` -> attach in exact execution order!
+            if let Some(parent_expr) = match_add_child_call(callee)
+                && let Some(child_arg) = args.first()
+            {
+                return self.emit_add_child_stmt(&parent_expr, child_arg, *call_off);
             }
         }
 
         let code = self.emit_expr_with_offset(expr, offset);
         format!("{pad}{code};")
+    }
+
+    fn emit_add_child_stmt(
+        &mut self,
+        parent_expr: &Expr,
+        child_arg: &Expr,
+        offset: usize,
+    ) -> String {
+        let pad = self.pad();
+        self.needs_staged_display_shim = true;
+        let pfx = self.helper_call_prefix.clone();
+        let parent_code = self.emit_expr_with_offset(parent_expr, offset);
+        let safe_rebind = matches!(child_arg, Expr::Name(_))
+            || matches!(child_arg, Expr::Member(b, _) if is_atomic_expr(b));
+        if safe_rebind {
+            let lhs = self.emit_assign_target(child_arg, offset);
+            let val = self.emit_expr_with_offset(child_arg, offset);
+            format!("{pad}{lhs} = {pfx}_nfAttach({parent_code}, {val});")
+        } else {
+            let val = self.emit_expr_with_offset(child_arg, offset);
+            format!("{pad}{pfx}_nfAttach({parent_code}, {val});")
+        }
     }
 
     fn emit_draw_rect(&mut self, clip_expr: &Expr, args: &[Expr], offset: usize) -> String {
@@ -1143,24 +1788,50 @@ impl<'a> As2Emitter<'a> {
         let ev_kind = classify_as3_event_type(ev_arg);
 
         if is_remove {
-            let recv = self.emit_expr_with_offset(recv_expr, offset);
+            if let Expr::Member(loader_base, prop) = recv_expr
+                && prop == "contentLoaderInfo"
+            {
+                let loader_code = self.emit_expr_with_offset(loader_base, offset);
+                return format!("{pad}delete {loader_code}.__onLoadComplete;");
+            }
+            let recv = if is_stage_expr(recv_expr) {
+                "this".to_owned()
+            } else {
+                self.emit_expr_with_offset(recv_expr, offset)
+            };
             return match ev_kind.as_deref() {
                 Some("enterFrame") => format!("{pad}delete {recv}.onEnterFrame;"),
                 Some("click") => format!("{pad}delete {recv}.onRelease;"),
                 Some("mouseDown") => format!("{pad}delete {recv}.onPress;"),
-                _ => format!("{pad}/* removed event listener */"),
+                Some("mouseUp") => format!("{pad}delete {recv}.onReleaseOutside;"),
+                Some("rollOver") => format!("{pad}delete {recv}.onRollOver;"),
+                Some("rollOut") => format!("{pad}delete {recv}.onRollOut;"),
+                Some("keyDown" | "keyUp" | "resize") => {
+                    format!("{pad}/* removed Stage/Key event listener */")
+                }
+                _ => {
+                    self.needs_event_shim = true;
+                    let pfx = self.helper_call_prefix.clone();
+                    let target_code = if is_stage_expr(recv_expr) {
+                        "Stage".to_owned()
+                    } else {
+                        recv
+                    };
+                    let ev_code = self.emit_event_type_expr(ev_arg, offset);
+                    let fn_code = self.emit_expr_with_offset(handler_arg, offset);
+                    format!("{pad}{pfx}_nfRemoveListener({target_code}, {ev_code}, {fn_code});")
+                }
             };
         }
 
-        let self_var = "__self";
-        let self_decl = if self.mark_declared(self_var) {
-            format!("{pad}var {self_var}:Object = this;\n")
-        } else {
-            String::new()
-        };
-
         match ev_kind.as_deref() {
             Some("keyDown" | "keyUp") => {
+                let self_var = "__self";
+                let self_decl = if self.mark_declared(self_var) {
+                    format!("{pad}var {self_var}:Object = this;\n")
+                } else {
+                    String::new()
+                };
                 let is_down = ev_kind.as_deref() == Some("keyDown");
                 let cb_prop = if is_down { "onKeyDown" } else { "onKeyUp" };
                 let ev_str = if is_down { "keyDown" } else { "keyUp" };
@@ -1180,6 +1851,12 @@ impl<'a> As2Emitter<'a> {
                 )
             }
             Some("resize") => {
+                let self_var = "__self";
+                let self_decl = if self.mark_declared(self_var) {
+                    format!("{pad}var {self_var}:Object = this;\n")
+                } else {
+                    String::new()
+                };
                 let listener_var = self.next_helper("stageListener");
                 let _ = self.mark_declared(&listener_var);
                 let body = self.emit_as2_listener_invocation(
@@ -1196,6 +1873,12 @@ impl<'a> As2Emitter<'a> {
             Some(
                 ev @ ("enterFrame" | "click" | "mouseDown" | "mouseUp" | "rollOver" | "rollOut"),
             ) => {
+                let self_var = "__self";
+                let self_decl = if self.mark_declared(self_var) {
+                    format!("{pad}var {self_var}:Object = this;\n")
+                } else {
+                    String::new()
+                };
                 let cb_prop = match ev {
                     "enterFrame" => "onEnterFrame",
                     "click" => "onRelease",
@@ -1223,6 +1906,12 @@ impl<'a> As2Emitter<'a> {
                 if let Expr::Member(loader_base, prop) = recv_expr
                     && prop == "contentLoaderInfo"
                 {
+                    let self_var = "__self";
+                    let self_decl = if self.mark_declared(self_var) {
+                        format!("{pad}var {self_var}:Object = this;\n")
+                    } else {
+                        String::new()
+                    };
                     let loader_code = self.emit_expr_with_offset(loader_base, offset);
                     let body = self.emit_as2_listener_invocation(
                         handler_arg,
@@ -1235,16 +1924,38 @@ impl<'a> As2Emitter<'a> {
                         "{self_decl}{pad}{loader_code}.__onLoadComplete = function():Void {{\n{body}\n{pad}}};"
                     );
                 }
-                let body = self.emit_as2_listener_invocation(
-                    handler_arg,
-                    self_var,
-                    "{type: \"load\", target: this}",
-                    false,
+                self.needs_event_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let ev_code = self.emit_event_type_expr(ev_arg, offset);
+                let target_code = if is_stage_expr(recv_expr) {
+                    "Stage".to_owned()
+                } else {
+                    self.emit_expr_with_offset(recv_expr, offset)
+                };
+                let fn_code = self.emit_expr_with_offset(handler_arg, offset);
+                self.record_issue(
+                    ConversionIssueKind::Approximated,
                     offset,
+                    format!(
+                        "Lowered AS3 addEventListener({ev_code}, ...) to an AS2 listener table instead of immediate execution."
+                    ),
                 );
-                format!("{self_decl}{body}")
+                format!("{pad}{pfx}_nfAddListener({target_code}, {ev_code}, {fn_code}, this);")
             }
         }
+    }
+
+    fn emit_event_type_expr(&mut self, ev_arg: &Expr, offset: usize) -> String {
+        if let Some(s) = super::hir::decode_string_literal(ev_arg) {
+            return serde_json::to_string(&s).unwrap();
+        }
+        if let Expr::Member(base, prop) = ev_arg
+            && let Expr::Name(cls) = base.as_ref()
+            && let Some(ev_name) = map_as3_event_constant(cls, prop)
+        {
+            return serde_json::to_string(ev_name).unwrap();
+        }
+        self.emit_expr_with_offset(ev_arg, offset)
     }
 
     fn emit_as2_listener_invocation(
@@ -1396,6 +2107,12 @@ impl<'a> As2Emitter<'a> {
                         "RADIAL" => "\"radial\"".into(),
                         _ => "\"linear\"".into(),
                     };
+                }
+                if let Expr::Name(cls) = base.as_ref()
+                    && self.env.lookup(cls).is_none()
+                    && let Some(ev_name) = map_as3_event_constant(cls, prop)
+                {
+                    return serde_json::to_string(ev_name).unwrap();
                 }
                 // `stage.stageWidth` / `stage.stageHeight` / `stage.scaleMode` / `stage.align`
                 if is_stage_expr(base) {
@@ -1578,14 +2295,11 @@ impl<'a> As2Emitter<'a> {
                 format!("delete {ic}")
             }
             Expr::Function(f) => {
-                let ret_as2 = f
-                    .returns
-                    .as_deref()
-                    .map(|r| self.map_type_to_as2(r, true, f.offset))
-                    .unwrap_or_else(|| "Void".into());
+                let ret_as2 = self.infer_as2_return_type(f, f.offset);
                 self.push_fn_scope();
                 let mut params_out = Vec::new();
-                for (pname, pty) in &f.params {
+                let mut default_inits = Vec::new();
+                for (i, (pname, pty)) in f.params.iter().enumerate() {
                     let mapped = pty
                         .as_deref()
                         .map(|t| self.map_type_to_as2(t, false, f.offset))
@@ -1594,16 +2308,38 @@ impl<'a> As2Emitter<'a> {
                     self.env
                         .define(pname.clone(), HirType::from_annotation(&mapped));
                     params_out.push(format!("{pname}:{mapped}"));
+                    if let Some(Some(def_expr)) = f.defaults.get(i) {
+                        let dc = self.emit_expr_with_offset(def_expr, f.offset);
+                        default_inits
+                            .push(format!("if ({pname} === undefined) {{ {pname} = {dc}; }}"));
+                    }
+                }
+                if let Some(rest) = &f.rest {
+                    self.mark_declared(rest);
+                    self.env.define(rest.clone(), HirType::Array);
+                    default_inits.push(format!(
+                        "var {rest}:Array = arguments.slice({});",
+                        f.params.len()
+                    ));
                 }
                 self.indent += 1;
+                let inner_pad = self.pad();
+                let mut body_parts: Vec<String> = default_inits
+                    .into_iter()
+                    .map(|l| format!("{inner_pad}{l}"))
+                    .collect();
                 let body_str = self.emit_stmt_list(&f.body);
+                if !body_str.trim().is_empty() {
+                    body_parts.push(body_str);
+                }
                 self.indent -= 1;
                 self.pop_fn_scope();
                 let pad = self.pad();
                 let fname = f.name.as_deref().unwrap_or("");
                 format!(
-                    "function {fname}({}):{ret_as2} {{\n{body_str}\n{pad}}}",
-                    params_out.join(", ")
+                    "function {fname}({}):{ret_as2} {{\n{}\n{pad}}}",
+                    params_out.join(", "),
+                    body_parts.join("\n")
                 )
             }
             Expr::NewVector(_, args, voff) => {
@@ -1644,22 +2380,118 @@ impl<'a> As2Emitter<'a> {
                     );
                     return "{}".into();
                 }
+                if short == "Error" {
+                    let ac = self.emit_args(args, *noff);
+                    return format!("new Error({ac})");
+                }
                 if matches!(
                     short,
-                    "Sprite" | "MovieClip" | "Shape" | "Bitmap" | "Loader"
+                    "TypeError"
+                        | "RangeError"
+                        | "ReferenceError"
+                        | "SyntaxError"
+                        | "EvalError"
+                        | "URIError"
+                        | "ArgumentError"
+                        | "DefinitionError"
+                        | "SecurityError"
+                        | "VerifyError"
+                        | "IOError"
+                        | "EOFError"
+                        | "MemoryError"
+                        | "IllegalOperationError"
+                        | "StackOverflowError"
+                        | "InvalidSWFError"
+                        | "ScriptTimeoutError"
                 ) {
-                    return "this.createEmptyMovieClip(\"_clip_\" + this.getNextHighestDepth(), this.getNextHighestDepth())".into();
+                    if matches!(
+                        short,
+                        "IOError"
+                            | "EOFError"
+                            | "MemoryError"
+                            | "IllegalOperationError"
+                            | "StackOverflowError"
+                            | "InvalidSWFError"
+                            | "ScriptTimeoutError"
+                    ) {
+                        self.record_issue(
+                            ConversionIssueKind::Approximated,
+                            *noff,
+                            format!(
+                                "Approximated AS3 'new {short}(...)' via AS2 Error with name '{short}'."
+                            ),
+                        );
+                    }
+                    self.needs_error_shim = true;
+                    let pfx = self.helper_call_prefix.clone();
+                    let short_lit = serde_json::to_string(short).unwrap();
+                    let msg_code = args
+                        .first()
+                        .map(|a| self.emit_expr_with_offset(a, *noff))
+                        .unwrap_or_else(|| "undefined".into());
+                    return format!("{pfx}_nfMakeError({short_lit}, {msg_code})");
+                }
+                if matches!(
+                    short,
+                    "Event"
+                        | "CustomEvent"
+                        | "MouseEvent"
+                        | "KeyboardEvent"
+                        | "TimerEvent"
+                        | "FocusEvent"
+                        | "ProgressEvent"
+                        | "IOErrorEvent"
+                        | "TextEvent"
+                        | "DataEvent"
+                        | "ErrorEvent"
+                ) {
+                    let type_code = args
+                        .first()
+                        .map(|a| self.emit_event_type_expr(a, *noff))
+                        .unwrap_or_else(|| "\"\"".into());
+                    return format!("{{type: {type_code}}}");
+                }
+                if matches!(short, "Sprite" | "MovieClip" | "Shape") {
+                    return self.emit_staged_display_rhs(
+                        &DynamicDisplayKind::EmptyClip,
+                        "undefined",
+                        *noff,
+                    );
+                }
+                if short == "Bitmap" {
+                    return self.emit_staged_display_rhs(
+                        &DynamicDisplayKind::Bitmap(args.clone()),
+                        "undefined",
+                        *noff,
+                    );
+                }
+                if short == "Loader" {
+                    return self.emit_staged_display_rhs(
+                        &DynamicDisplayKind::Loader,
+                        "undefined",
+                        *noff,
+                    );
                 }
                 if short == "TextField" {
-                    return "this.createTextField(\"_tf_\" + this.getNextHighestDepth(), this.getNextHighestDepth(), 0, 0, 100, 100)".into();
+                    return self.emit_staged_display_rhs(
+                        &DynamicDisplayKind::TextField,
+                        "undefined",
+                        *noff,
+                    );
                 }
                 if short == "Video" {
-                    self.record_issue(
-                        ConversionIssueKind::ManualAttention,
+                    return self.emit_staged_display_rhs(
+                        &DynamicDisplayKind::Video(*noff),
+                        "undefined",
                         *noff,
-                        "AS2 Video must be an authored Video timeline placement; lowered dynamic new Video() to a MovieClip placeholder.",
                     );
-                    return "/* FIXME [NeoFlash Convert]: AS2 Video must be an authored Video placement */ this.createEmptyMovieClip(\"_vid_\" + this.getNextHighestDepth(), this.getNextHighestDepth())".into();
+                }
+                if let Some(linkage) = self.find_linkage_for_class(short) {
+                    return self.emit_staged_display_rhs(
+                        &DynamicDisplayKind::LinkedClip(linkage),
+                        "undefined",
+                        *noff,
+                    );
                 }
                 if short == "URLRequest" {
                     if let Some(first) = args.first() {
@@ -1863,6 +2695,69 @@ impl<'a> As2Emitter<'a> {
                 ) {
                     return format!("{recv}.loadMovie({url})");
                 }
+            }
+        }
+        if let Expr::Member(base, method) = callee {
+            if method == "dispatchEvent"
+                && let Some(ev_arg) = args.first()
+            {
+                self.needs_event_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let recv = if is_stage_expr(base) {
+                    "Stage".to_owned()
+                } else {
+                    self.emit_expr_with_offset(base, offset)
+                };
+                let ev = self.emit_expr_with_offset(ev_arg, offset);
+                return format!("{pfx}_nfDispatchEvent({recv}, {ev})");
+            }
+            if method == "hasEventListener"
+                && let Some(ev_arg) = args.first()
+            {
+                self.needs_event_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let recv = if is_stage_expr(base) {
+                    "Stage".to_owned()
+                } else {
+                    self.emit_expr_with_offset(base, offset)
+                };
+                let ev = self.emit_event_type_expr(ev_arg, offset);
+                return format!("{pfx}_nfHasListener({recv}, {ev})");
+            }
+            if (method == "addChild" || method == "addChildAt")
+                && let Some(child_arg) = args.first()
+            {
+                self.needs_staged_display_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let recv = self.emit_expr_with_offset(base, offset);
+                let child = self.emit_expr_with_offset(child_arg, offset);
+                return format!("{pfx}_nfAttach({recv}, {child})");
+            }
+        }
+        if let Expr::Name(fn_name) = callee {
+            if fn_name == "dispatchEvent"
+                && let Some(ev_arg) = args.first()
+            {
+                self.needs_event_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let ev = self.emit_expr_with_offset(ev_arg, offset);
+                return format!("{pfx}_nfDispatchEvent(this, {ev})");
+            }
+            if fn_name == "hasEventListener"
+                && let Some(ev_arg) = args.first()
+            {
+                self.needs_event_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let ev = self.emit_event_type_expr(ev_arg, offset);
+                return format!("{pfx}_nfHasListener(this, {ev})");
+            }
+            if (fn_name == "addChild" || fn_name == "addChildAt")
+                && let Some(child_arg) = args.first()
+            {
+                self.needs_staged_display_shim = true;
+                let pfx = self.helper_call_prefix.clone();
+                let child = self.emit_expr_with_offset(child_arg, offset);
+                return format!("{pfx}_nfAttach(this, {child})");
             }
         }
         if let Expr::Name(fn_name) = callee
@@ -2076,7 +2971,24 @@ pub(crate) fn emit_as2_timeline_script(
     emitter.preserve_as2_imports(&parsed.imports);
     emitter.precollect_key_listeners(&parsed.statements);
 
-    let body = emitter.emit_stmt_list(&parsed.statements);
+    let mut body = emitter.emit_stmt_list(&parsed.statements);
+    let shims = as2_shim_blocks(
+        false,
+        "",
+        emitter.needs_event_shim,
+        emitter.needs_staged_display_shim,
+        emitter.needs_staged_bitmap,
+        emitter.needs_staged_textfield,
+        emitter.needs_error_shim,
+    );
+    if !shims.is_empty() {
+        let shim_text = shims.join("\n\n");
+        if body.trim().is_empty() {
+            body = shim_text;
+        } else {
+            body = format!("{shim_text}\n\n{body}");
+        }
+    }
     let import_lines = emitter.format_imports(&body);
 
     let source = if import_lines.is_empty() {
@@ -2106,6 +3018,9 @@ pub(crate) fn emit_as2_class(
         None,
         Some(parsed.qualified_name.clone()),
     );
+    if !parsed.is_interface {
+        emitter.helper_call_prefix = format!("{}.", parsed.short_name);
+    }
     emitter.preserve_as2_imports(&parsed.imports);
 
     for f in &parsed.fields {
@@ -2234,12 +3149,7 @@ pub(crate) fn emit_as2_class(
         let ret_part = if is_ctor {
             String::new()
         } else {
-            let rty = m
-                .function
-                .returns
-                .as_deref()
-                .map(|r| emitter.map_type_to_as2(r, true, m.function.offset))
-                .unwrap_or_else(|| "Void".into());
+            let rty = emitter.infer_as2_return_type(&m.function, m.function.offset);
             format!(":{rty}")
         };
 
@@ -2324,6 +3234,19 @@ pub(crate) fn emit_as2_class(
     } else {
         "class"
     };
+
+    if !parsed.is_interface {
+        let shims = as2_shim_blocks(
+            true,
+            &emitter.helper_call_prefix,
+            emitter.needs_event_shim,
+            emitter.needs_staged_display_shim,
+            emitter.needs_staged_bitmap,
+            emitter.needs_staged_textfield,
+            emitter.needs_error_shim,
+        );
+        member_blocks.extend(shims);
+    }
 
     let class_decl = format!(
         "{dyn_kw}{kind_kw} {}{extends_clause}{implements_clause} {{\n{}\n}}",
@@ -2510,4 +3433,442 @@ fn is_geom_or_data_value_type(ty: &HirType) -> bool {
         ),
         _ => false,
     }
+}
+
+fn sanitize_ident_part(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() { "lbl".into() } else { out }
+}
+
+fn map_as3_event_constant(cls: &str, prop: &str) -> Option<&'static str> {
+    match (cls, prop) {
+        ("Event", "ENTER_FRAME") => Some("enterFrame"),
+        ("Event", "RESIZE") => Some("resize"),
+        ("Event", "ADDED_TO_STAGE") => Some("addedToStage"),
+        ("Event", "ADDED") => Some("added"),
+        ("Event", "REMOVED_FROM_STAGE") => Some("removedFromStage"),
+        ("Event", "REMOVED") => Some("removed"),
+        ("Event", "INIT") => Some("init"),
+        ("Event", "COMPLETE") => Some("complete"),
+        ("Event", "CHANGE") => Some("change"),
+        ("Event", "OPEN") => Some("open"),
+        ("Event", "CLOSE") => Some("close"),
+        ("Event", "ACTIVATE") => Some("activate"),
+        ("Event", "DEACTIVATE") => Some("deactivate"),
+        ("Event", "SELECT") => Some("select"),
+        ("Event", "CANCEL") => Some("cancel"),
+        ("Event", "RENDER") => Some("render"),
+        ("KeyboardEvent", "KEY_DOWN") => Some("keyDown"),
+        ("KeyboardEvent", "KEY_UP") => Some("keyUp"),
+        ("MouseEvent", "CLICK") => Some("click"),
+        ("MouseEvent", "DOUBLE_CLICK") => Some("doubleClick"),
+        ("MouseEvent", "MOUSE_DOWN") => Some("mouseDown"),
+        ("MouseEvent", "MOUSE_UP") => Some("mouseUp"),
+        ("MouseEvent", "MOUSE_MOVE") => Some("mouseMove"),
+        ("MouseEvent", "MOUSE_WHEEL") => Some("mouseWheel"),
+        ("MouseEvent", "ROLL_OVER") => Some("rollOver"),
+        ("MouseEvent", "ROLL_OUT") => Some("rollOut"),
+        ("MouseEvent", "MOUSE_OVER") => Some("mouseOver"),
+        ("MouseEvent", "MOUSE_OUT") => Some("mouseOut"),
+        ("TimerEvent", "TIMER") => Some("timer"),
+        ("TimerEvent", "TIMER_COMPLETE") => Some("timerComplete"),
+        ("FocusEvent", "FOCUS_IN") => Some("focusIn"),
+        ("FocusEvent", "FOCUS_OUT") => Some("focusOut"),
+        ("ProgressEvent", "PROGRESS") => Some("progress"),
+        ("IOErrorEvent", "IO_ERROR") => Some("ioError"),
+        ("TextEvent", "TEXT_INPUT") => Some("textInput"),
+        ("TextEvent", "LINK") => Some("link"),
+        _ => None,
+    }
+}
+
+fn stmt_assigns_var(stmt: &Stmt, target: &str) -> bool {
+    for expr in crate::actionscript::scope::expressions(stmt) {
+        if expr_assigns_var(expr, target) {
+            return true;
+        }
+    }
+    if let Stmt::For(init, _, _, _) | Stmt::ForIn(init, _, _, _) = stmt.unlocated()
+        && stmt_assigns_var(init, target)
+    {
+        return true;
+    }
+    for child in crate::actionscript::scope::statements(stmt) {
+        if stmt_assigns_var(child, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_assigns_var(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Assign(_, lhs, _) | Expr::Update(_, lhs, _) => {
+            if matches!(lhs.as_ref(), Expr::Name(n) if n == target) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    crate::actionscript::scope::children(expr)
+        .into_iter()
+        .any(|c| expr_assigns_var(c, target))
+}
+
+fn stmt_touches_display_list_or_events(stmt: &Stmt) -> bool {
+    if matches!(
+        stmt.unlocated(),
+        Stmt::Return(_, _)
+            | Stmt::Throw(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Try(_, _, _)
+    ) {
+        return true;
+    }
+    for expr in crate::actionscript::scope::expressions(stmt) {
+        if expr_touches_display_list_or_events(expr) {
+            return true;
+        }
+    }
+    for child in crate::actionscript::scope::statements(stmt) {
+        if stmt_touches_display_list_or_events(child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_touches_display_list_or_events(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(callee, _, _) => {
+            let mname = match callee.as_ref() {
+                Expr::Name(n) => Some(n.as_str()),
+                Expr::Member(_, m) => Some(m.as_str()),
+                _ => None,
+            };
+            if mname.is_some_and(|m| {
+                matches!(
+                    m,
+                    "addChild"
+                        | "addChildAt"
+                        | "removeChild"
+                        | "removeChildAt"
+                        | "getChildAt"
+                        | "getChildByName"
+                        | "getChildIndex"
+                        | "swapChildren"
+                        | "addEventListener"
+                        | "removeEventListener"
+                        | "dispatchEvent"
+                        | "hasEventListener"
+                )
+            }) {
+                return true;
+            }
+        }
+        Expr::Member(_, prop) => {
+            if matches!(
+                prop.as_str(),
+                "parent" | "_parent" | "stage" | "numChildren"
+            ) {
+                return true;
+            }
+        }
+        Expr::Name(n) => {
+            if matches!(n.as_str(), "numChildren") {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    crate::actionscript::scope::children(expr)
+        .into_iter()
+        .any(expr_touches_display_list_or_events)
+}
+
+fn indent_block(lines: &[&str], base_indent: usize) -> String {
+    let pad = "    ".repeat(base_indent);
+    lines
+        .iter()
+        .map(|l| {
+            if l.is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn stmts_return_value(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_returns_value)
+}
+
+fn stmt_returns_value(stmt: &Stmt) -> bool {
+    match stmt.unlocated() {
+        Stmt::Function(_) => false,
+        Stmt::Return(Some(_), _) => true,
+        other => crate::actionscript::scope::statements(other)
+            .into_iter()
+            .any(stmt_returns_value),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn as2_shim_blocks(
+    is_class: bool,
+    call_pfx: &str,
+    needs_event: bool,
+    needs_staged: bool,
+    needs_staged_bitmap: bool,
+    needs_staged_textfield: bool,
+    needs_error: bool,
+) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let fn_kw = if is_class {
+        "private static function"
+    } else {
+        "function"
+    };
+    let base_indent = usize::from(is_class);
+
+    if needs_error {
+        blocks.push(indent_block(
+            &[
+                &format!("{fn_kw} _nfMakeError(errName:String, msg:Object):Error {{"),
+                "    var e:Error = msg === undefined ? new Error() : new Error(String(msg));",
+                "    e.name = errName;",
+                "    return e;",
+                "}",
+            ],
+            base_indent,
+        ));
+    }
+
+    if needs_event {
+        blocks.push(indent_block(
+            &[
+                &format!(
+                    "{fn_kw} _nfAddListener(target:Object, evType:String, fn:Function, scopeObj:Object):Void {{"
+                ),
+                "    if (target == undefined || fn == undefined) {",
+                "        return;",
+                "    }",
+                "    if (target.__nfListeners == undefined) {",
+                "        target.__nfListeners = {};",
+                "    }",
+                "    var list:Array = target.__nfListeners[evType];",
+                "    if (list == undefined) {",
+                "        list = [];",
+                "        target.__nfListeners[evType] = list;",
+                "    }",
+                "    var i:Number = 0;",
+                "    while (i < list.length) {",
+                "        if (list[i].fn === fn) {",
+                "            return;",
+                "        }",
+                "        i++;",
+                "    }",
+                "    list.push({fn: fn, scope: scopeObj});",
+                "}",
+            ],
+            base_indent,
+        ));
+        blocks.push(indent_block(
+            &[
+                &format!(
+                    "{fn_kw} _nfRemoveListener(target:Object, evType:String, fn:Function):Void {{"
+                ),
+                "    if (target == undefined || target.__nfListeners == undefined) {",
+                "        return;",
+                "    }",
+                "    var list:Array = target.__nfListeners[evType];",
+                "    if (list == undefined) {",
+                "        return;",
+                "    }",
+                "    var i:Number = 0;",
+                "    while (i < list.length) {",
+                "        if (list[i].fn === fn) {",
+                "            list.splice(i, 1);",
+                "            return;",
+                "        }",
+                "        i++;",
+                "    }",
+                "}",
+            ],
+            base_indent,
+        ));
+        blocks.push(indent_block(
+            &[
+                &format!("{fn_kw} _nfDispatchEvent(target:Object, ev:Object):Boolean {{"),
+                "    if (ev == undefined) {",
+                "        return false;",
+                "    }",
+                "    if (ev.target == undefined) {",
+                "        ev.target = target;",
+                "    }",
+                "    ev.currentTarget = target;",
+                "    if (target == undefined || target.__nfListeners == undefined) {",
+                "        return true;",
+                "    }",
+                "    var list:Array = target.__nfListeners[ev.type];",
+                "    if (list == undefined) {",
+                "        return true;",
+                "    }",
+                "    var snap:Array = list.slice(0);",
+                "    var i:Number = 0;",
+                "    while (i < snap.length) {",
+                "        var entry:Object = snap[i];",
+                "        entry.fn.call(entry.scope, ev);",
+                "        i++;",
+                "    }",
+                "    return true;",
+                "}",
+            ],
+            base_indent,
+        ));
+        blocks.push(indent_block(
+            &[
+                &format!("{fn_kw} _nfHasListener(target:Object, evType:String):Boolean {{"),
+                "    if (target == undefined || target.__nfListeners == undefined) {",
+                "        return false;",
+                "    }",
+                "    var list:Array = target.__nfListeners[evType];",
+                "    return list != undefined && list.length > 0;",
+                "}",
+            ],
+            base_indent,
+        ));
+    }
+
+    if needs_staged {
+        blocks.push(indent_block(
+            &[
+                &format!(
+                    "{fn_kw} _nfMakeStaged(kind:String, nameHint:Object, extra:Object):Object {{"
+                ),
+                "    var s:Object = {__nfStaged: true, __nfKind: kind, __nfName: nameHint, __nfExtra: extra, __nfOps: [], __nfKids: [], _x: 0, _y: 0, _xscale: 100, _yscale: 100, _alpha: 100, _rotation: 0, _visible: true};",
+                "    s.clear = function():Void { s.__nfOps.push([\"clear\"]); };",
+                "    s.beginFill = function(c:Number, a:Number):Void { s.__nfOps.push([\"beginFill\", c, a]); };",
+                "    s.endFill = function():Void { s.__nfOps.push([\"endFill\"]); };",
+                "    s.lineStyle = function(t:Number, c:Number, a:Number):Void { s.__nfOps.push([\"lineStyle\", t, c, a]); };",
+                "    s.moveTo = function(x:Number, y:Number):Void { s.__nfOps.push([\"moveTo\", x, y]); };",
+                "    s.lineTo = function(x:Number, y:Number):Void { s.__nfOps.push([\"lineTo\", x, y]); };",
+                "    s.curveTo = function(cx:Number, cy:Number, ax:Number, ay:Number):Void { s.__nfOps.push([\"curveTo\", cx, cy, ax, ay]); };",
+                "    s.setNewTextFormat = function(fmt:Object):Void { s.__nfOps.push([\"setNewTextFormat\", fmt]); };",
+                "    s.setTextFormat = function(fmt:Object):Void { s.__nfOps.push([\"setTextFormat\", fmt]); };",
+                "    s.removeMovieClip = function():Void {};",
+                "    s.getNextHighestDepth = function():Number { return s.__nfKids.length; };",
+                "    return s;",
+                "}",
+            ],
+            base_indent,
+        ));
+
+        let mut attach_lines: Vec<String> = vec![
+            format!("{fn_kw} _nfAttach(parentObj:Object, childObj:Object):Object {{"),
+            "    if (parentObj == undefined || childObj == undefined) {".into(),
+            "        return childObj;".into(),
+            "    }".into(),
+            "    var realParent:Object = parentObj.__nfReal != undefined ? parentObj.__nfReal : parentObj;".into(),
+            "    if (realParent.__nfStaged) {".into(),
+            "        realParent.__nfKids.push(childObj);".into(),
+            "        childObj._parent = realParent;".into(),
+            "        return childObj;".into(),
+            "    }".into(),
+            "    if (!childObj.__nfStaged) {".into(),
+            "        return childObj.__nfReal != undefined ? childObj.__nfReal : childObj;".into(),
+            "    }".into(),
+            "    var depth:Number = realParent.getNextHighestDepth();".into(),
+            "    var cname:String = childObj._name != undefined ? childObj._name : (childObj.__nfName != undefined ? childObj.__nfName : (\"_clip_\" + depth));".into(),
+            "    var inst:Object;".into(),
+            "    if (childObj.__nfKind == \"tf\") {".into(),
+            "        inst = realParent.createTextField(cname, depth, 0, 0, 100, 100);".into(),
+            "    } else if (childObj.__nfKind == \"link\") {".into(),
+            "        inst = realParent.attachMovie(childObj.__nfExtra, cname, depth);".into(),
+            "    } else {".into(),
+            "        inst = realParent.createEmptyMovieClip(cname, depth);".into(),
+        ];
+        if needs_staged_bitmap {
+            attach_lines.push("        if (childObj.__nfKind == \"bmp\" && childObj.__nfExtra != undefined && childObj.__nfExtra.bmd != undefined) {".into());
+            attach_lines.push("            inst.attachBitmap(childObj.__nfExtra.bmd, 1, childObj.__nfExtra.snap, childObj.__nfExtra.smooth);".into());
+            attach_lines.push("        }".into());
+        }
+        attach_lines.extend([
+            "        if (childObj.__nfKind == \"ldr\") {".into(),
+            "            inst.contentLoaderInfo = {_width: 0, _height: 0};".into(),
+            "        } else if (childObj.__nfKind == \"vid\") {".into(),
+            "            inst.attachVideo = function(_src:Object):Void {};".into(),
+            "        }".into(),
+            "    }".into(),
+            "    var shimFns:Object = {clear: 1, beginFill: 1, endFill: 1, lineStyle: 1, moveTo: 1, lineTo: 1, curveTo: 1, setNewTextFormat: 1, setTextFormat: 1, removeMovieClip: 1, getNextHighestDepth: 1};".into(),
+            "    for (var k:String in childObj) {".into(),
+            "        if (k != \"__nfStaged\" && k != \"__nfKind\" && k != \"__nfName\" && k != \"__nfExtra\" && k != \"__nfOps\" && k != \"__nfKids\" && k != \"__nfReal\" && k != \"_parent\" && k != \"_name\" && shimFns[k] != 1) {".into(),
+            "            inst[k] = childObj[k];".into(),
+            "        }".into(),
+            "    }".into(),
+            "    var ops:Array = childObj.__nfOps;".into(),
+            "    var oi:Number = 0;".into(),
+            "    while (oi < ops.length) {".into(),
+            "        var op:Array = ops[oi];".into(),
+            "        var m:String = op[0];".into(),
+            "        if (m == \"clear\") { inst.clear(); }".into(),
+            "        else if (m == \"endFill\") { inst.endFill(); }".into(),
+            "        else if (m == \"beginFill\") {".into(),
+            "            if (op[2] == undefined) { inst.beginFill(op[1]); } else { inst.beginFill(op[1], op[2]); }".into(),
+            "        }".into(),
+            "        else if (m == \"lineStyle\") {".into(),
+            "            if (op[1] == undefined) { inst.lineStyle(); }".into(),
+            "            else if (op[3] == undefined) { inst.lineStyle(op[1], op[2]); }".into(),
+            "            else { inst.lineStyle(op[1], op[2], op[3]); }".into(),
+            "        }".into(),
+            "        else if (m == \"moveTo\") { inst.moveTo(op[1], op[2]); }".into(),
+            "        else if (m == \"lineTo\") { inst.lineTo(op[1], op[2]); }".into(),
+            "        else if (m == \"curveTo\") { inst.curveTo(op[1], op[2], op[3], op[4]); }".into(),
+        ]);
+        if needs_staged_textfield {
+            attach_lines.push(
+                "        else if (m == \"setNewTextFormat\") { inst.setNewTextFormat(op[1]); }"
+                    .into(),
+            );
+            attach_lines.push(
+                "        else if (m == \"setTextFormat\") { inst.setTextFormat(op[1]); }".into(),
+            );
+        }
+        attach_lines.extend([
+            "        oi++;".into(),
+            "    }".into(),
+            "    childObj.__nfStaged = false;".into(),
+            "    childObj.__nfReal = inst;".into(),
+            "    var kids:Array = childObj.__nfKids;".into(),
+            "    var ki:Number = 0;".into(),
+            "    while (ki < kids.length) {".into(),
+            format!("        {call_pfx}_nfAttach(inst, kids[ki]);"),
+            "        ki++;".into(),
+            "    }".into(),
+        ]);
+        if needs_event {
+            attach_lines.push(format!(
+                "    {call_pfx}_nfDispatchEvent(inst, {{type: \"added\"}});"
+            ));
+            attach_lines.push(format!(
+                "    {call_pfx}_nfDispatchEvent(inst, {{type: \"addedToStage\"}});"
+            ));
+        }
+        attach_lines.push("    return inst;".into());
+        attach_lines.push("}".into());
+        let attach_refs: Vec<&str> = attach_lines.iter().map(String::as_str).collect();
+        blocks.push(indent_block(&attach_refs, base_indent));
+    }
+
+    blocks
 }

@@ -22,32 +22,106 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT_DIR = path.resolve(__dirname, '..');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const ROOT_DIR = path.resolve(__dirname, '..');
 const OUT_ROOT = path.join(ROOT_DIR, 'target', 'beta1-browser-matrix');
 const RUNTIME_DIR = path.join(ROOT_DIR, 'target', 'web-runtime');
 
-function ensureWebRuntime() {
-  const jsPath = path.join(RUNTIME_DIR, 'neoflash_web.js');
-  const wasmPath = path.join(RUNTIME_DIR, 'neoflash_web_bg.wasm');
-  if (fs.existsSync(jsPath) && fs.existsSync(wasmPath)) {
-    return;
+export function sha256File(targetPath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex');
+}
+
+export function newestMtimeMs(targetPath) {
+  if (!fs.existsSync(targetPath)) return 0;
+  const stat = fs.statSync(targetPath);
+  if (!stat.isDirectory()) return stat.mtimeMs;
+  let newest = stat.mtimeMs;
+  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    if (entry.name === 'tests' || entry.name === 'node_modules') continue;
+    const sub = newestMtimeMs(path.join(targetPath, entry.name));
+    if (sub > newest) newest = sub;
   }
-  console.log('[T-237] Building target/web-runtime via scripts/build-web.sh...');
-  const res = spawnSync('bash', [path.join(ROOT_DIR, 'scripts', 'build-web.sh')], {
-    cwd: ROOT_DIR,
-    stdio: 'inherit',
-  });
-  if (res.status !== 0) {
-    throw new Error('scripts/build-web.sh failed');
+  return newest;
+}
+
+export function webRuntimeInputPaths(rootDir = ROOT_DIR) {
+  return [
+    path.join(rootDir, 'web'),
+    path.join(rootDir, 'scripts', 'build-web.sh'),
+    path.join(rootDir, 'crates', 'neoflash-web', 'src'),
+    path.join(rootDir, 'crates', 'neoflash-web', 'Cargo.toml'),
+    path.join(rootDir, 'crates', 'neoflash-core', 'src'),
+    path.join(rootDir, 'crates', 'neoflash-core', 'Cargo.toml'),
+    path.join(rootDir, 'Cargo.toml'),
+    path.join(rootDir, 'Cargo.lock'),
+  ];
+}
+
+export function isWebRuntimeFresh(
+  rootDir = ROOT_DIR,
+  runtimeDir = path.join(rootDir, 'target', 'web-runtime'),
+) {
+  const jsPath = path.join(runtimeDir, 'neoflash_web.js');
+  const wasmPath = path.join(runtimeDir, 'neoflash_web_bg.wasm');
+  const intrinsicsPath = path.join(runtimeDir, 'as-intrinsics.js');
+  if (!fs.existsSync(jsPath) || !fs.existsSync(wasmPath) || !fs.existsSync(intrinsicsPath)) {
+    return false;
   }
+  const webSrcNewest = Math.max(...webRuntimeInputPaths(rootDir).map(newestMtimeMs));
+  const runtimeBuiltMtime = Math.min(
+    newestMtimeMs(jsPath),
+    newestMtimeMs(wasmPath),
+    newestMtimeMs(intrinsicsPath),
+  );
+  return runtimeBuiltMtime >= webSrcNewest;
+}
+
+export function readWebRuntimeDigests(runtimeDir = RUNTIME_DIR) {
+  const jsPath = path.join(runtimeDir, 'neoflash_web.js');
+  const wasmPath = path.join(runtimeDir, 'neoflash_web_bg.wasm');
+  if (!fs.existsSync(jsPath) || !fs.existsSync(wasmPath)) {
+    throw new Error(`Missing web-runtime build artifacts under ${runtimeDir}`);
+  }
+  return {
+    neoflash_web_js_sha256: sha256File(jsPath),
+    neoflash_web_bg_wasm_sha256: sha256File(wasmPath),
+  };
+}
+
+export function ensureWebRuntime(options = {}) {
+  const rootDir = options.rootDir || ROOT_DIR;
+  const runtimeDir = options.runtimeDir || path.join(rootDir, 'target', 'web-runtime');
+  if (!isWebRuntimeFresh(rootDir, runtimeDir)) {
+    console.log('[T-237] Building target/web-runtime via scripts/build-web.sh...');
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const env = {
+      ...process.env,
+      PATH: [path.join(os.homedir(), '.cargo', 'bin'), process.env.PATH || '']
+        .filter(Boolean)
+        .join(sep),
+    };
+    const res = options.runBuild
+      ? options.runBuild(rootDir, env)
+      : spawnSync('bash', [path.join(rootDir, 'scripts', 'build-web.sh')], {
+          cwd: rootDir,
+          env,
+          stdio: 'inherit',
+        });
+    if (res.status !== 0) {
+      throw new Error('scripts/build-web.sh failed');
+    }
+  }
+  return readWebRuntimeDigests(runtimeDir);
 }
 
 /** Generate a valid 16-bit mono PCM WAV buffer (22050 Hz, 200ms 440Hz sine). */
@@ -1130,11 +1204,27 @@ async function verifySafariWebKit(fullDir, balancedDir, modes) {
   }
 }
 
+export function buildMatrixReport({ chromeResults, safariReport, webRuntime }) {
+  return {
+    timestamp: new Date().toISOString(),
+    host: {
+      platform: process.platform,
+      arch: process.arch,
+      node: process.version,
+    },
+    neoflash_web_js_sha256: webRuntime.neoflash_web_js_sha256,
+    neoflash_web_bg_wasm_sha256: webRuntime.neoflash_web_bg_wasm_sha256,
+    webRuntime,
+    modesVerifiedInChrome: chromeResults,
+    safariWebKit: safariReport,
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.some(arg => arg !== '--require-safari')) throw new Error('Usage: verify-beta1-browser-matrix.mjs [--require-safari]');
   const requireSafari = args.includes('--require-safari');
-  ensureWebRuntime();
+  const webRuntime = ensureWebRuntime();
   fs.rmSync(OUT_ROOT, { recursive: true, force: true });
   fs.mkdirSync(OUT_ROOT, { recursive: true });
 
@@ -1185,16 +1275,11 @@ async function main() {
     console.log('[T-237] Probing desktop Safari / WebKit...');
     const safariReport = await verifySafariWebKit(fullDir, balancedDir, modes);
 
-    const report = {
-      timestamp: new Date().toISOString(),
-      host: {
-        platform: process.platform,
-        arch: process.arch,
-        node: process.version,
-      },
-      modesVerifiedInChrome: chromeResults,
-      safariWebKit: safariReport,
-    };
+    const report = buildMatrixReport({
+      chromeResults,
+      safariReport,
+      webRuntime: readWebRuntimeDigests(RUNTIME_DIR),
+    });
 
     const reportPath = path.join(OUT_ROOT, 'report.json');
     fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
@@ -1216,7 +1301,18 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[T-237] Browser matrix verification failed:', err);
-  process.exit(1);
-});
+const invokedMatrixCli = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+})();
+
+if (invokedMatrixCli) {
+  main().catch((err) => {
+    console.error('[T-237] Browser matrix verification failed:', err);
+    process.exit(1);
+  });
+}

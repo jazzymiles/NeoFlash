@@ -1788,3 +1788,522 @@ fn flash_mx_prototype_super_with_closures_computed_methods_and_includes_compile(
         .expect("Flash MX AS1 script with RegExp and with-closure compiles");
     assert!(compiled_as1.contains("RegExp"));
 }
+
+#[test]
+fn actionscript_compiler_and_runtime_audit_fixes_rt23_rt25_rt27_rt28_rt29_rt31_rt32_rt39_rt40_rt44_rt45_rt47_rt48()
+ {
+    use neoflash_core::Script;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // 1. RT-23: `ifFrameLoaded` does not trigger false `unreachable-code` warnings.
+    let if_frame_src = "function checkLoad() {\n    ifFrameLoaded(999) {\n        return 1;\n    }\n    ifFrameLoaded(\"Scene 2\", 10) {\n        return 2;\n    }\n    return 42;\n}\n";
+    let warnings = neoflash_script::check_warnings(&Script {
+        language: ScriptLanguage::ActionScript2,
+        source: if_frame_src.into(),
+    });
+    assert!(
+        !warnings.iter().any(|w| w.code == "unreachable-code"),
+        "ifFrameLoaded body is conditional; unexpected warnings: {warnings:?}"
+    );
+    let dead_warnings = neoflash_script::check_warnings(&Script {
+        language: ScriptLanguage::ActionScript2,
+        source: "function f() { return 1; return 2; }".into(),
+    });
+    assert!(dead_warnings.iter().any(|w| w.code == "unreachable-code"));
+
+    // 2. RT-32: Non-constant optional parameter defaults inside E4X selectors are rejected.
+    for bad_e4x_default in [
+        "var holder:Object = { s: 1 }; var x:XML = <a/>; var v:* = x.@[ (function(a:int = holder.s):String { return 'id'; })() ];",
+        "var holder:Object = { s: 1 }; var x:XML = <a/>; var v:* = x.(function(a:int = holder.s):Namespace { return null; })()::item;",
+        "var holder:Object = { s: 1 }; var x:XML = <a/>; with (x) { var v:* = @[(function(a:int = holder.s):String { return 'id'; })()]; }",
+    ] {
+        let res = neoflash_script::compile(&Script {
+            language: ScriptLanguage::ActionScript3,
+            source: bad_e4x_default.into(),
+        });
+        assert!(
+            res.is_err(),
+            "expected non-constant parameter default in E4X selector to be rejected: {bad_e4x_default}"
+        );
+    }
+
+    // 3. RT-40: AS2 `catch` parameter in one function does not poison unrelated functions in the same script.
+    let as2_catch_ok = Script {
+        language: ScriptLanguage::ActionScript2,
+        source: "function readTimelineErr() { return err; }\nfunction handleOther() { try { throw 'x'; } catch (err) { trace(err); } }\n".into(),
+    };
+    assert!(
+        neoflash_script::compile(&as2_catch_ok).is_ok(),
+        "unrelated function must not be blocked by sibling function's catch parameter"
+    );
+    let as2_catch_leak = Script {
+        language: ScriptLanguage::ActionScript2,
+        source: "function leaky() { try { throw 'x'; } catch (err) {} return err; }\n".into(),
+    };
+    assert!(
+        neoflash_script::compile(&as2_catch_leak).is_err(),
+        "reading catch parameter outside catch in same function must still fail"
+    );
+
+    // 4. RT-48: Invalid AS3 constructor `super()` placements are diagnosed cleanly.
+    for invalid_sub in [
+        "package { public class Sub extends Base { public function Sub() { while (false) { super(); } } } }",
+        "package { public class Sub extends Base { public function Sub() { try { super(); } catch (e:*) {} } } }",
+        "package { public class Sub extends Base { public function Sub() { super(); super(); } } }",
+        "package { public class Sub extends Base { public function Sub(flag:Boolean) { if (flag) { return; } super(); } } }",
+        "package { public class Sub extends Base { public function Sub(flag:Boolean) { if (flag) { super(); } } } }",
+        "package { public class Sub extends Base { public function Sub() { var f:Function = function():void { super(); }; } } }",
+    ] {
+        let p = project(&[
+            (
+                "Base.as",
+                "package { public class Base { public function Base() {} } }",
+            ),
+            ("Sub.as", invalid_sub),
+        ]);
+        let errs = neoflash_script::compile_project(&p).expect_err(&format!(
+            "must reject invalid super() placement: {invalid_sub}"
+        ));
+        assert!(!errs.is_empty());
+    }
+
+    // 5. Compile a comprehensive AS3 project covering RT-44 (tab/comment includes),
+    //    RT-45 (escaped namespace URIs), RT-47 (alphabetical-independent lazy static init),
+    //    RT-48 (nested block & if/else `super()` instance field init), RT-28, and RT-29.
+    let mut rt_proj = project(&[
+        (
+            "ns/EscNs.as",
+            "package ns { public namespace escNs = \"urn:neo\\u002Fns\\x3A1\"; }",
+        ),
+        (
+            "ns/LitNs.as",
+            "package ns { public namespace litNs = \"urn:neo/ns:1\"; }",
+        ),
+        (
+            "pkg/Alpha.as",
+            "package pkg {\n\
+             public class Alpha {\n\
+                 public static const COMPUTED:int = Zeta.SEED + 5;\n\
+                 public static var orderLog:String = Zeta.record('Alpha');\n\
+             }\n\
+             }",
+        ),
+        (
+            "pkg/Zeta.as",
+            "package pkg {\n\
+             public class Zeta {\n\
+                 public static var log:Array = [];\n\
+                 public static var SEED:int = initSeed();\n\
+                 private static function initSeed():int { log.push('ZetaInit'); return 42; }\n\
+                 public static function record(tag:String):String { log.push(tag); return log.join(','); }\n\
+             }\n\
+             }",
+        ),
+        (
+            "pkg/IFeature.as",
+            "package pkg { public interface IFeature { function label():String; } }",
+        ),
+        (
+            "pkg/BaseBox.as",
+            "package pkg {\n\
+             public class BaseBox {\n\
+                 public var seed:int;\n\
+                 public function BaseBox(s:int) { this.seed = s; }\n\
+             }\n\
+             }",
+        ),
+        (
+            "pkg/SubBox.as",
+            "package pkg {\n\
+             import ns.escNs;\n\
+             import ns.litNs;\n\
+             public class SubBox extends BaseBox implements IFeature {\n\
+                 /*lead*/include\t\"../inc/extra.as\";\n\
+                 public var readyTag:String = 'tag:' + this.seed;\n\
+                 public var observedInCtor:String;\n\
+                 escNs var secret:String = 'ns-ok';\n\
+                 public function SubBox(branch:Boolean) {\n\
+                     if (branch) {\n\
+                         { super(10); this.observedInCtor = this.readyTag + ':' + INCLUDED_BONUS; }\n\
+                     } else {\n\
+                         super(20);\n\
+                         this.observedInCtor = this.readyTag + ':alt';\n\
+                     }\n\
+                 }\n\
+                 public function label():String { use namespace litNs; return secret + ':' + this.observedInCtor; }\n\
+             }\n\
+             }",
+        ),
+        (
+            "pkg/FailClip.as",
+            "package pkg {\n\
+             import flash.display.Sprite;\n\
+             public class FailClip extends Sprite {\n\
+                 public function FailClip(shouldThrow:Boolean) {\n\
+                     super();\n\
+                     if (shouldThrow) { throw new Error('ctor-boom'); }\n\
+                 }\n\
+             }\n\
+             }",
+        ),
+        (
+            "pkg/Unrelated.as",
+            "package pkg { public class Unrelated { public var x:int = 1; } }",
+        ),
+    ]);
+    rt_proj.resources.push(
+        neoflash_core::ResourceUnit::from_bytes(
+            "inc-extra",
+            "inc/extra.as",
+            "text/plain",
+            b"private static const INCLUDED_BONUS:int = 7;\n",
+        )
+        .unwrap(),
+    );
+    rt_proj.resources.push(
+        neoflash_core::ResourceUnit::from_bytes(
+            "inc-frame",
+            "inc/frame_inc.as",
+            "text/plain",
+            b"var fromFrameInclude:int = 99;\n",
+        )
+        .unwrap(),
+    );
+
+    let compiled_prog =
+        neoflash_script::compile_project(&rt_proj).expect("RT audit AS3 project compiles");
+
+    let frame_script = Script {
+        language: ScriptLanguage::ActionScript3,
+        source: r#"import pkg.Alpha;
+import pkg.Zeta;
+import pkg.SubBox;
+import pkg.FailClip;
+import flash.utils.getQualifiedClassName;
+import flash.utils.getQualifiedSuperclassName;
+import flash.utils.getDefinitionByName;
+import flash.utils.describeType;
+include/*inline*/"inc/frame_inc.as";
+
+var b1:SubBox = new SubBox(true);
+var b2:SubBox = new SubBox(false);
+
+var e4xLog:Array = [];
+function pickAttr():String { e4xLog.push("attr"); return "id"; }
+function pickNs():String { e4xLog.push("ns"); return ""; }
+function pickKey():String { e4xLog.push("key"); return "child"; }
+var xmlObj:XML = <root id="r1"><child>v</child></root>;
+var rAttr:String = String(xmlObj.@[pickAttr()]);
+xmlObj.@[pickAttr()] = "r2";
+xmlObj.@[pickAttr()] += "!";
+var rChild:String = String(xmlObj.(pickNs())::[pickKey()]);
+var rWith:String = "";
+with (xmlObj) { rWith = String(@[pickAttr()]); }
+
+this.summary = {
+    frameInc: fromFrameInclude,
+    alphaComputed: Alpha.COMPUTED,
+    zetaLog: Zeta.log.join(","),
+    b1: b1.label(),
+    b2: b2.label(),
+    e4xCalls: e4xLog.join(","),
+    e4xVals: [rAttr, String(xmlObj.@id), rChild, rWith].join("|"),
+    qNull: getQualifiedClassName(null),
+    qPrim: getQualifiedClassName(123),
+    qPlain: getQualifiedClassName({}),
+    qSub: getQualifiedClassName(b1),
+    qSuper: getQualifiedSuperclassName(b1),
+    qDefOk: getDefinitionByName("pkg.SubBox") === SubBox,
+    qDesc: String(describeType(b1))
+};
+"#
+        .into(),
+    };
+    let compiled_frame = neoflash_script::compile_with_program(&frame_script, &compiled_prog)
+        .expect("RT audit AS3 frame script compiles");
+
+    let js_harness = format!(
+        r#"
+const discarded = [];
+const allocated = [];
+function MockSprite() {{}}
+MockSprite.__nfAllocate = () => {{
+    const inst = Object.create(MockSprite.prototype);
+    allocated.push(inst);
+    return inst;
+}};
+MockSprite.__nfInitialize = () => {{}};
+MockSprite.__nfIs = (v) => v instanceof MockSprite;
+MockSprite.__nfDiscardProvisional = (inst) => {{ discarded.push(inst); }};
+
+const reflectBatchSizes = [];
+function makeXmlMock() {{
+    const attrs = {{ id: "r1" }};
+    const children = {{ child: "v" }};
+    const makeList = (getter, setter) => ({{
+        __nfIsXml: true,
+        toString() {{ return String(getter()); }},
+        valueOf() {{ return getter(); }},
+        __nfAssign(val) {{ setter(String(val)); return val; }},
+    }});
+    const xmlNode = {{
+        __nfIsXml: true,
+        __nfSelect(sel) {{
+            if (sel.attribute) {{
+                const k = String(sel.local);
+                return makeList(() => attrs[k] ?? "", (v) => {{ attrs[k] = v; }});
+            }}
+            const k = String(sel.local);
+            return makeList(() => children[k] ?? "", (v) => {{ children[k] = v; }});
+        }},
+        __nfSetSelect(sel, val) {{
+            const s = String(val);
+            if (sel.attribute) attrs[String(sel.local)] = s;
+            else children[String(sel.local)] = s;
+            return s;
+        }}
+    }};
+    const XMLCtor = function(v) {{
+        if (typeof v === "string" && v.startsWith("<type")) {{
+            return {{ __nfIsXml: true, toString() {{ return v; }}, valueOf() {{ return v; }} }};
+        }}
+        return xmlNode;
+    }};
+    XMLCtor.__nfIs = (v) => Boolean(v && v.__nfIsXml);
+    const XMLListCtor = function(v) {{ return v; }};
+    XMLListCtor.__nfIs = (v) => Boolean(v && v.__nfIsXml);
+    return {{
+        is: (v) => Boolean(v && v.__nfIsXml),
+        kind: (v) => (v && v.__nfIsXml ? "xml" : null),
+        literal: () => xmlNode,
+        namespace: (prefix, uri) => ({{ prefix, uri, toString() {{ return this.uri; }}, valueOf() {{ return this.uri; }} }}),
+        XML: XMLCtor,
+        XMLList: XMLListCtor,
+        Namespace: function(prefix, uri) {{
+            if (arguments.length === 1) {{ this.uri = String(prefix ?? ""); }}
+            else {{ this.prefix = prefix; this.uri = String(uri ?? ""); }}
+        }},
+        QName: function(ns, local) {{ this.uri = ns ? String(ns.uri ?? ns) : ""; this.localName = String(local ?? ""); }},
+        selector: (local, ns, attribute, descendant) => ({{ local, ns, attribute: Boolean(attribute), descendant: Boolean(descendant) }}),
+        ref: (receiver, sel) => ({{
+            get: () => receiver.__nfSelect(sel),
+            set: (val) => receiver.__nfSetSelect(sel, val),
+            delete: () => true,
+        }}),
+    }};
+}}
+
+const __nfBuiltins = {{
+    __nfTrace: () => {{}},
+    __nfLegacy: {{
+        math: {{ as3: Math, as2: Math }},
+        date: {{ as3: Date, as2: Date }},
+        objects3: {{ arrays: {{ classes: new Map(), methods: new WeakMap() }} }},
+    }},
+    "flash.display.Sprite": MockSprite,
+    __nfXML: makeXmlMock(),
+    __nfObjectExecute(req) {{
+        if (req.op === "defaultString") return "[object Object]";
+        if (Array.isArray(req.classes)) {{
+            reflectBatchSizes.push({{ op: req.op, kind: req.value?.kind || null, count: req.classes.length, names: req.classes.map(c => c.name) }});
+        }}
+        if (req.op === "getQualifiedClassName") {{
+            if (req.value?.kind === "null") return "null";
+            if (req.value?.kind === "int" || req.value?.kind === "number") return "int";
+            if (req.value?.kind === "object" || req.value?.kind === "native") return "Object";
+            if (req.value?.kind === "project") return req.value.name;
+        }}
+        if (req.op === "getQualifiedSuperclassName") return "pkg::BaseBox";
+        if (req.op === "getDefinitionByName") return req.name;
+        if (req.op === "describeType") return "<type name=\"" + (req.value?.name || "") + "\"/>";
+        return null;
+    }}
+}};
+
+// Load intrinsics prelude directly so RT-25, RT-27, RT-31 helpers are also tested directly!
+const preludeFn = new Function("__nfBuiltins", "const __nfNumber=Number,__nfString=String,__nfBoolean=Boolean,__nfTypeError=TypeError,__nfAs2Method=__nfBuiltins.__nfAs2Method,__nfAs2Value=__nfBuiltins.__nfAs2Value,__nfDisplay=__nfBuiltins.__nfDisplay,__nfLegacy=__nfBuiltins.__nfLegacy,__nfXML=__nfBuiltins.__nfXML;\n" + {prelude_json} + "\nreturn {{ __nfArrayExecute, __nfQualifiedMethod, __nfToStringValue }};");
+const helpers = preludeFn(__nfBuiltins);
+
+// RT-25: 1,000,000-element sparse array in-place splice succeeds; overflow throws; borrowed join reads length once.
+const million = [];
+million.length = 1000000;
+million[0] = "old";
+const removed = helpers.__nfArrayExecute(million, "splice", [0, 1, "new"], true, null);
+let overflowThrew = false;
+try {{
+    helpers.__nfArrayExecute(million, "splice", [0, 0, "extra"], true, null);
+}} catch (e) {{
+    overflowThrew = e instanceof RangeError;
+}}
+let joinLenReads = 0;
+const arrayLike = {{
+    get length() {{ joinLenReads++; return 2; }},
+    0: "left",
+    1: "right"
+}};
+const joinedOnce = helpers.__nfArrayExecute(arrayLike, "join", ["-"], true, null);
+let localeLenReads = 0;
+const localeLike = {{
+    get length() {{ localeLenReads++; return 2; }},
+    0: "x",
+    1: "y"
+}};
+const localeJoined = helpers.__nfArrayExecute(localeLike, "toLocaleString", [], true, null);
+
+// RT-27: __nfQualifiedMethod captures symbol method once before evaluating arguments.
+const nsSym = Symbol.for("neoflash.ns.urn:test::act");
+let symGetterReads = 0;
+let activeImpl = function(v) {{ return "first:" + v; }};
+const nsObj = {{}};
+Object.defineProperty(nsObj, nsSym, {{
+    configurable: true,
+    get() {{ symGetterReads++; return activeImpl; }},
+    set(fn) {{ activeImpl = fn; }}
+}});
+const boundQual = helpers.__nfQualifiedMethod(nsObj, "urn:test", "act");
+const qualResult = boundQual((nsObj[nsSym] = function(v) {{ return "replaced:" + v; }}, "arg"));
+
+// RT-31: __nfToStringValue reads `.toString` getter once and falls back to `.valueOf`.
+let toStringReads = 0;
+const onceStringable = {{
+    get toString() {{
+        toStringReads++;
+        const n = toStringReads;
+        return function() {{ return "label-" + n; }};
+    }}
+}};
+const strOnce = helpers.__nfToStringValue(onceStringable, true, {{ defaultObjectMethod: Object.prototype.toString }});
+const valueOfFallback = helpers.__nfToStringValue({{ toString: null, valueOf() {{ return "from-valueOf"; }} }}, true, null);
+
+// Instantiate ProjectProgram and test RT-28, RT-29, RT-39, RT-44, RT-45, RT-47, RT-48.
+const programFn = new Function("__nfBuiltins", {prog_code_json});
+const prog = programFn(__nfBuiltins);
+
+const okClip = prog.construct("pkg.FailClip", [false]);
+let failThrew = false;
+try {{
+    prog.construct("pkg.FailClip", [true]);
+}} catch (e) {{
+    failThrew = String(e.message).includes("ctor-boom");
+}}
+
+const frameThis = {{}};
+const frameFn = new Function("__nfBuiltins", "__nfProgram", "trace", "__nfXML", {frame_code_json});
+frameFn.call(frameThis, __nfBuiltins, prog, () => {{}}, __nfBuiltins.__nfXML);
+
+console.log(JSON.stringify({{
+    spliceReplaced: [removed[0], million[0], million.length, overflowThrew],
+    joinOnce: [joinedOnce, joinLenReads, localeJoined, localeLenReads],
+    qualOnce: [qualResult, symGetterReads],
+    strOnce: [strOnce, toStringReads, valueOfFallback],
+    discardedCount: discarded.length,
+    allocatedCount: allocated.length,
+    failThrew,
+    okClipKept: !discarded.includes(okClip),
+    reflectBatchSizes,
+    summary: frameThis.summary
+}}));
+"#,
+        prelude_json = serde_json::to_string(&neoflash_script::as_runtime_prelude_js()).unwrap(),
+        prog_code_json = serde_json::to_string(&compiled_prog.code).unwrap(),
+        frame_code_json = serde_json::to_string(&compiled_frame).unwrap(),
+    );
+
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(js_harness.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "Node harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse Node JSON output");
+
+    // RT-25 assertions
+    assert_eq!(
+        res["spliceReplaced"],
+        serde_json::json!(["old", "new", 1_000_000, true])
+    );
+    assert_eq!(
+        res["joinOnce"],
+        serde_json::json!(["left-right", 1, "x,y", 1])
+    );
+
+    // RT-27 assertions
+    assert_eq!(res["qualOnce"], serde_json::json!(["first:arg", 1]));
+
+    // RT-31 assertions
+    assert_eq!(
+        res["strOnce"],
+        serde_json::json!(["label-1", 1, "from-valueOf"])
+    );
+
+    // RT-28 assertions
+    assert_eq!(res["failThrew"], true);
+    assert_eq!(res["allocatedCount"], 2);
+    assert_eq!(res["discardedCount"], 1);
+    assert_eq!(res["okClipKept"], true);
+
+    // RT-29 assertions: filtered `request.classes`
+    let batches = res["reflectBatchSizes"].as_array().unwrap();
+    assert_eq!(batches[0]["count"], 0, "null sends 0 classes: {batches:?}");
+    assert_eq!(
+        batches[1]["count"], 0,
+        "primitive sends 0 classes: {batches:?}"
+    );
+    assert_eq!(
+        batches[2]["count"], 0,
+        "plain object sends 0 classes: {batches:?}"
+    );
+    assert_eq!(
+        batches[3]["count"], 1,
+        "getQualifiedClassName(inst) sends 1 class: {batches:?}"
+    );
+    let super_names = batches[4]["names"].as_array().unwrap();
+    assert!(
+        !super_names
+            .iter()
+            .any(|n| n == "pkg.Unrelated" || n == "pkg.Alpha"),
+        "getQualifiedSuperclassName must omit unrelated classes: {super_names:?}"
+    );
+    assert_eq!(
+        batches[5]["count"], 1,
+        "getDefinitionByName sends 1 class: {batches:?}"
+    );
+    let desc_names = batches[6]["names"].as_array().unwrap();
+    assert!(
+        desc_names.iter().any(|n| n == "pkg.SubBox")
+            && desc_names.iter().any(|n| n == "pkg.BaseBox")
+            && desc_names.iter().any(|n| n == "pkg.IFeature")
+            && !desc_names.iter().any(|n| n == "pkg.Unrelated"),
+        "describeType sends closure without unrelated classes: {desc_names:?}"
+    );
+
+    // RT-39, RT-44, RT-45, RT-47, RT-48 assertions
+    let sum = &res["summary"];
+    assert_eq!(sum["frameInc"], 99);
+    assert_eq!(sum["alphaComputed"], 47);
+    assert_eq!(sum["zetaLog"], "ZetaInit,Alpha");
+    assert_eq!(sum["b1"], "ns-ok:tag:10:7");
+    assert_eq!(sum["b2"], "ns-ok:tag:20:alt");
+    assert_eq!(
+        sum["e4xCalls"], "attr,attr,attr,ns,key,attr",
+        "each E4X selector expression must evaluate exactly once in order"
+    );
+    assert_eq!(sum["e4xVals"], "r1|r2!|v|r2!");
+    assert_eq!(sum["qDefOk"], true);
+}

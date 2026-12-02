@@ -200,7 +200,7 @@ def refresh_staged_hashes(media_root: Path) -> None:
         if isinstance(item, dict)
     ]
     declared: set[str] = set()
-    sums: list[str] = []
+    rows: list[tuple[str, str]] = []
     for item in entries:
         rel = validate_relative_path(str(item.get("relative_path", "")))
         rel_text = rel.as_posix()
@@ -212,7 +212,7 @@ def refresh_staged_hashes(media_root: Path) -> None:
         digest = sha256_file(path)
         item["sha256"] = digest
         declared.add(rel_text)
-        sums.append(f"{digest}  {rel_text}")
+        rows.append((rel_text, digest))
     actual = {
         path.relative_to(media_root).as_posix()
         for dirname in ("bin", "lib")
@@ -224,8 +224,9 @@ def refresh_staged_hashes(media_root: Path) -> None:
         absent = sorted(declared - actual)
         raise ValueError(f"staged media inventory changed; extra={extra}, absent={absent}")
     sbom_path.write_text(canonical_json(media_sbom), encoding="utf-8")
+    sums = [f"{digest}  {rel_text}" for rel_text, digest in sorted(rows)]
     (media_root / "provenance" / "SHA256SUMS.txt").write_text(
-        "\n".join(sorted(sums)) + "\n", encoding="utf-8"
+        "\n".join(sums) + "\n", encoding="utf-8"
     )
 
 
@@ -248,12 +249,13 @@ def audit_local_payload(media_root: Path) -> dict[str, Any]:
                     "path": required_path,
                 }
             )
+    ordered_rows = sorted(
+        (item["relative_path"], item["sha256"])
+        for files in components.values()
+        for item in files
+    )
     expected_sums = "\n".join(
-        sorted(
-            f"{item['sha256']}  {item['relative_path']}"
-            for files in components.values()
-            for item in files
-        )
+        f"{digest}  {relative_path}" for relative_path, digest in ordered_rows
     )
     if expected_sums:
         expected_sums += "\n"
@@ -795,8 +797,12 @@ def copy_with_record(source: Path, destination: Path, root: Path) -> dict[str, s
 
 
 def write_sums(root: Path) -> None:
-    files = [path for path in root.rglob("*") if path.is_file() and path.name != "SHA256SUMS.txt"]
-    lines = [f"{sha256_file(path)}  {path.relative_to(root).as_posix()}" for path in sorted(files)]
+    rows = [
+        (path.relative_to(root).as_posix(), sha256_file(path))
+        for path in root.rglob("*")
+        if path.is_file() and path.name != "SHA256SUMS.txt"
+    ]
+    lines = [f"{digest}  {rel}" for rel, digest in sorted(rows)]
     (root / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

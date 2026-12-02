@@ -75,9 +75,11 @@ impl Editor {
             ui.spacing_mut().item_spacing.x = space::s2();
             // Search takes the row; Brush options ends it.
             let side = neoflash_ui::metrics::control();
-            ui.add(
-                nf::Search::new(&mut self.authoring_tools.brush_search, "Find brush")
-                    .width((width - side - space::s2()).max(side)),
+            super::dialog_helpers::show_search_field(
+                ui,
+                &mut self.authoring_tools.brush_search,
+                "Find brush",
+                Some((width - side - space::s2()).max(side)),
             );
             if ui
                 .add(nf::IconButton::new(i16::SETTINGS, "Brush options"))

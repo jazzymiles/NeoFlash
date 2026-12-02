@@ -4,15 +4,8 @@ use super::*;
 
 impl Emitter<'_> {
     pub(super) fn expression(&self, expr: &Expr) -> String {
-        fn qualified_name(expr: &Expr) -> Option<String> {
-            match expr {
-                Expr::Name(n) => Some(n.clone()),
-                Expr::Member(base, n) => Some(format!("{}.{}", qualified_name(base)?, n)),
-                _ => None,
-            }
-        }
         if self.analysis.context.project
-            && let Some(name) = qualified_name(expr)
+            && let Some(name) = ast::qualified_expr_name(expr)
             && !matches!(name.as_str(), "Array" | "String")
             && !(!self.as3 && name == "Object")
             && !self.analysis.context.intrinsic_type(&name, self.as3)
@@ -705,7 +698,7 @@ impl Emitter<'_> {
                             .collect::<String>()
                     );
                 }
-                if let Some(name) = qualified_name(callee)
+                if let Some(name) = ast::qualified_expr_name(callee)
                     && self
                         .analysis
                         .resolve(self.scope, name.split('.').next().unwrap())

@@ -82,6 +82,10 @@ pub struct AviFrameEntry {
     pub chunk_range: Option<(usize, usize)>,
 }
 
+/// Maximum extracted audio payload size (`64 MiB`) before pure-Rust AVI audio extraction fails
+/// cleanly instead of silently truncating or splicing discontiguous chunks (`IO-74`).
+pub const MAX_AVI_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+
 /// Sequential chunk-offset index of an AVI container for $O(1)$ on-demand frame decoding.
 #[derive(Clone, Debug)]
 pub struct AviIndexedContainer {
@@ -90,6 +94,7 @@ pub struct AviIndexedContainer {
     is_encoded_image: bool,
     pub frames: Vec<AviFrameEntry>,
     audio_ranges: Vec<(usize, usize)>,
+    audio_truncated: bool,
 }
 
 /// Decoded video frames (`(timestamp_ms, DecodedImage)`) and optional canonical WAV/MP3 audio bytes.
@@ -495,11 +500,24 @@ impl AviIndexedContainer {
         }
     }
 
+    /// Returns `true` when the AVI container's `wb` audio stream exceeded [`MAX_AVI_AUDIO_BYTES`]
+    /// or was truncated by a RIFF boundary (`IO-74`).
+    pub fn is_audio_truncated(&self) -> bool {
+        self.audio_truncated
+    }
+
     /// Extract canonical WAV (`0x0001` PCM) or MP3 (`0x0055`) audio bytes from the indexed chunks.
+    /// Returns `Err` if audio chunks were truncated or exceeded [`MAX_AVI_AUDIO_BYTES`] (`IO-74`).
     pub fn extract_audio(
         &self,
         bytes: &[u8],
     ) -> Result<(Option<Vec<u8>>, Option<&'static str>), String> {
+        if self.audio_truncated {
+            return Err(format!(
+                "AVI audio stream exceeds {} MiB pure-Rust extraction budget or has a truncated audio chunk.",
+                MAX_AVI_AUDIO_BYTES / (1024 * 1024)
+            ));
+        }
         if self.audio_ranges.is_empty() {
             return Ok((None, None));
         }
@@ -559,6 +577,7 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
     let mut last_non_empty_range: Option<(usize, usize)> = None;
     let mut audio_ranges: Vec<(usize, usize)> = Vec::new();
     let mut audio_total_bytes = 0usize;
+    let mut audio_truncated = false;
 
     #[allow(clippy::too_many_arguments)]
     fn walk_movi_chunks(
@@ -571,6 +590,7 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
         last_non_empty_range: &mut Option<(usize, usize)>,
         audio_ranges: &mut Vec<(usize, usize)>,
         audio_total_bytes: &mut usize,
+        audio_truncated: &mut bool,
     ) -> Result<(), String> {
         if depth > MAX_AVI_REC_DEPTH {
             return Err(format!(
@@ -584,6 +604,12 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
             let cstart = pos + 8;
             let cend = cstart.checked_add(len).ok_or("movi chunk overflow")?;
             if cend > end {
+                if let Some(sidx) = stream_chunk_index(&id[0..2])
+                    && Some(sidx) == info.audio_stream_index
+                    && &id[2..4] == b"wb"
+                {
+                    *audio_truncated = true;
+                }
                 break;
             }
             if id == b"LIST" && len >= 4 && &bytes[cstart..cstart + 4] == b"rec " {
@@ -597,6 +623,7 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
                     last_non_empty_range,
                     audio_ranges,
                     audio_total_bytes,
+                    audio_truncated,
                 )?;
             } else if let Some(sidx) = stream_chunk_index(&id[0..2]) {
                 let kind = &id[2..4];
@@ -622,13 +649,16 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
                             chunk_range: Some((cstart, cend)),
                         });
                     }
-                } else if Some(sidx) == info.audio_stream_index
-                    && kind == b"wb"
-                    && cend > cstart
-                    && audio_total_bytes.saturating_add(cend - cstart) <= 64 * 1024 * 1024
-                {
-                    *audio_total_bytes += cend - cstart;
-                    audio_ranges.push((cstart, cend));
+                } else if Some(sidx) == info.audio_stream_index && kind == b"wb" && cend > cstart {
+                    if *audio_truncated {
+                        // Once truncated, never splice later discontiguous audio chunks.
+                    } else if audio_total_bytes.saturating_add(cend - cstart) <= MAX_AVI_AUDIO_BYTES
+                    {
+                        *audio_total_bytes += cend - cstart;
+                        audio_ranges.push((cstart, cend));
+                    } else {
+                        *audio_truncated = true;
+                    }
                 }
             }
             pos = cend + (len & 1);
@@ -646,6 +676,7 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
         &mut last_non_empty_range,
         &mut audio_ranges,
         &mut audio_total_bytes,
+        &mut audio_truncated,
     )?;
 
     if frames.is_empty() {
@@ -661,6 +692,7 @@ pub fn index_avi_container(bytes: &[u8]) -> Result<AviIndexedContainer, String> 
         is_encoded_image,
         frames,
         audio_ranges,
+        audio_truncated,
     })
 }
 

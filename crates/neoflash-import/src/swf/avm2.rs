@@ -844,7 +844,7 @@ fn reconstruct_classes(abc: &AbcFile) -> DecompiledAbcBundle {
         }
         if !remaining_cinit_lines.is_empty() {
             let mut block = String::from(
-                "        private static var __nf_cinit:Boolean = (function():Boolean {\n",
+                "        private static var __avm2_cinit:Boolean = (function():Boolean {\n",
             );
             for l in remaining_cinit_lines {
                 block.push_str("            ");
@@ -1562,7 +1562,7 @@ fn decompile_method_body_with_outer_slots(
 
     let mut stack = Vec::new();
     let mut scope_stack = Vec::new();
-    decompile_abc_range(
+    let mut lines = decompile_abc_range(
         &insns,
         0,
         insns.len(),
@@ -1571,7 +1571,55 @@ fn decompile_method_body_with_outer_slots(
         &mut stack,
         &mut scope_stack,
         0,
-    )
+    );
+    // Strip implicit top-level method epilogue `returnvoid` (`0x47`), or coerce reachable
+    // `returnvoid` in explicitly typed AS3 methods to the type's default literal.
+    let ret_short = if is_ctor {
+        String::new()
+    } else {
+        abc.methods
+            .get(method_idx)
+            .map(|m| {
+                if m.return_type == 0 {
+                    String::new()
+                } else {
+                    abc.split_qname(m.return_type).1
+                }
+            })
+            .unwrap_or_default()
+    };
+    let allows_implicit_returnvoid = is_ctor || matches!(ret_short.as_str(), "" | "void" | "*");
+    if let Some(last_insn) = insns.last()
+        && last_insn.op == 0x47
+        && lines.last().is_some_and(|l| l == "return;")
+    {
+        if allows_implicit_returnvoid {
+            lines.pop();
+        } else {
+            let last_off = last_insn.offset as isize;
+            let jumped_to = insns[..insns.len() - 1].iter().any(|ins| {
+                matches!(ins.op, 0x0C..=0x1A)
+                    && ins.next_offset as isize + ins.iarg as isize == last_off
+            });
+            let prev_unconditional = insns
+                .len()
+                .checked_sub(2)
+                .is_some_and(|pi| matches!(insns[pi].op, 0x48 | 0x03 | 0x10));
+            if prev_unconditional && !jumped_to {
+                lines.pop();
+            } else {
+                let def_lit = match ret_short.as_str() {
+                    "int" | "uint" | "Number" => "0",
+                    "Boolean" => "false",
+                    _ => "null",
+                };
+                if let Some(last_line) = lines.last_mut() {
+                    *last_line = format!("return {def_lit};");
+                }
+            }
+        }
+    }
+    lines
 }
 
 fn find_abc_insn(insns: &[AbcInsn], start: usize, end: usize, byte_off: isize) -> Option<usize> {
@@ -1945,10 +1993,6 @@ fn decompile_abc_range(
         pc += 1;
     }
 
-    // Trim trailing implicit `return;` on void methods / constructors for clean idiomatic AS3.
-    if lines.last().is_some_and(|l| l == "return;") {
-        lines.pop();
-    }
     lines
 }
 
@@ -3450,6 +3494,102 @@ mod t414_decompiler_tests {
         assert!(
             !src.contains(".length"),
             "must not emit broken idx < obj.length loop:\n{src}"
+        );
+    }
+
+    #[test]
+    fn io30_nested_early_return_is_preserved_while_top_level_epilogue_returnvoid_is_stripped() {
+        // Method: function guard(skip:Boolean):void { if (skip) { return; } trace("after"); }
+        let strs = ["", "void", "Boolean", "trace", "after", "skip"];
+        let mut abc_buf = Vec::new();
+        abc_buf.extend_from_slice(&16u16.to_le_bytes());
+        abc_buf.extend_from_slice(&46u16.to_le_bytes());
+        push_u30(&mut abc_buf, 0);
+        push_u30(&mut abc_buf, 0);
+        push_u30(&mut abc_buf, 0);
+        push_u30(&mut abc_buf, (strs.len() + 1) as u32);
+        for s in strs {
+            push_u30(&mut abc_buf, s.len() as u32);
+            abc_buf.extend_from_slice(s.as_bytes());
+        }
+        push_u30(&mut abc_buf, 2);
+        abc_buf.push(0x16);
+        push_u30(&mut abc_buf, 1);
+        push_u30(&mut abc_buf, 0);
+        // multinames: [1] void, [2] Boolean, [3] trace
+        let qnames = [(1u32, 2u32), (1, 3), (1, 4)];
+        push_u30(&mut abc_buf, (qnames.len() + 1) as u32);
+        for (ns, name) in qnames {
+            abc_buf.push(0x07);
+            push_u30(&mut abc_buf, ns);
+            push_u30(&mut abc_buf, name);
+        }
+        // 1 method: 1 param (Boolean = multiname 2), return_type = void (multiname 1), HAS_PARAM_NAMES (0x80)
+        push_u30(&mut abc_buf, 1);
+        push_u30(&mut abc_buf, 1); // param_count = 1
+        push_u30(&mut abc_buf, 1); // return_type = multiname 1 ("void")
+        push_u30(&mut abc_buf, 2); // param_type[0] = multiname 2 ("Boolean")
+        push_u30(&mut abc_buf, 0); // name = 0
+        abc_buf.push(0x80); // HAS_PARAM_NAMES
+        push_u30(&mut abc_buf, 6); // param_name[0] = "skip"
+
+        push_u30(&mut abc_buf, 0); // metadata
+        push_u30(&mut abc_buf, 0); // classes
+        push_u30(&mut abc_buf, 0); // scripts
+
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0xD0, 0x30]); // getlocal_0, pushscope
+        code.push(0xD1); // getlocal_1 (skip)
+        let iffalse_pos = code.len();
+        code.push(0x12); // iffalse -> after_if
+        push_s24(&mut code, 0);
+        code.push(0x47); // returnvoid (inside `if (skip)`)
+        let after_if = code.len();
+        let rel = (after_if as i32) - ((iffalse_pos + 4) as i32);
+        code[iffalse_pos + 1..iffalse_pos + 4].copy_from_slice(&rel.to_le_bytes()[..3]);
+        code.extend_from_slice(&[0x5D, 3, 0x2C, 5, 0x4F, 3, 1]); // findpropstrict trace, pushstring "after", callpropvoid trace(1)
+        code.push(0x47); // epilogue returnvoid
+
+        push_u30(&mut abc_buf, 1); // 1 body
+        push_u30(&mut abc_buf, 0); // method 0
+        push_u30(&mut abc_buf, 4); // max_stack
+        push_u30(&mut abc_buf, 2); // local_count
+        push_u30(&mut abc_buf, 1); // init_scope_depth
+        push_u30(&mut abc_buf, 2); // max_scope_depth
+        push_u30(&mut abc_buf, code.len() as u32);
+        abc_buf.extend_from_slice(&code);
+        push_u30(&mut abc_buf, 0); // exceptions
+        push_u30(&mut abc_buf, 0); // traits
+
+        let abc = parse_abc_file(&abc_buf).expect("parse ABC");
+        let body = abc.bodies_by_method.get(&0).unwrap();
+        let mut imports = BTreeSet::new();
+        let mut frame_scripts = Vec::new();
+        let mut unrecognized = 0usize;
+        let mut unrecognized_sites = Vec::new();
+        let mut visited = BTreeSet::new();
+        let lines = decompile_method_body_with_outer_slots(
+            &abc,
+            0,
+            body,
+            "Test",
+            false,
+            &[],
+            &mut imports,
+            &mut frame_scripts,
+            &mut unrecognized,
+            &mut unrecognized_sites,
+            &mut visited,
+            0,
+        );
+        let src = lines.join("\n");
+        assert!(
+            src.contains("if (skip) {\n    return;\n}"),
+            "nested early return must be preserved, got:\n{src}"
+        );
+        assert!(
+            src.ends_with("trace(\"after\");"),
+            "top-level epilogue returnvoid must be stripped, got:\n{src}"
         );
     }
 }

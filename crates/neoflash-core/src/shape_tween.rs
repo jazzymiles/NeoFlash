@@ -477,36 +477,53 @@ fn element_has_fill(element: &Element) -> bool {
 }
 
 fn pair_shape_elements(from: &[Element], to: &[Element]) -> (Vec<Option<usize>>, Vec<bool>) {
+    use std::collections::{HashMap, VecDeque};
+
     let from_shapes: Vec<usize> = (0..from.len())
         .filter(|&i| is_shape(&from[i].kind))
         .collect();
     let to_shapes: Vec<usize> = (0..to.len()).filter(|&i| is_shape(&to[i].kind)).collect();
     let mut partner: Vec<Option<usize>> = vec![None; from.len()];
     let mut to_used = vec![false; to.len()];
-    // 1. Pair by identical element ID.
+    // 1. Pair by identical element ID in O(N).
+    let mut by_id: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(to_shapes.len());
+    for &ti in &to_shapes {
+        by_id.entry(to[ti].id.as_str()).or_default().push_back(ti);
+    }
     for &fi in &from_shapes {
-        if let Some(&ti) = to_shapes
-            .iter()
-            .find(|&&ti| !to_used[ti] && to[ti].id == from[fi].id)
+        if let Some(queue) = by_id.get_mut(from[fi].id.as_str())
+            && let Some(ti) = queue.pop_front()
         {
             partner[fi] = Some(ti);
             to_used[ti] = true;
         }
     }
-    // 2. Pair fill-bearing with fill-bearing and stroke-only with stroke-only.
+    // 2. Pair fill-bearing with fill-bearing and stroke-only with stroke-only in O(N).
+    let mut free_filled: VecDeque<usize> = VecDeque::new();
+    let mut free_stroked: VecDeque<usize> = VecDeque::new();
+    for &ti in &to_shapes {
+        if !to_used[ti] {
+            if element_has_fill(&to[ti]) {
+                free_filled.push_back(ti);
+            } else {
+                free_stroked.push_back(ti);
+            }
+        }
+    }
     for &fi in &from_shapes {
         if partner[fi].is_none() {
-            let from_fill = element_has_fill(&from[fi]);
-            if let Some(&ti) = to_shapes
-                .iter()
-                .find(|&&ti| !to_used[ti] && element_has_fill(&to[ti]) == from_fill)
-            {
+            let queue = if element_has_fill(&from[fi]) {
+                &mut free_filled
+            } else {
+                &mut free_stroked
+            };
+            if let Some(ti) = queue.pop_front() {
                 partner[fi] = Some(ti);
                 to_used[ti] = true;
             }
         }
     }
-    // 3. Pair any remaining shape elements in order.
+    // 3. Pair any remaining shape elements in order in O(N).
     let free_to: Vec<usize> = to_shapes
         .iter()
         .copied()

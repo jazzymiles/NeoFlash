@@ -28,11 +28,11 @@ pub(crate) struct Scope {
     pub uses_arguments: bool,
     pub has_rest: bool,
     members: HashSet<Vec<String>>,
+    as2_catch_names: HashMap<String, usize>,
 }
 pub(crate) struct Analysis<'a> {
     pub scopes: HashMap<usize, Scope>,
     pub(crate) script: &'a Script,
-    as2_catch_names: HashMap<String, usize>,
     pub context: CompileContext,
     with_depth: usize,
 }
@@ -45,7 +45,6 @@ impl<'a> Analysis<'a> {
         let mut result = Self {
             scopes: HashMap::new(),
             script,
-            as2_catch_names: HashMap::new(),
             context,
             with_depth: 0,
         };
@@ -61,6 +60,7 @@ impl<'a> Analysis<'a> {
                 uses_arguments: false,
                 has_rest: false,
                 members: HashSet::new(),
+                as2_catch_names: HashMap::new(),
             },
         );
         for (name, ty) in result.context.members.clone() {
@@ -74,7 +74,6 @@ impl<'a> Analysis<'a> {
                 },
             );
         }
-        result.collect_catch_names(body);
         result.body(0, body)?;
         Ok(result)
     }
@@ -85,31 +84,24 @@ impl<'a> Analysis<'a> {
             name.to_owned()
         }
     }
-    fn collect_catch_names(&mut self, body: &[Stmt]) {
+    fn collect_catch_names(&mut self, scope: usize, body: &[Stmt]) {
         for stmt in body {
+            if matches!(stmt.unlocated(), Stmt::Function(_)) {
+                continue;
+            }
             if let Stmt::Try(_, catches, _) = stmt.unlocated() {
                 for catch in catches {
-                    self.as2_catch_names
-                        .insert(self.fold(&catch.name), catch.offset);
+                    let folded = self.fold(&catch.name);
+                    self.scopes
+                        .get_mut(&scope)
+                        .unwrap()
+                        .as2_catch_names
+                        .insert(folded, catch.offset);
                 }
             }
             for child in statements(stmt) {
-                self.collect_catch_names(std::slice::from_ref(child));
+                self.collect_catch_names(scope, std::slice::from_ref(child));
             }
-            if let Stmt::Function(f) | Stmt::LegacyEvent(_, f) = stmt.unlocated() {
-                self.collect_catch_names(&f.body);
-            }
-            for expr in expressions(stmt) {
-                self.collect_expr_catches(expr);
-            }
-        }
-    }
-    fn collect_expr_catches(&mut self, expr: &Expr) {
-        if let Expr::Function(f) = expr {
-            self.collect_catch_names(&f.body);
-        }
-        for child in children(expr) {
-            self.collect_expr_catches(child);
         }
     }
     pub fn resolve(&self, mut scope: usize, name: &str) -> Option<(usize, &Binding)> {
@@ -238,6 +230,7 @@ impl<'a> Analysis<'a> {
         Ok(())
     }
     fn body(&mut self, scope: usize, body: &[Stmt]) -> Result<(), Diagnostic> {
+        self.collect_catch_names(scope, body);
         for stmt in body {
             self.declarations(scope, stmt, true)?;
         }
@@ -267,6 +260,7 @@ impl<'a> Analysis<'a> {
                 uses_arguments: false,
                 has_rest: f.rest.is_some(),
                 members: HashSet::new(),
+                as2_catch_names: HashMap::new(),
             },
         );
         if !f.declaration
@@ -377,6 +371,7 @@ impl<'a> Analysis<'a> {
                         uses_arguments: false,
                         has_rest: false,
                         members: HashSet::new(),
+                        as2_catch_names: HashMap::new(),
                     },
                 );
                 for child in &catch.body {
@@ -430,14 +425,7 @@ impl<'a> Analysis<'a> {
         }
     }
     fn known_receiver_type(&self, scope: usize, receiver: &Expr) -> Option<String> {
-        fn qualified(receiver: &Expr) -> Option<String> {
-            match receiver {
-                Expr::Name(name) => Some(name.clone()),
-                Expr::Member(base, name) => Some(format!("{}.{name}", qualified(base)?)),
-                _ => None,
-            }
-        }
-        if let Some(name) = qualified(receiver)
+        if let Some(name) = ast::qualified_expr_name(receiver)
             && self
                 .resolve(scope, name.split('.').next().unwrap())
                 .is_none()
@@ -589,7 +577,7 @@ impl<'a> Analysis<'a> {
             Expr::NewClass(name, _, offset) if matches!(name.as_str(), "flash.geom.Orientation3D" | "flash.xml.XMLNodeType") => return Err(self.error(*offset,"Orientation3D and XMLNodeType contain constants and are not constructible.")),
             Expr::NewClass(name, _, offset) if name == "flash.display.Graphics" => return Err(self.error(*offset,"Graphics is supplied by a compatible display object's graphics property and is not directly constructible.")),
             Expr::NewClass(name, args, offset) if name == "flash.utils.ByteArray" && !args.is_empty() => return Err(self.error(*offset,"ByteArray construction takes no arguments in the bounded binary-buffer profile.")),
-            Expr::Name(name) if self.script.language == ScriptLanguage::ActionScript2 && self.resolve(scope, name).is_none() && self.as2_catch_names.contains_key(&self.fold(name)) && !is_global(name) => return Err(self.error(self.as2_catch_names[&self.fold(name)], "AS2 catch parameters used outside their catch need verified variable/register scope semantics; this form is unsupported.")),
+            Expr::Name(name) if self.script.language == ScriptLanguage::ActionScript2 && self.resolve(scope, name).is_none() && !is_global(name) && self.scopes[&self.scopes[&scope].function].as2_catch_names.contains_key(&self.fold(name)) => return Err(self.error(self.scopes[&self.scopes[&scope].function].as2_catch_names[&self.fold(name)], "AS2 catch parameters used outside their catch need verified variable/register scope semantics; this form is unsupported.")),
             Expr::Function(f) => {self.function(scope,f)?; return Ok(());},
             Expr::Name(name) if name=="this" && !self.scopes[&scope].allow_this => return Err(self.error(self.scopes[&scope].offset,"Explicit this in an AS2 or nested/expression function needs receiver/global semantics not implemented yet. Use lexical locals or bare timeline fields; AS3 top-level declared methods support bound this.")),
             Expr::Call(callee,args,offset) => {

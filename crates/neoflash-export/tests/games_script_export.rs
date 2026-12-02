@@ -2246,6 +2246,45 @@ for (const [slug, bundlePath] of bundles) {{
     assert.equal(clip.health, 100, 'doom-as2 initial marine health');
     assert.equal(clip.gameOver, false, 'doom-as2 initial gameOver');
     assert.ok(Array.isArray(clip.enemies) && clip.enemies.length >= 6, 'doom-as2 enemies spawned');
+    assert.equal(clip.NUM_COLS, 320, 'Doom keeps full wall and sprite depth resolution');
+    env.host.display().snapshot();
+    let graphicsOps = 0;
+    const applyGraphics = player.graphics_apply.bind(player);
+    player.graphics_apply = (key, ops) => {{
+      graphicsOps += JSON.parse(ops).length;
+      return applyGraphics(key, ops);
+    }};
+    const renderCost = () => {{
+      graphicsOps = 0;
+      clip.render3DView();
+      env.host.display().snapshot();
+      return graphicsOps;
+    }};
+    const originalDepth = Array.from(clip.zBuf);
+    const idleOps = renderCost();
+    assert.deepEqual(Array.from(clip.zBuf), originalDepth, 'idle rendering preserves wall occlusion');
+    clip.rotatePlayer(0.08);
+    const movingOps = renderCost();
+    assert.ok(movingOps > 100, 'turning rebuilds world geometry');
+    assert.ok(idleOps < movingOps / 10, 'idle frames must retain world geometry instead of resubmitting it');
+    assert.notDeepEqual(Array.from(clip.zBuf), originalDepth, 'turning updates all ray depths');
+    const doorIndex = clip.grid.findIndex(tile => tile === 4 || tile === 5);
+    assert.ok(doorIndex >= 0, 'test map contains sliding doors');
+    clip.doorOpen[doorIndex] = 0.5;
+    assert.ok(renderCost() > 100, 'a moving door invalidates the retained world');
+    clip.muzzleFrames = 2;
+    assert.ok(renderCost() > 100, 'muzzle illumination invalidates wall and plane lighting');
+    assert.ok(renderCost() < movingOps / 10, 'unchanged muzzle illumination can reuse geometry');
+    clip.muzzleFrames = 0;
+    assert.ok(renderCost() > 100, 'ending muzzle illumination restores normal lighting');
+    clip.exitActivated = true;
+    assert.ok(renderCost() > 100, 'exit switch artwork invalidates the retained world');
+    clip.posX += 0.1;
+    assert.ok(renderCost() > 100, 'translation invalidates the retained world');
+    clip.resetLevel();
+    renderCost();
+    assert.deepEqual(Array.from(clip.zBuf), originalDepth, 'restart restores the original camera and depth buffer');
+    player.graphics_apply = applyGraphics;
   }} else if (slug === 'fallout-as2') {{
     assert.equal(clip.gridMode, 'hex', 'fallout-as2 uses 6-sided hexagonal grid');
     assert.equal(clip.hexNeighborCount, 6, 'fallout-as2 hex neighbor count');
@@ -2263,6 +2302,7 @@ for (const [slug, bundlePath] of bundles) {{
   env.host.display().enterFrame();
   player.tick();
   env.host.dispatchScripts();
+  assert.equal(env.scriptMessages.filter(message => message.kind === 'error').length, 0, `${{slug}} script errors`);
 }}
 "#,
         host_integration_url = host_integration_url,

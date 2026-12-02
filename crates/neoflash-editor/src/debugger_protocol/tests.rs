@@ -1144,6 +1144,10 @@ u8[0] = 7; u8[255] = 99;
 const u8Slice = sliceFn.call(u8, 256);
 const arr = new Array(100000).fill(3);
 const arrSlice = sliceFn.call(arr, 256);
+const sparse = new Array(100000);
+sparse[6789] = 42;
+sparse[99999] = 99;
+const sparseSlice = sliceFn.call(sparse, 256);
 const target = {{ safe: 1 }};
 let blockedProto = false;
 try {{ setPropFn.call(target, "__proto__", null); }} catch (_) {{ blockedProto = true; }}
@@ -1159,7 +1163,13 @@ console.log(JSON.stringify([
   u8Slice[255],
   u8Slice.byteLength,
   Object.getOwnPropertyNames(arrSlice).length,
+  Object.keys(arrSlice).length,
+  arrSlice.length,
   arrSlice[0],
+  sparseSlice[6789],
+  sparseSlice[99999],
+  sparseSlice.length,
+  Object.keys(sparseSlice).length,
   blockedProto,
   Object.getPrototypeOf(target) === Object.prototype,
   blockedSetter,
@@ -1175,7 +1185,7 @@ console.log(JSON.stringify([
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert_eq!(
                 stdout.trim(),
-                "[259,7,99,16777216,256,3,true,true,true,42]"
+                "[259,7,99,16777216,257,256,100000,3,42,99,100000,2,true,true,true,42]"
             );
         }
 }

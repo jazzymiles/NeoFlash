@@ -435,16 +435,22 @@ mod tests {
                 [1, 1],
                 eframe::egui::Color32::WHITE,
             ));
-            let bridge_generation =
+            let bridge_outcome =
                 super::super::copy_native_rich_text(&ctx, plain, || write_to(board, plain));
-            assert!(bridge_generation.is_some());
-            assert_eq!(bridge_generation, board_generation(board));
+            assert!(matches!(
+                bridge_outcome,
+                crate::clipboard::ClipboardWriteOutcome::Committed(Some(_))
+            ));
+            assert_eq!(
+                bridge_outcome,
+                crate::clipboard::ClipboardWriteOutcome::Committed(board_generation(board))
+            );
             assert!(ctx.output(|output| output.commands.is_empty()));
             assert_eq!(board.stringForType(text_type).unwrap().to_string(), plain);
 
             assert_eq!(
                 super::super::copy_native_rich_text(&ctx, plain, || WriteResult::Unavailable),
-                None
+                crate::clipboard::ClipboardWriteOutcome::Committed(None)
             );
             assert!(ctx.output(|output| matches!(
                 output.commands.as_slice(),
@@ -452,7 +458,7 @@ mod tests {
             )));
             assert_eq!(
                 super::super::copy_native_rich_text(&ctx, plain, || WriteResult::Superseded),
-                None
+                crate::clipboard::ClipboardWriteOutcome::Superseded
             );
             assert!(ctx.output(|output| output.commands.is_empty()));
         });
@@ -1306,7 +1312,7 @@ mod tests {
                     "STALE_DEFERRED".into(),
                 ));
             });
-            let Some(written_gen) =
+            let crate::clipboard::ClipboardWriteOutcome::Committed(Some(written_gen)) =
                 copy_native_stage_clipboard(&ctx, &bundle.neoflash_text, || {
                     write_stage_clipboard_to(
                         board,
@@ -1343,9 +1349,9 @@ mod tests {
             );
 
             // Also verify Unavailable fallback restores `ctx.copy_text`.
-            assert!(
-                copy_native_stage_clipboard(&ctx, "FALLBACK_PAYLOAD", || WriteResult::Unavailable)
-                    .is_none()
+            assert_eq!(
+                copy_native_stage_clipboard(&ctx, "FALLBACK_PAYLOAD", || WriteResult::Unavailable),
+                crate::clipboard::ClipboardWriteOutcome::Committed(None)
             );
             let fallback_queued = ctx.output_mut(|out| {
                 let found = out.commands.iter().any(|c| {

@@ -28,12 +28,24 @@ pub(crate) fn preserve_point_text_alpha_on_upgrade(
     }
 }
 
+/// Disambiguates visual line placement at a soft word-wrap boundary where
+/// `lines[i].end_utf16 == lines[i + 1].start_utf16` (`ED-53`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CaretAffinity {
+    /// Stay at the trailing edge of soft-wrapped visual line `i`.
+    Upstream,
+    /// Advance to column 0 of soft-wrapped visual line `i + 1`.
+    #[default]
+    Downstream,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageTextEditState {
     pub(crate) active_target: Option<SelectionTarget>,
     pub(crate) symbol_id: Id,
     pub(crate) frame: u32,
     pub(crate) caret_utf16: usize,
+    pub(crate) caret_affinity: CaretAffinity,
     pub(crate) selection_anchor_utf16: Option<usize>,
     pub(crate) typing_format: Option<TextFormat>,
     pub(crate) ime_preedit: Option<String>,
@@ -108,21 +120,30 @@ pub(crate) struct StageTextGeometry {
 }
 
 impl StageTextGeometry {
-    /// Map a point in the text element's local coordinate space to the nearest UTF-16 boundary.
-    pub(crate) fn hit_test_utf16(&self, local_pt: Pos2) -> usize {
+    fn is_soft_wrap_after(&self, line_idx: usize) -> bool {
+        self.lines
+            .get(line_idx)
+            .zip(self.lines.get(line_idx + 1))
+            .is_some_and(|(cur, next)| cur.end_utf16 == next.start_utf16)
+    }
+
+    /// Map a point in the text element's local coordinate space to the nearest UTF-16 boundary
+    /// along with soft-wrap [`CaretAffinity`] (`ED-53`).
+    pub(crate) fn hit_test_utf16_with_affinity(&self, local_pt: Pos2) -> (usize, CaretAffinity) {
         if self.lines.is_empty() {
-            return 0;
+            return (0, CaretAffinity::Downstream);
         }
         let lx = f64::from(local_pt.x);
         let ly = f64::from(local_pt.y);
-        let line = self
+        let line_idx = self
             .lines
             .iter()
-            .find(|line| ly >= line.y && ly <= line.y + line.height.max(1.0))
+            .position(|line| ly >= line.y && ly <= line.y + line.height.max(1.0))
             .unwrap_or_else(|| {
                 self.lines
                     .iter()
-                    .min_by(|a, b| {
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
                         let da = if ly < a.y {
                             a.y - ly
                         } else {
@@ -135,9 +156,22 @@ impl StageTextGeometry {
                         };
                         da.total_cmp(&db)
                     })
+                    .map(|(i, _)| i)
                     .expect("non-empty lines")
             });
-        Self::hit_test_line_x(line, lx)
+        let line = &self.lines[line_idx];
+        let offset = Self::hit_test_line_x(line, lx);
+        let affinity = if offset == line.end_utf16 && self.is_soft_wrap_after(line_idx) {
+            CaretAffinity::Upstream
+        } else {
+            CaretAffinity::Downstream
+        };
+        (offset, affinity)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn hit_test_utf16(&self, local_pt: Pos2) -> usize {
+        self.hit_test_utf16_with_affinity(local_pt).0
     }
 
     fn hit_test_line_x(line: &StageTextLineBox, lx: f64) -> usize {
@@ -156,25 +190,44 @@ impl StageTextGeometry {
         line.end_utf16
     }
 
-    pub(crate) fn line_index_for_utf16(&self, offset_utf16: usize) -> usize {
+    pub(crate) fn line_index_for_utf16_with_affinity(
+        &self,
+        offset_utf16: usize,
+        affinity: CaretAffinity,
+    ) -> usize {
         if self.lines.is_empty() {
             return 0;
         }
         for (idx, line) in self.lines.iter().enumerate() {
             if offset_utf16 >= line.start_utf16 && offset_utf16 <= line.end_utf16 {
+                if affinity == CaretAffinity::Downstream
+                    && offset_utf16 == line.end_utf16
+                    && self.is_soft_wrap_after(idx)
+                {
+                    continue;
+                }
                 return idx;
             }
         }
         self.lines.len() - 1
     }
 
-    /// Return `(top, bottom)` of the caret in element-local coordinates for `caret_utf16`.
-    pub(crate) fn caret_segment_local(&self, caret_utf16: usize) -> (Pos2, Pos2) {
+    #[allow(dead_code)]
+    pub(crate) fn line_index_for_utf16(&self, offset_utf16: usize) -> usize {
+        self.line_index_for_utf16_with_affinity(offset_utf16, CaretAffinity::Downstream)
+    }
+
+    /// Return `(top, bottom)` of the caret in element-local coordinates for `(caret_utf16, affinity)`.
+    pub(crate) fn caret_segment_local_with_affinity(
+        &self,
+        caret_utf16: usize,
+        affinity: CaretAffinity,
+    ) -> (Pos2, Pos2) {
         if self.lines.is_empty() {
             return (Pos2::ZERO, Pos2::new(0.0, 16.0));
         }
         let clamped = caret_utf16.min(self.total_utf16);
-        let line_idx = self.line_index_for_utf16(clamped);
+        let line_idx = self.line_index_for_utf16_with_affinity(clamped, affinity);
         let line = &self.lines[line_idx];
         let x = if let Some(ch) = line.chars.iter().find(|c| c.start_utf16 == clamped) {
             ch.x
@@ -186,6 +239,11 @@ impl StageTextGeometry {
         let top = Pos2::new(x as f32, line.y as f32);
         let bottom = Pos2::new(x as f32, (line.y + line.height.max(12.0)) as f32);
         (top, bottom)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn caret_segment_local(&self, caret_utf16: usize) -> (Pos2, Pos2) {
+        self.caret_segment_local_with_affinity(caret_utf16, CaretAffinity::Downstream)
     }
 
     /// Return per-line highlight rectangles in element-local coordinates for `[start_utf16, end_utf16)`.
@@ -227,37 +285,72 @@ impl StageTextGeometry {
         rects
     }
 
-    pub(crate) fn line_home_end_utf16(&self, caret_utf16: usize) -> (usize, usize) {
+    pub(crate) fn line_home_end_utf16_with_affinity(
+        &self,
+        caret_utf16: usize,
+        affinity: CaretAffinity,
+    ) -> (usize, usize) {
         if self.lines.is_empty() {
             return (0, 0);
         }
-        let idx = self.line_index_for_utf16(caret_utf16.min(self.total_utf16));
+        let idx =
+            self.line_index_for_utf16_with_affinity(caret_utf16.min(self.total_utf16), affinity);
         let line = &self.lines[idx];
         (line.start_utf16, line.end_utf16)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn line_home_end_utf16(&self, caret_utf16: usize) -> (usize, usize) {
+        self.line_home_end_utf16_with_affinity(caret_utf16, CaretAffinity::Downstream)
+    }
+
+    pub(crate) fn move_vertical_utf16_with_affinity(
+        &self,
+        caret_utf16: usize,
+        affinity: CaretAffinity,
+        delta_lines: isize,
+        preferred_x: &mut Option<f64>,
+    ) -> (usize, CaretAffinity) {
+        if self.lines.is_empty() {
+            return (0, CaretAffinity::Downstream);
+        }
+        let clamped = caret_utf16.min(self.total_utf16);
+        let cur_line_idx = self.line_index_for_utf16_with_affinity(clamped, affinity);
+        let (cur_top, _) = self.caret_segment_local_with_affinity(clamped, affinity);
+        let target_x = *preferred_x.get_or_insert(f64::from(cur_top.x));
+        let next_idx =
+            (cur_line_idx as isize + delta_lines).clamp(0, self.lines.len() as isize - 1) as usize;
+        if next_idx == cur_line_idx {
+            if delta_lines < 0 {
+                return (0, CaretAffinity::Downstream);
+            }
+            return (self.total_utf16, CaretAffinity::Downstream);
+        }
+        let next_line = &self.lines[next_idx];
+        let next_offset = Self::hit_test_line_x(next_line, target_x);
+        let next_affinity =
+            if next_offset == next_line.end_utf16 && self.is_soft_wrap_after(next_idx) {
+                CaretAffinity::Upstream
+            } else {
+                CaretAffinity::Downstream
+            };
+        (next_offset, next_affinity)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn move_vertical_utf16(
         &self,
         caret_utf16: usize,
         delta_lines: isize,
         preferred_x: &mut Option<f64>,
     ) -> usize {
-        if self.lines.is_empty() {
-            return 0;
-        }
-        let clamped = caret_utf16.min(self.total_utf16);
-        let cur_line_idx = self.line_index_for_utf16(clamped);
-        let (cur_top, _) = self.caret_segment_local(clamped);
-        let target_x = *preferred_x.get_or_insert(f64::from(cur_top.x));
-        let next_idx =
-            (cur_line_idx as isize + delta_lines).clamp(0, self.lines.len() as isize - 1) as usize;
-        if next_idx == cur_line_idx {
-            if delta_lines < 0 {
-                return 0;
-            }
-            return self.total_utf16;
-        }
-        Self::hit_test_line_x(&self.lines[next_idx], target_x)
+        self.move_vertical_utf16_with_affinity(
+            caret_utf16,
+            CaretAffinity::Downstream,
+            delta_lines,
+            preferred_x,
+        )
+        .0
     }
 }
 
@@ -394,6 +487,7 @@ impl Editor {
         self.stage_text_edit.symbol_id = sym_id;
         self.stage_text_edit.frame = frame;
         self.stage_text_edit.caret_utf16 = clamped_caret;
+        self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
         self.stage_text_edit.selection_anchor_utf16 = clamped_anchor;
         self.stage_text_edit.typing_format = None;
         self.stage_text_edit.ime_preedit = None;
@@ -771,6 +865,7 @@ impl Editor {
             self.stage_text_edit.coalesced_typing_active = true;
         }
         self.stage_text_edit.caret_utf16 = new_caret;
+        self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
         self.stage_text_edit.selection_anchor_utf16 = None;
         self.stage_text_edit.preferred_x = None;
         true
@@ -1525,16 +1620,20 @@ impl Editor {
                     let (lo, _hi) = self.stage_text_edit.selection_range_utf16();
                     if !shift && self.stage_text_edit.has_range_selection() {
                         self.stage_text_edit.caret_utf16 = lo;
+                        self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
                         self.stage_text_edit.selection_anchor_utf16 = None;
                     } else {
                         let cur = self.stage_text_edit.caret_utf16;
+                        let aff = self.stage_text_edit.caret_affinity;
                         let next = if line {
-                            geom.as_ref().map_or(0, |g| g.line_home_end_utf16(cur).0)
+                            geom.as_ref()
+                                .map_or(0, |g| g.line_home_end_utf16_with_affinity(cur, aff).0)
                         } else if word {
                             prev_word_utf16(&text_content, cur)
                         } else {
                             prev_char_utf16(&text_content, cur)
                         };
+                        self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
                         self.move_caret_with_shift(next, shift);
                     }
                 }
@@ -1545,17 +1644,30 @@ impl Editor {
                     let (_lo, hi) = self.stage_text_edit.selection_range_utf16();
                     if !shift && self.stage_text_edit.has_range_selection() {
                         self.stage_text_edit.caret_utf16 = hi;
+                        self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
                         self.stage_text_edit.selection_anchor_utf16 = None;
                     } else {
                         let cur = self.stage_text_edit.caret_utf16;
-                        let next = if line {
-                            geom.as_ref()
-                                .map_or(total_u16, |g| g.line_home_end_utf16(cur).1)
+                        let aff = self.stage_text_edit.caret_affinity;
+                        let (next, next_aff) = if line {
+                            (
+                                geom.as_ref().map_or(total_u16, |g| {
+                                    g.line_home_end_utf16_with_affinity(cur, aff).1
+                                }),
+                                CaretAffinity::Upstream,
+                            )
                         } else if word {
-                            next_word_utf16(&text_content, cur)
+                            (
+                                next_word_utf16(&text_content, cur),
+                                CaretAffinity::Downstream,
+                            )
                         } else {
-                            next_char_utf16(&text_content, cur)
+                            (
+                                next_char_utf16(&text_content, cur),
+                                CaretAffinity::Downstream,
+                            )
                         };
+                        self.stage_text_edit.caret_affinity = next_aff;
                         self.move_caret_with_shift(next, shift);
                     }
                 }
@@ -1563,22 +1675,29 @@ impl Editor {
                     self.finish_stage_text_typing();
                     self.stage_text_edit.typing_format = None;
                     let cur = self.stage_text_edit.caret_utf16;
+                    let aff = self.stage_text_edit.caret_affinity;
                     let mut pref_x = self.stage_text_edit.preferred_x;
-                    let next = geom
-                        .as_ref()
-                        .map_or(0, |g| g.move_vertical_utf16(cur, -1, &mut pref_x));
+                    let (next, next_aff) =
+                        geom.as_ref().map_or((0, CaretAffinity::Downstream), |g| {
+                            g.move_vertical_utf16_with_affinity(cur, aff, -1, &mut pref_x)
+                        });
                     self.stage_text_edit.preferred_x = pref_x;
+                    self.stage_text_edit.caret_affinity = next_aff;
                     self.move_caret_with_shift(next, shift);
                 }
                 Action::MoveDown { shift } => {
                     self.finish_stage_text_typing();
                     self.stage_text_edit.typing_format = None;
                     let cur = self.stage_text_edit.caret_utf16;
+                    let aff = self.stage_text_edit.caret_affinity;
                     let mut pref_x = self.stage_text_edit.preferred_x;
-                    let next = geom
+                    let (next, next_aff) = geom
                         .as_ref()
-                        .map_or(total_u16, |g| g.move_vertical_utf16(cur, 1, &mut pref_x));
+                        .map_or((total_u16, CaretAffinity::Downstream), |g| {
+                            g.move_vertical_utf16_with_affinity(cur, aff, 1, &mut pref_x)
+                        });
                     self.stage_text_edit.preferred_x = pref_x;
+                    self.stage_text_edit.caret_affinity = next_aff;
                     self.move_caret_with_shift(next, shift);
                 }
                 Action::Home { shift } => {
@@ -1586,7 +1705,11 @@ impl Editor {
                     self.stage_text_edit.typing_format = None;
                     self.stage_text_edit.preferred_x = None;
                     let cur = self.stage_text_edit.caret_utf16;
-                    let next = geom.as_ref().map_or(0, |g| g.line_home_end_utf16(cur).0);
+                    let aff = self.stage_text_edit.caret_affinity;
+                    let next = geom
+                        .as_ref()
+                        .map_or(0, |g| g.line_home_end_utf16_with_affinity(cur, aff).0);
+                    self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
                     self.move_caret_with_shift(next, shift);
                 }
                 Action::End { shift } => {
@@ -1594,9 +1717,11 @@ impl Editor {
                     self.stage_text_edit.typing_format = None;
                     self.stage_text_edit.preferred_x = None;
                     let cur = self.stage_text_edit.caret_utf16;
-                    let next = geom
-                        .as_ref()
-                        .map_or(total_u16, |g| g.line_home_end_utf16(cur).1);
+                    let aff = self.stage_text_edit.caret_affinity;
+                    let next = geom.as_ref().map_or(total_u16, |g| {
+                        g.line_home_end_utf16_with_affinity(cur, aff).1
+                    });
+                    self.stage_text_edit.caret_affinity = CaretAffinity::Upstream;
                     self.move_caret_with_shift(next, shift);
                 }
             }
@@ -1605,7 +1730,10 @@ impl Editor {
             && let Some(sampled) = self.selected_sampled()
             && let Some(g) = geom
         {
-            let (caret_top, caret_bottom) = g.caret_segment_local(self.stage_text_edit.caret_utf16);
+            let (caret_top, caret_bottom) = g.caret_segment_local_with_affinity(
+                self.stage_text_edit.caret_utf16,
+                self.stage_text_edit.caret_affinity,
+            );
             let tx = sampled.transform.x as f32 + caret_top.x;
             let ty = sampled.transform.y as f32 + caret_top.y;
             let by = sampled.transform.y as f32 + caret_bottom.y.max(caret_top.y + 12.0);
@@ -1734,7 +1862,7 @@ impl Editor {
                             && let Some(geom) =
                                 self.stage_text_geometry(Some(painter), &sampled.kind)
                         {
-                            let hit_u16 = geom.hit_test_utf16(local_pt);
+                            let (hit_u16, hit_aff) = geom.hit_test_utf16_with_affinity(local_pt);
                             let is_double = already_editing_this
                                 && now >= self.stage_text_edit.last_click_time
                                 && now - self.stage_text_edit.last_click_time <= 0.45
@@ -1748,6 +1876,7 @@ impl Editor {
                                         word_utf16_bounds_at(&state.text, hit_u16);
                                     self.stage_text_edit.selection_anchor_utf16 = Some(w_start);
                                     self.stage_text_edit.caret_utf16 = w_end;
+                                    self.stage_text_edit.caret_affinity = CaretAffinity::Downstream;
                                     self.stage_text_edit.typing_format = None;
                                     self.stage_text_edit.pointer_dragging = false;
                                     self.stage_text_edit.drag_press_pos = None;
@@ -1761,6 +1890,7 @@ impl Editor {
                                     .unwrap_or(self.stage_text_edit.caret_utf16);
                                 self.stage_text_edit.selection_anchor_utf16 = Some(anchor);
                                 self.stage_text_edit.caret_utf16 = hit_u16;
+                                self.stage_text_edit.caret_affinity = hit_aff;
                                 self.stage_text_edit.typing_format = None;
                                 self.stage_text_edit.pointer_dragging = true;
                                 self.stage_text_edit.drag_press_pos = Some(pos);
@@ -1768,6 +1898,7 @@ impl Editor {
                                 self.stage_text_edit.last_click_pos = Some(pos);
                             } else {
                                 self.stage_text_edit.caret_utf16 = hit_u16;
+                                self.stage_text_edit.caret_affinity = hit_aff;
                                 self.stage_text_edit.selection_anchor_utf16 = Some(hit_u16);
                                 self.stage_text_edit.typing_format = None;
                                 self.stage_text_edit.pointer_dragging = true;
@@ -1789,8 +1920,9 @@ impl Editor {
                             crate::stage::inverse(transform_matrix(sampled.transform), stage_pt)
                         && let Some(geom) = self.stage_text_geometry(Some(painter), &sampled.kind)
                     {
-                        let hit_u16 = geom.hit_test_utf16(local_pt);
+                        let (hit_u16, hit_aff) = geom.hit_test_utf16_with_affinity(local_pt);
                         self.stage_text_edit.caret_utf16 = hit_u16;
+                        self.stage_text_edit.caret_affinity = hit_aff;
                         if self.stage_text_edit.selection_anchor_utf16 != Some(hit_u16) {
                             self.stage_text_edit.typing_format = None;
                         }
@@ -1815,7 +1947,9 @@ impl Editor {
                             && let Some(geom) =
                                 self.stage_text_geometry(Some(painter), &sampled.kind)
                         {
-                            self.stage_text_edit.caret_utf16 = geom.hit_test_utf16(local_pt);
+                            let (hit_u16, hit_aff) = geom.hit_test_utf16_with_affinity(local_pt);
+                            self.stage_text_edit.caret_utf16 = hit_u16;
+                            self.stage_text_edit.caret_affinity = hit_aff;
                         }
                     }
                     if self.stage_text_edit.selection_anchor_utf16
@@ -1898,7 +2032,10 @@ impl Editor {
             ));
         }
 
-        let (caret_top, caret_bottom) = geom.caret_segment_local(self.stage_text_edit.caret_utf16);
+        let (caret_top, caret_bottom) = geom.caret_segment_local_with_affinity(
+            self.stage_text_edit.caret_utf16,
+            self.stage_text_edit.caret_affinity,
+        );
         let screen_top = to_screen(caret_top);
         let screen_bottom = to_screen(caret_bottom);
 

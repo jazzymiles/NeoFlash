@@ -78,7 +78,7 @@ fn t496d_xcom_as3_flagship_validates_exports_roundtrips_and_boots() {
         "xcom-as3.nflash must compile with 0 warnings, got: {warnings:?}"
     );
 
-    // 2. HTML5 export: verify standalone `as-intrinsics.js` + lean `bundle.js` (< 180 KB)
+    // 2. HTML5 export: verify standalone `as-intrinsics.js` + lean `bundle.js` (< 230 KB)
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = temp_dir.path().join("runtime");
     write_mock_wasm_runtime(&runtime_dir);
@@ -105,9 +105,11 @@ fn t496d_xcom_as3_flagship_validates_exports_roundtrips_and_boots() {
         !bundle_js.contains("\"as_prelude\":"),
         "bundle.js must externalize as_prelude to as-intrinsics.js"
     );
+    // Includes the editable terrain, unit and HUD artwork. Keep the compact program
+    // bounded while the separate assertion above prevents duplicating the AS prelude.
     assert!(
-        bundle_js.len() < 180_000,
-        "xcom-as3 bundle.js must be < 180 KB, got {} B",
+        bundle_js.len() < 230_000,
+        "xcom-as3 bundle.js must be < 230 KB, got {} B",
         bundle_js.len()
     );
 

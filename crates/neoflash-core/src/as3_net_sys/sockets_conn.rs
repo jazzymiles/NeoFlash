@@ -410,6 +410,7 @@ pub(super) struct NetGroupMember {
     pub(super) receive_mode: String,
     pub(super) replication_strategy: String,
     pub(super) neighbors: BTreeSet<String>,
+    pub(super) manual_neighbors: BTreeSet<String>,
     pub(super) member_hints: BTreeSet<String>,
     pub(super) have_objects: BTreeSet<u64>,
     pub(super) want_objects: BTreeSet<u64>,
@@ -681,6 +682,11 @@ impl FlvStreamState {
             "resetBegin" => {
                 self.buffer.clear();
                 self.header_parsed = false;
+                self.decoded_frames = 0;
+                self.time_seconds = 0.0;
+                self.back_buffer_length = 0.0;
+                self.back_buffer_byte_length = 0.0;
+                self.info = NetStreamInfoSnapshot::default();
                 Ok(json!({ "status": "NetStream.Buffer.Flush" }))
             }
             "resetSeek" => {
@@ -718,20 +724,39 @@ impl FlvStreamState {
 
         let mut callbacks = Vec::new();
 
+        let build_resp = |this: &Self, cbs: Vec<Value>| {
+            json!({
+                "callbacks": cbs,
+                "info": this.info,
+                "timeSeconds": this.time_seconds,
+                "videoWidth": this.video_width,
+                "videoHeight": this.video_height,
+                "decodedFrames": this.decoded_frames,
+                "backBufferLength": this.back_buffer_length,
+                "backBufferByteLength": this.back_buffer_byte_length,
+            })
+        };
+
         if !self.header_parsed {
-            if self.buffer.len() >= 13 && &self.buffer[0..3] == b"FLV" {
+            if self.buffer.len() >= 3 && &self.buffer[0..3] == b"FLV" {
+                if self.buffer.len() < 9 {
+                    return build_resp(self, callbacks);
+                }
                 let data_offset = u32::from_be_bytes([
                     self.buffer[5],
                     self.buffer[6],
                     self.buffer[7],
                     self.buffer[8],
                 ]) as usize;
-                let start = data_offset.saturating_add(4); // skip header + PreviousTagSize0
-                if self.buffer.len() >= start {
-                    self.buffer.drain(0..start);
-                    self.header_parsed = true;
+                let Some(start) = data_offset.max(9).checked_add(4) else {
+                    return build_resp(self, callbacks);
+                };
+                if self.buffer.len() < start {
+                    return build_resp(self, callbacks);
                 }
-            } else if self.buffer.len() >= 11 && matches!(self.buffer[0], 8 | 9 | 18) {
+                self.buffer.drain(0..start);
+                self.header_parsed = true;
+            } else if self.buffer.len() >= 11 && matches!(self.buffer[0] & 0x1f, 8 | 9 | 18) {
                 // Tag-only stream after RESET_SEEK
                 self.header_parsed = true;
             }
@@ -747,8 +772,13 @@ impl FlvStreamState {
                 | (self.buffer[6] as u32);
             let ts_ext = (self.buffer[7] as u32) << 24;
             let timestamp = (ts_ext | ts_low) as f64;
-            let total_tag_bytes = 11 + data_size + 4;
-            if self.buffer.len() < 11 + data_size {
+            let Some(total_tag_bytes) = 11usize
+                .checked_add(data_size)
+                .and_then(|n| n.checked_add(4))
+            else {
+                break;
+            };
+            if self.buffer.len() < total_tag_bytes {
                 break;
             }
             let payload = &self.buffer[11..11 + data_size];
@@ -830,20 +860,10 @@ impl FlvStreamState {
                 }
                 _ => {}
             }
-            let consume = total_tag_bytes.min(self.buffer.len());
-            self.buffer.drain(0..consume);
+            self.buffer.drain(0..total_tag_bytes);
         }
 
-        json!({
-            "callbacks": callbacks,
-            "info": self.info,
-            "timeSeconds": self.time_seconds,
-            "videoWidth": self.video_width,
-            "videoHeight": self.video_height,
-            "decodedFrames": self.decoded_frames,
-            "backBufferLength": self.back_buffer_length,
-            "backBufferByteLength": self.back_buffer_byte_length,
-        })
+        build_resp(self, callbacks)
     }
 
     pub fn multicast_op(&mut self, kind: &str, bytes: f64, fragments: f64) -> Value {

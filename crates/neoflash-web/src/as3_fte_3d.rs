@@ -346,19 +346,19 @@ impl As3Fte3dKernel {
     }
 
     pub fn presented_width(&self, ctx_id: u32) -> Result<u32, JsValue> {
-        let (w, _, _) = self
+        let (w, _) = self
             .inner
             .stage3d
-            .presented_rgba(ctx_id)
+            .presented_dimensions(ctx_id)
             .map_err(fte3d_js_err)?;
         Ok(w)
     }
 
     pub fn presented_height(&self, ctx_id: u32) -> Result<u32, JsValue> {
-        let (_, h, _) = self
+        let (_, h) = self
             .inner
             .stage3d
-            .presented_rgba(ctx_id)
+            .presented_dimensions(ctx_id)
             .map_err(fte3d_js_err)?;
         Ok(h)
     }
@@ -378,19 +378,19 @@ impl As3Fte3dKernel {
     }
 
     pub fn backbuffer_width(&self, ctx_id: u32) -> Result<u32, JsValue> {
-        let (w, _, _) = self
+        let (w, _) = self
             .inner
             .stage3d
-            .backbuffer_rgba(ctx_id)
+            .backbuffer_dimensions(ctx_id)
             .map_err(fte3d_js_err)?;
         Ok(w)
     }
 
     pub fn backbuffer_height(&self, ctx_id: u32) -> Result<u32, JsValue> {
-        let (_, h, _) = self
+        let (_, h) = self
             .inner
             .stage3d
-            .backbuffer_rgba(ctx_id)
+            .backbuffer_dimensions(ctx_id)
             .map_err(fte3d_js_err)?;
         Ok(h)
     }

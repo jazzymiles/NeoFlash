@@ -1628,6 +1628,7 @@ fn t472_a07_xcode_external_video_symlink_guard_extension_sanitization_and_fixme_
             data_base64: String::new().into(),
             audio_export: None,
             bitmap_export: None,
+            video_source: None,
         });
     }
     // 2. Embedded binary resource with `.swift` extension must be sanitized to `.bin` (never `.swift`)!

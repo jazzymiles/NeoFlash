@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::graphemes::utf16_byte;
-use super::layout::measured;
+use super::layout::effective_run_format;
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,6 +55,122 @@ struct LineCharSpan {
     cell_right: f64,
 }
 
+fn raw_measured<M>(
+    strings: &[String],
+    format: &TextFormat,
+    measure: &mut M,
+) -> Result<Vec<f64>, TextError>
+where
+    M: FnMut(&[String], &TextFormat) -> Result<Vec<f64>, TextError>,
+{
+    let result = measure(strings, format)?;
+    if result.len() != strings.len() || result.iter().any(|w| !w.is_finite() || *w < 0. || *w > 1e9)
+    {
+        return Err(error(
+            "font measurement must return one finite width in 0..=1e9 per string",
+        ));
+    }
+    Ok(result)
+}
+
+/// Shape/measure a contiguous style run of `chars` in `O(m)` time and memory (`RT-87`) without
+/// allocating `m` cumulative prefix strings (`O(m^2)`). Uses deduplicated single-character and
+/// adjacent kerning/ligature pair measurements plus a single full-run measurement so pairwise
+/// kerning, ligature advances, and total run width remain exact.
+fn shape_run_cumulative_widths<M>(
+    chars: &[char],
+    display_as_password: bool,
+    format: &TextFormat,
+    measure: &mut M,
+) -> Result<Vec<f64>, TextError>
+where
+    M: FnMut(&[String], &TextFormat) -> Result<Vec<f64>, TextError>,
+{
+    if chars.is_empty() {
+        return Ok(Vec::new());
+    }
+    let display_str_for = |ch: char| -> String {
+        if display_as_password {
+            std::iter::repeat_n('*', ch.len_utf16()).collect()
+        } else {
+            ch.to_string()
+        }
+    };
+    if chars.len() == 1 {
+        let single = [display_str_for(chars[0])];
+        let raw = raw_measured(&single, format, measure)?;
+        return Ok(vec![raw[0].max(0.0)]);
+    }
+
+    let mut batch: Vec<String> = Vec::new();
+    let mut index_by_str: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut intern = |s: String| -> usize {
+        if let Some(&idx) = index_by_str.get(&s) {
+            idx
+        } else {
+            let idx = batch.len();
+            index_by_str.insert(s.clone(), idx);
+            batch.push(s);
+            idx
+        }
+    };
+
+    let mut single_indices = Vec::with_capacity(chars.len());
+    let mut full_run = String::with_capacity(chars.len() * 2);
+    let mut disp_units: Vec<String> = Vec::with_capacity(chars.len());
+    for &ch in chars {
+        let s = display_str_for(ch);
+        full_run.push_str(&s);
+        single_indices.push(intern(s.clone()));
+        disp_units.push(s);
+    }
+
+    let use_pairs = format.kerning != Some(false);
+    let mut pair_indices = Vec::with_capacity(if use_pairs { chars.len() - 1 } else { 0 });
+    if use_pairs {
+        for pair in disp_units.windows(2) {
+            let mut p = String::with_capacity(pair[0].len() + pair[1].len());
+            p.push_str(&pair[0]);
+            p.push_str(&pair[1]);
+            pair_indices.push(intern(p));
+        }
+    }
+    let full_idx = intern(full_run);
+
+    let raw = raw_measured(&batch, format, measure)?;
+    let mut advances = Vec::with_capacity(chars.len());
+    advances.push(raw[single_indices[0]].max(0.0));
+    for i in 1..chars.len() {
+        let adv = if use_pairs {
+            let pair_w = raw[pair_indices[i - 1]];
+            let prev_w = raw[single_indices[i - 1]];
+            (pair_w - prev_w).max(0.0)
+        } else {
+            raw[single_indices[i]].max(0.0)
+        };
+        advances.push(adv);
+    }
+
+    let sum_adv: f64 = advances.iter().sum();
+    let target_raw = raw[full_idx].max(0.0);
+    if sum_adv > 1e-9 && (target_raw - sum_adv).abs() > 1e-6 {
+        let scale = target_raw / sum_adv;
+        for a in &mut advances {
+            *a *= scale;
+        }
+    }
+
+    let mut widths = Vec::with_capacity(chars.len());
+    let mut acc = 0.0_f64;
+    for (idx, adv) in advances.into_iter().enumerate() {
+        acc += adv;
+        let spaced = (acc + (idx as f64) * format.letter_spacing).max(0.0);
+        widths.push(spaced);
+    }
+    Ok(widths)
+}
+
 fn line_char_spans<M>(
     field: &TextFieldState,
     line: &TextLine,
@@ -75,127 +191,118 @@ where
         .chars()
         .filter(|ch| !(field.multiline && *ch == '\n'))
         .collect();
-    if field.format.tab_stops.is_empty() {
-        let mut prefixes = Vec::new();
-        let mut current = String::new();
-        for ch in &source_chars {
-            if field.display_as_password {
-                for _ in 0..ch.len_utf16() {
-                    current.push('*');
-                }
-            } else {
-                current.push(*ch);
-            }
-            prefixes.push(current.clone());
-        }
-        let widths = measured(&prefixes, &field.format, measure)?;
-        let mut spans = Vec::with_capacity(source_chars.len());
-        let mut offset = line.start;
-        for (idx, ch) in source_chars.iter().enumerate() {
-            let len = ch.len_utf16() as u32;
-            let prev = if idx == 0 { 0.0 } else { widths[idx - 1] };
-            let next = widths[idx];
-            let gap = if idx == 0 {
-                0.0
-            } else {
-                field.format.letter_spacing
-            };
-            let glyph_left = (prev + gap).clamp(0.0, next);
-            spans.push(LineCharSpan {
-                start: offset,
-                end: offset + len,
-                glyph_x: line.x + glyph_left,
-                glyph_width: (next - glyph_left).max(0.0),
-                cell_left: line.x + prev.min(next),
-                cell_right: line.x + next.max(prev),
-            });
-            offset += len;
-        }
-        return Ok(spans);
+    if source_chars.is_empty() {
+        return Ok(Vec::new());
     }
-    // Custom tabStops: measure cumulative prefixes within each non-tab run.
-    let mut prefixes = Vec::new();
-    let mut run_prefix_counts = Vec::new();
-    let mut run_chars: Vec<Vec<char>> = vec![Vec::new()];
-    for ch in &source_chars {
-        if *ch == '\t' {
-            run_chars.push(Vec::new());
+
+    enum Segment {
+        Run {
+            chars: Vec<char>,
+            start_utf16: u32,
+            format: TextFormat,
+        },
+        Tab {
+            utf16_offset: u32,
+            format: TextFormat,
+        },
+    }
+
+    let split_tabs = !field.format.tab_stops.is_empty();
+    let has_runs = !field.format_runs.is_empty();
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut cur_offset = line.start;
+    for ch in source_chars {
+        let ch_u16 = ch.len_utf16() as u32;
+        let base_fmt = if has_runs {
+            field.format_at_utf16_offset(cur_offset as usize)
         } else {
-            run_chars.last_mut().expect("active run").push(*ch);
+            field.format.clone()
+        };
+        let eff_fmt = effective_run_format(&base_fmt, field);
+        if split_tabs && ch == '\t' {
+            segments.push(Segment::Tab {
+                utf16_offset: cur_offset,
+                format: eff_fmt,
+            });
+        } else if let Some(Segment::Run {
+            chars,
+            format: prev_fmt,
+            ..
+        }) = segments.last_mut()
+            && *prev_fmt == eff_fmt
+        {
+            chars.push(ch);
+        } else {
+            segments.push(Segment::Run {
+                chars: vec![ch],
+                start_utf16: cur_offset,
+                format: eff_fmt,
+            });
         }
+        cur_offset += ch_u16;
     }
-    for chars in &run_chars {
-        let mut current = String::new();
-        for ch in chars {
-            if field.display_as_password {
-                for _ in 0..ch.len_utf16() {
-                    current.push('*');
-                }
-            } else {
-                current.push(*ch);
-            }
-            prefixes.push(current.clone());
-        }
-        run_prefix_counts.push(chars.len());
-    }
-    let widths = if prefixes.is_empty() {
-        Vec::new()
-    } else {
-        measured(&prefixes, &field.format, measure)?
-    };
-    let mut spans = Vec::with_capacity(source_chars.len());
-    let mut offset = line.start;
-    let mut width_cursor = 0usize;
+
+    let mut spans = Vec::new();
     let mut x = 0.0_f64;
-    for (run_idx, chars) in run_chars.iter().enumerate() {
-        let count = run_prefix_counts[run_idx];
-        let slice = &widths[width_cursor..width_cursor + count];
-        width_cursor += count;
-        for (idx, ch) in chars.iter().enumerate() {
-            let len = ch.len_utf16() as u32;
-            let prev = if idx == 0 { 0.0 } else { slice[idx - 1] };
-            let next = slice[idx];
-            let gap = if idx == 0 {
-                0.0
-            } else {
-                field.format.letter_spacing
-            };
-            let glyph_left = (prev + gap).clamp(0.0, next);
-            spans.push(LineCharSpan {
-                start: offset,
-                end: offset + len,
-                glyph_x: line.x + x + glyph_left,
-                glyph_width: (next - glyph_left).max(0.0),
-                cell_left: line.x + x + prev.min(next),
-                cell_right: line.x + x + next.max(prev),
-            });
-            offset += len;
-        }
-        if let Some(&last_w) = slice.last() {
-            x += last_w;
-        }
-        if run_idx + 1 < run_chars.len() {
-            let next_stop = field
-                .format
-                .tab_stops
-                .iter()
-                .copied()
-                .find(|stop| *stop > x)
-                .unwrap_or_else(|| {
-                    let origin = field.format.tab_stops.last().copied().unwrap_or(0.);
-                    let step = field.format.size * 4.;
-                    origin + ((x - origin) / step).floor().max(0.) * step + step
+    for seg in segments {
+        match seg {
+            Segment::Run {
+                chars,
+                start_utf16,
+                format,
+            } => {
+                let widths = shape_run_cumulative_widths(
+                    &chars,
+                    field.display_as_password,
+                    &format,
+                    measure,
+                )?;
+                let mut offset = start_utf16;
+                for (idx, ch) in chars.iter().enumerate() {
+                    let len = ch.len_utf16() as u32;
+                    let prev = if idx == 0 { 0.0 } else { widths[idx - 1] };
+                    let next = widths[idx];
+                    let gap = if idx == 0 { 0.0 } else { format.letter_spacing };
+                    let glyph_left = (prev + gap).clamp(0.0, next);
+                    spans.push(LineCharSpan {
+                        start: offset,
+                        end: offset + len,
+                        glyph_x: line.x + x + glyph_left,
+                        glyph_width: (next - glyph_left).max(0.0),
+                        cell_left: line.x + x + prev.min(next),
+                        cell_right: line.x + x + next.max(prev),
+                    });
+                    offset += len;
+                }
+                if let Some(&last_w) = widths.last() {
+                    x += last_w;
+                }
+            }
+            Segment::Tab {
+                utf16_offset,
+                format,
+            } => {
+                let next_stop = field
+                    .format
+                    .tab_stops
+                    .iter()
+                    .copied()
+                    .find(|stop| *stop > x)
+                    .unwrap_or_else(|| {
+                        let origin = field.format.tab_stops.last().copied().unwrap_or(0.);
+                        let step = format.size * 4.;
+                        origin + ((x - origin) / step).floor().max(0.) * step + step
+                    });
+                spans.push(LineCharSpan {
+                    start: utf16_offset,
+                    end: utf16_offset + 1,
+                    glyph_x: line.x + x,
+                    glyph_width: (next_stop - x).max(0.0),
+                    cell_left: line.x + x,
+                    cell_right: line.x + next_stop.max(x),
                 });
-            spans.push(LineCharSpan {
-                start: offset,
-                end: offset + 1,
-                glyph_x: line.x + x,
-                glyph_width: (next_stop - x).max(0.0),
-                cell_left: line.x + x,
-                cell_right: line.x + next_stop.max(x),
-            });
-            offset += 1;
-            x = next_stop;
+                x = next_stop;
+            }
         }
     }
     Ok(spans)

@@ -25,15 +25,33 @@
   }
   class Preview {
     constructor(viewport,space,surface,canvas,project,onChange){
-      Object.assign(this,{viewport,space,surface,canvas,project,onChange});this.mode='fit';this.panMode=false;this.suppressClick=false;this.view=null;this.drag=null;
-      viewport.addEventListener('pointerdown',event=>{
-        if(!(this.panMode||event.button===1)||event.pointerType==='touch'||viewport.ownerDocument?.pointerLockElement)return;
+      Object.assign(this,{viewport,space,surface,canvas,project,onChange});this.mode='fit';this.panMode=false;this.suppressClick=false;this.view=null;this.drag=null;this.disposed=false;
+      const onPointerDown=event=>{
+        if(this.disposed||!(this.panMode||event.button===1)||event.pointerType==='touch'||viewport.ownerDocument?.pointerLockElement)return;
         this.drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:viewport.scrollLeft,top:viewport.scrollTop};
         try{viewport.setPointerCapture(event.pointerId);}catch{}event.preventDefault();
-      });
-      viewport.addEventListener('pointermove',event=>{if(this.drag&&event.pointerId===this.drag.id){viewport.scrollLeft=this.drag.left+this.drag.x-event.clientX;viewport.scrollTop=this.drag.top+this.drag.y-event.clientY;}});
-      const end=event=>{if(this.drag&&event.pointerId===this.drag.id){this.drag=null;this.suppressClick=true;setTimeout(()=>{this.suppressClick=false;},0);if(viewport.hasPointerCapture(event.pointerId)){try{viewport.releasePointerCapture(event.pointerId);}catch{}}}};
-      viewport.addEventListener('pointerup',end);viewport.addEventListener('pointercancel',end);viewport.addEventListener('lostpointercapture',end);
+      };
+      const onPointerMove=event=>{if(!this.disposed&&this.drag&&event.pointerId===this.drag.id){viewport.scrollLeft=this.drag.left+this.drag.x-event.clientX;viewport.scrollTop=this.drag.top+this.drag.y-event.clientY;}};
+      const end=event=>{if(this.drag&&event.pointerId===this.drag.id){this.drag=null;this.suppressClick=true;setTimeout(()=>{this.suppressClick=false;},0);if(viewport.hasPointerCapture?.(event.pointerId)){try{viewport.releasePointerCapture(event.pointerId);}catch{}}}};
+      this._listeners=[
+        ['pointerdown',onPointerDown],
+        ['pointermove',onPointerMove],
+        ['pointerup',end],
+        ['pointercancel',end],
+        ['lostpointercapture',end],
+      ];
+      for(const[type,handler]of this._listeners)viewport?.addEventListener?.(type,handler);
+    }
+    dispose(){
+      if(this.disposed)return;
+      this.disposed=true;
+      if(this.drag){
+        const id=this.drag.id;this.drag=null;
+        if(this.viewport?.hasPointerCapture?.(id)){try{this.viewport.releasePointerCapture(id);}catch{}}
+      }
+      this.panMode=false;
+      this.viewport?.classList?.remove?.('pan-mode');
+      for(const[type,handler]of this._listeners.splice(0))this.viewport?.removeEventListener?.(type,handler);
     }
     setMode(mode){this.mode=mode;this.resize();this.onChange();}
     setStageLayout(provider){this.stageLayout=provider;this.resize();}

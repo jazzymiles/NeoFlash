@@ -9,6 +9,7 @@ pub(super) struct PreparedSwfStreamSound {
     pub(super) mp3_frames: Vec<Mp3Frame>,
 }
 
+#[derive(Default)]
 pub(super) struct TimelineStreamPlan {
     pub(super) head_by_frame: BTreeMap<u32, Vec<u8>>,
     pub(super) block_by_frame: BTreeMap<u32, Vec<u8>>,

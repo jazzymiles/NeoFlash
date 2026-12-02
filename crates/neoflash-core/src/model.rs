@@ -161,6 +161,9 @@ pub enum SymbolKind {
     Button,
 }
 
+/// Maximum supported frame count on a single [`Timeline`] (`1..=1_000_000`, `ED-12`).
+pub const MAX_TIMELINE_FRAMES: u32 = 1_000_000;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     pub frame_count: u32,
@@ -171,6 +174,11 @@ pub struct Timeline {
     /// published; HTML5 export strips them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guides: Vec<Guide>,
+}
+
+impl Timeline {
+    /// Maximum supported frame count on a single timeline (`1..=1_000_000`, `ED-12`).
+    pub const MAX_FRAMES: u32 = MAX_TIMELINE_FRAMES;
 }
 
 /// Direction of a ruler guide. A horizontal guide is a line at `y = position`, a vertical guide a
@@ -360,8 +368,8 @@ impl Timeline {
     /// Preserves element identity across keyframes on the same layer and updates every layer
     /// (`parent`, `mask`, `motion_guide`, `linked_layer`, `groups`) and keyframe element-ID
     /// side-table (`motion_tracks`, `motion_keys`, `instance_overrides`, `bitmap_fills`,
-    /// `asset_warps`, `element_parents`, `controller_elements`, `ik_armatures`, `appearances`,
-    /// `extended_accessibility`, `vector_effects`).
+    /// `asset_warps`, `element_parents`, `controller_elements`, `ik_armatures`, `ik_joint_specs`,
+    /// `ik_skins`, `appearances`, `extended_accessibility`, `vector_effects`).
     pub fn remap_internal_ids(
         &mut self,
         mut fresh_id: impl FnMut(&str) -> Id,
@@ -385,6 +393,16 @@ impl Timeline {
                     elem_map
                         .entry(el.id.clone())
                         .or_insert_with(|| fresh_id("el"));
+                }
+                for arm in &kf.ik_armatures {
+                    elem_map
+                        .entry(arm.id.clone())
+                        .or_insert_with(|| fresh_id("ik"));
+                    for bone in &arm.bones {
+                        elem_map
+                            .entry(bone.id.clone())
+                            .or_insert_with(|| fresh_id("bone"));
+                    }
                 }
             }
             if let Some(lid) = layer_map.get(&layer.id) {
@@ -791,10 +809,13 @@ impl Project {
                                 .is_some_and(|video| video.uses_non_embedded_deployment())
                     })
             })
-            || self
-                .resources
-                .iter()
-                .any(|resource| resource.is_video() && resource.data_base64.is_empty())
+            || self.resources.iter().any(|resource| {
+                (resource.is_video() && resource.data_base64.is_empty())
+                    || resource
+                        .video_source
+                        .as_ref()
+                        .is_some_and(|vs| !vs.deployment.is_embedded())
+            })
     }
 
     /// Object-scoped Motion Tween settings and property keys (format 10).
@@ -854,6 +875,7 @@ impl Project {
             || self.resources.iter().any(|r| {
                 r.audio_export.as_ref().is_some_and(|e| !e.is_default())
                     || r.bitmap_export.as_ref().is_some_and(|e| !e.is_default())
+                    || r.video_source.is_some()
             })
     }
 
@@ -1888,15 +1910,49 @@ impl Keyframe {
             }
         }
         for arm in &mut self.ik_armatures {
+            if let Some(aid) = elem_map.get(&arm.id) {
+                arm.id = aid.clone();
+            }
+            if let Some(bid) = elem_map.get(&arm.effector_bone_id) {
+                arm.effector_bone_id = bid.clone();
+            }
             for bone in &mut arm.bones {
+                if let Some(bid) = elem_map.get(&bone.id) {
+                    bone.id = bid.clone();
+                }
                 if let Some(eid) = elem_map.get(&bone.element_id) {
                     bone.element_id = eid.clone();
                 }
+                if let Some(pbid) = &mut bone.parent_bone_id
+                    && let Some(mapped) = elem_map.get(pbid)
+                {
+                    *pbid = mapped.clone();
+                }
+            }
+        }
+        for js in &mut self.ik_joint_specs {
+            if let Some(bid) = elem_map.get(&js.bone_id) {
+                js.bone_id = bid.clone();
             }
         }
         for skin in &mut self.ik_skins {
             if let Some(eid) = elem_map.get(&skin.shape_element_id) {
                 skin.shape_element_id = eid.clone();
+            }
+            if let Some(aid) = elem_map.get(&skin.armature_id) {
+                skin.armature_id = aid.clone();
+            }
+            for (bone_id, _, _) in &mut skin.rest_bones {
+                if let Some(bid) = elem_map.get(bone_id) {
+                    *bone_id = bid.clone();
+                }
+            }
+            for binding in &mut skin.bindings {
+                for weight in &mut binding.weights {
+                    if let Some(bid) = elem_map.get(&weight.bone_id) {
+                        weight.bone_id = bid.clone();
+                    }
+                }
             }
         }
         for app in &mut self.appearances {
@@ -1908,10 +1964,30 @@ impl Keyframe {
             if let Some(eid) = elem_map.get(&acc.element_id) {
                 acc.element_id = eid.clone();
             }
+            if let Some(lbl) = &mut acc.aria_labelled_by
+                && let Some(eid) = elem_map.get(lbl)
+            {
+                *lbl = eid.clone();
+            }
+            if let Some(desc) = &mut acc.aria_described_by
+                && let Some(eid) = elem_map.get(desc)
+            {
+                *desc = eid.clone();
+            }
+            for ctrl in &mut acc.aria_controls {
+                if let Some(eid) = elem_map.get(ctrl) {
+                    *ctrl = eid.clone();
+                }
+            }
         }
         for fx in &mut self.vector_effects {
             if let Some(eid) = elem_map.get(&fx.element_id) {
                 fx.element_id = eid.clone();
+            }
+            if let Some(blend) = &mut fx.vector_blend
+                && let Some(tid) = elem_map.get(&blend.target_element_id)
+            {
+                blend.target_element_id = tid.clone();
             }
         }
         for el in &mut self.elements {
@@ -2161,17 +2237,27 @@ impl Keyframe {
         true
     }
 
-    /// Deterministically bake/expand the element's Asset Warp rig into its geometry and remove the rig (T-112).
-    pub fn bake_asset_warp(&mut self, element_id: &str) -> bool {
+    /// Fallibly bake/expand the element's Asset Warp rig into its geometry, returning
+    /// `Err(GeometryError)` and keeping both the original element and rig intact when subdivision
+    /// would exceed [`crate::MAX_PATH_COMMANDS`] (`ED-30`).
+    pub fn try_bake_asset_warp(&mut self, element_id: &str) -> Result<bool, crate::GeometryError> {
         let Some(rig) = self.asset_warp(element_id).cloned() else {
-            return false;
+            return Ok(false);
         };
-        let Some(el) = self.elements.iter_mut().find(|e| e.id == element_id) else {
-            return false;
+        let Some(idx) = self.elements.iter().position(|e| e.id == element_id) else {
+            return Ok(false);
         };
-        *el = crate::geometry::apply_asset_warp_to_element(el, &rig);
+        let baked = crate::geometry::try_apply_asset_warp_to_element(&self.elements[idx], &rig)?;
+        self.elements[idx] = baked;
         self.asset_warps.retain(|w| w.element_id != element_id);
-        true
+        Ok(true)
+    }
+
+    /// Deterministically bake/expand the element's Asset Warp rig into its geometry and remove the
+    /// rig (`T-112`, `ED-30`). Returns `false` without mutating the element or removing the rig if
+    /// baking would exceed [`crate::MAX_PATH_COMMANDS`].
+    pub fn bake_asset_warp(&mut self, element_id: &str) -> bool {
+        matches!(self.try_bake_asset_warp(element_id), Ok(true))
     }
 
     pub fn parent_of(&self, child_id: &str) -> Option<&str> {
@@ -2297,22 +2383,148 @@ impl Keyframe {
         }
     }
 
-    /// Deterministically expand/bake the appearance stack and modifiers of `element_id` into concrete elements on this keyframe (T-114).
+    /// Deterministically expand/bake the appearance stack and modifiers of `element_id` into
+    /// concrete elements on this keyframe while reserving generated IDs against all existing
+    /// keyframe element IDs (`T-114`, `ED-44`).
+    /// Prune element-keyed side tables on this keyframe so only entries referencing present
+    /// `self.elements` (and valid remaining IK armatures/bones) are retained (`ED-120`).
+    pub fn prune_element_side_tables(&mut self) {
+        let present: std::collections::HashSet<Id> =
+            self.elements.iter().map(|e| e.id.clone()).collect();
+        self.instance_overrides
+            .retain(|ov| present.contains(&ov.instance_id));
+        self.bitmap_fills
+            .retain(|bf| present.contains(&bf.element_id));
+        self.asset_warps.retain(|w| present.contains(&w.element_id));
+        self.element_parents
+            .retain(|pl| present.contains(&pl.child_id) && present.contains(&pl.parent_id));
+        self.controller_elements.retain(|id| present.contains(id));
+        self.appearances
+            .retain(|app| present.contains(&app.element_id));
+        self.extended_accessibility
+            .retain(|acc| present.contains(&acc.element_id));
+        for fx in &mut self.vector_effects {
+            if fx
+                .vector_blend
+                .as_ref()
+                .is_some_and(|b| !present.contains(&b.target_element_id))
+            {
+                fx.vector_blend = None;
+            }
+        }
+        self.vector_effects
+            .retain(|fx| present.contains(&fx.element_id) && !fx.is_empty());
+        self.motion_tracks
+            .retain(|mt| present.contains(&mt.element_id));
+        self.ik_armatures.retain(|arm| {
+            !arm.bones.is_empty() && arm.bones.iter().all(|b| present.contains(&b.element_id))
+        });
+        let arm_ids: std::collections::HashSet<&str> =
+            self.ik_armatures.iter().map(|a| a.id.as_str()).collect();
+        let bone_ids: std::collections::HashSet<&str> = self
+            .ik_armatures
+            .iter()
+            .flat_map(|a| a.bones.iter().map(|b| b.id.as_str()))
+            .collect();
+        self.ik_skins.retain(|skin| {
+            present.contains(&skin.shape_element_id) && arm_ids.contains(skin.armature_id.as_str())
+        });
+        self.ik_joint_specs
+            .retain(|js| bone_ids.contains(js.bone_id.as_str()));
+    }
+
     pub fn expand_element_appearance(&mut self, element_id: &str) -> Vec<Id> {
+        let mut occupied: std::collections::HashSet<Id> =
+            self.elements.iter().map(|e| e.id.clone()).collect();
+        self.expand_element_appearance_with_occupied(element_id, &mut occupied)
+    }
+
+    /// Expand/bake the appearance stack of `element_id` while reserving generated IDs against a
+    /// caller-supplied project-wide `occupied_ids` set (`ED-44`, `ED-83`).
+    pub fn expand_element_appearance_with_occupied(
+        &mut self,
+        element_id: &str,
+        occupied_ids: &mut std::collections::HashSet<Id>,
+    ) -> Vec<Id> {
         let Some(app) = self.appearance(element_id).cloned() else {
             return Vec::new();
         };
         let Some(idx) = self.elements.iter().position(|e| e.id == element_id) else {
             return Vec::new();
         };
-        let base = self.elements[idx].clone();
-        let expanded = crate::geometry::evaluate_element_appearance(&base, &app);
-        self.appearances.retain(|a| a.element_id != element_id);
-        if expanded.is_empty() {
+        for el in &self.elements {
+            occupied_ids.insert(el.id.clone());
+        }
+        let orig_base = self.elements[idx].clone();
+        let veff_opt = self.vector_effects(element_id).cloned();
+        let resolved_mesh = veff_opt
+            .as_ref()
+            .and_then(|fx| fx.resolved_vector_mesh(&orig_base))
+            .filter(|mesh| mesh.validate().is_ok());
+        let base = if let Some(veff) = &veff_opt {
+            crate::vector_effects::expand_vector_effects(&orig_base, veff)
+        } else {
+            orig_base
+        };
+        let raw_expanded = crate::geometry::evaluate_element_appearance(&base, &app);
+        if raw_expanded.is_empty() {
             return Vec::new();
         }
+        for item in &raw_expanded {
+            if let Some((cmds, _)) = item.to_path_commands()
+                && crate::geometry::validate_path_commands(&cmds).is_err()
+            {
+                return Vec::new();
+            }
+        }
+        let mut raw_blend_steps = Vec::new();
+        if let Some(veff) = &veff_opt
+            && let Some(blend_spec) = &veff.vector_blend
+            && let Some(target_el) = self
+                .elements
+                .iter()
+                .find(|cand| cand.id == blend_spec.target_element_id)
+        {
+            for step in
+                crate::vector_effects::generate_vector_blend_steps(&base, target_el, blend_spec)
+            {
+                if let Some((cmds, _)) = step.to_path_commands()
+                    && crate::geometry::validate_path_commands(&cmds).is_err()
+                {
+                    return Vec::new();
+                }
+                raw_blend_steps.push(step);
+            }
+        }
+        let mut kept_input_id = false;
+        let mut expanded = Vec::with_capacity(raw_expanded.len() + raw_blend_steps.len());
+        for mut item in raw_expanded {
+            if item.id == base.id && !kept_input_id {
+                kept_input_id = true;
+            } else {
+                item.id = reserve_synthetic_id(occupied_ids, item.id);
+            }
+            expanded.push(item);
+        }
+        for mut step in raw_blend_steps {
+            step.id = reserve_synthetic_id(occupied_ids, step.id);
+            expanded.push(step);
+        }
+        self.appearances.retain(|a| a.element_id != element_id);
+        self.vector_effects.retain(|v| v.element_id != element_id);
         let ids: Vec<Id> = expanded.iter().map(|e| e.id.clone()).collect();
+        let mesh_target_id = expanded
+            .iter()
+            .find(|e| e.to_path_commands().is_some())
+            .map(|e| e.id.clone());
         self.elements.splice(idx..=idx, expanded);
+        if let (Some(mesh), Some(target_id)) = (resolved_mesh, mesh_target_id) {
+            self.set_vector_effects(crate::ElementVectorEffects {
+                element_id: target_id,
+                vector_mesh: Some(mesh),
+                ..Default::default()
+            });
+        }
         ids
     }
 }
@@ -3856,27 +4068,65 @@ impl Project {
         self.format_version = self.format_version.max(3);
     }
 
+    /// Collect every occupied document identity across `self` (root, scenes, symbols, layers,
+    /// groups, elements, sources, resources, swatches, and vector styles) for collision-free
+    /// synthetic ID allocation (`ED-44`).
+    #[must_use]
+    pub fn collect_all_ids(&self) -> std::collections::HashSet<Id> {
+        let mut ids = std::collections::HashSet::new();
+        ids.insert(self.root.clone());
+        ids.extend(self.scenes.iter().cloned());
+        for sym in &self.symbols {
+            ids.insert(sym.id.clone());
+            for layer in &sym.timeline.layers {
+                ids.insert(layer.id.clone());
+                for grp in &layer.properties.groups {
+                    ids.insert(grp.id.clone());
+                }
+                for key in &layer.keyframes {
+                    for el in &key.elements {
+                        ids.insert(el.id.clone());
+                    }
+                    for marker in &key.markers {
+                        ids.insert(marker.id.clone());
+                    }
+                    for arm in &key.ik_armatures {
+                        ids.insert(arm.id.clone());
+                        for bone in &arm.bones {
+                            ids.insert(bone.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for src in &self.sources {
+            ids.insert(src.id.clone());
+        }
+        for res in &self.resources {
+            ids.insert(res.id.clone());
+        }
+        ids
+    }
+
     pub const GLOBAL_SWATCHES_RESOURCE_PATH: &'static str = "palette/global_swatches.json";
     pub const VECTOR_STYLES_RESOURCE_PATH: &'static str = "palette/vector_styles.json";
     pub const DOCUMENT_ACCESSIBILITY_RESOURCE_PATH: &'static str = "accessibility/document.json";
     pub const SHARED_LIBRARIES_RESOURCE_PATH: &'static str = "library/shared_libraries.json";
     pub const PUBLISH_SETTINGS_RESOURCE_PATH: &'static str = "publish/settings.json";
+    pub const PUBLISH_PROFILES_RESOURCE_PATH: &'static str = "publish/profiles.json";
     pub const FONTS_METADATA_RESOURCE_PATH: &'static str = "neoflash/fonts.json";
     pub const FONT_EMBEDDING_RESOURCE_PATH: &'static str = "fonts/embedding.json";
+
+    /// Returns `true` when `path` is a reserved internal NeoFlash document metadata or provenance
+    /// sidecar path (`ED-43`).
+    pub fn is_reserved_internal_resource_path(path: &str) -> bool {
+        is_reserved_internal_resource_path(path)
+    }
 
     /// Returns `true` when `res` is an internal NeoFlash document metadata or provenance
     /// sidecar rather than a user-imported media/data asset.
     pub fn is_internal_metadata_resource(res: &crate::ResourceUnit) -> bool {
-        let p = res.path.trim();
-        p.eq_ignore_ascii_case(Self::SWATCHES_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::GLOBAL_SWATCHES_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::VECTOR_STYLES_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::SHARED_LIBRARIES_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::FONTS_METADATA_RESOURCE_PATH)
-            || p.eq_ignore_ascii_case(Self::FONT_EMBEDDING_RESOURCE_PATH)
-            || p.starts_with("neoflash/")
+        is_reserved_internal_resource_path(&res.path)
     }
 
     /// Shared Library linkage entries stored portably in the project (`T-128`).
@@ -3954,12 +4204,89 @@ impl Project {
     /// valid, and transitively importing any nested sub-symbols, resources, global swatches, and
     /// vector styles with collision-safe IDs and paths.
     pub fn resolve_shared_library_symbols(&mut self, donor: &Project) -> usize {
+        self.resolve_shared_library_symbols_inner(donor, |_| true, false, true)
+    }
+
+    /// Synchronize imported Shared Library symbols in `self` from `donor` with an explicit
+    /// recipient-URL predicate `donor_source_match` and `only_auto_update` gate (`ED-45`).
+    pub fn resolve_shared_library_symbols_filtered<F>(
+        &mut self,
+        donor: &Project,
+        mut donor_source_match: F,
+        only_auto_update: bool,
+    ) -> usize
+    where
+        F: FnMut(&SharedLibraryLinkage) -> bool,
+    {
+        self.resolve_shared_library_symbols_inner(
+            donor,
+            &mut donor_source_match,
+            only_auto_update,
+            false,
+        )
+    }
+
+    /// Synchronize only `always_update == true` Shared Library symbols whose `url` strictly
+    /// matches `donor_identity` (or the donor symbol's exported `SharedLibraryLinkage.url` when
+    /// `donor_identity` is `None`, `ED-45`).
+    pub fn sync_shared_library_for_open(
+        &mut self,
+        donor: &Project,
+        donor_identity: Option<&str>,
+    ) -> usize {
+        if let Some(donor_id) = donor_identity {
+            let norm_donor = normalize_shared_library_url(donor_id);
+            if norm_donor.is_empty() {
+                return 0;
+            }
+            self.resolve_shared_library_symbols_inner(
+                donor,
+                |entry| {
+                    let norm_entry = normalize_shared_library_url(&entry.url);
+                    !norm_entry.is_empty() && norm_entry == norm_donor
+                },
+                true,
+                false,
+            )
+        } else {
+            let donor_exports = donor.shared_libraries();
+            self.resolve_shared_library_symbols_inner(
+                donor,
+                |entry| {
+                    let norm_entry = normalize_shared_library_url(&entry.url);
+                    !norm_entry.is_empty()
+                        && donor_exports.iter().any(|de| {
+                            de.export_for_runtime
+                                && !de.url.trim().is_empty()
+                                && normalize_shared_library_url(&de.url) == norm_entry
+                        })
+                },
+                true,
+                true,
+            )
+        }
+    }
+
+    fn resolve_shared_library_symbols_inner<F>(
+        &mut self,
+        donor: &Project,
+        mut donor_source_match: F,
+        only_auto_update: bool,
+        check_donor_export_url_mismatch: bool,
+    ) -> usize
+    where
+        F: FnMut(&SharedLibraryLinkage) -> bool,
+    {
         use std::collections::{BTreeMap, HashMap, HashSet};
 
         let imports: Vec<SharedLibraryLinkage> = self
             .shared_libraries()
             .into_iter()
-            .filter(|entry| entry.import_for_runtime)
+            .filter(|entry| {
+                entry.import_for_runtime
+                    && (!only_auto_update || entry.always_update)
+                    && donor_source_match(entry)
+            })
             .collect();
         if imports.is_empty() {
             return 0;
@@ -3978,6 +4305,7 @@ impl Project {
             if self.is_scene(&local_sym.id) {
                 continue;
             }
+            let norm_import_url = normalize_shared_library_url(&import_entry.url);
             let donor_sym = donor
                 .symbols
                 .iter()
@@ -3985,12 +4313,21 @@ impl Project {
                     if donor.is_scene(&ds.id) {
                         return false;
                     }
-                    let is_exported = donor_exports
+                    let matching_export = donor_exports
                         .iter()
-                        .any(|de| de.symbol_id == ds.id && de.export_for_runtime)
-                        || ds.linkage_id.is_some();
+                        .find(|de| de.symbol_id == ds.id && de.export_for_runtime);
+                    let is_exported = matching_export.is_some() || ds.linkage_id.is_some();
                     if !is_exported {
                         return false;
+                    }
+                    if check_donor_export_url_mismatch
+                        && !norm_import_url.is_empty()
+                        && let Some(de) = matching_export
+                    {
+                        let norm_de_url = normalize_shared_library_url(&de.url);
+                        if !norm_de_url.is_empty() && norm_de_url != norm_import_url {
+                            return false;
+                        }
                     }
                     if let (Some(l_link), Some(d_link)) =
                         (local_sym.linkage_id.as_deref(), ds.linkage_id.as_deref())
@@ -4300,6 +4637,16 @@ impl Project {
                         elem_map
                             .entry(el.id.clone())
                             .or_insert_with(|| alloc_id("object", Some(&el.id), occupied));
+                    }
+                    for arm in &kf.ik_armatures {
+                        elem_map
+                            .entry(arm.id.clone())
+                            .or_insert_with(|| alloc_id("ik", Some(&arm.id), occupied));
+                        for bone in &arm.bones {
+                            elem_map
+                                .entry(bone.id.clone())
+                                .or_insert_with(|| alloc_id("bone", Some(&bone.id), occupied));
+                        }
                     }
                 }
                 if let Some(lid) = layer_map.get(&layer.id) {
@@ -5207,6 +5554,87 @@ if (stage != null) {{\n\
         project.upgrade_format_for_features();
         project
     }
+}
+
+/// Returns `true` when `path` is a reserved internal NeoFlash document metadata or provenance
+/// sidecar path (`ED-43`).
+#[must_use]
+pub fn is_reserved_internal_resource_path(path: &str) -> bool {
+    let normalized_cow: std::borrow::Cow<'_, str> = if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let p = normalized_cow.trim().trim_start_matches('/');
+    p.eq_ignore_ascii_case(Project::SWATCHES_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::GLOBAL_SWATCHES_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::VECTOR_STYLES_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::SHARED_LIBRARIES_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::PUBLISH_SETTINGS_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::PUBLISH_PROFILES_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::FONTS_METADATA_RESOURCE_PATH)
+        || p.eq_ignore_ascii_case(Project::FONT_EMBEDDING_RESOURCE_PATH)
+        || p.get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("neoflash/"))
+}
+
+/// Canonicalize a Shared Library `url` / identity string for deterministic source matching (`ED-45`).
+#[must_use]
+pub fn normalize_shared_library_url(url: &str) -> String {
+    let trimmed = url.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            parts.push(seg);
+        }
+        return format!("{}://{}", scheme.to_ascii_lowercase(), parts.join("/")).to_lowercase();
+    }
+    let leading_slash = trimmed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    let joined = parts.join("/");
+    if leading_slash && !joined.is_empty() {
+        format!("/{joined}").to_lowercase()
+    } else {
+        joined.to_lowercase()
+    }
+}
+
+/// Reserve `preferred` if unused (and `<= 256` bytes without NUL), otherwise append a numeric
+/// suffix (`-2`, `-3`, …) to produce a unique, valid document identity (`ED-44`).
+pub fn reserve_synthetic_id(occupied: &mut std::collections::HashSet<Id>, preferred: Id) -> Id {
+    if !preferred.is_empty()
+        && preferred.len() <= 256
+        && !preferred.contains('\0')
+        && occupied.insert(preferred.clone())
+    {
+        return preferred;
+    }
+    let base: String = preferred.chars().filter(|&c| c != '\0').take(240).collect();
+    let stem = if base.is_empty() {
+        "element"
+    } else {
+        base.as_str()
+    };
+    for suffix in 2_u32.. {
+        let candidate = format!("{stem}-{suffix}");
+        if candidate.len() <= 256 && occupied.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("bounded document identity space always leaves a free synthetic ID")
 }
 
 #[cfg(test)]

@@ -474,30 +474,33 @@
           if(bundleObj.sprite_sheet?.image_url&&bundleObj.sprite_sheet?.manifest_url&&!bundleObj.__hydratedSpriteSheet){
             const imgUrl=resolveRelativeBundleUrl(bundleObj.sprite_sheet.image_url,record.url);
             const jsonUrl=resolveRelativeBundleUrl(bundleObj.sprite_sheet.manifest_url,record.url);
-            if(imgUrl&&jsonUrl){
-              let gotPng=null,gotJson=null,failedSheet=false;
-              const checkSheetDone=()=>{
-                if(!current(op)||failedSheet||!gotPng||gotJson===null)return;
-                op.extraTransports=null;
-                try{
-                  bundleObj.__hydratedSpriteSheet={pngBytes:gotPng,manifestText:gotJson};
-                  commitPublishedBundle(op,bundleObj,bytes);
-                }catch(error){
-                  if(callbackFailures.has(error))throw retireCallbackFailure(op,error);
-                  if(current(op))failLoad(op,error instanceof Error?error.message:String(error));
+            if(!imgUrl||!jsonUrl)throw new TypeError('Invalid sprite sheet URL in published child bundle.');
+            let gotPng=null,gotJson=null,failedSheet=false;
+            const checkSheetDone=()=>{
+              if(!current(op)||failedSheet||!gotPng||gotJson===null)return;
+              op.extraTransports=null;
+              try{
+                const parsedManifest=JSON.parse(gotJson);
+                if(!parsedManifest||typeof parsedManifest!=='object'||Array.isArray(parsedManifest)||(parsedManifest.bitmaps!==undefined&&!Array.isArray(parsedManifest.bitmaps))){
+                  throw new TypeError('Malformed sprite sheet manifest in published child bundle.');
                 }
-              };
-              const onSheetErr=ev=>{
-                if(ev.type!=='ioError'||failedSheet||!current(op))return;
-                failedSheet=true;
-                if(Array.isArray(op.extraTransports)){for(const t of op.extraTransports){try{t?.close();}catch(_){}}op.extraTransports=null;}
-                failLoad(op,ev.text||'Failed to load child bundle sprite sheet.');
-              };
-              const t1=net.loadBytes(new net.URLRequest(imgUrl),{onEvent:onSheetErr,onComplete:b=>{gotPng=b;checkSheetDone();}});
-              const t2=net.loadBytes(new net.URLRequest(jsonUrl),{onEvent:onSheetErr,onComplete:b=>{gotJson=utf8Decoder.decode(b);checkSheetDone();}});
-              op.extraTransports=[t1,t2];
-              return;
-            }
+                bundleObj.__hydratedSpriteSheet={pngBytes:gotPng,manifestText:gotJson};
+                commitPublishedBundle(op,bundleObj,bytes);
+              }catch(error){
+                if(callbackFailures.has(error))throw retireCallbackFailure(op,error);
+                if(current(op))failLoad(op,error instanceof Error?error.message:String(error));
+              }
+            };
+            const onSheetErr=ev=>{
+              if(ev.type!=='ioError'||failedSheet||!current(op))return;
+              failedSheet=true;
+              if(Array.isArray(op.extraTransports)){for(const t of op.extraTransports){try{t?.close();}catch(_){}}op.extraTransports=null;}
+              failLoad(op,ev.text||'Failed to load child bundle sprite sheet.');
+            };
+            const t1=net.loadBytes(new net.URLRequest(imgUrl),{onEvent:onSheetErr,onComplete:b=>{gotPng=b;checkSheetDone();}});
+            const t2=net.loadBytes(new net.URLRequest(jsonUrl),{onEvent:onSheetErr,onComplete:b=>{gotJson=utf8Decoder.decode(b);checkSheetDone();}});
+            op.extraTransports=[t1,t2];
+            return;
           }
           commitPublishedBundle(op,bundleObj,bytes);
           return;

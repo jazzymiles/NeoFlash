@@ -511,27 +511,41 @@
       }
     }
 
-    function makeExtReader(mode,requirements,extInstances,setCaptured){
+    function makeExtReader(sourceBytes,mode,requirements,extInstances,setCaptured){
       const prog=options.getProgram?.();
-      return (className,slice)=>{
+      return (className,offsetOrSlice)=>{
         try{
           const Ctor=getClassByAlias(className);
           const inst=prog?.isClass?.(Ctor)?prog.constructClass(Ctor,[]):new Ctor();
           if(typeof inst?.readExternal!=='function')throw new TypeError(`Class ${className} does not implement IExternalizable.readExternal.`);
-          const raw=Uint8Array.from(slice);
-          const tempBa=binary.fromBytes(raw);
-          tempBa.position=0;
-          tempBa.objectEncoding=mode;
-          if(requirements?.endian)tempBa.endian=requirements.endian;
-          try{
-            inst.readExternal(tempBa);
-            const consumed=tempBa.position;
-            const token=extInstances.length;
-            extInstances.push(inst);
-            return JSON.stringify({consumed,token});
-          }finally{
-            try{binary.discardByteArrays?.([tempBa]);}catch(_){}
+          const endian=requirements?.endian||binary.Endian?.BIG_ENDIAN||'bigEndian';
+          let consumed=0;
+          if(typeof offsetOrSlice==='number'&&typeof binary.withScopedInput==='function'){
+            consumed=binary.withScopedInput(sourceBytes,offsetOrSlice,mode,endian,scopedInput=>{
+              inst.readExternal(scopedInput);
+            });
+          }else if(ArrayBuffer.isView(offsetOrSlice)&&offsetOrSlice.BYTES_PER_ELEMENT===1&&typeof binary.withScopedInput==='function'){
+            consumed=binary.withScopedInput(offsetOrSlice,0,mode,endian,scopedInput=>{
+              inst.readExternal(scopedInput);
+            });
+          }else{
+            const raw=typeof offsetOrSlice==='number'
+              ?new Uint8Array(sourceBytes.buffer,sourceBytes.byteOffset+offsetOrSlice,sourceBytes.byteLength-offsetOrSlice)
+              :Uint8Array.from(offsetOrSlice);
+            const tempBa=binary.fromBytes(raw);
+            tempBa.position=0;
+            tempBa.objectEncoding=mode;
+            if(requirements?.endian)tempBa.endian=requirements.endian;
+            try{
+              inst.readExternal(tempBa);
+              consumed=tempBa.position;
+            }finally{
+              try{binary.discardByteArrays?.([tempBa]);}catch(_){}
+            }
           }
+          const token=extInstances.length;
+          extInstances.push(inst);
+          return JSON.stringify({consumed,token});
         }catch(err){
           setCaptured(err);
           throw err;
@@ -542,12 +556,13 @@
     function encode(value,encoding=3,graphOptions={}){const mode=format(encoding),source=JSON.stringify(graph(value,{...graphOptions,encoding:mode}));if(source.length>64*1024*1024)throw new RangeError('AMF graph envelope exceeds 64 MiB.');return codecCall(()=>options.encode(mode,source));}
     function decode(bytes,encoding=3,requirements={}){
       if(!ArrayBuffer.isView(bytes)||bytes.BYTES_PER_ELEMENT!==1||bytes.byteLength>MAX_BYTES)throw new RangeError('AMF decode requires a byte view no larger than 16 MiB.');
+      const u8=new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength);
       const mode=format(encoding),extInstances=[];
       let capturedError=null;
       const nativeDecodeExt=options.decodeExt||((options.decode===undefined||options.decode===global.NeoFlashWasm?.amf_decode)?global.NeoFlashWasm?.amf_decode_ext:undefined);
       const rawJson=typeof nativeDecodeExt==='function'
-        ?codecCall(()=>nativeDecodeExt(mode,bytes,makeExtReader(mode,requirements,extInstances,e=>{capturedError=e;})),()=>capturedError)
-        :codecCall(()=>options.decode(mode,bytes));
+        ?codecCall(()=>nativeDecodeExt(mode,u8,makeExtReader(u8,mode,requirements,extInstances,e=>{capturedError=e;})),()=>capturedError)
+        :codecCall(()=>options.decode(mode,u8));
       const result=JSON.parse(rawJson);
       if(!Number.isInteger(result.consumed)||result.consumed<1||result.consumed>bytes.byteLength)throw new TypeError('AMF codec returned an invalid consumed length.');
       if(requirements.complete&&result.consumed!==bytes.byteLength)throw new TypeError('Saved AMF payload contains trailing data.');
@@ -583,7 +598,7 @@
       const extInstances=[];
       let capturedError=null;
       const rawJson=typeof nativeDecodeSolExt==='function'
-        ?codecCall(()=>nativeDecodeSolExt(u8,makeExtReader(3,requirements,extInstances,e=>{capturedError=e;})),()=>capturedError)
+        ?codecCall(()=>nativeDecodeSolExt(u8,makeExtReader(u8,3,requirements,extInstances,e=>{capturedError=e;})),()=>capturedError)
         :codecCall(()=>nativeDecodeSol(u8));
       const parsed=JSON.parse(rawJson),name=solName(parsed.name),mode=format(parsed.format),decoded=parsed.decoded;
       if(!Number.isInteger(decoded?.consumed)||decoded.consumed!==u8.length)throw new TypeError('SOL file contains trailing or incomplete data.');

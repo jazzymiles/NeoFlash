@@ -1373,13 +1373,50 @@ pub(super) fn parse_figma_json_doc(
     let mut budget = MAX_FIGMA_NODES;
     let mut pages = Vec::new();
 
+    let mut used_page_ids = std::collections::HashSet::new();
+    let mut non_internal_idx = 0usize;
+
+    fn push_parsed_page(
+        pages: &mut Vec<FigmaNode>,
+        non_internal_idx: &mut usize,
+        used_page_ids: &mut std::collections::HashSet<String>,
+        mut page: FigmaNode,
+        raw_id: Option<&str>,
+    ) {
+        if !page.internal_only {
+            page.id = assign_unique_json_page_id(raw_id, *non_internal_idx, used_page_ids);
+            *non_internal_idx += 1;
+        }
+        pages.push(page);
+    }
+
     if let Some(doc_val) = root_val.get("document") {
         let doc_node =
             parse_json_node(doc_val, None, &mut budget, 0).map_err(ImportError::Container)?;
         if doc_node.node_type == "DOCUMENT" {
-            pages = doc_node.children;
+            let child_vals = doc_val.get("children").and_then(Value::as_array);
+            for (idx, child) in doc_node.children.into_iter().enumerate() {
+                let raw_id = child_vals
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str);
+                push_parsed_page(
+                    &mut pages,
+                    &mut non_internal_idx,
+                    &mut used_page_ids,
+                    child,
+                    raw_id,
+                );
+            }
         } else {
-            pages.push(doc_node);
+            let raw_id = doc_val.get("id").and_then(Value::as_str);
+            push_parsed_page(
+                &mut pages,
+                &mut non_internal_idx,
+                &mut used_page_ids,
+                doc_node,
+                raw_id,
+            );
         }
     } else if let Some(nodes_obj) = root_val.get("nodes").and_then(Value::as_object) {
         for (_id, entry) in nodes_obj {
@@ -1387,17 +1424,32 @@ pub(super) fn parse_figma_json_doc(
                 let parsed =
                     parse_json_node(d, None, &mut budget, 0).map_err(ImportError::Container)?;
                 if parsed.node_type == "CANVAS" {
-                    pages.push(parsed);
+                    let raw_id = d.get("id").and_then(Value::as_str);
+                    push_parsed_page(
+                        &mut pages,
+                        &mut non_internal_idx,
+                        &mut used_page_ids,
+                        parsed,
+                        raw_id,
+                    );
                 } else {
-                    pages.push(FigmaNode {
-                        id: "canvas-0".into(),
-                        name: "Page 1".into(),
+                    let page_num = non_internal_idx + 1;
+                    let wrapper = FigmaNode {
+                        id: String::new(),
+                        name: format!("Page {page_num}"),
                         node_type: "CANVAS".into(),
                         width: parsed.width,
                         height: parsed.height,
                         children: vec![parsed],
                         ..FigmaNode::default()
-                    });
+                    };
+                    push_parsed_page(
+                        &mut pages,
+                        &mut non_internal_idx,
+                        &mut used_page_ids,
+                        wrapper,
+                        None,
+                    );
                 }
             }
         }
@@ -1408,9 +1460,29 @@ pub(super) fn parse_figma_json_doc(
         let root_node =
             parse_json_node(&root_val, None, &mut budget, 0).map_err(ImportError::Container)?;
         if root_node.node_type == "DOCUMENT" {
-            pages = root_node.children;
+            let child_vals = root_val.get("children").and_then(Value::as_array);
+            for (idx, child) in root_node.children.into_iter().enumerate() {
+                let raw_id = child_vals
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str);
+                push_parsed_page(
+                    &mut pages,
+                    &mut non_internal_idx,
+                    &mut used_page_ids,
+                    child,
+                    raw_id,
+                );
+            }
         } else {
-            pages.push(root_node);
+            let raw_id = root_val.get("id").and_then(Value::as_str);
+            push_parsed_page(
+                &mut pages,
+                &mut non_internal_idx,
+                &mut used_page_ids,
+                root_node,
+                raw_id,
+            );
         }
     } else {
         return Err(ImportError::Container(
@@ -1455,15 +1527,35 @@ fn count_json_subtree_nodes(v: &Value, budget: &mut usize, depth: usize) -> Resu
     Ok(total)
 }
 
+fn assign_unique_json_page_id(
+    raw_id: Option<&str>,
+    non_internal_idx: usize,
+    used_ids: &mut std::collections::HashSet<String>,
+) -> String {
+    let base = match raw_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_owned(),
+        None if non_internal_idx == 0 && raw_id.is_some() => "0:0".to_owned(),
+        None => format!("canvas-{non_internal_idx}"),
+    };
+    if used_ids.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if used_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn summarize_json_page(
     page_val: &Value,
     budget: &mut usize,
+    non_internal_idx: &mut usize,
+    used_ids: &mut std::collections::HashSet<String>,
 ) -> Result<Option<FigmaPageSummary>, String> {
-    let id = page_val
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("0:0")
-        .to_owned();
     let node_type = page_val
         .get("type")
         .and_then(Value::as_str)
@@ -1482,6 +1574,9 @@ fn summarize_json_page(
     if internal_only {
         return Ok(None);
     }
+    let raw_id = page_val.get("id").and_then(Value::as_str);
+    let id = assign_unique_json_page_id(Some(raw_id.unwrap_or("")), *non_internal_idx, used_ids);
+    *non_internal_idx += 1;
     let visible = page_val
         .get("visible")
         .and_then(Value::as_bool)
@@ -1527,6 +1622,8 @@ pub(super) fn inspect_figma_json_doc(
 
     let mut budget = MAX_FIGMA_NODES;
     let mut pages = Vec::new();
+    let mut used_ids = std::collections::HashSet::new();
+    let mut non_internal_idx = 0usize;
 
     if let Some(doc_val) = root_val.get("document") {
         let dtype = doc_val
@@ -1537,33 +1634,39 @@ pub(super) fn inspect_figma_json_doc(
             if let Some(carr) = doc_val.get("children").and_then(Value::as_array) {
                 for p in carr {
                     if let Some(s) =
-                        summarize_json_page(p, &mut budget).map_err(ImportError::Container)?
+                        summarize_json_page(p, &mut budget, &mut non_internal_idx, &mut used_ids)
+                            .map_err(ImportError::Container)?
                     {
                         pages.push(s);
                     }
                 }
             }
         } else if let Some(s) =
-            summarize_json_page(doc_val, &mut budget).map_err(ImportError::Container)?
+            summarize_json_page(doc_val, &mut budget, &mut non_internal_idx, &mut used_ids)
+                .map_err(ImportError::Container)?
         {
             pages.push(s);
         }
     } else if let Some(nodes_obj) = root_val.get("nodes").and_then(Value::as_object) {
-        for (idx, (_id, entry)) in nodes_obj.iter().enumerate() {
+        for (_id, entry) in nodes_obj {
             if let Some(d) = entry.get("document") {
                 let dtype = d.get("type").and_then(Value::as_str).unwrap_or("FRAME");
                 if dtype == "CANVAS" {
                     if let Some(s) =
-                        summarize_json_page(d, &mut budget).map_err(ImportError::Container)?
+                        summarize_json_page(d, &mut budget, &mut non_internal_idx, &mut used_ids)
+                            .map_err(ImportError::Container)?
                     {
                         pages.push(s);
                     }
                 } else {
                     let sub_nodes = count_json_subtree_nodes(d, &mut budget, 1)
                         .map_err(ImportError::Container)?;
+                    let page_num = non_internal_idx + 1;
+                    let id = assign_unique_json_page_id(None, non_internal_idx, &mut used_ids);
+                    non_internal_idx += 1;
                     pages.push(FigmaPageSummary {
-                        id: format!("canvas-{idx}"),
-                        name: format!("Page {}", idx + 1),
+                        id,
+                        name: format!("Page {page_num}"),
                         visible: true,
                         top_frame_count: usize::from(is_top_frame_type(dtype)),
                         node_count: sub_nodes,
@@ -1578,14 +1681,16 @@ pub(super) fn inspect_figma_json_doc(
             if let Some(carr) = root_val.get("children").and_then(Value::as_array) {
                 for p in carr {
                     if let Some(s) =
-                        summarize_json_page(p, &mut budget).map_err(ImportError::Container)?
+                        summarize_json_page(p, &mut budget, &mut non_internal_idx, &mut used_ids)
+                            .map_err(ImportError::Container)?
                     {
                         pages.push(s);
                     }
                 }
             }
         } else if let Some(s) =
-            summarize_json_page(&root_val, &mut budget).map_err(ImportError::Container)?
+            summarize_json_page(&root_val, &mut budget, &mut non_internal_idx, &mut used_ids)
+                .map_err(ImportError::Container)?
         {
             pages.push(s);
         }

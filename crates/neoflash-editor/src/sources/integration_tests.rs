@@ -706,3 +706,233 @@ function onEnterFrame() {
         ScriptLanguage::ActionScript1
     );
 }
+
+#[test]
+fn ed103_live_fold_projection_collapses_galley_rows_preserves_hidden_body_on_edit_and_paints_sparse_gutter()
+ {
+    let ctx = egui::Context::default();
+    let src =
+        "function update():void {\n    if (true) {\n        trace(1);\n    }\n    trace(2);\n}\n";
+    let mut project = Project::blank();
+    project.symbols[0]
+        .timeline
+        .scripts
+        .push(neoflash_core::FrameScript {
+            layer: None,
+            frame: 0,
+            script: Script {
+                language: ScriptLanguage::ActionScript3,
+                source: src.into(),
+            },
+        });
+    let mut editor = Editor::from_project(&ctx, project);
+
+    let render = |ed: &mut Editor, events: Vec<egui::Event>| -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 640.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ed.actions_contents(ui);
+                });
+            },
+        )
+    };
+    let rendered_texts = |out: &egui::FullOutput| -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let out_unfolded = render(&mut editor, vec![]);
+    let texts_unfolded = rendered_texts(&out_unfolded);
+    assert!(
+        texts_unfolded.iter().any(|t| t.contains("trace(1);")),
+        "unfolded editor renders inner body"
+    );
+
+    // Collapse inner `if (true) { ... }` (lines 2..=4): `trace(1);` must disappear from galley,
+    // `{ … }` placeholder must render, and sparse line numbers `1`, `2`, `5` must paint in gutter!
+    assert!(editor.toggle_fold_line(2));
+    let out_folded = render(&mut editor, vec![]);
+    let texts_folded = rendered_texts(&out_folded);
+    assert!(
+        !texts_folded.iter().any(|t| t.contains("trace(1);")),
+        "folded inner body must be hidden from rendered TextEdit galley: {texts_folded:?}"
+    );
+    assert!(
+        texts_folded
+            .iter()
+            .any(|t| t.contains("if (true) { … }") && t.contains("trace(2);")),
+        "folded display_text renders `{{ … }}` header and trailing unfolded lines: {texts_folded:?}"
+    );
+    assert!(texts_folded.iter().any(|t| t == "1"));
+    assert!(texts_folded.iter().any(|t| t == "2"));
+    assert!(texts_folded.iter().any(|t| t == "5"));
+    assert!(
+        !texts_folded.iter().any(|t| t == "3"),
+        "hidden line number 3 must not paint in folded gutter"
+    );
+
+    // Editing above and below a fold via FoldProjection preserves hidden body verbatim and shifts fold line!
+    let mut folded_set = editor.folded_lines();
+    let mut working_src = src.to_owned();
+    let proj = super::FoldProjection::new(&working_src, &folded_set).expect("active projection");
+    let edited_disp = format!(
+        "// header\n{}",
+        proj.display_text.replace("trace(2);", "trace(99);")
+    );
+    assert!(proj.apply_display_edit(&mut working_src, &edited_disp, &mut folded_set));
+    assert!(
+        working_src.contains("        trace(1);\n"),
+        "hidden folded body must survive edits above and below verbatim: {working_src}"
+    );
+    assert!(working_src.starts_with("// header\nfunction update():void {"));
+    assert!(working_src.contains("trace(99);"));
+    assert!(
+        folded_set.contains(&3),
+        "inserting 1 line above shifted fold start_line 2 -> 3: {folded_set:?}"
+    );
+
+    // Jumping to hidden line 3 auto-expands the fold on the next layout pass!
+    let cur_src = editor.symbol().timeline.scripts[0].script.source.clone();
+    super::jump_to(&ctx, editor.actions_editor_id(), &cur_src, 3, 9);
+    let out_jumped = render(&mut editor, vec![]);
+    let texts_jumped = rendered_texts(&out_jumped);
+    assert!(
+        editor.folded_lines().is_empty(),
+        "jumping inside a folded block auto-expands it"
+    );
+    assert!(texts_jumped.iter().any(|t| t.contains("trace(1);")));
+}
+
+#[test]
+fn ed104_idle_actions_frames_perform_zero_disk_include_rereads_and_invalidate_on_edit() {
+    let dir = std::env::temp_dir().join(format!(
+        "neoflash-ed104-include-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let inc_path = dir.join("defs.as");
+    std::fs::write(&inc_path, "var sharedSpeed = 12;\n").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut project = Project::blank();
+    let script = Script {
+        language: ScriptLanguage::ActionScript2,
+        source: "#include \"defs.as\"\ntrace(sharedSpeed);\n".into(),
+    };
+    project.symbols[0]
+        .timeline
+        .scripts
+        .push(neoflash_core::FrameScript {
+            layer: None,
+            frame: 0,
+            script: script.clone(),
+        });
+    let mut editor = Editor::from_project(&ctx, project);
+    editor.path = Some(dir.join("game.nflash"));
+
+    editor.check_action_source(&script, false);
+    assert!(editor.current_feedback(&script).unwrap().success);
+    let runs_after_check = editor.standalone_hydration_disk_runs.get();
+    assert!(runs_after_check >= 1);
+
+    for _ in 0..10 {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    editor.actions_contents(ui);
+                });
+            },
+        );
+    }
+    assert_eq!(
+        editor.standalone_hydration_disk_runs.get(),
+        runs_after_check,
+        "10 idle Actions UI frames must perform 0 disk #include re-reads"
+    );
+
+    let fp_before = editor.code_fingerprint(&script);
+    std::fs::write(&inc_path, "var sharedSpeed = 99;\n").unwrap();
+    editor.include_hydration_revision = editor.include_hydration_revision.wrapping_add(1);
+    assert_ne!(
+        editor.code_fingerprint(&script),
+        fp_before,
+        "include revision change immediately invalidates cached code_fingerprint"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ed105_unicode_identifiers_strict_equality_and_unary_precedence() {
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    editor.set_paused_debugger_scopes(vec![DebuggerScope {
+        name: "Local".into(),
+        variables: vec![
+            DebuggerVariable::scalar("x", "5", "Number"),
+            DebuggerVariable::scalar("y", "5", "Number"),
+            DebuggerVariable::scalar("счёт", "5", "Number"),
+            DebuggerVariable::scalar("имя", "герой", "String"),
+        ],
+    }]);
+
+    assert_eq!(
+        editor.evaluate_debugger_expression("x === 5").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        editor.evaluate_debugger_expression("x === '5'").unwrap(),
+        "false"
+    );
+    assert_eq!(
+        editor.evaluate_debugger_expression("x !== '5'").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        editor.evaluate_debugger_expression("x == '5'").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        editor
+            .evaluate_debugger_expression("x * -2 == -10")
+            .unwrap(),
+        "true"
+    );
+    assert_eq!(
+        editor
+            .evaluate_debugger_expression("(x + 1) * (y - 2) === 18")
+            .unwrap(),
+        "true"
+    );
+    assert_eq!(
+        editor.evaluate_debugger_expression("счёт == 5").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        editor
+            .evaluate_debugger_expression("имя === 'герой'")
+            .unwrap(),
+        "true"
+    );
+}

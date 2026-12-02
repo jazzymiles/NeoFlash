@@ -108,12 +108,21 @@ pub struct TimelineMetadata {
 }
 
 #[derive(Clone, Debug)]
-struct Clock {
-    symbol_id: Id,
-    frame: u32,
-    playing: bool,
-    programmatically_played: bool,
-    visit_id: u64,
+pub(crate) struct Clock {
+    pub(crate) symbol_id: Id,
+    pub(crate) frame: u32,
+    pub(crate) playing: bool,
+    pub(crate) programmatically_played: bool,
+    pub(crate) visit_id: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SubtreePlaybackSnapshot {
+    pub(crate) frame: u32,
+    pub(crate) playing: bool,
+    pub(crate) programmatically_played: bool,
+    pub(crate) sub_clocks: Vec<(Vec<Id>, Clock)>,
+    pub(crate) sub_overrides: Vec<(Vec<Id>, DisplayPatch)>,
 }
 
 /// Stateful playback. Scripts are queued as source, never evaluated by authoring code.
@@ -126,7 +135,7 @@ pub struct Player {
     source_root: Option<Id>,
     suppressed_content: HashMap<Vec<Id>, Option<Id>>,
     pub(crate) runtime_scripts: VecDeque<RuntimeScriptDispatch>,
-    clocks: HashMap<Vec<Id>, Clock>,
+    pub(crate) clocks: HashMap<Vec<Id>, Clock>,
     pub(crate) overrides: HashMap<Vec<Id>, DisplayPatch>,
     pub(crate) previous: HashMap<Vec<Id>, Node>,
     lifetimes: HashMap<Vec<Id>, u64>,
@@ -455,6 +464,7 @@ impl Player {
             // silence command that their already-started host audio still needs.
             self.sound.stop_all();
         }
+        let linked_video_started = self.linked_video_started();
         self.reset_display_graph(project);
         self.clocks.clear();
         self.overrides.clear();
@@ -470,6 +480,9 @@ impl Player {
         self.overflowed = false;
         self.sound.reset();
         self.video.reset();
+        if linked_video_started && !self.video.has_started() {
+            self.video.prepend_stop_all();
+        }
         let visit_id = self.alloc_visit_id();
         self.clocks.insert(
             vec![],
@@ -523,9 +536,20 @@ impl Player {
         offsets
     }
 
-    /// Authored timeline-video commands produced since the previous host drain.
+    /// Authored timeline-video commands produced since the previous host drain, including
+    /// runtime-created (linked) and mounted child timelines (`RT-72`).
     pub fn drain_video_commands(&mut self) -> Vec<crate::VideoCommand> {
-        self.video.drain()
+        let mut commands = self.video.drain();
+        commands.extend(self.drain_linked_video_commands());
+        commands
+    }
+
+    pub(crate) fn has_started_sounds(&self) -> bool {
+        self.sound.has_started() || self.linked_sound_started()
+    }
+
+    pub(crate) fn has_started_videos(&self) -> bool {
+        self.video.has_started() || self.linked_video_started()
     }
 
     /// AS2 `stopAllSounds()` / AS3 `SoundMixer.stopAll()`: stop every sound now.
@@ -579,10 +603,114 @@ impl Player {
         self.tick_budgeted(project, SCRIPT_BUDGET);
     }
 
+    pub(crate) fn snapshot_subtree_playback_state(
+        &self,
+        root_path: &[Id],
+        fallback_frame: u32,
+    ) -> SubtreePlaybackSnapshot {
+        let (frame, playing, programmatically_played) =
+            if let Some(clock) = self.clocks.get(root_path) {
+                (clock.frame, clock.playing, clock.programmatically_played)
+            } else {
+                (fallback_frame, true, false)
+            };
+        let mut sub_clocks = Vec::new();
+        for (path, clock) in &self.clocks {
+            if path.len() > root_path.len() && path.starts_with(root_path) {
+                sub_clocks.push((path[root_path.len()..].to_vec(), clock.clone()));
+            }
+        }
+        let mut sub_overrides = Vec::new();
+        for (path, ov) in &self.overrides {
+            if path.len() > root_path.len() && path.starts_with(root_path) {
+                sub_overrides.push((path[root_path.len()..].to_vec(), ov.clone()));
+            }
+        }
+        SubtreePlaybackSnapshot {
+            frame,
+            playing,
+            programmatically_played,
+            sub_clocks,
+            sub_overrides,
+        }
+    }
+
+    /// Refresh live frame/play state on `as2_promoted` authored clips right before clocks advance
+    /// or `control` refreshes the timeline (`RT-71`).
+    pub(crate) fn sync_promoted_authored_state(&mut self) {
+        if self.graph.as2_promoted.is_empty() {
+            return;
+        }
+        let promoted_refs: Vec<ObjectRef> = self.graph.as2_promoted.keys().cloned().collect();
+        for reference in promoted_refs {
+            if let Some(path) = self.graph.paths.get(&reference).cloned() {
+                if let Some(node) = self.previous.get(&path) {
+                    let mut t = node.transform;
+                    let mut vis = node.visible;
+                    let mut nm = node.name.clone();
+                    if let Some(patch) = self.overrides.get(&path) {
+                        patch.apply(&mut t);
+                        if let Some(v) = patch.visible {
+                            vis = v;
+                        }
+                        if let Some(n) = &patch.name {
+                            nm = n.clone();
+                        }
+                    }
+                    let snap = self.snapshot_subtree_playback_state(&path, node.frame);
+                    if let Some(meta) = self.graph.as2_promoted.get_mut(&reference) {
+                        meta.name = nm;
+                        meta.transform = t;
+                        meta.visible = vis;
+                        meta.kind = node.kind.clone();
+                        meta.symbol_id = node.symbol_id.clone();
+                        meta.frame = snap.frame;
+                        meta.playing = snap.playing;
+                        meta.programmatically_played = snap.programmatically_played;
+                        meta.sub_clocks = snap.sub_clocks;
+                        meta.sub_overrides = snap.sub_overrides;
+                    }
+                }
+            } else if let Some(address) = self.graph.linked_paths.get(&reference).cloned()
+                && let Some(scoped) = self.graph.namespaces.get(&address.namespace)
+                && let Some(node) = scoped.player.previous.get(&address.path)
+            {
+                let mut t = node.transform;
+                let mut vis = node.visible;
+                let mut nm = node.name.clone();
+                if let Some(patch) = scoped.player.overrides.get(&address.path) {
+                    patch.apply(&mut t);
+                    if let Some(v) = patch.visible {
+                        vis = v;
+                    }
+                    if let Some(n) = &patch.name {
+                        nm = n.clone();
+                    }
+                }
+                let snap = scoped
+                    .player
+                    .snapshot_subtree_playback_state(&address.path, node.frame);
+                if let Some(meta) = self.graph.as2_promoted.get_mut(&reference) {
+                    meta.name = nm;
+                    meta.transform = t;
+                    meta.visible = vis;
+                    meta.kind = node.kind.clone();
+                    meta.symbol_id = node.symbol_id.clone();
+                    meta.frame = snap.frame;
+                    meta.playing = snap.playing;
+                    meta.programmatically_played = snap.programmatically_played;
+                    meta.sub_clocks = snap.sub_clocks;
+                    meta.sub_overrides = snap.sub_overrides;
+                }
+            }
+        }
+    }
+
     pub(crate) fn tick_budgeted(&mut self, project: &Project, budget: usize) {
         if !self.playing {
             return;
         }
+        self.sync_promoted_authored_state();
         self.budget = budget;
         self.overflowed = false;
         let mut entered = HashSet::new();
@@ -605,6 +733,7 @@ impl Player {
             }
         }
         self.next_visit_id = next_visit;
+        self.video.mark_tick_pending();
         self.refresh(project, true, &entered);
         self.tick_linked(project);
         if self.lifecycle_mode {
@@ -619,6 +748,7 @@ impl Player {
         // commands and stream stops first, retaining the established root-before-linked
         // command order in the root sound queue.
         let linked_sound_commands = self.stop_and_drain_linked_streams();
+        let linked_video_commands = self.stop_and_drain_linked_videos();
         self.reset_display_graph(project);
         self.clocks.clear();
         self.overrides.clear();
@@ -634,6 +764,7 @@ impl Player {
         self.sound.stop_streams();
         self.video.stop_streams();
         self.sound.extend(linked_sound_commands);
+        self.video.extend(linked_video_commands);
         let count = project
             .symbol(self.root_id(project))
             .map_or(1, |s| s.timeline.frame_count.max(1));
@@ -939,7 +1070,12 @@ impl Player {
         });
     }
 
-    fn refresh(&mut self, project: &Project, enter_frame: bool, forced: &HashSet<Vec<Id>>) {
+    pub(crate) fn refresh(
+        &mut self,
+        project: &Project,
+        enter_frame: bool,
+        forced: &HashSet<Vec<Id>>,
+    ) {
         let scene = self.stabilized(project);
         let current_symbols: HashMap<_, _> = scene
             .nodes
@@ -1047,12 +1183,15 @@ impl Player {
                         blend_mode: node.blend_mode,
                         cache_as_bitmap: node.cache_as_bitmap,
                         filters: node.filters.clone(),
+                        leaf_kind: crate::runtime_graph::AuthoredLeafKind::from_element_kind(
+                            node.kind.as_ref(),
+                        ),
                     }
                 })
             })
             .collect::<Vec<_>>();
         self.sync_video_scene(project, &scene);
-        let retired_sound_commands = self.graph.reconcile(&placements);
+        let (retired_sound_commands, retired_video_commands) = self.graph.reconcile(&placements);
         self.previous = scene
             .nodes
             .into_iter()
@@ -1062,6 +1201,7 @@ impl Player {
             .retain(|path, _| self.previous.contains_key(path));
         self.sync_sound_streams(project);
         self.sound.extend(retired_sound_commands);
+        self.video.extend(retired_video_commands);
     }
 
     /// Changes when a placement is recreated; stays stable across continuous keys.
@@ -1071,6 +1211,12 @@ impl Player {
 
     /// Control an independent MovieClip/root; synchronized Graphic instances follow their parent.
     pub fn control(&mut self, project: &Project, path: &[Id], command: PlaybackCommand) -> bool {
+        if matches!(
+            command,
+            PlaybackCommand::GotoAndPlay(_) | PlaybackCommand::GotoAndStop(_)
+        ) {
+            self.sync_promoted_authored_state();
+        }
         let Some(clock) = self.clocks.get_mut(path) else {
             return false;
         };
@@ -1118,6 +1264,9 @@ impl Player {
                 let mut forced = HashSet::new();
                 forced.insert(path.to_vec());
                 self.refresh(project, false, &forced);
+                if !self.graph.promoted_symbols.is_empty() {
+                    self.sync_linked(project);
+                }
                 true
             }
         };

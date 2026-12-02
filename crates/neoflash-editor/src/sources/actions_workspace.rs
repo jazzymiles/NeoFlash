@@ -28,8 +28,16 @@ impl Editor {
         let before_command = source.clone();
         let script = Script {
             language,
-            source: source.clone(),
+            source: before_command.clone(),
         };
+        let mut cached_feedback = self.current_feedback(&script).map(|f| {
+            (
+                f.fingerprint,
+                f.success,
+                f.text.clone(),
+                f.diagnostics.clone(),
+            )
+        });
         // Navigation and fixes can be requested before the delayed live check has run.
         if ui.ctx().memory(|m| m.has_focus(editor_id))
             && ui.input(|i| {
@@ -38,7 +46,7 @@ impl Editor {
                     if *key == egui::Key::F8 || (*key == egui::Key::Period && modifiers.command)
             ))
             })
-            && self.current_feedback(&script).is_none()
+            && cached_feedback.is_none()
         {
             if matches!(
                 self.effective_actions_location(),
@@ -48,16 +56,24 @@ impl Editor {
             } else {
                 self.check_action_source(&script, false);
             }
+            cached_feedback = self.current_feedback(&script).map(|f| {
+                (
+                    f.fingerprint,
+                    f.success,
+                    f.text.clone(),
+                    f.diagnostics.clone(),
+                )
+            });
         }
         let mut diagnostic_ui = diagnostics_ui::DiagnosticUi::load(
             ui.ctx(),
             editor_id,
-            self.current_feedback(&script).map(|f| f.fingerprint),
+            cached_feedback.as_ref().map(|(fp, ..)| *fp),
         );
-        let current_diagnostics = self
-            .current_feedback(&script)
-            .map(|f| {
-                f.diagnostics
+        let current_diagnostics = cached_feedback
+            .as_ref()
+            .map(|(_, _, _, diagnostics)| {
+                diagnostics
                     .iter()
                     .filter(|d| self.diagnostic_is_current(d))
                     .cloned()
@@ -78,15 +94,16 @@ impl Editor {
         let diagnostic_dismissed_escape = diag_open_before && esc_before_diag && !esc_after_diag;
         self.diagnostic_action(action, &current_diagnostics);
         let show_hints = self.apply_code_command(ui.ctx(), editor_id, source);
-        if *source != before_command {
+        let feedback = if *source != before_command {
             diagnostic_ui.close();
-        }
-        let feedback = self
-            .current_feedback(&Script {
+            self.current_feedback(&Script {
                 language,
                 source: source.clone(),
             })
-            .map(|f| (f.success, f.text.clone(), f.diagnostics.clone()));
+            .map(|f| (f.success, f.text.clone(), f.diagnostics.clone()))
+        } else {
+            cached_feedback.map(|(_, success, text, diagnostics)| (success, text, diagnostics))
+        };
         let tab_key = self.current_source_tab_key(tab);
         let markers: Vec<(usize, Severity)> = feedback
             .iter()
@@ -98,15 +115,33 @@ impl Editor {
             })
             .collect();
         let standalone_session = self.is_standalone_script_session();
-        let breakpoint_lines: Vec<usize> = if standalone_session {
+        let mut breakpoint_lines: Vec<usize> = if standalone_session {
             Vec::new()
         } else {
-            self.breakpoints_for(&tab_key)
+            let mut bps: Vec<usize> = self
+                .breakpoints_for(&tab_key)
                 .into_iter()
                 .filter(|bp| bp.enabled)
                 .map(|bp| bp.line)
-                .collect()
+                .collect();
+            if let Some(origin_label) = self.active_debug_origin_label()
+                && origin_label != tab_key
+            {
+                bps.extend(
+                    self.breakpoints_for(&origin_label)
+                        .into_iter()
+                        .filter(|bp| bp.enabled)
+                        .map(|bp| bp.line),
+                );
+                bps.sort_unstable();
+                bps.dedup();
+            }
+            bps
         };
+        let _ = &mut breakpoint_lines;
+        let fold_key = self.active_fold_tab_key();
+        let mut active_folds = self.folded_lines_for(&fold_key);
+        let folds_before_editor = active_folds.clone();
         let bar_h = neoflash_ui::metrics::script_tab() + 2.;
         let raw_full = ui.available_rect_before_wrap();
         let bound_right = ui.max_rect().right().min(ui.clip_rect().right());
@@ -164,6 +199,7 @@ impl Editor {
                     hint,
                     &markers,
                     &breakpoint_lines,
+                    &mut active_folds,
                     &hint_context,
                     show_hints,
                     &code_prefs,
@@ -173,12 +209,14 @@ impl Editor {
                 )
             })
             .inner;
+        if active_folds != folds_before_editor {
+            self.set_folded_lines_for(&fold_key, active_folds);
+        }
         if let Some(status) = chord_status {
             self.status = status;
         }
         if let Some((clicked_line, shift_held)) = gutter_click {
             if shift_held || standalone_session {
-                let fold_key = self.active_fold_tab_key();
                 self.toggle_fold_line_for(&fold_key, clicked_line);
             } else {
                 self.toggle_breakpoint(&tab_key, clicked_line);

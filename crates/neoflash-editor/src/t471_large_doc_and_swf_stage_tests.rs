@@ -712,14 +712,10 @@ fn t471_swf_stage_seek_step_restart_audio_sync_and_unreconstructible_fallback() 
     swf_tag(&mut fallback_tags, 2, &shape1);
     swf_tag(&mut fallback_tags, 14, &def_sound);
 
-    // Redefined + cyclic DefineSprite(id=99) placing character_id=99 inside itself ->
+    // Cross-kind redefined DefineShape(id=99) + DefineSprite(id=99) ->
     // fails static `Project::validate()` (`swf_invalid_project`) while `SwfBytecodePlayer` plays cleanly!
-    let mut stub_sprite_99 = Vec::new();
-    stub_sprite_99.extend_from_slice(&99_u16.to_le_bytes());
-    stub_sprite_99.extend_from_slice(&1_u16.to_le_bytes());
-    swf_tag(&mut stub_sprite_99, 1, &[]);
-    swf_tag(&mut stub_sprite_99, 0, &[]);
-    swf_tag(&mut fallback_tags, 39, &stub_sprite_99);
+    let stub_shape_99 = minimal_define_shape_payload(99);
+    swf_tag(&mut fallback_tags, 2, &stub_shape_99);
 
     let mut cyclic_sprite = Vec::new();
     cyclic_sprite.extend_from_slice(&99_u16.to_le_bytes());
@@ -984,9 +980,10 @@ fn t471_remediation_recovery_autosave_opt_in_invariants_and_standalone_swf_sessi
     let restored_cand = rec_scanner
         .pop_prompt()
         .expect("scan_on_launch must surface NFLASHB1 recovery candidate");
-    assert_eq!(restored_cand.project, recovery_proj);
-    restored_cand
-        .project
+    let loaded_proj = crate::recovery::RecoveryManager::load_candidate_project(&restored_cand)
+        .expect("load_candidate_project must decode NFLASHB1 recovery payload on demand");
+    assert_eq!(loaded_proj, recovery_proj);
+    loaded_proj
         .validate()
         .expect("recovered project must satisfy validate()");
 
@@ -1009,12 +1006,7 @@ fn t471_remediation_recovery_autosave_opt_in_invariants_and_standalone_swf_sessi
     //    picking in `presented_interactive_authored_scene`, detaches on `Escape` (`cancel_edits`),
     //    and detaches cleanly before authored `add_element` / `transact`!
     let shape1 = minimal_define_shape_payload(1);
-
-    let mut stub99 = Vec::new();
-    stub99.extend_from_slice(&99_u16.to_le_bytes());
-    stub99.extend_from_slice(&1_u16.to_le_bytes());
-    swf_tag(&mut stub99, 1, &[]);
-    swf_tag(&mut stub99, 0, &[]);
+    let stub99 = minimal_define_shape_payload(99);
 
     let mut cyc99 = Vec::new();
     cyc99.extend_from_slice(&99_u16.to_le_bytes());
@@ -1029,7 +1021,7 @@ fn t471_remediation_recovery_autosave_opt_in_invariants_and_standalone_swf_sessi
 
     let mut swf_tags = Vec::new();
     swf_tag(&mut swf_tags, 2, &shape1);
-    swf_tag(&mut swf_tags, 39, &stub99);
+    swf_tag(&mut swf_tags, 2, &stub99);
     swf_tag(&mut swf_tags, 39, &cyc99);
     let mut po_s1 = vec![0x06];
     po_s1.extend_from_slice(&1_u16.to_le_bytes());

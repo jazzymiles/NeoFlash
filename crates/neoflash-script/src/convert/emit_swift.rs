@@ -73,6 +73,7 @@ struct SwiftClassInfo {
     instance_fields: BTreeMap<String, HirType>,
     nullable_fields: BTreeSet<String>,
     static_fields: BTreeMap<String, HirType>,
+    nullable_static_fields: BTreeSet<String>,
     instance_methods: BTreeMap<String, SwiftCallableSig>,
     static_methods: BTreeMap<String, SwiftCallableSig>,
 }
@@ -568,6 +569,11 @@ fn build_swift_class_registry(
                 f.ty.as_deref()
                     .map_or(HirType::Unknown, HirType::from_annotation);
             if f.is_static {
+                if is_swift_reference_hir_type(&ty)
+                    && (f.value.is_none() || f.value.as_ref().is_some_and(is_null_or_undef))
+                {
+                    info.nullable_static_fields.insert(f.name.clone());
+                }
                 info.static_fields.insert(f.name.clone(), ty);
             } else {
                 if is_swift_reference_hir_type(&ty)
@@ -2028,17 +2034,23 @@ impl<'a> SwiftEmitter<'a> {
         if self.stage_child_props.contains(prop_name) {
             return false;
         }
-        let Some(ty) = self.instance_props.get(prop_name) else {
-            return false;
-        };
-        matches!(
-            ty,
-            HirType::TextField
-                | HirType::MovieClip
-                | HirType::Sprite
-                | HirType::Button
-                | HirType::Class(_)
-        )
+        if let Some(ty) = self.instance_props.get(prop_name) {
+            return matches!(
+                ty,
+                HirType::TextField
+                    | HirType::MovieClip
+                    | HirType::Sprite
+                    | HirType::Button
+                    | HirType::Class(_)
+            );
+        }
+        if self.static_props.contains(prop_name)
+            && let Some(cls) = &self.current_class_short
+            && let Some(cinfo) = self.lookup_class_info(cls)
+        {
+            return cinfo.nullable_static_fields.contains(prop_name);
+        }
+        false
     }
 
     fn expr_self_is_optional(&self, expr: &Expr) -> bool {
@@ -2064,6 +2076,13 @@ impl<'a> SwiftEmitter<'a> {
                 }
                 if !self.source_is_as3 && matches!(base.as_ref(), Expr::Name(c) if c == "Stage") {
                     return !matches!(prop.as_str(), "width" | "height" | "scaleMode" | "align");
+                }
+                if let Expr::Name(cls) = base.as_ref()
+                    && !self.is_local(cls)
+                    && let Some(cinfo) = self.lookup_class_info(cls)
+                    && cinfo.nullable_static_fields.contains(prop)
+                {
+                    return true;
                 }
                 let bty = self.infer(base);
                 if matches!(
@@ -5008,7 +5027,9 @@ impl<'a> SwiftEmitter<'a> {
                             && !matches!(inner.as_ref(), Expr::Literal(_))
                         {
                             format!("(0 &- {})", self.emit_subexpr(inner, 13, offset))
-                        } else if inner_ty == HirType::UInt {
+                        } else if inner_ty == HirType::Int && self.expr_produces_optional(inner) {
+                            format!("(0 &- {})", self.wrap_int(inner, offset))
+                        } else if inner_ty == HirType::UInt || self.expr_produces_optional(inner) {
                             format!("(-{})", self.wrap_double(inner, offset))
                         } else {
                             format!("-{}", self.emit_subexpr(inner, 16, offset))
@@ -5285,6 +5306,12 @@ impl<'a> SwiftEmitter<'a> {
                         }
                         _ => {}
                     }
+                }
+                if let Some((base_prefix, _)) = l.split_once("?.")
+                    && !base_prefix.is_empty()
+                    && r.contains(base_prefix)
+                {
+                    return format!("do {{ let __nfRhs = {r}; {l} {op} __nfRhs }}");
                 }
                 format!("{l} {op} {r}")
             }

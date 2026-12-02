@@ -635,6 +635,7 @@ test('flash.net URLRequest, Responder, FileFilter, FileReference, FileReferenceL
   assert.equal(ff.extension, '*.txt;*.md');
   assert.equal(ff.macType, 'TEXT');
 
+  setMockBrowseSelection({ name: 'document.txt', content: 'NeoFlash FileReference payload' });
   const fr = new FileReference();
   let selected = false;
   let completed = false;
@@ -660,12 +661,17 @@ test('flash.net URLRequest, Responder, FileFilter, FileReference, FileReferenceL
 
   fr.upload(new URLRequest('https://example.test/upload'), 'file', false);
   h.flushTasks();
-  assert.equal(uploadedData.includes('out.txt'), true);
+  await new Promise(r => setTimeout(r, 15));
+  h.flushTasks();
+  assert.equal(uploadedData, 'fetched:https://example.test/upload');
+  assert.equal(new TextDecoder().decode(h.netSys.inspectState(fr).lastMultipartBody).includes('out.txt'), true);
 
   fr.download(new URLRequest('assets/sample.txt'), 'downloaded.txt');
+  h.flushTasks();
   await new Promise(r => setTimeout(r, 15));
   h.flushTasks();
   assert.equal(fr.name, 'downloaded.txt');
+  assert.equal(fr.data.readUTFBytes(fr.data.length), 'Hello Area 8 Stream');
 
   setMockBrowseSelection([
     { name: 'one.txt', data: '111' },
@@ -680,6 +686,7 @@ test('flash.net URLRequest, Responder, FileFilter, FileReference, FileReferenceL
   assert.equal(frl.fileList.length, 2);
   assert.equal(frl.fileList[0].name, 'one.txt');
   assert.equal(frl.fileList[1].size, 4);
+  setMockBrowseSelection(null);
 
   // GroupSpecifier & NetGroup
   assert.equal(NetGroupReceiveMode.EXACT, 'exact');
@@ -1620,14 +1627,18 @@ test('Wave 6 Conformance: ApplicationDomain fast memory opcodes, DynamicProperty
   lcRecv.close();
 
   // 4. FileReference accept filter, save bytes, and RFC 2388 multipart upload body
+  h.netSys.setMockBrowseSelection({ name: 'sprite.png', content: 'PNGDATA' });
   const fr = new FileReference();
   fr.browse([new FileFilter('Images', '*.png;*.jpg')]);
   h.flushTasks();
   assert.equal(h.netSys.inspectState(fr).lastAcceptFilter, '.png,.jpg');
   fr.upload({ url: 'https://example.test/upload' }, 'Filedata', false);
   h.flushTasks();
+  await new Promise(r => setTimeout(r, 15));
+  h.flushTasks();
   const mpText = new TextDecoder().decode(h.netSys.inspectState(fr).lastMultipartBody);
   assert.equal(mpText.includes('Content-Disposition: form-data; name="Filedata"'), true);
+  h.netSys.setMockBrowseSelection(null);
 
   // 5. PrintJob addPage rasterization and send()
   const pj = new PrintJob();

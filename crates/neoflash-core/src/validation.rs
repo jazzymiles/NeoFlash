@@ -416,9 +416,12 @@ fn validate_with_mode(
             &format!("{path}.id"),
             &mut add,
         );
+        let vs_mode = resource.video_source.as_ref().map(|vs| vs.deployment);
         let is_prog_video = resource.is_video()
             && (progressive_video_resources.contains(resource.id.as_str())
-                || (resource.data_base64.is_empty()
+                || vs_mode == Some(VideoDeploymentMode::Progressive)
+                || (vs_mode.is_none()
+                    && resource.data_base64.is_empty()
                     && (resource.path.contains("://")
                         || resource
                             .path
@@ -428,7 +431,8 @@ fn validate_with_mode(
         let is_ext_video = resource.is_video()
             && !is_prog_video
             && (external_video_resources.contains(resource.id.as_str())
-                || resource.data_base64.is_empty());
+                || vs_mode == Some(VideoDeploymentMode::External)
+                || (vs_mode.is_none() && resource.data_base64.is_empty()));
         if is_prog_video {
             let path_is_url = resource.path.contains("://")
                 || resource.path.to_ascii_lowercase().starts_with("file:")
@@ -513,6 +517,39 @@ fn validate_with_mode(
                     format!("{path}.bitmap_export.jpeg_quality"),
                     "jpeg_quality must be in 1..=100".into(),
                 );
+            }
+        }
+        if let Some(vs) = &resource.video_source {
+            if !resource.is_video() {
+                add(
+                    format!("{path}.video_source"),
+                    "video_source is only allowed on video/* resources".into(),
+                );
+            } else {
+                match vs.deployment {
+                    VideoDeploymentMode::Progressive => {
+                        if let Err(err) =
+                            crate::validate_progressive_video_url(&vs.source_url_or_path)
+                        {
+                            add(format!("{path}.video_source.source_url_or_path"), err);
+                        }
+                    }
+                    VideoDeploymentMode::External => {
+                        if let Err(err) =
+                            crate::validate_external_video_path(&vs.source_url_or_path)
+                        {
+                            add(format!("{path}.video_source.source_url_or_path"), err);
+                        }
+                    }
+                    VideoDeploymentMode::Embedded => {
+                        if !vs.source_url_or_path.is_empty()
+                            && let Err(err) =
+                                crate::validate_external_video_path(&vs.source_url_or_path)
+                        {
+                            add(format!("{path}.video_source.source_url_or_path"), err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -662,7 +699,9 @@ fn validate_with_mode(
             &format!("{sp}.id"),
             &mut add,
         );
-        if symbol.timeline.frame_count == 0 || symbol.timeline.frame_count > 1_000_000 {
+        if symbol.timeline.frame_count == 0
+            || symbol.timeline.frame_count > crate::MAX_TIMELINE_FRAMES
+        {
             add(
                 format!("{sp}.timeline.frame_count"),
                 "frame count must be in 1..=1000000".into(),
@@ -1191,6 +1230,15 @@ fn validate_with_mode(
                     }
                 }
                 for (vfi, fx) in key.vector_effects.iter().enumerate() {
+                    if fx.procedural_effects.len() > crate::MAX_PROCEDURAL_VECTOR_EFFECTS {
+                        add(
+                            format!("{kp}.vector_effects[{vfi}].procedural_effects"),
+                            format!(
+                                "procedural vector effects count exceeds {}",
+                                crate::MAX_PROCEDURAL_VECTOR_EFFECTS
+                            ),
+                        );
+                    }
                     if let Some(vm) = &fx.vector_mesh
                         && let Err(reason) = vm.validate()
                     {

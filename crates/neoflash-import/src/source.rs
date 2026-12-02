@@ -14,9 +14,65 @@ pub(crate) struct Source {
     pub format: ImportFormat,
     pub version: Option<String>,
     pub files: BTreeMap<String, String>,
+    pub script_warnings: BTreeMap<String, String>,
     pub binary_files: BTreeMap<String, Vec<u8>>,
     pub binary: Option<crate::legacy::BinaryTimelineDocument>,
     pub swf: Option<crate::swf::SwfContainer>,
+}
+
+pub(crate) fn decode_bundled_script_bytes(raw: &[u8]) -> (String, Option<String>) {
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(raw) {
+        let payload = &raw[bom_len..];
+        if enc == encoding_rs::UTF_8 {
+            if let Ok(s) = std::str::from_utf8(payload) {
+                return (s.to_owned(), None);
+            }
+        } else {
+            let odd_trailing = !payload.len().is_multiple_of(2);
+            let (cow, had_errors) = enc.decode_without_bom_handling(payload);
+            let warning = if had_errors || odd_trailing {
+                Some(format!(
+                    "Bundled script declared a {} BOM but contained malformed byte sequences that were replaced.",
+                    enc.name()
+                ))
+            } else {
+                None
+            };
+            return (cow.into_owned(), warning);
+        }
+    } else if let Ok(s) = std::str::from_utf8(raw) {
+        return (s.to_owned(), None);
+    }
+
+    let payload = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let letters = payload
+        .iter()
+        .filter(|b| b.is_ascii_alphabetic() || **b >= 0xc0)
+        .count();
+    let high = payload
+        .iter()
+        .filter(|b| **b >= 0xc0 || matches!(**b, 0xa8 | 0xb8))
+        .count();
+    let has_yo = payload.iter().any(|b| matches!(*b, 0xa8 | 0xb8));
+    let cyrillic = (high >= 2 || has_yo) && high * 10 >= letters * 3;
+    let encoding = if cyrillic {
+        encoding_rs::WINDOWS_1251
+    } else {
+        encoding_rs::WINDOWS_1252
+    };
+    let (cow, had_errors) = encoding.decode_without_bom_handling(payload);
+    let warning = if had_errors {
+        format!(
+            "Bundled script is not valid UTF-8; decoded using {} fallback with replacement characters for unmappable bytes.",
+            encoding.name()
+        )
+    } else {
+        format!(
+            "Bundled script is not valid UTF-8; decoded using {} fallback.",
+            encoding.name()
+        )
+    };
+    (cow.into_owned(), Some(warning))
 }
 
 fn is_xfl_actionscript(name: &str) -> bool {
@@ -51,9 +107,10 @@ fn is_xfl_binary_media(name: &str) -> bool {
 
 pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
     let mut files = BTreeMap::new();
+    let mut script_warnings = BTreeMap::new();
     let mut binary_files = BTreeMap::new();
     if path.is_dir() {
-        read_directory(path, &mut files, &mut binary_files)?;
+        read_directory(path, &mut files, &mut script_warnings, &mut binary_files)?;
         return Ok(Source {
             format: if files.contains_key("DOMDocument.xml") {
                 ImportFormat::XflDirectory
@@ -62,6 +119,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
             },
             version: None,
             files,
+            script_warnings,
             binary_files,
             binary: None,
             swf: None,
@@ -73,7 +131,11 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
     if path.file_name().is_some_and(|n| n == "DOMDocument.xml")
         || header[..read].starts_with(b"PROXY-CS5")
     {
-        return read_directory_source(path.parent().unwrap_or_else(|| Path::new(".")));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return read_directory_source(parent);
     }
     if read >= 8
         && (header[..read].starts_with(b"fig-kiwi") || header[..read].starts_with(b"fig-jam."))
@@ -82,6 +144,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
             format: ImportFormat::Figma,
             version: Some(String::from_utf8_lossy(&header[..8]).into_owned()),
             files,
+            script_warnings,
             binary_files,
             binary: None,
             swf: None,
@@ -97,6 +160,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                 String::from_utf8_lossy(&header[..3])
             )),
             files,
+            script_warnings,
             binary_files,
             binary: None,
             swf: Some(swf),
@@ -114,6 +178,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                 .as_ref()
                 .and_then(|b| b.inspection.authoring_version.clone()),
             files,
+            script_warnings,
             binary_files,
             binary,
             swf: None,
@@ -175,6 +240,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                 format: ImportFormat::Figma,
                 version: Some("fig-zip".into()),
                 files,
+                script_warnings,
                 binary_files,
                 binary: None,
                 swf: None,
@@ -231,8 +297,10 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                             "ZIP entry exceeded its size budget".into(),
                         ));
                     }
-                    let content = String::from_utf8(raw)
-                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                    let (content, warning) = decode_bundled_script_bytes(&raw);
+                    if let Some(msg) = warning {
+                        script_warnings.insert(name.clone(), msg);
+                    }
                     files.insert(name, content);
                 } else if is_xfl_binary_media(&name) {
                     let mut content = Vec::new();
@@ -260,6 +328,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
             format,
             version: None,
             files,
+            script_warnings,
             binary_files,
             binary: None,
             swf: None,
@@ -274,6 +343,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
             format: ImportFormat::Figma,
             version: Some("figma-json".into()),
             files,
+            script_warnings,
             binary_files,
             binary: None,
             swf: None,
@@ -289,6 +359,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                 format: ImportFormat::Figma,
                 version: Some("figma-json".into()),
                 files,
+                script_warnings,
                 binary_files,
                 binary: None,
                 swf: None,
@@ -299,6 +370,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
         format: ImportFormat::Unknown,
         version: None,
         files,
+        script_warnings,
         binary_files,
         binary: None,
         swf: None,
@@ -306,7 +378,12 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
 }
 
 fn read_directory_source(path: &Path) -> Result<Source, ImportError> {
-    read(path)
+    let dir = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    read(dir)
 }
 
 fn portable_relative_name(root: &Path, path: &Path) -> Result<String, ImportError> {
@@ -353,11 +430,13 @@ pub(crate) fn safe_name(name: &str) -> Result<(), ImportError> {
 fn read_directory(
     root: &Path,
     files: &mut BTreeMap<String, String>,
+    script_warnings: &mut BTreeMap<String, String>,
     binary_files: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(), ImportError> {
     let root = root.canonicalize()?;
     let mut total = 0;
     let mut count = 0;
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         root: &Path,
         dir: &Path,
@@ -365,6 +444,7 @@ fn read_directory(
         total: &mut u64,
         count: &mut usize,
         files: &mut BTreeMap<String, String>,
+        script_warnings: &mut BTreeMap<String, String>,
         binary_files: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<(), ImportError> {
         if depth > 16 {
@@ -395,6 +475,7 @@ fn read_directory(
                     total,
                     count,
                     files,
+                    script_warnings,
                     binary_files,
                 )?;
                 continue;
@@ -437,8 +518,10 @@ fn read_directory(
                         "source file grew beyond limit".into(),
                     ));
                 }
-                let content = String::from_utf8(raw)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                let (content, warning) = decode_bundled_script_bytes(&raw);
+                if let Some(msg) = warning {
+                    script_warnings.insert(rel_name.clone(), msg);
+                }
                 files.insert(rel_name, content);
             } else if is_xfl_binary_media(&rel_name) {
                 safe_name(&rel_name)?;
@@ -456,5 +539,14 @@ fn read_directory(
         }
         Ok(())
     }
-    walk(&root, &root, 0, &mut total, &mut count, files, binary_files)
+    walk(
+        &root,
+        &root,
+        0,
+        &mut total,
+        &mut count,
+        files,
+        script_warnings,
+        binary_files,
+    )
 }

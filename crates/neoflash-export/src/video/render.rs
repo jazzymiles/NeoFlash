@@ -21,7 +21,8 @@ use tiny_skia::{
 };
 
 use super::progressive::{
-    insert_decoded_video_stream, placement_video_cache_key, preflight_and_decode_timeline_videos,
+    insert_decoded_video_stream, placement_video_cache_key,
+    preflight_and_decode_timeline_videos_in_range,
 };
 use super::*;
 
@@ -71,13 +72,18 @@ pub fn render_project_frame_rgba_with_base_dir(
         ..VideoOptions::default()
     };
     let prepared = prepare_timeline(project, &opts)?;
-    let mut video_cache =
-        preflight_and_decode_timeline_videos(&prepared.eval_project, &prepared.root_id, base_dir)?;
     let target_frame = if runtime_capture {
         frame
     } else {
         frame % prepared.authored_span.max(1)
     };
+    let preflight_range = (!runtime_capture).then_some((target_frame, target_frame));
+    let mut video_cache = preflight_and_decode_timeline_videos_in_range(
+        &prepared.eval_project,
+        &prepared.root_id,
+        preflight_range,
+        base_dir,
+    )?;
     let fps = opts.resolved_fps(&prepared.eval_project);
     let dt_ms = ((1000.0 / f64::from(fps)).round() as u32).max(1);
 
@@ -180,6 +186,7 @@ impl SequentialVideoFrameSession {
         project: &Project,
         symbol: Option<&str>,
         start_frame: u32,
+        end_frame: u32,
         width: u32,
         height: u32,
         transparent_bg: bool,
@@ -196,9 +203,12 @@ impl SequentialVideoFrameSession {
             ..VideoOptions::default()
         };
         let prepared = prepare_timeline(project, &opts)?;
-        let video_cache = preflight_and_decode_timeline_videos(
+        let preflight_range =
+            (!runtime_capture).then_some((start_frame, end_frame.max(start_frame)));
+        let video_cache = preflight_and_decode_timeline_videos_in_range(
             &prepared.eval_project,
             &prepared.root_id,
+            preflight_range,
             base_dir,
         )?;
         let fps = opts.resolved_fps(&prepared.eval_project);
@@ -2205,8 +2215,9 @@ fn draw_vector_mesh_clipped(
     let dst = sub_pix.data_mut();
     let sw = sub_w as i32;
     let sh = sub_h as i32;
+    let mut written = vec![false; (sub_w as usize) * (sub_h as usize)];
 
-    for tri in tess.indices.as_chunks::<3>().0 {
+    for tri in tess.indices.as_chunks::<3>().0.iter().rev() {
         let ([x0, y0], c0) = screen_verts[tri[0] as usize];
         let ([x1, y1], c1) = screen_verts[tri[1] as usize];
         let ([x2, y2], c2) = screen_verts[tri[2] as usize];
@@ -2229,7 +2240,11 @@ fn draw_vector_mesh_clipped(
             let sy = py as f32 + 0.5;
             let row_off = (py as usize) * (sub_w as usize);
             for px in tx0..=tx1 {
-                let cov = mask_bytes[row_off + px as usize];
+                let sample_idx = row_off + px as usize;
+                if written[sample_idx] {
+                    continue;
+                }
+                let cov = mask_bytes[sample_idx];
                 if cov == 0 {
                     continue;
                 }
@@ -2240,6 +2255,7 @@ fn draw_vector_mesh_clipped(
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
+                written[sample_idx] = true;
                 let cw0 = w0.clamp(0.0, 1.0);
                 let cw1 = w1.clamp(0.0, 1.0);
                 let cw2 = (1.0 - cw0 - cw1).clamp(0.0, 1.0);
@@ -2252,24 +2268,15 @@ fn draw_vector_mesh_clipped(
                     continue;
                 }
                 let af = eff_a / 255.0;
-                let inv_sa = 1.0 - af;
                 let src_rp = r * af;
                 let src_gp = g * af;
                 let src_bp = b * af;
-                let pidx = (row_off + px as usize) * 4;
-                let out_a = (eff_a + f32::from(dst[pidx + 3]) * inv_sa)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                let pidx = sample_idx * 4;
+                let out_a = eff_a.round().clamp(0.0, 255.0) as u8;
                 let max_c = f32::from(out_a);
-                dst[pidx] = (src_rp + f32::from(dst[pidx]) * inv_sa)
-                    .round()
-                    .clamp(0.0, max_c) as u8;
-                dst[pidx + 1] = (src_gp + f32::from(dst[pidx + 1]) * inv_sa)
-                    .round()
-                    .clamp(0.0, max_c) as u8;
-                dst[pidx + 2] = (src_bp + f32::from(dst[pidx + 2]) * inv_sa)
-                    .round()
-                    .clamp(0.0, max_c) as u8;
+                dst[pidx] = src_rp.round().clamp(0.0, max_c) as u8;
+                dst[pidx + 1] = src_gp.round().clamp(0.0, max_c) as u8;
+                dst[pidx + 2] = src_bp.round().clamp(0.0, max_c) as u8;
                 dst[pidx + 3] = out_a;
             }
         }
@@ -2387,6 +2394,39 @@ fn bitmap_pixmap(img: &DecodedImage, ct: ColorTransform) -> Option<Pixmap> {
     Some(src_pixmap)
 }
 
+fn rgb24_to_rgba(rgb: u32, alpha: u8) -> Color {
+    let b = rgb.to_be_bytes();
+    [b[1], b[2], b[3], alpha]
+}
+
+fn fill_local_rect(pixmap: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, color: Color) {
+    if color[3] == 0 || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let cmds = [
+        PathCommand::MoveTo { x, y },
+        PathCommand::LineTo { x: x + w, y },
+        PathCommand::LineTo { x: x + w, y: y + h },
+        PathCommand::LineTo { x, y: y + h },
+        PathCommand::Close,
+    ];
+    let Some(path) = build_skia_path(&cmds) else {
+        return;
+    };
+    let mut paint = SkiaPaint {
+        anti_alias: false,
+        ..SkiaPaint::default()
+    };
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        SkiaFillRule::Winding,
+        SkiaTransform::identity(),
+        None,
+    );
+}
+
 fn draw_text_box(
     pixmap: &mut Pixmap,
     project: &Project,
@@ -2399,8 +2439,26 @@ fn draw_text_box(
     let Some(box_size) = field.box_size else {
         return;
     };
-    let Ok(runs) = crate::fonts::positioned_text_runs_with_fonts(field, |fmt| {
-        fonts.get(project, &fmt.font, fmt.bold, fmt.italic)
+    let Ok(layout) = neoflash_core::layout_text(field, |strings, fmt| {
+        let font = fonts.get(project, &fmt.font, fmt.bold, fmt.italic);
+        let units = font.units_per_em().unwrap_or(1000.0);
+        let kerning = fmt.kerning.unwrap_or(true);
+        Ok(strings
+            .iter()
+            .map(|s| {
+                let mut prev = None;
+                let mut advance = 0.0;
+                for ch in s.chars() {
+                    let id = font.glyph_id(ch);
+                    if kerning && let Some(prev) = prev {
+                        advance += font.kern_unscaled(prev, id);
+                    }
+                    advance += font.h_advance_unscaled(id);
+                    prev = Some(id);
+                }
+                f64::from(advance / units) * fmt.size
+            })
+            .collect())
     }) else {
         return;
     };
@@ -2410,10 +2468,58 @@ fn draw_text_box(
     ) else {
         return;
     };
+    let alpha = field.alpha;
+
+    if let Some(bg_rgb) = layout.surface.background {
+        fill_local_rect(
+            &mut local,
+            0.0,
+            0.0,
+            layout.surface.width,
+            layout.surface.height,
+            ct.apply(rgb24_to_rgba(bg_rgb, alpha)),
+        );
+    }
+
+    for hl in &layout.highlights {
+        fill_local_rect(
+            &mut local,
+            hl.x,
+            hl.y,
+            hl.width,
+            hl.height,
+            ct.apply(rgb24_to_rgba(hl.color.unwrap_or(0xFFFF00), alpha)),
+        );
+    }
+
+    let runs: Vec<neoflash_core::TextRun> = if !layout.runs.is_empty() {
+        layout.runs
+    } else {
+        layout
+            .lines
+            .into_iter()
+            .map(|line| neoflash_core::TextRun {
+                text: line.text,
+                x: line.x,
+                y: line.y,
+                format: None,
+                rotation: 0.0,
+            })
+            .collect()
+    };
+
     for run in runs {
         let fmt = run.format.as_ref().unwrap_or(&field.format);
-        let rgb = fmt.color.to_be_bytes();
-        let color = ct.apply([rgb[1], rgb[2], rgb[3], 255]);
+        let color = ct.apply(rgb24_to_rgba(fmt.color, alpha));
+        let run_xf = if run.rotation.abs() > 1e-4 {
+            let cx = (run.x + fmt.size.max(4.0) * 0.3) as f32;
+            let cy = (run.y + fmt.size.max(4.0) * 0.6) as f32;
+            SkiaTransform::from_translate(run.x as f32 - cx, run.y as f32 - cy)
+                .post_rotate(run.rotation as f32)
+                .post_translate(cx, cy)
+        } else {
+            SkiaTransform::from_translate(run.x as f32, run.y as f32)
+        };
         draw_plain_text(
             &mut local,
             &run.text,
@@ -2421,10 +2527,100 @@ fn draw_text_box(
             fmt.size.max(4.0) as f32,
             fmt.letter_spacing as f32,
             color,
-            SkiaTransform::from_translate(run.x as f32, run.y as f32),
+            run_xf,
             None,
         );
     }
+
+    let bullet_col = ct.apply(rgb24_to_rgba(field.format.color, alpha));
+    if bullet_col[3] > 0 {
+        let mut paint = SkiaPaint {
+            anti_alias: true,
+            ..SkiaPaint::default()
+        };
+        paint.set_color_rgba8(bullet_col[0], bullet_col[1], bullet_col[2], bullet_col[3]);
+        for &[bx, by, br] in &layout.bullets {
+            if br > 0.0
+                && let Some(oval) = PathBuilder::from_circle(bx as f32, by as f32, br as f32)
+            {
+                local.fill_path(
+                    &oval,
+                    &paint,
+                    SkiaFillRule::Winding,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+
+    for dec in &layout.decorations {
+        fill_local_rect(
+            &mut local,
+            dec.x,
+            dec.y,
+            dec.width,
+            dec.height,
+            ct.apply(rgb24_to_rgba(
+                dec.color.unwrap_or(field.format.color),
+                alpha,
+            )),
+        );
+    }
+
+    if let Some(border_rgb) = layout.surface.border
+        && layout.surface.width > 0.0
+        && layout.surface.height > 0.0
+    {
+        let border_col = ct.apply(rgb24_to_rgba(border_rgb, alpha));
+        if border_col[3] > 0 {
+            let bw = if layout.surface.border_width > 0.0 {
+                layout.surface.border_width
+            } else {
+                field.border_width.max(1.0)
+            };
+            let inset = bw * 0.5;
+            let rw = (layout.surface.width - bw).max(0.0);
+            let rh = (layout.surface.height - bw).max(0.0);
+            let border_cmds = [
+                PathCommand::MoveTo { x: inset, y: inset },
+                PathCommand::LineTo {
+                    x: inset + rw,
+                    y: inset,
+                },
+                PathCommand::LineTo {
+                    x: inset + rw,
+                    y: inset + rh,
+                },
+                PathCommand::LineTo {
+                    x: inset,
+                    y: inset + rh,
+                },
+                PathCommand::Close,
+            ];
+            if let Some(border_path) = build_skia_path(&border_cmds) {
+                let mut paint = SkiaPaint {
+                    anti_alias: false,
+                    ..SkiaPaint::default()
+                };
+                paint.set_color_rgba8(border_col[0], border_col[1], border_col[2], border_col[3]);
+                let stroke = SkiaStroke {
+                    width: bw as f32,
+                    line_cap: LineCap::Square,
+                    line_join: LineJoin::Miter,
+                    ..SkiaStroke::default()
+                };
+                local.stroke_path(
+                    &border_path,
+                    &paint,
+                    &stroke,
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+
     pixmap.draw_pixmap(0, 0, local.as_ref(), &PixmapPaint::default(), xf, mask);
 }
 

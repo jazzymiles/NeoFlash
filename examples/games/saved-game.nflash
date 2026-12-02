@@ -5,9 +5,9 @@
   "height": 690,
   "fps": 24,
   "background": [
-    16,
-    23,
-    32,
+    11,
+    17,
+    28,
     255
   ],
   "root": "scene",
@@ -29,6 +29,130 @@
               {
                 "frame": 0,
                 "elements": [
+                  {
+                    "id": "top-accent",
+                    "name": "top-accent",
+                    "transform": {
+                      "x": 60,
+                      "y": 28,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 42,
+                      "height": 3,
+                      "fill": [
+                        91,
+                        219,
+                        196,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "title-rule",
+                    "name": "title-rule",
+                    "transform": {
+                      "x": 60,
+                      "y": 171,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 920,
+                      "height": 1,
+                      "fill": [
+                        39,
+                        53,
+                        71,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "report-panel",
+                    "name": "report-panel",
+                    "transform": {
+                      "x": 60,
+                      "y": 437,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 920,
+                      "height": 116,
+                      "fill": [
+                        15,
+                        24,
+                        36,
+                        255
+                      ],
+                      "stroke": [
+                        37,
+                        52,
+                        68,
+                        255
+                      ],
+                      "stroke_width": 1
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "report-accent",
+                    "name": "report-accent",
+                    "transform": {
+                      "x": 60,
+                      "y": 437,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 3,
+                      "height": 116,
+                      "fill": [
+                        64,
+                        109,
+                        130,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
                   {
                     "id": "eyebrow",
                     "name": "eyebrow",
@@ -71,9 +195,9 @@
                       "font_family": "Arial",
                       "font_size": 32,
                       "color": [
-                        217,
-                        233,
-                        241,
+                        236,
+                        243,
+                        250,
                         255
                       ]
                     },
@@ -96,9 +220,9 @@
                       "font_family": "Arial",
                       "font_size": 16,
                       "color": [
-                        217,
-                        233,
-                        241,
+                        155,
+                        173,
+                        192,
                         255
                       ]
                     },
@@ -120,18 +244,18 @@
                       "width": 430,
                       "height": 220,
                       "fill": [
-                        30,
-                        45,
-                        56,
+                        20,
+                        35,
+                        46,
                         255
                       ],
                       "stroke": [
-                        0,
-                        0,
-                        0,
-                        0
+                        45,
+                        76,
+                        88,
+                        255
                       ],
-                      "stroke_width": 0
+                      "stroke_width": 1
                     },
                     "scripts": []
                   },
@@ -151,9 +275,406 @@
                       "width": 430,
                       "height": 220,
                       "fill": [
-                        38,
-                        40,
-                        60,
+                        28,
+                        29,
+                        49,
+                        255
+                      ],
+                      "stroke": [
+                        68,
+                        59,
+                        94,
+                        255
+                      ],
+                      "stroke_width": 1
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-edge",
+                    "name": "modern-edge",
+                    "transform": {
+                      "x": 61,
+                      "y": 196,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 428,
+                      "height": 3,
+                      "fill": [
+                        91,
+                        219,
+                        196,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-track",
+                    "name": "modern-track",
+                    "transform": {
+                      "x": 80,
+                      "y": 315,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 390,
+                      "height": 12,
+                      "fill": [
+                        9,
+                        17,
+                        26,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-slot",
+                    "name": "modern-slot",
+                    "transform": {
+                      "x": 396,
+                      "y": 215,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "text",
+                      "text": "SLOT 01",
+                      "font_family": "Arial",
+                      "font_size": 10,
+                      "color": [
+                        91,
+                        219,
+                        196,
+                        255
+                      ]
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-0",
+                    "name": "modern-tick-0",
+                    "transform": {
+                      "x": 80,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-1",
+                    "name": "modern-tick-1",
+                    "transform": {
+                      "x": 119,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-2",
+                    "name": "modern-tick-2",
+                    "transform": {
+                      "x": 158,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-3",
+                    "name": "modern-tick-3",
+                    "transform": {
+                      "x": 197,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-4",
+                    "name": "modern-tick-4",
+                    "transform": {
+                      "x": 236,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-5",
+                    "name": "modern-tick-5",
+                    "transform": {
+                      "x": 275,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-6",
+                    "name": "modern-tick-6",
+                    "transform": {
+                      "x": 314,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-7",
+                    "name": "modern-tick-7",
+                    "transform": {
+                      "x": 353,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-8",
+                    "name": "modern-tick-8",
+                    "transform": {
+                      "x": 392,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "modern-tick-9",
+                    "name": "modern-tick-9",
+                    "transform": {
+                      "x": 431,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
                         255
                       ],
                       "stroke": [
@@ -188,6 +709,403 @@
                         195,
                         255
                       ]
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-edge",
+                    "name": "legacy-edge",
+                    "transform": {
+                      "x": 551,
+                      "y": 196,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 428,
+                      "height": 3,
+                      "fill": [
+                        184,
+                        160,
+                        243,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-track",
+                    "name": "legacy-track",
+                    "transform": {
+                      "x": 570,
+                      "y": 315,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 390,
+                      "height": 12,
+                      "fill": [
+                        9,
+                        17,
+                        26,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-slot",
+                    "name": "legacy-slot",
+                    "transform": {
+                      "x": 886,
+                      "y": 215,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "text",
+                      "text": "SLOT 02",
+                      "font_family": "Arial",
+                      "font_size": 10,
+                      "color": [
+                        184,
+                        160,
+                        243,
+                        255
+                      ]
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-0",
+                    "name": "legacy-tick-0",
+                    "transform": {
+                      "x": 570,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-1",
+                    "name": "legacy-tick-1",
+                    "transform": {
+                      "x": 609,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-2",
+                    "name": "legacy-tick-2",
+                    "transform": {
+                      "x": 648,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-3",
+                    "name": "legacy-tick-3",
+                    "transform": {
+                      "x": 687,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-4",
+                    "name": "legacy-tick-4",
+                    "transform": {
+                      "x": 726,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-5",
+                    "name": "legacy-tick-5",
+                    "transform": {
+                      "x": 765,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-6",
+                    "name": "legacy-tick-6",
+                    "transform": {
+                      "x": 804,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-7",
+                    "name": "legacy-tick-7",
+                    "transform": {
+                      "x": 843,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-8",
+                    "name": "legacy-tick-8",
+                    "transform": {
+                      "x": 882,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "legacy-tick-9",
+                    "name": "legacy-tick-9",
+                    "transform": {
+                      "x": 921,
+                      "y": 334,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 1,
+                      "height": 4,
+                      "fill": [
+                        68,
+                        88,
+                        105,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
                     },
                     "scripts": []
                   },
@@ -345,9 +1263,9 @@
                       "font_family": "Arial",
                       "font_size": 14,
                       "color": [
-                        217,
-                        233,
-                        241,
+                        159,
+                        179,
+                        197,
                         255
                       ]
                     },
@@ -370,9 +1288,9 @@
                       "font_family": "Arial",
                       "font_size": 14,
                       "color": [
-                        217,
-                        233,
-                        241,
+                        159,
+                        179,
+                        197,
                         255
                       ]
                     },
@@ -382,7 +1300,7 @@
                     "id": "binary-report",
                     "name": "binaryReport",
                     "transform": {
-                      "x": 60,
+                      "x": 80,
                       "y": 450,
                       "scale_x": 1,
                       "scale_y": 1,
@@ -407,7 +1325,7 @@
                     "id": "identity-report",
                     "name": "identityReport",
                     "transform": {
-                      "x": 60,
+                      "x": 80,
                       "y": 482,
                       "scale_x": 1,
                       "scale_y": 1,
@@ -420,9 +1338,9 @@
                       "font_family": "Arial",
                       "font_size": 14,
                       "color": [
-                        217,
-                        233,
-                        241,
+                        159,
+                        179,
+                        197,
                         255
                       ]
                     },
@@ -432,7 +1350,7 @@
                     "id": "status",
                     "name": "status",
                     "transform": {
-                      "x": 60,
+                      "x": 80,
                       "y": 525,
                       "scale_x": 1,
                       "scale_y": 1,
@@ -551,7 +1469,7 @@
                       "font_size": 14,
                       "color": [
                         159,
-                        182,
+                        179,
                         197,
                         255
                       ]
@@ -608,9 +1526,71 @@
                       "width": 215,
                       "height": 42,
                       "fill": [
-                        62,
-                        152,
-                        128,
+                        35,
+                        109,
+                        101,
+                        255
+                      ],
+                      "stroke": [
+                        77,
+                        160,
+                        146,
+                        255
+                      ],
+                      "stroke_width": 1
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "save-control-shine",
+                    "name": "save-control-shine",
+                    "transform": {
+                      "x": 1,
+                      "y": 1,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 213,
+                      "height": 1,
+                      "fill": [
+                        95,
+                        182,
+                        163,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "save-control-shade",
+                    "name": "save-control-shade",
+                    "transform": {
+                      "x": 1,
+                      "y": 40,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 213,
+                      "height": 1,
+                      "fill": [
+                        15,
+                        49,
+                        48,
                         255
                       ],
                       "stroke": [
@@ -690,9 +1670,71 @@
                       "width": 215,
                       "height": 42,
                       "fill": [
-                        136,
+                        38,
+                        43,
+                        60,
+                        255
+                      ],
+                      "stroke": [
+                        74,
                         80,
                         104,
+                        255
+                      ],
+                      "stroke_width": 1
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "clear-control-shine",
+                    "name": "clear-control-shine",
+                    "transform": {
+                      "x": 1,
+                      "y": 1,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 213,
+                      "height": 1,
+                      "fill": [
+                        91,
+                        96,
+                        122,
+                        255
+                      ],
+                      "stroke": [
+                        0,
+                        0,
+                        0,
+                        0
+                      ],
+                      "stroke_width": 0
+                    },
+                    "scripts": []
+                  },
+                  {
+                    "id": "clear-control-shade",
+                    "name": "clear-control-shade",
+                    "transform": {
+                      "x": 1,
+                      "y": 40,
+                      "scale_x": 1,
+                      "scale_y": 1,
+                      "rotation": 0,
+                      "alpha": 1
+                    },
+                    "kind": {
+                      "type": "rectangle",
+                      "width": 213,
+                      "height": 1,
+                      "fill": [
+                        18,
+                        23,
+                        36,
                         255
                       ],
                       "stroke": [

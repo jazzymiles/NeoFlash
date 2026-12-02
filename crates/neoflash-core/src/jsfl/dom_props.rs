@@ -12,8 +12,16 @@ impl<'a> JsflVm<'a> {
                 "length" => Ok(JsflValue::Number(items.len() as f64)),
                 _ => Err(self.err(span, format!("Unsupported Array property '{prop}'."))),
             },
+            JsflValue::LayerFrames(lh) => {
+                let _ = self.resolve_layer(lh, span)?;
+                let sym = self.symbol_ref(&lh.symbol_id, span)?;
+                match prop {
+                    "length" => Ok(JsflValue::Number(sym.timeline.frame_count as f64)),
+                    _ => Err(self.err(span, format!("Unsupported Array property '{prop}'."))),
+                }
+            }
             JsflValue::String(s) => match prop {
-                "length" => Ok(JsflValue::Number(s.chars().count() as f64)),
+                "length" => Ok(JsflValue::Number(s.encode_utf16().count() as f64)),
                 _ => Err(self.err(span, format!("Unsupported String property '{prop}'."))),
             },
             JsflValue::Object(map) => Ok(map.get(prop).cloned().unwrap_or(JsflValue::Undefined)),
@@ -135,19 +143,7 @@ impl<'a> JsflVm<'a> {
                         Ok(JsflValue::String(lt.to_owned()))
                     }
                     "frameCount" => Ok(JsflValue::Number(frame_count as f64)),
-                    "frames" => {
-                        let frames: Vec<JsflValue> = (0..frame_count)
-                            .map(|f| {
-                                JsflValue::Frame(FrameHandle {
-                                    doc: lh.doc,
-                                    symbol_id: lh.symbol_id.clone(),
-                                    layer_id: lh.layer_id.clone(),
-                                    frame: f,
-                                })
-                            })
-                            .collect();
-                        Ok(JsflValue::Array(frames))
-                    }
+                    "frames" => Ok(JsflValue::LayerFrames(lh.clone())),
                     _ => Err(self.err(span, format!("Unsupported Layer property '{prop}'."))),
                 }
             }
@@ -159,12 +155,17 @@ impl<'a> JsflVm<'a> {
                     .iter()
                     .position(|layer| layer.id == fh.layer_id)
                     .ok_or_else(|| self.err(span, "Frame layer no longer exists."))?;
+                let (_layer, kf, duration) = self.resolve_frame_keyframe(fh, span)?;
                 let script_src = sym
                     .timeline
-                    .frame_script_for_layer(layer_index, fh.frame)
+                    .frame_script_for_layer(layer_index, kf.frame)
+                    .or_else(|| {
+                        (fh.frame != kf.frame)
+                            .then(|| sym.timeline.frame_script_for_layer(layer_index, fh.frame))
+                            .flatten()
+                    })
                     .map(|s| s.script.source.clone())
                     .unwrap_or_default();
-                let (_layer, kf, duration) = self.resolve_frame_keyframe(fh, span)?;
                 match prop {
                     "name" => Ok(JsflValue::String(kf.label.clone())),
                     "labelType" => Ok(JsflValue::String(
@@ -932,6 +933,7 @@ impl<'a> JsflVm<'a> {
                             });
                             sym.timeline.scripts.sort_by_key(|s| s.frame);
                         }
+                        self.project.upgrade_format_for_features();
                         Ok(())
                     }
                     "tweenType" => {

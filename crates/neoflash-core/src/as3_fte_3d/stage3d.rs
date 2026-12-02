@@ -434,12 +434,14 @@ impl Stage3dArena {
             if *owner == ctx_id {
                 vb.disposed = true;
                 vb.data.clear();
+                vb.num_vertices = 0;
             }
         }
         for (owner, ib) in self.index_buffers.values_mut() {
             if *owner == ctx_id {
                 ib.disposed = true;
                 ib.data.clear();
+                ib.num_indices = 0;
             }
         }
         for (owner, prg) in self.programs.values_mut() {
@@ -666,6 +668,7 @@ impl Stage3dArena {
         if let Some((_, vb)) = self.vertex_buffers.get_mut(&vb_id) {
             vb.disposed = true;
             vb.data.clear();
+            vb.num_vertices = 0;
         }
     }
 
@@ -743,6 +746,7 @@ impl Stage3dArena {
         if let Some((_, ib)) = self.index_buffers.get_mut(&ib_id) {
             ib.disposed = true;
             ib.data.clear();
+            ib.num_indices = 0;
         }
     }
 
@@ -985,6 +989,7 @@ impl Stage3dArena {
         if let Some((_, tex)) = self.textures.get_mut(&tex_id) {
             tex.disposed = true;
             tex.faces.clear();
+            tex.mips.clear();
         }
     }
 
@@ -1285,9 +1290,25 @@ impl Stage3dArena {
         first_index: i32,
         num_triangles: i32,
     ) -> Result<(), Fte3dError> {
-        let c_snap = self.ctx(ctx_id)?.clone();
-        let (ib_owner, ib) = self
-            .index_buffers
+        let Self {
+            contexts,
+            vertex_buffers,
+            index_buffers,
+            programs,
+            textures,
+            ..
+        } = self;
+
+        let c = contexts
+            .get_mut(&ctx_id)
+            .ok_or_else(|| Fte3dError::IllegalOperation("Unknown Context3D.".into()))?;
+        if c.disposed {
+            return Err(Fte3dError::IllegalOperation(
+                "Error #3694: The Context3D object was disposed by an earlier call.".into(),
+            ));
+        }
+
+        let (ib_owner, ib) = index_buffers
             .get(&ib_id)
             .ok_or_else(|| Fte3dError::Argument("Unknown IndexBuffer3D.".into()))?;
         if *ib_owner != ctx_id || ib.disposed {
@@ -1295,7 +1316,12 @@ impl Stage3dArena {
                 "IndexBuffer3D is disposed or foreign.".into(),
             ));
         }
-        let first = first_index.max(0) as usize;
+        if first_index < 0 {
+            return Err(Fte3dError::Range(
+                "drawTriangles firstIndex must be non-negative.".into(),
+            ));
+        }
+        let first = first_index as usize;
         if first > ib.data.len() {
             return Err(Fte3dError::Range(
                 "drawTriangles firstIndex exceeds IndexBuffer3D length.".into(),
@@ -1306,36 +1332,115 @@ impl Stage3dArena {
         } else {
             num_triangles as usize
         };
-        if first + tri_count * 3 > ib.data.len() {
-            return Err(Fte3dError::Range(
-                "drawTriangles index range exceeds IndexBuffer3D length.".into(),
-            ));
-        }
-        let indices: Vec<u16> = ib.data[first..first + tri_count * 3].to_vec();
+        let end_index = tri_count
+            .checked_mul(3)
+            .and_then(|count| first.checked_add(count))
+            .filter(|&end| end <= ib.data.len())
+            .ok_or_else(|| {
+                Fte3dError::Range("drawTriangles index range exceeds IndexBuffer3D length.".into())
+            })?;
+        let indices = &ib.data[first..end_index];
 
-        let (vs_prog, fs_prog) = if let Some(pid) = c_snap.program_id
-            && let Some((_, prg)) = self.programs.get(&pid)
-            && prg.uploaded
-            && !prg.disposed
-        {
-            (prg.vertex.clone(), prg.fragment.clone())
+        let fallback_shader = CompiledShader::Fallback;
+        let (vs_prog, fs_prog) = if let Some(pid) = c.program_id {
+            let (prg_owner, prg) = programs
+                .get(&pid)
+                .ok_or_else(|| Fte3dError::IllegalOperation("Unknown Program3D.".into()))?;
+            if *prg_owner != ctx_id || prg.disposed {
+                return Err(Fte3dError::IllegalOperation(
+                    "Program3D is disposed or belongs to another Context3D.".into(),
+                ));
+            }
+            if prg.uploaded {
+                (&prg.vertex, &prg.fragment)
+            } else {
+                (&fallback_shader, &fallback_shader)
+            }
         } else {
-            (CompiledShader::Fallback, CompiledShader::Fallback)
+            (&fallback_shader, &fallback_shader)
         };
 
-        let tex_map: BTreeMap<u32, TextureRecord> = self
-            .textures
-            .iter()
-            .filter(|(_, (owner, t))| *owner == ctx_id && !t.disposed)
-            .map(|(k, (_, t))| (*k, t.clone()))
-            .collect();
+        let max_v_idx = indices.iter().copied().max().map(|v| v as usize);
+        for bound in c.attrs.iter().flatten() {
+            let (vb_owner, vb) = vertex_buffers
+                .get(&bound.buffer_id)
+                .ok_or_else(|| Fte3dError::IllegalOperation("Unknown VertexBuffer3D.".into()))?;
+            if *vb_owner != ctx_id || vb.disposed {
+                return Err(Fte3dError::IllegalOperation(
+                    "Bound VertexBuffer3D is disposed or foreign.".into(),
+                ));
+            }
+            let comps = match bound.format.as_str() {
+                "float1" | "bytes4" => 1usize,
+                "float2" => 2usize,
+                "float3" => 3usize,
+                _ => 4usize,
+            };
+            if bound.offset.saturating_add(comps) > vb.data32_per_vertex {
+                return Err(Fte3dError::Range(
+                    "Vertex attribute offset + format exceeds buffer stride.".into(),
+                ));
+            }
+            if let Some(max_v) = max_v_idx {
+                let valid = max_v < vb.num_vertices
+                    && max_v
+                        .checked_mul(vb.data32_per_vertex)
+                        .and_then(|base| base.checked_add(bound.offset))
+                        .and_then(|start| start.checked_add(comps))
+                        .is_some_and(|end| end <= vb.data.len());
+                if !valid {
+                    return Err(Fte3dError::Range(
+                        "drawTriangles vertex index exceeds bound VertexBuffer3D capacity.".into(),
+                    ));
+                }
+            }
+        }
 
-        let (target_w, target_h) = if let Some(rtt) = &c_snap.rtt
-            && let Some(tex) = tex_map.get(&rtt.texture_id)
-        {
-            (tex.width, tex.height)
+        for &tid in c.textures.iter().flatten() {
+            let (tex_owner, tex) = textures
+                .get(&tid)
+                .ok_or_else(|| Fte3dError::IllegalOperation("Unknown TextureBase.".into()))?;
+            if *tex_owner != ctx_id || tex.disposed {
+                return Err(Fte3dError::IllegalOperation(
+                    "Bound Texture is disposed or belongs to another Context3D.".into(),
+                ));
+            }
+        }
+
+        let active_rtt = if let Some(rtt) = &c.rtt {
+            let (tex_owner, tex) = textures.get(&rtt.texture_id).ok_or_else(|| {
+                Fte3dError::IllegalOperation("Unknown render target texture.".into())
+            })?;
+            if *tex_owner != ctx_id || tex.disposed {
+                return Err(Fte3dError::IllegalOperation(
+                    "Render target texture is disposed or foreign.".into(),
+                ));
+            }
+            if rtt.surface_selector >= tex.faces.len() {
+                return Err(Fte3dError::Argument(
+                    "Render target surfaceSelector out of range.".into(),
+                ));
+            }
+            if c.textures.contains(&Some(rtt.texture_id)) {
+                return Err(Fte3dError::IllegalOperation(
+                    "Texture cannot be bound as both render target and sampler.".into(),
+                ));
+            }
+            Some((
+                rtt.texture_id,
+                rtt.surface_selector,
+                rtt.enable_depth_stencil,
+                tex.width,
+                tex.height,
+            ))
         } else {
-            (c_snap.back_buffer_width, c_snap.back_buffer_height)
+            None
+        };
+
+        let (target_w, target_h) = if let Some((_, _, _, rw, rh)) = active_rtt {
+            (rw, rh)
+        } else {
+            (c.back_buffer_width, c.back_buffer_height)
         };
         if target_w == 0 || target_h == 0 {
             return Err(Fte3dError::IllegalOperation(
@@ -1343,150 +1448,167 @@ impl Stage3dArena {
             ));
         }
 
-        let fetch_vertex_attrs = |v_idx: usize| -> [[f32; 4]; 8] {
-            let mut out = [[0.0f32, 0.0, 0.0, 1.0]; 8];
-            for (slot, bound) in c_snap.attrs.iter().enumerate() {
-                if let Some(b) = bound
-                    && let Some((_, vb)) = self.vertex_buffers.get(&b.buffer_id)
-                    && v_idx < vb.num_vertices
-                {
-                    let base = v_idx * vb.data32_per_vertex + b.offset;
-                    match b.format.as_str() {
-                        "float1" => {
-                            out[slot] = [vb.data[base], 0.0, 0.0, 1.0];
-                        }
-                        "float2" => {
-                            out[slot] = [vb.data[base], vb.data[base + 1], 0.0, 1.0];
-                        }
-                        "float3" => {
-                            out[slot] = [vb.data[base], vb.data[base + 1], vb.data[base + 2], 1.0];
-                        }
-                        "bytes4" => {
-                            let bits = vb.data[base].to_bits();
-                            out[slot] = [
-                                (bits & 0xff) as f32 / 255.0,
-                                ((bits >> 8) & 0xff) as f32 / 255.0,
-                                ((bits >> 16) & 0xff) as f32 / 255.0,
-                                ((bits >> 24) & 0xff) as f32 / 255.0,
-                            ];
-                        }
-                        _ => {
-                            out[slot] = [
-                                vb.data[base],
-                                vb.data[base + 1],
-                                vb.data[base + 2],
-                                vb.data[base + 3],
-                            ];
+        let mut rtt_color_buf = if let Some((rtt_tid, rtt_face, _, _, _)) = active_rtt {
+            textures
+                .get_mut(&rtt_tid)
+                .and_then(|(_, tex)| tex.faces.get_mut(rtt_face))
+                .map(std::mem::take)
+        } else {
+            None
+        };
+
+        let active_rtt_tid = active_rtt.map(|(tid, _, _, _, _)| tid);
+        let tex_ref: &BTreeMap<u32, (u32, TextureRecord)> = &*textures;
+
+        let Context3dState {
+            enable_depth_and_stencil,
+            color_buffer,
+            depth_buffer,
+            stencil_buffer,
+            vc,
+            vc_touched,
+            fc,
+            fc_touched,
+            attrs: bound_attrs,
+            textures: tex_slots,
+            samplers,
+            blend_src,
+            blend_dst,
+            color_mask,
+            culling,
+            depth_mask,
+            depth_compare,
+            fill_mode,
+            scissor,
+            stencil_compare,
+            stencil_both_pass,
+            stencil_depth_fail,
+            stencil_pass_fail,
+            stencil_ref,
+            stencil_read_mask,
+            stencil_write_mask,
+            rtt,
+            ..
+        } = c;
+
+        let enable_ds = *enable_depth_and_stencil;
+        let vc_is_touched = *vc_touched;
+        let fc_is_touched = *fc_touched;
+        let color_mask_val = *color_mask;
+        let depth_mask_val = *depth_mask;
+        let stencil_ref_val = *stencil_ref;
+        let stencil_read_mask_val = *stencil_read_mask;
+        let stencil_write_mask_val = *stencil_write_mask;
+        let sc_min_x = scissor.map_or(0, |s| s[0].max(0));
+        let sc_min_y = scissor.map_or(0, |s| s[1].max(0));
+        let sc_max_x = scissor.map_or(target_w as i32, |s| (s[0] + s[2]).min(target_w as i32));
+        let sc_max_y = scissor.map_or(target_h as i32, |s| (s[1] + s[3]).min(target_h as i32));
+
+        let draw_res = (|| -> Result<(), Fte3dError> {
+            let fetch_vertex_attrs = |v_idx: usize| -> [[f32; 4]; 8] {
+                let mut out = [[0.0f32, 0.0, 0.0, 1.0]; 8];
+                for (slot, bound) in bound_attrs.iter().enumerate() {
+                    if let Some(b) = bound
+                        && let Some((_, vb)) = vertex_buffers.get(&b.buffer_id)
+                    {
+                        let base = v_idx * vb.data32_per_vertex + b.offset;
+                        match b.format.as_str() {
+                            "float1" => {
+                                out[slot] = [vb.data[base], 0.0, 0.0, 1.0];
+                            }
+                            "float2" => {
+                                out[slot] = [vb.data[base], vb.data[base + 1], 0.0, 1.0];
+                            }
+                            "float3" => {
+                                out[slot] =
+                                    [vb.data[base], vb.data[base + 1], vb.data[base + 2], 1.0];
+                            }
+                            "bytes4" => {
+                                let bits = vb.data[base].to_bits();
+                                out[slot] = [
+                                    (bits & 0xff) as f32 / 255.0,
+                                    ((bits >> 8) & 0xff) as f32 / 255.0,
+                                    ((bits >> 16) & 0xff) as f32 / 255.0,
+                                    ((bits >> 24) & 0xff) as f32 / 255.0,
+                                ];
+                            }
+                            _ => {
+                                out[slot] = [
+                                    vb.data[base],
+                                    vb.data[base + 1],
+                                    vb.data[base + 2],
+                                    vb.data[base + 3],
+                                ];
+                            }
                         }
                     }
                 }
-            }
-            out
-        };
-
-        let run_vs = |attrs: &[[f32; 4]; 8]| -> ([f32; 4], [[f32; 4]; 8]) {
-            let mut varyings = [[0.0f32; 4]; 8];
-            match &vs_prog {
-                CompiledShader::Agal(insts) => {
-                    let pos = run_agal(
-                        insts,
-                        true,
-                        attrs,
-                        &c_snap.vc,
-                        &mut varyings,
-                        &c_snap.textures,
-                        &c_snap.samplers,
-                        &tex_map,
-                    )
-                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                    (pos, varyings)
-                }
-                CompiledShader::Fallback => {
-                    varyings[0] = if c_snap.attrs[1].is_some() {
-                        attrs[1]
-                    } else if c_snap.fc_touched {
-                        c_snap.fc[0]
-                    } else {
-                        [1.0, 1.0, 1.0, 1.0]
-                    };
-                    let p = attrs[0];
-                    let pos = if c_snap.vc_touched {
-                        let dp =
-                            |r: [f32; 4]| p[0] * r[0] + p[1] * r[1] + p[2] * r[2] + p[3] * r[3];
-                        [
-                            dp(c_snap.vc[0]),
-                            dp(c_snap.vc[1]),
-                            dp(c_snap.vc[2]),
-                            dp(c_snap.vc[3]),
-                        ]
-                    } else {
-                        p
-                    };
-                    (pos, varyings)
-                }
-            }
-        };
-
-        let sc_min_x = c_snap.scissor.map_or(0, |s| s[0].max(0));
-        let sc_min_y = c_snap.scissor.map_or(0, |s| s[1].max(0));
-        let sc_max_x = c_snap
-            .scissor
-            .map_or(target_w as i32, |s| (s[0] + s[2]).min(target_w as i32));
-        let sc_max_y = c_snap
-            .scissor
-            .map_or(target_h as i32, |s| (s[1] + s[3]).min(target_h as i32));
-
-        let mut shaded_writes: Vec<(usize, [f32; 4], f32, bool)> = Vec::new();
-        let dummy_attrs = [[0.0f32; 4]; 8];
-
-        for tri in indices.chunks_exact(3) {
-            let a0 = fetch_vertex_attrs(tri[0] as usize);
-            let a1 = fetch_vertex_attrs(tri[1] as usize);
-            let a2 = fetch_vertex_attrs(tri[2] as usize);
-            let (clip0, var0) = run_vs(&a0);
-            let (clip1, var1) = run_vs(&a1);
-            let (clip2, var2) = run_vs(&a2);
-
-            let to_screen = |c: [f32; 4]| -> [f32; 4] {
-                let inv_w = if c[3].abs() > 1e-7 { 1.0 / c[3] } else { 1.0 };
-                let ndc_x = c[0] * inv_w;
-                let ndc_y = c[1] * inv_w;
-                let ndc_z = (c[2] * inv_w).clamp(0.0, 1.0);
-                let sx = (ndc_x * 0.5 + 0.5) * (target_w as f32);
-                let sy = (0.5 - ndc_y * 0.5) * (target_h as f32);
-                [sx, sy, ndc_z, inv_w]
+                out
             };
 
-            let s0 = to_screen(clip0);
-            let s1 = to_screen(clip1);
-            let s2 = to_screen(clip2);
+            let run_vs = |attrs: &[[f32; 4]; 8]| -> ([f32; 4], [[f32; 4]; 8]) {
+                let mut varyings = [[0.0f32; 4]; 8];
+                match vs_prog {
+                    CompiledShader::Agal(insts) => {
+                        let pos = run_agal(
+                            insts,
+                            true,
+                            attrs,
+                            vc,
+                            &mut varyings,
+                            tex_slots,
+                            samplers,
+                            ctx_id,
+                            active_rtt_tid,
+                            tex_ref,
+                        )
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        (pos, varyings)
+                    }
+                    CompiledShader::Fallback => {
+                        varyings[0] = if bound_attrs[1].is_some() {
+                            attrs[1]
+                        } else if fc_is_touched {
+                            fc[0]
+                        } else {
+                            [1.0, 1.0, 1.0, 1.0]
+                        };
+                        let p = attrs[0];
+                        let pos = if vc_is_touched {
+                            let dp =
+                                |r: [f32; 4]| p[0] * r[0] + p[1] * r[1] + p[2] * r[2] + p[3] * r[3];
+                            [dp(vc[0]), dp(vc[1]), dp(vc[2]), dp(vc[3])]
+                        } else {
+                            p
+                        };
+                        (pos, varyings)
+                    }
+                }
+            };
 
-            let area = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s1[1] - s0[1]) * (s2[0] - s0[0]);
-            if c_snap.culling == "frontAndBack" || area.abs() < 1e-6 {
-                continue;
-            }
-            let is_front = area > 0.0;
-            if (c_snap.culling == "back" && !is_front) || (c_snap.culling == "front" && is_front) {
-                continue;
-            }
-
+            let dummy_attrs = [[0.0f32; 4]; 8];
             let eval_frag = |vars: &mut [[f32; 4]; 8]| -> Option<[f32; 4]> {
-                match &fs_prog {
+                match fs_prog {
                     CompiledShader::Agal(insts) => run_agal(
                         insts,
                         false,
                         &dummy_attrs,
-                        &c_snap.fc,
+                        fc,
                         vars,
-                        &c_snap.textures,
-                        &c_snap.samplers,
-                        &tex_map,
+                        tex_slots,
+                        samplers,
+                        ctx_id,
+                        active_rtt_tid,
+                        tex_ref,
                     ),
                     CompiledShader::Fallback => {
-                        if let Some(tid) = c_snap.textures[0]
-                            && let Some(tex) = tex_map.get(&tid)
+                        if let Some(tid) = tex_slots[0]
+                            && active_rtt_tid != Some(tid)
+                            && let Some((owner, tex)) = tex_ref.get(&tid)
+                            && *owner == ctx_id
+                            && !tex.disposed
                         {
-                            let st = &c_snap.samplers[0];
+                            let st = &samplers[0];
                             Some(tex.sample_coord(vars[0], &st.wrap, &st.filter, &st.mipfilter))
                         } else {
                             Some(vars[0])
@@ -1495,192 +1617,246 @@ impl Stage3dArena {
                 }
             };
 
-            if c_snap.fill_mode == "wireframe" {
-                let edges = [
-                    (s0, var0, s1, var1),
-                    (s1, var1, s2, var2),
-                    (s2, var2, s0, var0),
-                ];
-                for (p0, v0, p1, v1) in edges {
-                    let steps = ((p1[0] - p0[0]).abs().max((p1[1] - p0[1]).abs()).ceil() as i32)
-                        .clamp(1, 4096);
-                    for step in 0..=steps {
-                        let t = (step as f32) / (steps as f32);
-                        let px = (p0[0] + (p1[0] - p0[0]) * t).floor() as i32;
-                        let py = (p0[1] + (p1[1] - p0[1]) * t).floor() as i32;
-                        if px < sc_min_x || px >= sc_max_x || py < sc_min_y || py >= sc_max_y {
+            let mut shaded_fragments = 0usize;
+            let mut commit_fragment =
+                |idx: usize, src_raw: [f32; 4], pz: f32| -> Result<(), Fte3dError> {
+                    shaded_fragments += 1;
+                    if shaded_fragments > MAX_STAGE3D_SHADED_FRAGMENTS {
+                        return Err(Fte3dError::Range(
+                            "Stage3D drawTriangles exceeded per-draw fragment budget.".into(),
+                        ));
+                    }
+                    let src = [
+                        src_raw[0].clamp(0.0, 1.0),
+                        src_raw[1].clamp(0.0, 1.0),
+                        src_raw[2].clamp(0.0, 1.0),
+                        src_raw[3].clamp(0.0, 1.0),
+                    ];
+                    if let Some((_, _, has_ds, _, _)) = active_rtt {
+                        if has_ds
+                            && let Some(rtt_state) = rtt.as_mut()
+                            && idx < rtt_state.depth.len()
+                        {
+                            let st_cur = rtt_state.stencil[idx];
+                            let st_pass = compare_stencil(
+                                stencil_compare,
+                                stencil_ref_val,
+                                st_cur,
+                                stencil_read_mask_val,
+                            );
+                            let dp_pass = compare_pass(depth_compare, pz, rtt_state.depth[idx]);
+                            if !st_pass {
+                                rtt_state.stencil[idx] = apply_stencil_op(
+                                    stencil_pass_fail,
+                                    st_cur,
+                                    stencil_ref_val,
+                                    stencil_write_mask_val,
+                                );
+                                return Ok(());
+                            }
+                            if !dp_pass {
+                                rtt_state.stencil[idx] = apply_stencil_op(
+                                    stencil_depth_fail,
+                                    st_cur,
+                                    stencil_ref_val,
+                                    stencil_write_mask_val,
+                                );
+                                return Ok(());
+                            }
+                            rtt_state.stencil[idx] = apply_stencil_op(
+                                stencil_both_pass,
+                                st_cur,
+                                stencil_ref_val,
+                                stencil_write_mask_val,
+                            );
+                            if depth_mask_val {
+                                rtt_state.depth[idx] = pz;
+                            }
+                        }
+                        let off = idx * 4;
+                        if let Some(buf) = rtt_color_buf.as_mut()
+                            && off + 4 <= buf.len()
+                        {
+                            blend_pixel(
+                                &mut buf[off..off + 4],
+                                src,
+                                blend_src,
+                                blend_dst,
+                                color_mask_val,
+                            );
+                        }
+                    } else {
+                        if enable_ds && idx < depth_buffer.len() {
+                            let st_cur = stencil_buffer[idx];
+                            let st_pass = compare_stencil(
+                                stencil_compare,
+                                stencil_ref_val,
+                                st_cur,
+                                stencil_read_mask_val,
+                            );
+                            let dp_pass = compare_pass(depth_compare, pz, depth_buffer[idx]);
+                            if !st_pass {
+                                stencil_buffer[idx] = apply_stencil_op(
+                                    stencil_pass_fail,
+                                    st_cur,
+                                    stencil_ref_val,
+                                    stencil_write_mask_val,
+                                );
+                                return Ok(());
+                            }
+                            if !dp_pass {
+                                stencil_buffer[idx] = apply_stencil_op(
+                                    stencil_depth_fail,
+                                    st_cur,
+                                    stencil_ref_val,
+                                    stencil_write_mask_val,
+                                );
+                                return Ok(());
+                            }
+                            stencil_buffer[idx] = apply_stencil_op(
+                                stencil_both_pass,
+                                st_cur,
+                                stencil_ref_val,
+                                stencil_write_mask_val,
+                            );
+                            if depth_mask_val {
+                                depth_buffer[idx] = pz;
+                            }
+                        }
+                        let off = idx * 4;
+                        if off + 4 <= color_buffer.len() {
+                            blend_pixel(
+                                &mut color_buffer[off..off + 4],
+                                src,
+                                blend_src,
+                                blend_dst,
+                                color_mask_val,
+                            );
+                        }
+                    }
+                    Ok(())
+                };
+
+            for tri in indices.chunks_exact(3) {
+                let a0 = fetch_vertex_attrs(tri[0] as usize);
+                let a1 = fetch_vertex_attrs(tri[1] as usize);
+                let a2 = fetch_vertex_attrs(tri[2] as usize);
+                let (clip0, var0) = run_vs(&a0);
+                let (clip1, var1) = run_vs(&a1);
+                let (clip2, var2) = run_vs(&a2);
+
+                let to_screen = |cp: [f32; 4]| -> [f32; 4] {
+                    let inv_w = if cp[3].abs() > 1e-7 { 1.0 / cp[3] } else { 1.0 };
+                    let ndc_x = cp[0] * inv_w;
+                    let ndc_y = cp[1] * inv_w;
+                    let ndc_z = (cp[2] * inv_w).clamp(0.0, 1.0);
+                    let sx = (ndc_x * 0.5 + 0.5) * (target_w as f32);
+                    let sy = (0.5 - ndc_y * 0.5) * (target_h as f32);
+                    [sx, sy, ndc_z, inv_w]
+                };
+
+                let s0 = to_screen(clip0);
+                let s1 = to_screen(clip1);
+                let s2 = to_screen(clip2);
+
+                let area = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s1[1] - s0[1]) * (s2[0] - s0[0]);
+                if culling == "frontAndBack" || area.abs() < 1e-6 {
+                    continue;
+                }
+                let is_front = area > 0.0;
+                if (culling == "back" && !is_front) || (culling == "front" && is_front) {
+                    continue;
+                }
+
+                if fill_mode == "wireframe" {
+                    let edges = [
+                        (s0, var0, s1, var1),
+                        (s1, var1, s2, var2),
+                        (s2, var2, s0, var0),
+                    ];
+                    for (p0, v0, p1, v1) in edges {
+                        let steps = ((p1[0] - p0[0]).abs().max((p1[1] - p0[1]).abs()).ceil()
+                            as i32)
+                            .clamp(1, 4096);
+                        for step in 0..=steps {
+                            let t = (step as f32) / (steps as f32);
+                            let px = (p0[0] + (p1[0] - p0[0]) * t).floor() as i32;
+                            let py = (p0[1] + (p1[1] - p0[1]) * t).floor() as i32;
+                            if px < sc_min_x || px >= sc_max_x || py < sc_min_y || py >= sc_max_y {
+                                continue;
+                            }
+                            let pz = p0[2] + (p1[2] - p0[2]) * t;
+                            let mut vars = [[0.0f32; 4]; 8];
+                            for slot in 0..8 {
+                                for ch in 0..4 {
+                                    vars[slot][ch] = v0[slot][ch] * (1.0 - t) + v1[slot][ch] * t;
+                                }
+                            }
+                            if let Some(col) = eval_frag(&mut vars) {
+                                let idx = (py as usize) * (target_w as usize) + (px as usize);
+                                commit_fragment(idx, col, pz)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let min_x = s0[0].min(s1[0]).min(s2[0]).floor() as i32;
+                let max_x = s0[0].max(s1[0]).max(s2[0]).ceil() as i32;
+                let min_y = s0[1].min(s1[1]).min(s2[1]).floor() as i32;
+                let max_y = s0[1].max(s1[1]).max(s2[1]).ceil() as i32;
+
+                let x0 = min_x.max(sc_min_x);
+                let x1 = max_x.min(sc_max_x);
+                let y0 = min_y.max(sc_min_y);
+                let y1 = max_y.min(sc_max_y);
+                let inv_area = 1.0 / area;
+
+                for py in y0..y1 {
+                    let fy = py as f32 + 0.5;
+                    for px in x0..x1 {
+                        let fx = px as f32 + 0.5;
+                        let w0 =
+                            ((s1[0] - fx) * (s2[1] - fy) - (s1[1] - fy) * (s2[0] - fx)) * inv_area;
+                        let w1 =
+                            ((s2[0] - fx) * (s0[1] - fy) - (s2[1] - fy) * (s0[0] - fx)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
                             continue;
                         }
-                        let pz = p0[2] + (p1[2] - p0[2]) * t;
+                        let pz = (w0 * s0[2] + w1 * s1[2] + w2 * s2[2]).clamp(0.0, 1.0);
+                        let denom = (w0 * s0[3] + w1 * s1[3] + w2 * s2[3]).max(1e-7);
+                        let pw0 = (w0 * s0[3]) / denom;
+                        let pw1 = (w1 * s1[3]) / denom;
+                        let pw2 = (w2 * s2[3]) / denom;
+
                         let mut vars = [[0.0f32; 4]; 8];
                         for slot in 0..8 {
                             for ch in 0..4 {
-                                vars[slot][ch] = v0[slot][ch] * (1.0 - t) + v1[slot][ch] * t;
+                                vars[slot][ch] = pw0 * var0[slot][ch]
+                                    + pw1 * var1[slot][ch]
+                                    + pw2 * var2[slot][ch];
                             }
                         }
                         if let Some(col) = eval_frag(&mut vars) {
                             let idx = (py as usize) * (target_w as usize) + (px as usize);
-                            shaded_writes.push((idx, col, pz, is_front));
+                            commit_fragment(idx, col, pz)?;
                         }
                     }
                 }
-                continue;
             }
+            Ok(())
+        })();
 
-            let min_x = s0[0].min(s1[0]).min(s2[0]).floor() as i32;
-            let max_x = s0[0].max(s1[0]).max(s2[0]).ceil() as i32;
-            let min_y = s0[1].min(s1[1]).min(s2[1]).floor() as i32;
-            let max_y = s0[1].max(s1[1]).max(s2[1]).ceil() as i32;
-
-            let x0 = min_x.max(sc_min_x);
-            let x1 = max_x.min(sc_max_x);
-            let y0 = min_y.max(sc_min_y);
-            let y1 = max_y.min(sc_max_y);
-            let inv_area = 1.0 / area;
-
-            for py in y0..y1 {
-                let fy = py as f32 + 0.5;
-                for px in x0..x1 {
-                    let fx = px as f32 + 0.5;
-                    let w0 = ((s1[0] - fx) * (s2[1] - fy) - (s1[1] - fy) * (s2[0] - fx)) * inv_area;
-                    let w1 = ((s2[0] - fx) * (s0[1] - fy) - (s2[1] - fy) * (s0[0] - fx)) * inv_area;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
-                        continue;
-                    }
-                    let pz = (w0 * s0[2] + w1 * s1[2] + w2 * s2[2]).clamp(0.0, 1.0);
-                    let denom = (w0 * s0[3] + w1 * s1[3] + w2 * s2[3]).max(1e-7);
-                    let pw0 = (w0 * s0[3]) / denom;
-                    let pw1 = (w1 * s1[3]) / denom;
-                    let pw2 = (w2 * s2[3]) / denom;
-
-                    let mut vars = [[0.0f32; 4]; 8];
-                    for slot in 0..8 {
-                        for ch in 0..4 {
-                            vars[slot][ch] =
-                                pw0 * var0[slot][ch] + pw1 * var1[slot][ch] + pw2 * var2[slot][ch];
-                        }
-                    }
-                    if let Some(col) = eval_frag(&mut vars) {
-                        let idx = (py as usize) * (target_w as usize) + (px as usize);
-                        shaded_writes.push((idx, col, pz, is_front));
-                    }
-                }
-            }
+        if let Some((rtt_tid, rtt_face, _, _, _)) = active_rtt
+            && let Some(buf) = rtt_color_buf
+            && let Some((_, tex)) = textures.get_mut(&rtt_tid)
+            && let Some(slot) = tex.faces.get_mut(rtt_face)
+        {
+            *slot = buf;
         }
 
-        // Commit shaded fragments to active render target (RTT or backbuffer)
-        let rtt_target = self
-            .ctx(ctx_id)?
-            .rtt
-            .as_ref()
-            .map(|r| (r.texture_id, r.surface_selector, r.enable_depth_stencil));
-
-        for (idx, src_raw, pz, _is_front) in shaded_writes {
-            let src = [
-                src_raw[0].clamp(0.0, 1.0),
-                src_raw[1].clamp(0.0, 1.0),
-                src_raw[2].clamp(0.0, 1.0),
-                src_raw[3].clamp(0.0, 1.0),
-            ];
-
-            if let Some((tid, face, has_ds)) = rtt_target {
-                let mut write_color = true;
-                {
-                    let c = self.ctx_mut(ctx_id)?;
-                    if has_ds
-                        && let Some(rtt) = &mut c.rtt
-                        && idx < rtt.depth.len()
-                    {
-                        let st_cur = rtt.stencil[idx];
-                        let st_pass = compare_stencil(
-                            &c_snap.stencil_compare,
-                            c_snap.stencil_ref,
-                            st_cur,
-                            c_snap.stencil_read_mask,
-                        );
-                        let dp_pass = compare_pass(&c_snap.depth_compare, pz, rtt.depth[idx]);
-                        if !st_pass {
-                            rtt.stencil[idx] = apply_stencil_op(
-                                &c_snap.stencil_pass_fail,
-                                st_cur,
-                                c_snap.stencil_ref,
-                                c_snap.stencil_write_mask,
-                            );
-                            write_color = false;
-                        } else if !dp_pass {
-                            rtt.stencil[idx] = apply_stencil_op(
-                                &c_snap.stencil_depth_fail,
-                                st_cur,
-                                c_snap.stencil_ref,
-                                c_snap.stencil_write_mask,
-                            );
-                            write_color = false;
-                        } else {
-                            rtt.stencil[idx] = apply_stencil_op(
-                                &c_snap.stencil_both_pass,
-                                st_cur,
-                                c_snap.stencil_ref,
-                                c_snap.stencil_write_mask,
-                            );
-                            if c_snap.depth_mask {
-                                rtt.depth[idx] = pz;
-                            }
-                        }
-                    }
-                }
-                if write_color
-                    && let Some((_, tex)) = self.textures.get_mut(&tid)
-                    && let Some(buf) = tex.faces.get_mut(face)
-                {
-                    blend_pixel(&mut buf[idx * 4..idx * 4 + 4], src, &c_snap);
-                }
-            } else {
-                let c = self.ctx_mut(ctx_id)?;
-                if c.enable_depth_and_stencil && idx < c.depth_buffer.len() {
-                    let st_cur = c.stencil_buffer[idx];
-                    let st_pass = compare_stencil(
-                        &c_snap.stencil_compare,
-                        c_snap.stencil_ref,
-                        st_cur,
-                        c_snap.stencil_read_mask,
-                    );
-                    let dp_pass = compare_pass(&c_snap.depth_compare, pz, c.depth_buffer[idx]);
-                    if !st_pass {
-                        c.stencil_buffer[idx] = apply_stencil_op(
-                            &c_snap.stencil_pass_fail,
-                            st_cur,
-                            c_snap.stencil_ref,
-                            c_snap.stencil_write_mask,
-                        );
-                        continue;
-                    }
-                    if !dp_pass {
-                        c.stencil_buffer[idx] = apply_stencil_op(
-                            &c_snap.stencil_depth_fail,
-                            st_cur,
-                            c_snap.stencil_ref,
-                            c_snap.stencil_write_mask,
-                        );
-                        continue;
-                    }
-                    c.stencil_buffer[idx] = apply_stencil_op(
-                        &c_snap.stencil_both_pass,
-                        st_cur,
-                        c_snap.stencil_ref,
-                        c_snap.stencil_write_mask,
-                    );
-                    if c_snap.depth_mask {
-                        c.depth_buffer[idx] = pz;
-                    }
-                }
-                let off = idx * 4;
-                if off + 4 <= c.color_buffer.len() {
-                    blend_pixel(&mut c.color_buffer[off..off + 4], src, &c_snap);
-                }
-            }
-        }
-        Ok(())
+        draw_res
     }
 
     pub fn present(&mut self, ctx_id: u32) -> Result<(), Fte3dError> {
@@ -1701,6 +1877,14 @@ impl Stage3dArena {
         Ok(())
     }
 
+    pub fn presented_dimensions(&self, ctx_id: u32) -> Result<(u32, u32), Fte3dError> {
+        let c = self.ctx(ctx_id)?;
+        if c.presented_width == 0 || c.presented_height == 0 || c.presented_buffer.is_empty() {
+            return Ok((0, 0));
+        }
+        Ok((c.presented_width, c.presented_height))
+    }
+
     pub fn presented_rgba(&self, ctx_id: u32) -> Result<(u32, u32, Vec<u8>), Fte3dError> {
         let c = self.ctx(ctx_id)?;
         if c.presented_width == 0 || c.presented_height == 0 || c.presented_buffer.is_empty() {
@@ -1711,6 +1895,16 @@ impl Stage3dArena {
             c.presented_height,
             c.presented_buffer.clone(),
         ))
+    }
+
+    pub fn backbuffer_dimensions(&self, ctx_id: u32) -> Result<(u32, u32), Fte3dError> {
+        let c = self.ctx(ctx_id)?;
+        if c.back_buffer_width == 0 || c.back_buffer_height == 0 {
+            return Err(Fte3dError::IllegalOperation(
+                "Context3D.drawToBitmapData requires configureBackBuffer first.".into(),
+            ));
+        }
+        Ok((c.back_buffer_width, c.back_buffer_height))
     }
 
     pub fn backbuffer_rgba(&self, ctx_id: u32) -> Result<(u32, u32, Vec<u8>), Fte3dError> {
@@ -1728,17 +1922,23 @@ impl Stage3dArena {
     }
 }
 
-fn blend_pixel(dst_bytes: &mut [u8], src: [f32; 4], c: &Context3dState) {
+fn blend_pixel(
+    dst_bytes: &mut [u8],
+    src: [f32; 4],
+    blend_src: &str,
+    blend_dst: &str,
+    color_mask: [bool; 4],
+) {
     let dst = [
         dst_bytes[0] as f32 / 255.0,
         dst_bytes[1] as f32 / 255.0,
         dst_bytes[2] as f32 / 255.0,
         dst_bytes[3] as f32 / 255.0,
     ];
-    let sf = blend_factor_vec(&c.blend_src, src, dst);
-    let df = blend_factor_vec(&c.blend_dst, src, dst);
+    let sf = blend_factor_vec(blend_src, src, dst);
+    let df = blend_factor_vec(blend_dst, src, dst);
     for ch in 0..4 {
-        if c.color_mask[ch] {
+        if color_mask[ch] {
             let v = (src[ch] * sf[ch] + dst[ch] * df[ch]).clamp(0.0, 1.0);
             dst_bytes[ch] = (v * 255.0).round() as u8;
         }

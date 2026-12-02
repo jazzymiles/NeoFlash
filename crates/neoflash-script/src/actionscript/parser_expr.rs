@@ -660,19 +660,14 @@ impl<'a> Frontend<'a> {
     pub(crate) fn string_key(&self, source: String) -> Result<PropertyKey, Diagnostic> {
         // Use the same real parser as output validation, including escaped
         // quotes, hexadecimal and Unicode escapes. Never strip quotes by hand.
-        let allocator = oxc_allocator::Allocator::default();
-        let value = oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::cjs())
-            .parse_expression()
-            .map_err(|_| self.error("Invalid escaped string property name."))?;
-        let oxc_ast::ast::Expression::StringLiteral(literal) = value else {
-            return Err(self.error("Expected a string property name."));
-        };
-        if literal.lone_surrogates {
-            return Err(self
-                .error("Property names containing lone UTF-16 surrogates are not supported yet."));
+        match decode_as_string_literal(&source) {
+            Ok(name) => Ok(PropertyKey { source, name }),
+            Err(StringDecodeError::LoneSurrogate) => Err(self
+                .error("Property names containing lone UTF-16 surrogates are not supported yet.")),
+            Err(StringDecodeError::Syntax) => {
+                Err(self.error("Invalid escaped string property name."))
+            }
         }
-        let name = literal.value.to_string();
-        Ok(PropertyKey { source, name })
     }
     pub(crate) fn builtin_call(callee: &Expr) -> bool {
         match callee {

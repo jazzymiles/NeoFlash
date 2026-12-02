@@ -6987,37 +6987,36 @@
     function augmentURLLoaderClass(URLLoaderCtor) {
       if (!URLLoaderCtor?.prototype || URLLoaderCtor.prototype.__nfAirAugmented) return;
       const origLoad = URLLoaderCtor.prototype.load;
+      const origClose = URLLoaderCtor.prototype.close;
+      const airLoaderSeq = new WeakMap();
       Object.defineProperty(URLLoaderCtor.prototype, '__nfAirAugmented', { value: true });
       URLLoaderCtor.prototype.load = function (request) {
+        const nextSeq = (airLoaderSeq.get(this) || 0) + 1;
+        airLoaderSeq.set(this, nextSeq);
         const url = request?.url;
         const method = String(request?.method || 'GET').toUpperCase();
         if (
           typeof url === 'string' &&
-          (/^(app:|app-storage:|app-desktop:|app-docs:|app-user:|app-cache:|file:|data:)/i.test(url) ||
-            ['DELETE', 'HEAD', 'OPTIONS', 'PUT'].includes(method))
+          /^(app:|app-storage:|app-desktop:|app-docs:|app-user:|app-cache:|file:)/i.test(url)
         ) {
           scheduleTask(() => {
+            if (airLoaderSeq.get(this) !== nextSeq) return;
             try {
               let bytes = new Uint8Array(0);
-              if (/^data:/i.test(url)) {
-                const comma = url.indexOf(',');
-                const body = comma >= 0 ? decodeURIComponent(url.slice(comma + 1)) : '';
-                bytes = new TextEncoder().encode(body);
-              } else if (/^(app:|app-storage:|app-desktop:|app-docs:|app-user:|app-cache:|file:)/i.test(url)) {
-                const p = callKernel('normalize_path', url);
-                if (method === 'PUT' && request.data != null) {
-                  const writeBytes =
-                    binary?.ByteArray?.__nfIs?.(request.data)
-                      ? binary.toBytes(request.data)
-                      : new TextEncoder().encode(String(request.data));
-                  callKernel('fs_write_bytes', p, writeBytes, Date.now());
-                  bytes = writeBytes;
-                } else if (method === 'DELETE') {
-                  callKernel('fs_delete', p, false);
-                } else {
-                  bytes = callKernel('fs_open_stream', p, 'read', Date.now());
-                }
+              const p = callKernel('normalize_path', url);
+              if (method === 'PUT' && request.data != null) {
+                const writeBytes =
+                  binary?.ByteArray?.__nfIs?.(request.data)
+                    ? binary.toBytes(request.data)
+                    : new TextEncoder().encode(String(request.data));
+                callKernel('fs_write_bytes', p, writeBytes, Date.now());
+                bytes = writeBytes;
+              } else if (method === 'DELETE') {
+                callKernel('fs_delete', p, false);
+              } else {
+                bytes = callKernel('fs_open_stream', p, 'read', Date.now());
               }
+              if (airLoaderSeq.get(this) !== nextSeq) return;
               this.data =
                 this.dataFormat === 'binary'
                   ? binary
@@ -7027,19 +7026,23 @@
                     ? new options.net.URLVariables(new TextDecoder().decode(bytes))
                     : new TextDecoder().decode(bytes);
               this.dispatchEvent(new BaseEvent(BaseEvent.OPEN));
+              if (airLoaderSeq.get(this) !== nextSeq) return;
               if (options.net?.ProgressEvent) {
                 this.dispatchEvent(
                   new options.net.ProgressEvent('progress', false, false, bytes.length, bytes.length)
                 );
               }
+              if (airLoaderSeq.get(this) !== nextSeq) return;
               if (options.net?.HTTPStatusEvent) {
                 const hs = new options.net.HTTPStatusEvent('httpResponseStatus', false, false, 200, false);
                 hs.responseURL = url;
                 this.dispatchEvent(hs);
                 this.dispatchEvent(new options.net.HTTPStatusEvent('httpStatus', false, false, 200, false));
               }
+              if (airLoaderSeq.get(this) !== nextSeq) return;
               this.dispatchEvent(new BaseEvent(BaseEvent.COMPLETE));
             } catch (err) {
+              if (airLoaderSeq.get(this) !== nextSeq) return;
               const Ev = options.net?.IOErrorEvent || BaseErrorEvent;
               this.dispatchEvent(new Ev('ioError', false, false, String(err.message)));
             }
@@ -7048,6 +7051,12 @@
         }
         return origLoad.call(this, request);
       };
+      if (typeof origClose === 'function') {
+        URLLoaderCtor.prototype.close = function (...args) {
+          airLoaderSeq.set(this, (airLoaderSeq.get(this) || 0) + 1);
+          return origClose.apply(this, args);
+        };
+      }
     }
     if (options.net?.URLLoader) {
       augmentURLLoaderClass(options.net.URLLoader);
@@ -7064,6 +7073,8 @@
           endian: binary ? binary.Endian.BIG_ENDIAN : 'bigEndian',
           objectEncoding: 3,
           buffer: buf,
+          activeLoader: null,
+          loadSeq: 0,
         };
         urlStreamStates.set(this, st);
         streamStates.set(this, {
@@ -7099,47 +7110,120 @@
         if (!request || typeof request.url !== 'string' || !request.url) {
           throw argErr('URLStream.load requires a URLRequest with a non-empty url.');
         }
+        if (s.activeLoader) {
+          const prev = s.activeLoader;
+          s.activeLoader = null;
+          try { prev.close?.(); } catch (_) {}
+        }
+        const seq = ++s.loadSeq;
         const url = request.url;
-        try {
-          let bytes = new Uint8Array(0);
-          if (/^data:/i.test(url)) {
-            const comma = url.indexOf(',');
-            const body = comma >= 0 ? decodeURIComponent(url.slice(comma + 1)) : '';
-            bytes = new TextEncoder().encode(body);
-          } else if (/^(app:|app-storage:|app-desktop:|app-docs:|app-user:|app-cache:|file:|\/)/i.test(url)) {
+        if (/^(app:|app-storage:|app-desktop:|app-docs:|app-user:|app-cache:|file:)/i.test(url)) {
+          try {
             const p = callKernel('normalize_path', url);
-            bytes = callKernel('fs_open_stream', p, 'read', Date.now());
-          } else {
-            bytes = new TextEncoder().encode(url);
+            const bytes = callKernel('fs_open_stream', p, 'read', Date.now());
+            const buf = binary.fromBytes(bytes);
+            buf.endian = s.endian;
+            buf.objectEncoding = s.objectEncoding;
+            buf.position = 0;
+            s.buffer = buf;
+            s.connected = true;
+            streamStates.get(this).open = true;
+            streamStates.get(this).buffer = buf;
+            this.dispatchEvent(new BaseEvent(BaseEvent.OPEN));
+            if (options.net?.HTTPStatusEvent) {
+              const hs = new options.net.HTTPStatusEvent('httpResponseStatus', false, false, 200, false);
+              hs.responseURL = url;
+              this.dispatchEvent(hs);
+              this.dispatchEvent(new options.net.HTTPStatusEvent('httpStatus', false, false, 200, false));
+            }
+            if (options.net?.ProgressEvent) {
+              this.dispatchEvent(
+                new options.net.ProgressEvent('progress', false, false, bytes.length, bytes.length)
+              );
+            }
+            this.dispatchEvent(new BaseEvent(BaseEvent.COMPLETE));
+          } catch (err) {
+            const Ev = options.net?.IOErrorEvent || BaseErrorEvent;
+            this.dispatchEvent(new Ev('ioError', false, false, String(err.message)));
           }
-          const buf = binary.fromBytes(bytes);
-          buf.endian = s.endian;
-          buf.objectEncoding = s.objectEncoding;
-          buf.position = 0;
-          s.buffer = buf;
-          s.connected = true;
-          streamStates.get(this).open = true;
-          streamStates.get(this).buffer = buf;
-          this.dispatchEvent(new BaseEvent(BaseEvent.OPEN));
-          if (options.net?.HTTPStatusEvent) {
-            const hs = new options.net.HTTPStatusEvent('httpResponseStatus', false, false, 200, false);
-            hs.responseURL = url;
-            this.dispatchEvent(hs);
-            this.dispatchEvent(new options.net.HTTPStatusEvent('httpStatus', false, false, 200, false));
+          return;
+        }
+        if (!options.net?.URLLoader || !options.net?.URLRequest) {
+          const Ev = options.net?.IOErrorEvent || BaseErrorEvent;
+          this.dispatchEvent(new Ev('ioError', false, false, 'Network transport is unavailable for URLStream.'));
+          return;
+        }
+        try {
+          const netReq = options.net.URLRequest.__nfIs?.(request) ? request : (() => {
+            const r = new options.net.URLRequest(url);
+            if (request.method) r.method = request.method;
+            if (request.data !== undefined) r.data = request.data;
+            if (request.contentType) r.contentType = request.contentType;
+            if (Array.isArray(request.requestHeaders)) r.requestHeaders = request.requestHeaders;
+            return r;
+          })();
+          const loader = new options.net.URLLoader();
+          loader.dataFormat = 'binary';
+          s.activeLoader = loader;
+          loader.addEventListener('open', () => {
+            if (s.loadSeq !== seq) return;
+            s.connected = true;
+            streamStates.get(this).open = true;
+            if (s.buffer) s.buffer.clear();
+            this.dispatchEvent(new BaseEvent(BaseEvent.OPEN));
+          });
+          for (const statusType of ['httpResponseStatus', 'httpStatus']) {
+            loader.addEventListener(statusType, ev => {
+              if (s.loadSeq !== seq) return;
+              this.dispatchEvent(typeof ev?.clone === 'function' ? ev.clone() : ev);
+            });
           }
-          if (options.net?.ProgressEvent) {
-            this.dispatchEvent(
-              new options.net.ProgressEvent('progress', false, false, bytes.length, bytes.length)
-            );
+          loader.addEventListener('progress', ev => {
+            if (s.loadSeq !== seq) return;
+            this.dispatchEvent(typeof ev?.clone === 'function' ? ev.clone() : ev);
+          });
+          loader.addEventListener('complete', () => {
+            if (s.loadSeq !== seq) return;
+            s.activeLoader = null;
+            const rawBytes = binary?.ByteArray?.__nfIs?.(loader.data)
+              ? binary.toBytes(loader.data)
+              : (loader.data instanceof Uint8Array ? loader.data : new Uint8Array(0));
+            const buf = binary.fromBytes(rawBytes);
+            buf.endian = s.endian;
+            buf.objectEncoding = s.objectEncoding;
+            buf.position = 0;
+            s.buffer = buf;
+            s.connected = true;
+            streamStates.get(this).open = true;
+            streamStates.get(this).buffer = buf;
+            this.dispatchEvent(new BaseEvent(BaseEvent.COMPLETE));
+          });
+          for (const errType of ['ioError', 'securityError']) {
+            loader.addEventListener(errType, ev => {
+              if (s.loadSeq !== seq) return;
+              s.activeLoader = null;
+              s.connected = false;
+              streamStates.get(this).open = false;
+              this.dispatchEvent(typeof ev?.clone === 'function' ? ev.clone() : ev);
+            });
           }
-          this.dispatchEvent(new BaseEvent(BaseEvent.COMPLETE));
+          loader.load(netReq);
         } catch (err) {
+          s.activeLoader = null;
+          s.connected = false;
+          streamStates.get(this).open = false;
           const Ev = options.net?.IOErrorEvent || BaseErrorEvent;
           this.dispatchEvent(new Ev('ioError', false, false, String(err.message)));
         }
       }
       close() {
         const s = urlStreamStates.get(this);
+        s.loadSeq++;
+        if (s.activeLoader) {
+          const prev = s.activeLoader;
+          s.activeLoader = null;
+          try { prev.close?.(); } catch (_) {}
+        }
         s.connected = false;
         streamStates.get(this).open = false;
         if (s.buffer) s.buffer.clear();

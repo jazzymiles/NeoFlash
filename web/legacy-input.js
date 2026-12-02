@@ -146,18 +146,46 @@
       bind();
       if (!visible) { options.onVisibility(true); visible = true; }
     }
+    const keyTarget = options.keyTarget || null;
+    const ownerDoc = options.document || keyTarget?.ownerDocument || (keyTarget?.nodeType === 9 ? keyTarget : null) || global.document || null;
+    const ownerWin = options.window || ownerDoc?.defaultView || (typeof global?.addEventListener === 'function' ? global : null);
+    const listenScopedFocusOut = Boolean(keyTarget && keyTarget !== ownerWin && keyTarget !== ownerDoc);
+    const listenWindowBlur = Boolean(ownerWin && ownerWin !== keyTarget);
+    function targetContains(root, candidate) {
+      if (!root || !candidate) return false;
+      if (root === candidate) return true;
+      if (typeof root.contains === 'function') return Boolean(root.contains(candidate));
+      for (let cur = candidate; cur; cur = cur.parentNode || cur.parentElement || null) {
+        if (cur === root) return true;
+      }
+      return false;
+    }
+    function onFocusOut(event) {
+      const next = event?.relatedTarget || null;
+      if (!next || !targetContains(keyTarget, next)) blur();
+    }
+    function onVisibilityChange() {
+      if (ownerDoc?.hidden === true || ownerDoc?.visibilityState === 'hidden') blur();
+    }
     function dispose() {
       if (disposed) return;
       unbind(); clear(); disposed = true;
-      options.keyTarget?.removeEventListener?.('blur', blur);
-      options.keyTarget?.removeEventListener?.('keydown', observeKey, true);
-      options.keyTarget?.removeEventListener?.('keyup', observeKey, true);
+      keyTarget?.removeEventListener?.('blur', blur);
+      if (listenScopedFocusOut) keyTarget?.removeEventListener?.('focusout', onFocusOut);
+      if (listenWindowBlur) ownerWin?.removeEventListener?.('blur', blur);
+      ownerDoc?.removeEventListener?.('visibilitychange', onVisibilityChange);
+      keyTarget?.removeEventListener?.('keydown', observeKey, true);
+      keyTarget?.removeEventListener?.('keyup', observeKey, true);
       if (!visible) { options.onVisibility(true); visible = true; }
     }
     function observeKey(event) { options.platform?.observeKeyEvent(event); }
-    bind(); options.keyTarget?.addEventListener?.('blur', blur);
-    options.keyTarget?.addEventListener?.('keydown', observeKey, true);
-    options.keyTarget?.addEventListener?.('keyup', observeKey, true);
+    bind();
+    keyTarget?.addEventListener?.('blur', blur);
+    if (listenScopedFocusOut) keyTarget?.addEventListener?.('focusout', onFocusOut);
+    if (listenWindowBlur) ownerWin?.addEventListener?.('blur', blur);
+    ownerDoc?.addEventListener?.('visibilitychange', onVisibilityChange);
+    keyTarget?.addEventListener?.('keydown', observeKey, true);
+    keyTarget?.addEventListener?.('keyup', observeKey, true);
     return Object.freeze({ Key, Mouse, Stage, reset, dispose, hasKeyListeners: () => keyListeners.size > 0 || keyUsed, hasRightMouseListeners, broadcastStage:(name,args=[])=>{active();broadcast(stageListeners,name,args);} });
   }
   const api = Object.freeze({ create });

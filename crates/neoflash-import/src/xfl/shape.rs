@@ -206,7 +206,6 @@ impl Parser<'_> {
         node: Node<'_, '_>,
         file: &str,
     ) -> Result<Vec<(ElementKind, Option<BitmapPaintSpec>)>> {
-        let shape_loc = self.location(node, file);
         let mut warn_stroke_rendering = false;
         let mut warn_approximated: Option<&'static str> = None;
 
@@ -479,30 +478,33 @@ impl Parser<'_> {
             }
         }
 
-        if selected {
-            self.report.warning(
-                "xfl_shape_selection",
-                &shape_loc,
-                "XFL edge selection bits are editor metadata and are not retained; painted geometry and strokes are retained.",
-            );
-        }
-        if has_cubics {
-            self.report.warning(
-                "xfl_cubic_editing_metadata",
-                &shape_loc,
-                "Rendered quadratic edges are preserved; auxiliary cubic editing handles are ignored.",
-            );
-        }
-        if warn_stroke_rendering {
-            self.report.warning(
-                "xfl_stroke_rendering",
-                &shape_loc,
-                "Flash stroke caps/joins, hairline, scale-mode or hinting options are rendered with NeoFlash round-join scaling strokes.",
-            );
-        }
-        if let Some(reason) = warn_approximated {
-            self.report
-                .warning("xfl_shape_approximated", &shape_loc, reason);
+        if selected || has_cubics || warn_stroke_rendering || warn_approximated.is_some() {
+            let shape_loc = self.location(node, file);
+            if selected {
+                self.report.warning(
+                    "xfl_shape_selection",
+                    &shape_loc,
+                    "XFL edge selection bits are editor metadata and are not retained; painted geometry and strokes are retained.",
+                );
+            }
+            if has_cubics {
+                self.report.warning(
+                    "xfl_cubic_editing_metadata",
+                    &shape_loc,
+                    "Rendered quadratic edges are preserved; auxiliary cubic editing handles are ignored.",
+                );
+            }
+            if warn_stroke_rendering {
+                self.report.warning(
+                    "xfl_stroke_rendering",
+                    &shape_loc,
+                    "Flash stroke caps/joins, hairline, scale-mode or hinting options are rendered with NeoFlash round-join scaling strokes.",
+                );
+            }
+            if let Some(reason) = warn_approximated {
+                self.report
+                    .warning("xfl_shape_approximated", &shape_loc, reason);
+            }
         }
 
         Ok(output)
@@ -532,10 +534,11 @@ impl Parser<'_> {
                 };
                 self.audit(paint_node, file, allowed_attrs, &[]);
                 let alpha = self.number(paint_node, "alpha", 1.0, file);
-                let color = self.color(
+                let color = self.color_on_node(
+                    paint_node,
+                    file,
                     paint_node.attribute("color").unwrap_or("#000000"),
                     alpha,
-                    &self.location(paint_node, file),
                 );
                 Ok(ParsedPaint {
                     color,
@@ -607,10 +610,11 @@ impl Parser<'_> {
                 for entry in entry_nodes {
                     self.audit(entry, file, &["color", "alpha", "ratio"], &[]);
                     let alpha = self.number(entry, "alpha", 1.0, file);
-                    let color = self.color(
+                    let color = self.color_on_node(
+                        entry,
+                        file,
                         entry.attribute("color").unwrap_or("#000000"),
                         alpha,
-                        &self.location(entry, file),
                     );
                     let ratio_f = self.number(entry, "ratio", 0.0, file);
                     if !(0.0..=1.0).contains(&ratio_f) {
@@ -1159,10 +1163,11 @@ impl Parser<'_> {
         let solid = colors[0];
         self.audit(solid, file, &["color", "alpha"], &[]);
         let alpha = self.number(solid, "alpha", 1., file);
-        Ok(self.color(
+        Ok(self.color_on_node(
+            solid,
+            file,
             solid.attribute("color").unwrap_or("#000000"),
             alpha,
-            &self.location(solid, file),
         ))
     }
 

@@ -119,8 +119,14 @@ fn statement(stmt: &Stmt) -> Exits {
             }
         }
         Stmt::Empty | Stmt::Function(_) => one(Exit::Normal),
-        Stmt::With(_, body, _) | Stmt::TellTarget(_, body, _) | Stmt::IfFrameLoaded(_, body) => {
+        Stmt::With(_, body, _) | Stmt::TellTarget(_, body, _) => {
             let mut exits = statement(body);
+            exits.insert(Exit::Throw);
+            exits
+        }
+        Stmt::IfFrameLoaded(_, body) => {
+            let mut exits = statement(body);
+            exits.insert(Exit::Normal);
             exits.insert(Exit::Throw);
             exits
         }

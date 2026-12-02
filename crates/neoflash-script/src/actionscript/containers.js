@@ -152,7 +152,7 @@ function __nfIsProxyReceiver(receiver,program){
 function __nfInvokeProxyTrap(receiver,program,trap,args){
     return program?.isProxy?.(receiver)?program.invokeProxy(receiver,trap,args):__nfInvokeStandaloneAs3Proxy(receiver,trap,args);
 }
-function __nfXmlOrProxySelectRef(receiver,makeSelector,namespace,local,attribute,descendant,as3){
+function __nfXmlOrProxySelectRef(receiver,namespace,local,attribute,descendant,as3){
     if(receiver!=null&&as3&&(typeof __nfXML==='undefined'||!__nfXML?.is?.(receiver))){
         const program=__nfContainerProgram();
         const isProxy=program?.isProxy?.(receiver)||(typeof __nfIsAs3Proxy==='function'&&__nfIsAs3Proxy(receiver));
@@ -183,7 +183,7 @@ function __nfXmlOrProxySelectRef(receiver,makeSelector,namespace,local,attribute
             };
         }
     }
-    return __nfXML.ref(receiver,makeSelector(),as3);
+    return __nfXML.ref(receiver,__nfXML.selector(local,namespace,attribute,descendant),as3);
 }
 function __nfQualifiedMethod(receiver,namespace,key,as3,caller){
     if(receiver==null)throw new __nfTypeError('Cannot call a qualified method on null or undefined.');
@@ -204,8 +204,9 @@ function __nfQualifiedMethod(receiver,namespace,key,as3,caller){
     }
     const sym=Symbol.for('neoflash.ns.'+uri+'::'+name);
     const obj=Object(receiver);
-    if((typeof receiver==='object'||typeof receiver==='function')&&typeof obj[sym]==='function'){
-        return (...args)=>__nfApply(obj[sym],receiver,args);
+    if(typeof receiver==='object'||typeof receiver==='function'){
+        const fn=obj[sym];
+        if(typeof fn==='function')return (...args)=>__nfApply(fn,receiver,args);
     }
     const isProxy=__nfIsProxyReceiver(receiver,program);
     if((uri==='http://www.adobe.com/2006/actionscript/flash/proxy'||uri==='http://www.adobe.com/2006/flex/mx/internal')&&isProxy){
@@ -395,11 +396,11 @@ function __nfWithTarget(value,as3){
     if(!as3&&typeof value!=='object'&&typeof value!=='function')throw new __nfTypeError('AS2 with requires a live object reference in this profile.');
     return Object(value);
 }
-function __nfWithXmlAttr(targets,fallbackThis,selector,namespace,local,attribute,descendant,caller){
+function __nfWithXmlAttr(targets,fallbackThis,namespace,local,attribute,descendant,caller){
     for(const target of targets){
-        if(typeof __nfXML!=='undefined'&&__nfXML?.is(target))return __nfXML.ref(target,selector,true);
+        if(typeof __nfXML!=='undefined'&&__nfXML?.is(target))return __nfXML.ref(target,__nfXML.selector(local,namespace,attribute,descendant),true);
     }
-    if(typeof __nfXML!=='undefined'&&__nfXML?.is(fallbackThis))return __nfXML.ref(fallbackThis,selector,true);
+    if(typeof __nfXML!=='undefined'&&__nfXML?.is(fallbackThis))return __nfXML.ref(fallbackThis,__nfXML.selector(local,namespace,attribute,descendant),true);
     if(!attribute&&!descendant&&namespace!==undefined)return __nfQualifiedRef(fallbackThis,namespace,local,true,caller);
     throw new __nfTypeError('E4X '+(descendant?'descendant ..':'attribute @')+' selector requires an enclosing XML with/filter target or XML receiver.');
 }

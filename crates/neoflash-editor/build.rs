@@ -16,7 +16,9 @@ fn run_git(args: &[&str]) -> Option<String> {
 }
 
 fn watch_git_path(rel: &str) {
-    if let Some(path_str) = run_git(&["rev-parse", "--git-path", rel]) {
+    if let Some(path_str) = run_git(&["rev-parse", "--path-format=absolute", "--git-path", rel])
+        .or_else(|| run_git(&["rev-parse", "--git-path", rel]))
+    {
         let path = Path::new(&path_str);
         if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());
@@ -214,10 +216,14 @@ fn emit_windows_pe_resources(commit: &str, build_number_str: &str) {
     let build_u64: u64 = build_number_str.trim().parse().unwrap_or(0);
     let build_u16 = build_u64.min(u64::from(u16::MAX)) as u16;
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned());
-    let short_commit: String = commit.trim().chars().take(7).collect();
+    let commit_trimmed = commit.trim();
+    let short_commit: String = commit_trimmed.chars().take(7).collect();
     let file_ver_str = format!("{major}.{minor}.{patch}.{build_u64}");
     let manifest_ver_str = format!("{major}.{minor}.{patch}.{build_u16}");
     let product_ver_str = format!("{pkg_version} (build {build_u64}, commit {short_commit})");
+    let identity_marker = format!(
+        "__NEOFLASH_BUILD_IDENTITY__:v1:version={pkg_version}:commit={commit_trimmed}:build={build_u64}"
+    );
 
     let mut res = Vec::with_capacity(24 * 1024);
     // 32-byte empty 32-bit .res file marker header
@@ -233,6 +239,7 @@ fn emit_windows_pe_resources(commit: &str, build_number_str: &str) {
                 "NeoFlash Vector Animation and HTML5 Authoring Environment",
             ),
             ("FileVersion", &file_ver_str),
+            ("GitCommit", commit_trimmed),
             ("InternalName", "neoflash-editor"),
             (
                 "LegalCopyright",
@@ -247,31 +254,7 @@ fn emit_windows_pe_resources(commit: &str, build_number_str: &str) {
     push_res_entry(&mut res, 16, 1, &version_info, 0x0409);
 
     let manifest_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="NeoFlash.Editor" version="{manifest_ver_str}" processorArchitecture="*"/>
-  <description>NeoFlash Vector Animation and Interactive HTML5 Authoring Environment</description>
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
-    </application>
-  </compatibility>
-  <asmv3:application>
-    <asmv3:windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
-      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
-    </asmv3:windowsSettings>
-  </asmv3:application>
-</assembly>
-"#
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<!-- {identity_marker} -->\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\" xmlns:asmv3=\"urn:schemas-microsoft-com:asm.v3\">\n  <assemblyIdentity type=\"win32\" name=\"NeoFlash.Editor\" version=\"{manifest_ver_str}\" processorArchitecture=\"*\"/>\n  <description>NeoFlash Vector Animation and Interactive HTML5 Authoring Environment</description>\n  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <security>\n      <requestedPrivileges>\n        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>\n      </requestedPrivileges>\n    </security>\n  </trustInfo>\n  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\n    <application>\n      <supportedOS Id=\"{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}\"/>\n    </application>\n  </compatibility>\n  <asmv3:application>\n    <asmv3:windowsSettings>\n      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>\n      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n    </asmv3:windowsSettings>\n  </asmv3:application>\n</assembly>\n"
     );
     // RT_MANIFEST = 24, ID = 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID)
     push_res_entry(&mut res, 24, 1, manifest_xml.as_bytes(), 0x0409);
@@ -290,6 +273,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NEOFLASH_GIT_COMMIT");
 
     watch_git_path("HEAD");
+    watch_git_path("logs/HEAD");
     if let Some(symref) = run_git(&["symbolic-ref", "-q", "HEAD"]) {
         watch_git_path(&symref);
     }
@@ -297,7 +281,8 @@ fn main() {
 
     let commit = std::env::var("NEOFLASH_GIT_COMMIT")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "unknown")
         .or_else(|| run_git(&["rev-parse", "--verify", "HEAD"]))
         .unwrap_or_else(|| "dev".to_owned());
 
@@ -310,13 +295,25 @@ fn main() {
         })
         .unwrap_or_else(|| "0".to_owned());
 
-    println!("cargo:rustc-env=NEOFLASH_GIT_COMMIT={}", commit.trim());
-    println!(
-        "cargo:rustc-env=NEOFLASH_BUILD_NUMBER={}",
-        build_number.trim()
-    );
+    let commit_trimmed = commit.trim();
+    let build_trimmed = build_number.trim();
+    println!("cargo:rustc-env=NEOFLASH_GIT_COMMIT={commit_trimmed}");
+    println!("cargo:rustc-env=NEOFLASH_BUILD_NUMBER={build_trimmed}");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        emit_windows_pe_resources(&commit, &build_number);
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        emit_windows_pe_resources(commit_trimmed, build_trimmed);
+    } else if target_os == "macos" {
+        let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned());
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR must be set"));
+        let id_path = out_dir.join("neoflash-build-identity.txt");
+        let marker = format!(
+            "__NEOFLASH_BUILD_IDENTITY__:v1:version={pkg_version}:commit={commit_trimmed}:build={build_trimmed}\n"
+        );
+        std::fs::write(&id_path, marker).expect("failed to write neoflash-build-identity.txt");
+        println!(
+            "cargo:rustc-link-arg-bin=neoflash-editor=-Wl,-sectcreate,__TEXT,__nf_build_id,{}",
+            id_path.display()
+        );
     }
 }

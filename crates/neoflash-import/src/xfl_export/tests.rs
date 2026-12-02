@@ -115,7 +115,7 @@ fn layer_owned_same_frame_scripts_export_to_their_layers_and_legacy_uses_topmost
     project.validate().unwrap();
 
     let ctx = ExportContext::build(&project).unwrap();
-    let xml = render_dom_document(&project, &ctx);
+    let xml = render_dom_document(&project, &ctx).unwrap();
     let layer_block = |name: &str| {
         let start = xml
             .find(&format!("<DOMLayer name=\"{name}\""))
@@ -971,4 +971,447 @@ fn xfl_roundtrips_instance_behavior_and_frame_label_types() {
             ..
         }
     ));
+}
+
+#[test]
+fn io20_multibyte_source_unit_paths_export_without_utf8_slice_panic() {
+    use neoflash_core::SourceUnit;
+
+    let mut project = Project::blank();
+    for (id, path, lang, src) in [
+        ("s1", "画像", ScriptLanguage::ActionScript3, "package {}"),
+        (
+            "s2",
+            "scripts/код.js",
+            ScriptLanguage::JavaScript,
+            "export const x = 1;",
+        ),
+        (
+            "s3",
+            "scripts/тест.ts",
+            ScriptLanguage::TypeScript,
+            "export const y: number = 2;",
+        ),
+        ("s4", "あa", ScriptLanguage::ActionScript2, "stop();"),
+    ] {
+        project.sources.push(SourceUnit {
+            id: id.into(),
+            path: path.into(),
+            language: lang,
+            source: src.into(),
+        });
+    }
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+
+    let temp_path = std::env::temp_dir().join(format!(
+        "neoflash-io20-multibyte-{}.fla",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temp_path);
+    export_fla(&project, &temp_path)
+        .expect("multibyte script paths export cleanly without UTF-8 panic");
+    let imported = crate::import_project(&temp_path).expect("reimport multibyte script archive");
+    let _ = fs::remove_file(&temp_path);
+    assert_eq!(imported.sources.len(), 4);
+}
+
+#[test]
+fn io23_dense_cubic_contour_coarsens_cleanly_and_overlimit_line_contour_errors() {
+    use neoflash_core::FillRule;
+
+    // 2,500 curved CubicTo segments along a closed circle: at depth 3 each S-inflected cubic
+    // subdivides into 8 quadratics (20,000 > 16,384), so adaptive coarsening steps down to <= 16,384.
+    let n = 2_500usize;
+    let radius = 300.0;
+    let mut cmds = Vec::with_capacity(n + 2);
+    cmds.push(PathCommand::MoveTo { x: radius, y: 0.0 });
+    for i in 0..n {
+        let a0 = (i as f64) * std::f64::consts::TAU / (n as f64);
+        let a1 = ((i + 1) as f64) * std::f64::consts::TAU / (n as f64);
+        let am = 0.5 * (a0 + a1);
+        let p3 = [radius * a1.cos(), radius * a1.sin()];
+        let c1 = [(radius + 25.0) * am.cos(), (radius + 25.0) * am.sin()];
+        let c2 = [(radius - 25.0) * am.cos(), (radius - 25.0) * am.sin()];
+        cmds.push(PathCommand::CubicTo {
+            cx1: c1[0],
+            cy1: c1[1],
+            cx2: c2[0],
+            cy2: c2[1],
+            x: p3[0],
+            y: p3[1],
+        });
+    }
+    cmds.push(PathCommand::Close);
+
+    let mut project = Project::blank();
+    project.symbols[0].timeline.layers[0].keyframes[0].elements = vec![
+        Element {
+            id: "dense-cubic".into(),
+            kind: ElementKind::Path {
+                commands: cmds,
+                fill: [220, 40, 60, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+                fill_rule: FillRule::NonZero,
+            },
+            ..Default::default()
+        },
+        Element {
+            id: "sibling-box".into(),
+            transform: Transform {
+                x: 400.0,
+                ..Default::default()
+            },
+            kind: ElementKind::Rectangle {
+                width: 40.0,
+                height: 40.0,
+                fill: [20, 140, 220, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            },
+            ..Default::default()
+        },
+    ];
+    project.validate().unwrap();
+
+    let temp_path =
+        std::env::temp_dir().join(format!("neoflash-io23-coarsen-{}.fla", std::process::id()));
+    let _ = fs::remove_file(&temp_path);
+    export_fla(&project, &temp_path).expect("adaptive cubic coarsening succeeds");
+    let imported = crate::import_project(&temp_path).expect("reimport coarsened XFL");
+    let _ = fs::remove_file(&temp_path);
+    let els = &imported.symbol(&imported.root).unwrap().timeline.layers[0].keyframes[0].elements;
+    assert_eq!(
+        els.len(),
+        2,
+        "both dense cubic path and sibling rectangle survive"
+    );
+
+    // Now build a filled polygon with 16,500 distinct non-zero LineTo segments (> 16,384 even at depth 0).
+    let line_count = 16_500usize;
+    let mut over_cmds = Vec::with_capacity(line_count + 2);
+    over_cmds.push(PathCommand::MoveTo { x: 5000.0, y: 0.0 });
+    for i in 1..line_count {
+        let ang = (i as f64) * std::f64::consts::TAU / (line_count as f64);
+        over_cmds.push(PathCommand::LineTo {
+            x: 5000.0 * ang.cos(),
+            y: 5000.0 * ang.sin(),
+        });
+    }
+    over_cmds.push(PathCommand::Close);
+
+    let mut over_project = Project::blank();
+    over_project.symbols[0].timeline.layers[0].keyframes[0].elements = vec![Element {
+        id: "overlimit-poly".into(),
+        kind: ElementKind::Path {
+            commands: over_cmds,
+            fill: [255, 0, 0, 255],
+            stroke: [0, 0, 0, 0],
+            stroke_width: 0.0,
+            fill_rule: FillRule::NonZero,
+        },
+        ..Default::default()
+    }];
+    over_project.validate().unwrap();
+
+    let err = export_fla_bytes(&over_project)
+        .expect_err("must reject unrepresentable >16,384 filled contour");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("16384"),
+        "diagnostic must mention 16384 limit: {msg}"
+    );
+}
+
+#[test]
+fn io24_evenodd_holes_disabled_filter_quality_and_color_matrix_roundtrip_or_error() {
+    use neoflash_core::FillRule;
+
+    // 1. EvenOdd donut with BOTH outer and inner rings wound clockwise (same orientation).
+    let donut_cmds = vec![
+        // Outer CW 100x100
+        PathCommand::MoveTo { x: 0.0, y: 0.0 },
+        PathCommand::LineTo { x: 100.0, y: 0.0 },
+        PathCommand::LineTo { x: 100.0, y: 100.0 },
+        PathCommand::LineTo { x: 0.0, y: 100.0 },
+        PathCommand::Close,
+        // Inner CW 40x40 (same orientation — requires EvenOdd hole reversal for XFL NonZero!)
+        PathCommand::MoveTo { x: 30.0, y: 30.0 },
+        PathCommand::LineTo { x: 70.0, y: 30.0 },
+        PathCommand::LineTo { x: 70.0, y: 70.0 },
+        PathCommand::LineTo { x: 30.0, y: 70.0 },
+        PathCommand::Close,
+    ];
+
+    let mut project = Project::blank();
+    project.format_version = 7;
+    let child_sym = Symbol {
+        id: "sym-child".into(),
+        name: "FilteredClip".into(),
+        folder: String::new(),
+        kind: SymbolKind::MovieClip,
+        class_name: None,
+        linkage_id: None,
+        timeline: Timeline {
+            frame_count: 1,
+            layers: vec![Layer {
+                id: "child-layer".into(),
+                name: "Layer 1".into(),
+                visible: true,
+                locked: false,
+                properties: LayerProperties::default(),
+                keyframes: vec![Keyframe {
+                    frame: 0,
+                    elements: vec![Element {
+                        id: "child-box".into(),
+                        kind: ElementKind::Rectangle {
+                            width: 20.0,
+                            height: 20.0,
+                            fill: [0, 200, 100, 255],
+                            stroke: [0, 0, 0, 0],
+                            stroke_width: 0.0,
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }],
+            scripts: vec![],
+            guides: vec![],
+        },
+    };
+    project.symbols.push(child_sym);
+
+    let adjust_enabled = FilterSpec::ColorMatrix {
+        matrix: neoflash_core::adjust_color_matrix(15.0, -20.0, 35.0, -45.0),
+    };
+    let adjust_disabled = FilterSpec::ColorMatrix {
+        matrix: neoflash_core::adjust_color_matrix(-10.0, 25.0, -30.0, 60.0),
+    }
+    .with_enabled(false);
+    let disabled_blur_q3 = FilterSpec::Blur {
+        blur_x: 12.0,
+        blur_y: 8.0,
+        quality: 3,
+    }
+    .with_enabled(false);
+
+    let root_id = project.root.clone();
+    project.symbol_mut(&root_id).unwrap().timeline.layers[0].keyframes[0].elements = vec![
+        Element {
+            id: "donut".into(),
+            kind: ElementKind::Path {
+                commands: donut_cmds,
+                fill: [255, 80, 40, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+                fill_rule: FillRule::EvenOdd,
+            },
+            ..Default::default()
+        },
+        Element {
+            id: "filtered-inst".into(),
+            name: "inst1".into(),
+            transform: Transform {
+                x: 150.0,
+                ..Default::default()
+            },
+            kind: ElementKind::Instance {
+                symbol_id: "sym-child".into(),
+                playback: InstancePlayback::Independent,
+            },
+            filters: vec![
+                disabled_blur_q3.clone(),
+                adjust_enabled.clone(),
+                adjust_disabled.clone(),
+            ],
+            ..Default::default()
+        },
+    ];
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+
+    let temp_path = std::env::temp_dir().join(format!(
+        "neoflash-io24-roundtrip-{}.fla",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temp_path);
+    export_fla(&project, &temp_path).expect("EvenOdd donut + filters export");
+
+    let mut dom_xml = String::new();
+    ZipArchive::new(fs::File::open(&temp_path).unwrap())
+        .unwrap()
+        .by_name("DOMDocument.xml")
+        .unwrap()
+        .read_to_string(&mut dom_xml)
+        .unwrap();
+    assert!(
+        dom_xml
+            .contains("<BlurFilter blurX=\"12\" blurY=\"8\" quality=\"3\" isEnabled=\"false\"/>")
+    );
+    assert!(dom_xml.contains(
+        "<AdjustColorFilter brightness=\"15\" contrast=\"-20\" saturation=\"35\" hue=\"-45\"/>"
+    ));
+    assert!(dom_xml.contains("<AdjustColorFilter brightness=\"-10\" contrast=\"25\" saturation=\"-30\" hue=\"60\" isEnabled=\"false\"/>"));
+
+    let imported = crate::import_project(&temp_path).expect("reimport EvenOdd + filters");
+    let _ = fs::remove_file(&temp_path);
+    imported.validate().unwrap();
+
+    let imp_els: Vec<&Element> = imported
+        .symbol(&imported.root)
+        .unwrap()
+        .timeline
+        .layers
+        .iter()
+        .flat_map(|l| &l.keyframes)
+        .flat_map(|k| &k.elements)
+        .collect();
+    let imp_path = imp_els
+        .iter()
+        .find_map(|e| match &e.kind {
+            ElementKind::Path { commands, .. } | ElementKind::PaintedPath { commands, .. } => {
+                Some(commands)
+            }
+            _ => None,
+        })
+        .expect("donut path imported");
+    // Verify the two imported closed rings have opposite signed areas so NonZero leaves the center hollow!
+    let subpaths = super::shapes_xml::test_subpath_signed_areas(imp_path);
+    assert_eq!(
+        subpaths.len(),
+        2,
+        "outer + inner ring preserved: {subpaths:?}"
+    );
+    assert!(
+        subpaths[0] * subpaths[1] < 0.0,
+        "outer and inner rings must have opposite winding under NonZero: {subpaths:?}"
+    );
+
+    let imp_inst = imp_els.iter().find(|e| e.name == "inst1").unwrap();
+    assert_eq!(imp_inst.filters.len(), 3);
+    assert!(!imp_inst.filters[0].is_enabled());
+    assert_eq!(imp_inst.filters[0].quality_level(), 3);
+    assert_eq!(
+        imp_inst.filters[1].adjust_color_sliders(),
+        Some((15.0, -20.0, 35.0, -45.0))
+    );
+    assert!(imp_inst.filters[1].is_enabled());
+    assert_eq!(
+        imp_inst.filters[2].adjust_color_sliders(),
+        Some((-10.0, 25.0, -30.0, 60.0))
+    );
+    assert!(!imp_inst.filters[2].is_enabled());
+
+    // 2. Arbitrary non-AdjustColor ColorMatrix must return Err instead of silent zeros.
+    let mut bad_cm_project = Project::blank();
+    bad_cm_project.format_version = 7;
+    bad_cm_project.symbols.push(project.symbols[1].clone());
+    let root_id = bad_cm_project.root.clone();
+    bad_cm_project.symbol_mut(&root_id).unwrap().timeline.layers[0].keyframes[0].elements =
+        vec![Element {
+            id: "bad-cm".into(),
+            kind: ElementKind::Instance {
+                symbol_id: "sym-child".into(),
+                playback: InstancePlayback::Independent,
+            },
+            filters: vec![FilterSpec::ColorMatrix {
+                matrix: [
+                    0.0, 1.0, 0.0, 0.0, 12.0, // arbitrary channel swap + offset
+                    0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ],
+            }],
+            ..Default::default()
+        }];
+    assert!(export_fla_bytes(&bad_cm_project).is_err());
+
+    // 3. Self-overlapping EvenOdd pentagram (winding +2 in center: hollow under EvenOdd, solid under NonZero) must return Err.
+    let mut star_cmds = Vec::new();
+    for step in 0..5 {
+        let idx = (step * 2) % 5;
+        let ang = (idx as f64) * std::f64::consts::TAU / 5.0 - std::f64::consts::FRAC_PI_2;
+        let x = 100.0 + 80.0 * ang.cos();
+        let y = 100.0 + 80.0 * ang.sin();
+        if step == 0 {
+            star_cmds.push(PathCommand::MoveTo { x, y });
+        } else {
+            star_cmds.push(PathCommand::LineTo { x, y });
+        }
+    }
+    star_cmds.push(PathCommand::Close);
+    let mut pentagram_project = Project::blank();
+    pentagram_project.symbols[0].timeline.layers[0].keyframes[0].elements = vec![Element {
+        id: "pentagram".into(),
+        kind: ElementKind::Path {
+            commands: star_cmds,
+            fill: [255, 0, 0, 255],
+            stroke: [0, 0, 0, 0],
+            stroke_width: 0.0,
+            fill_rule: FillRule::EvenOdd,
+        },
+        ..Default::default()
+    }];
+    assert!(export_fla_bytes(&pentagram_project).is_err());
+}
+
+#[test]
+fn io25_48khz_wav_sound_cache_resamples_to_44100_while_preserving_original_wav_asset() {
+    // Synthesize a 1-second 48,000 Hz 16-bit mono WAV (440 Hz sine wave).
+    let src_rate = 48_000u32;
+    let frame_count = 48_000usize;
+    let data_len = (frame_count * 2) as u32;
+    let riff_len = 36 + data_len;
+    let mut wav = Vec::with_capacity(44 + frame_count * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&src_rate.to_le_bytes());
+    wav.extend_from_slice(&(src_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frame_count {
+        let t = (i as f64) / (src_rate as f64);
+        let sample = ((t * 440.0 * std::f64::consts::TAU).sin() * 16_000.0).round() as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+
+    let cache = crate::build_flash_sound_cache(&wav).expect("48kHz WAV builds Flash cache");
+    assert_eq!(cache.format_label, "44kHz 16bit Mono");
+    assert_eq!(cache.sample_count, 44_100);
+    assert_eq!(cache.cache_bytes.len(), 44_100 * 2);
+
+    // Also verify full .fla export preserves original 48kHz WAV bytes in LIBRARY/media/ while writing sampleCount="44100".
+    let mut project = Project::blank();
+    project.format_version = 6;
+    project
+        .resources
+        .push(ResourceUnit::from_bytes("snd-48k", "audio/tone48k.wav", "audio/wav", &wav).unwrap());
+    project.symbols[0].timeline.layers[0].keyframes[0].sound = Some(FrameSound::new("snd-48k"));
+    project.validate().unwrap();
+
+    let fla_bytes = export_fla_bytes(&project).expect("export 48kHz WAV project");
+    let mut archive = ZipArchive::new(Cursor::new(fla_bytes)).unwrap();
+    let mut dom_xml = String::new();
+    archive
+        .by_name("DOMDocument.xml")
+        .unwrap()
+        .read_to_string(&mut dom_xml)
+        .unwrap();
+    assert!(dom_xml.contains("sampleCount=\"44100\""));
+    let mut bundled_wav = Vec::new();
+    archive
+        .by_name("LIBRARY/media/tone48k.wav")
+        .unwrap()
+        .read_to_end(&mut bundled_wav)
+        .unwrap();
+    assert_eq!(
+        bundled_wav, wav,
+        "original 48kHz WAV resource must remain untouched"
+    );
 }

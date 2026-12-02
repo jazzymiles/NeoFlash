@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
@@ -566,31 +566,18 @@ pub(crate) fn load_project_lenient(path: &Path) -> Result<Project, CliError> {
 
 /// Load and strictly validate a `.nflash` project before mutating, compiling, evaluating, or exporting.
 pub(crate) fn load_project_valid(path: &Path) -> Result<Project, CliError> {
-    let (prefix, prefix_len) = peek_file_prefix_8(path, "project")?;
-    if &prefix[..prefix_len] == NFLASH_BUNDLE_MAGIC {
-        let bytes = read_bytes_file_limited(path, MAX_NFLASH_BUNDLE_BYTES, "project bundle")?;
-        return Project::from_nflash_bytes(&bytes).map_err(|e| {
-            CliError::runtime(
-                "invalid_project",
-                format!("Failed loading '{}': {e}", path.display()),
-            )
-        });
-    }
-    if has_nflash_bundle_prefix(&prefix[..prefix_len]) {
-        return Err(CliError::runtime(
-            "invalid_project",
-            format!(
-                "Failed loading '{}': truncated or unsupported NFLASHB1 bundle header",
-                path.display()
-            ),
-        ));
-    }
-    let raw = read_utf8_file_limited(path, MAX_PROJECT_JSON_BYTES, "project")?;
-    Project::from_json(&raw).map_err(|e| {
-        CliError::runtime(
-            "invalid_project",
-            format!("Failed loading '{}': {e}", path.display()),
-        )
+    neoflash_export::read_nflash_project_file(path).map_err(|err| match err {
+        neoflash_export::NflashFileReadError::Io { .. } => {
+            CliError::runtime("io_error", err.to_string())
+        }
+        neoflash_export::NflashFileReadError::LimitExceeded { .. } => {
+            CliError::runtime("resource_limit_exceeded", err.to_string())
+        }
+        neoflash_export::NflashFileReadError::TruncatedBundleHeader { .. }
+        | neoflash_export::NflashFileReadError::Project { .. }
+        | neoflash_export::NflashFileReadError::Import { .. } => {
+            CliError::runtime("invalid_project", err.to_string())
+        }
     })
 }
 
@@ -798,77 +785,26 @@ pub(crate) fn save_project_atomic(project: &mut Project, path: &Path) -> Result<
     })
 }
 
-fn normalize_lexical_abs(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = out.pop();
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    out
-}
-
 /// Returns `true` when `a` and `b` refer to the same file or filesystem alias (identical path,
 /// relative `./` alias, symlink, hardlink, or canonical parent + filename match).
 pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if same_file::is_same_file(a, b).unwrap_or(false) {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
-        && ca == cb
-    {
-        return true;
-    }
-    // Check symlink target when `b` is a symlink whose target matches `a` (even if broken or relative).
-    if let Ok(link_target) = fs::read_link(b) {
-        let resolved_link = if link_target.is_absolute() {
-            link_target
-        } else {
-            b.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .join(link_target)
-        };
-        if same_file::is_same_file(a, &resolved_link).unwrap_or(false)
-            || normalize_lexical_abs(a) == normalize_lexical_abs(&resolved_link)
-        {
-            return true;
-        }
-    }
-    let na = normalize_lexical_abs(a);
-    let nb = normalize_lexical_abs(b);
-    if na == nb {
-        return true;
-    }
-    if let (Some(pa), Some(pb), Some(fa), Some(fb)) =
-        (na.parent(), nb.parent(), na.file_name(), nb.file_name())
-        && fa == fb
-        && same_file::is_same_file(pa, pb).unwrap_or(false)
-    {
-        return true;
-    }
-    false
+    neoflash_export::paths_refer_to_same_file(a, b)
+}
+
+/// Returns `true` when `candidate` refers to `dir` itself or any path inside `dir`.
+pub(crate) fn path_is_inside_dir(candidate: &Path, dir: &Path) -> bool {
+    neoflash_export::path_is_inside_dir(candidate, dir)
 }
 
 pub(crate) fn parse_color(raw: &str) -> Result<Color, CliError> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return Err(CliError::usage(
+                "invalid_color",
+                format!("Invalid hex color '{raw}'"),
+            ));
+        }
         match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).map_err(bad_color(raw))? * 17;

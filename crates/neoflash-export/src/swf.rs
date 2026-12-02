@@ -15,9 +15,9 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use neoflash_core::{
     BlendMode, Color, ColorTransform, Easing, Element, ElementKind, FillRule, FilterSpec,
-    FrameLabelType, FrameSound, GradientKind, GradientPaint, GradientSpread, LayerRole,
-    ObjectEvent, ObjectScript, PathCommand, Project, ScriptLanguage, SoundEffect, SoundSync,
-    Symbol, SymbolKind, TextAlign, Timeline, TweenKind, flatten_scenes_with_ranges,
+    FrameLabelType, FrameSound, GradientKind, GradientPaint, GradientSpread, InstancePlayback,
+    Layer, LayerRole, ObjectEvent, ObjectScript, PathCommand, Project, ScriptLanguage, SoundEffect,
+    SoundSync, Symbol, SymbolKind, TextAlign, Timeline, TweenKind, flatten_scenes_with_ranges,
     transform_matrix,
 };
 pub use neoflash_import::{
@@ -253,7 +253,7 @@ pub enum SwfCompression {
     /// Zlib-compressed `CWS` container (SWF 6+).
     #[default]
     DeflateCws,
-    /// LZMA-compressed `ZWS` container (bumps header version byte to at least 13).
+    /// LZMA-compressed `ZWS` container (requires SWF version >= 13).
     LzmaZws,
 }
 
@@ -262,6 +262,9 @@ pub enum SwfCompression {
 pub struct SwfPublishOptions {
     pub profile: SwfPublishProfile,
     pub compression: SwfCompression,
+    /// Optional explicit SWF container version override (must be `>= profile.swf_version()`, and `>= 13` for `LzmaZws`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swf_version_override: Option<u8>,
     /// Bake Motion, IK, Puppet, 3D, or incompatible Shape tween spans into frame-by-frame placements.
     pub bake_unsupported_tweens: bool,
     /// Expand variable-width strokes into closed filled contours.
@@ -277,6 +280,7 @@ impl Default for SwfPublishOptions {
         Self {
             profile: SwfPublishProfile::FlashPlayer10Avm2,
             compression: SwfCompression::DeflateCws,
+            swf_version_override: None,
             bake_unsupported_tweens: true,
             expand_variable_width_strokes: true,
             outline_text: false,
@@ -292,6 +296,15 @@ impl SwfPublishOptions {
         Self {
             profile,
             ..Self::default()
+        }
+    }
+
+    /// Effective SWF format version written to the movie header.
+    #[must_use]
+    pub const fn effective_swf_version(&self) -> u8 {
+        match self.swf_version_override {
+            Some(version) => version,
+            None => self.profile.swf_version(),
         }
     }
 }
@@ -743,7 +756,8 @@ pub(super) fn swf_text_outline_issue(element: &Element) -> Option<String> {
 }
 
 pub(super) fn strip_as_extension_ci(name: &str) -> &str {
-    if name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".as") {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".as") {
         &name[..name.len() - 3]
     } else {
         name
@@ -1039,8 +1053,8 @@ pub(super) fn expand_swf_includes_recursive(
     Ok(())
 }
 
-pub(super) fn expand_swf_includes(
-    project: &Project,
+pub(super) fn expand_swf_includes_with_map(
+    files: &BTreeMap<String, Result<String, String>>,
     language: ScriptLanguage,
     base_path: &str,
     source: &str,
@@ -1053,7 +1067,6 @@ pub(super) fn expand_swf_includes(
     {
         return Ok(clean_source.to_owned());
     }
-    let files = swf_collect_include_map(project);
     let mut out = String::with_capacity(clean_source.len());
     let norm_base = base_path
         .trim()
@@ -1069,11 +1082,29 @@ pub(super) fn expand_swf_includes(
         clean_source,
         language,
         &norm_base,
-        &files,
+        files,
         &mut stack,
         &mut out,
     )?;
     Ok(out)
+}
+
+pub(super) fn expand_swf_includes(
+    project: &Project,
+    language: ScriptLanguage,
+    base_path: &str,
+    source: &str,
+) -> Result<String, String> {
+    let clean_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if !clean_source
+        .as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"include"))
+    {
+        return Ok(clean_source.to_owned());
+    }
+    let files = swf_collect_include_map(project);
+    expand_swf_includes_with_map(&files, language, base_path, source)
 }
 
 fn collect_included_paths_from_script(
@@ -1121,8 +1152,16 @@ fn collect_included_paths_from_script(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn swf_collect_included_source_paths(project: &Project) -> BTreeSet<String> {
     let files = swf_collect_include_map(project);
+    swf_collect_included_source_paths_with_map(project, &files)
+}
+
+pub(super) fn swf_collect_included_source_paths_with_map(
+    project: &Project,
+    files: &BTreeMap<String, Result<String, String>>,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for src in &project.sources {
         if matches!(
@@ -1146,7 +1185,7 @@ pub(super) fn swf_collect_included_source_paths(project: &Project) -> BTreeSet<S
                 &src.source,
                 src.language,
                 &norm_base,
-                &files,
+                files,
                 &mut stack,
                 &mut out,
             );
@@ -1159,7 +1198,7 @@ pub(super) fn swf_collect_included_source_paths(project: &Project) -> BTreeSet<S
                 &fs.script.source,
                 fs.script.language,
                 "",
-                &files,
+                files,
                 &mut stack,
                 &mut out,
             );
@@ -1173,7 +1212,7 @@ pub(super) fn swf_collect_included_source_paths(project: &Project) -> BTreeSet<S
                             &os.script.source,
                             os.script.language,
                             "",
-                            &files,
+                            files,
                             &mut stack,
                             &mut out,
                         );
@@ -1185,6 +1224,24 @@ pub(super) fn swf_collect_included_source_paths(project: &Project) -> BTreeSet<S
     out
 }
 
+#[cfg(test)]
+pub(super) fn swf_script_compilation_issue(
+    project: &Project,
+    language: ScriptLanguage,
+    base_path: &str,
+    source: &str,
+    allow_package_file: bool,
+    is_clip_or_button: bool,
+) -> Option<String> {
+    PreparedSwfProjectScripts::prepare(project).validate_script_source(
+        language,
+        base_path,
+        source,
+        allow_package_file,
+        is_clip_or_button,
+    )
+}
+
 pub(super) fn as3_source_declares_package_or_class(source: &str) -> bool {
     let Ok(tokens) = tokenize_swf_script(source) else {
         return false;
@@ -1193,41 +1250,6 @@ pub(super) fn as3_source_declares_package_or_class(source: &str) -> bool {
         || tokens
             .iter()
             .any(|t| matches!(t, SwfToken::Ident(kw) if kw == "class" || kw == "interface"))
-}
-
-pub(super) fn swf_script_compilation_issue(
-    project: &Project,
-    language: ScriptLanguage,
-    base_path: &str,
-    source: &str,
-    external_source: bool,
-    is_object_script: bool,
-) -> Option<String> {
-    match language {
-        ScriptLanguage::JavaScript | ScriptLanguage::TypeScript => {
-            Some(format!("{language:?} is not supported by the SWF compiler"))
-        }
-        ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
-            let expanded = match expand_swf_includes(project, language, base_path, source) {
-                Ok(s) => s,
-                Err(err) => return Some(err),
-            };
-            compile_avm1_actions_mode(&expanded, is_object_script).err()
-        }
-        ScriptLanguage::ActionScript3 => {
-            if is_object_script {
-                return Some(
-                    "AS3 does not allow inline object scripts on symbol/button instances"
-                        .to_owned(),
-                );
-            }
-            let expanded = match expand_swf_includes(project, language, base_path, source) {
-                Ok(s) => s,
-                Err(err) => return Some(err),
-            };
-            try_compile_avm2_source_in_project(Some(project), &expanded, external_source).err()
-        }
-    }
 }
 
 pub(super) fn push_swf_layout_issue(
@@ -1381,7 +1403,22 @@ fn compile_swf_document(
         return Err(ExportError::MissingRootSymbol(project.root.clone()));
     }
 
-    let mut report = preflight_swf_with_strict(project, options, strict);
+    let published_visibility_cow: std::borrow::Cow<'_, Project> = if project.uses_format_15() {
+        let mut published = project.clone();
+        published.apply_publish_layer_visibility();
+        std::borrow::Cow::Owned(published)
+    } else {
+        std::borrow::Cow::Borrowed(project)
+    };
+    let mut project_cow = crate::strip_skipped_foreign_scripts(published_visibility_cow.as_ref());
+    let prepared_scripts = PreparedSwfProjectScripts::prepare(project_cow.as_ref());
+
+    let mut report = preflight::preflight_swf_publish_inner_with_prepared(
+        published_visibility_cow.as_ref(),
+        options,
+        strict,
+        Some(&prepared_scripts),
+    );
     if let Some(first) = report
         .items
         .iter()
@@ -1398,10 +1435,6 @@ fn compile_swf_document(
         });
     }
 
-    let mut project_cow = crate::strip_skipped_foreign_scripts(project);
-    if project_cow.uses_format_15() {
-        project_cow.to_mut().apply_publish_layer_visibility();
-    }
     if crate::video_frames::has_layers(&project_cow) {
         crate::video_frames::prepare(project_cow.to_mut(), None)?;
     }
@@ -1434,7 +1467,7 @@ fn compile_swf_document(
         }
     }
 
-    let included_source_paths = swf_collect_included_source_paths(project);
+    let included_source_paths = &prepared_scripts.included_source_paths;
 
     // Emit ExportAssets (tag 56) & DoInitAction (tag 59) for AVM1
     if !options.profile.is_avm2() {
@@ -1457,14 +1490,18 @@ fn compile_swf_document(
                     if included_source_paths.contains(&norm_src_lower) {
                         continue;
                     }
-                    let expanded =
-                        expand_swf_includes(project, src.language, &src.path, &src.source)
-                            .map_err(|err| {
-                                ExportError::Options(format!(
-                                    "AVM1 source '{}' include failed: {err}",
-                                    src.path
-                                ))
-                            })?;
+                    let expanded = expand_swf_includes_with_map(
+                        &prepared_scripts.include_map,
+                        src.language,
+                        &src.path,
+                        &src.source,
+                    )
+                    .map_err(|err| {
+                        ExportError::Options(format!(
+                            "AVM1 source '{}' include failed: {err}",
+                            src.path
+                        ))
+                    })?;
                     let actions = compile_avm1_actions(&expanded).map_err(|err| {
                         ExportError::Options(format!(
                             "AVM1 source '{}' failed to compile: {err}",
@@ -1507,31 +1544,29 @@ fn compile_swf_document(
         let root_as3_scripts = collect_expanded_as3_frame_scripts(project, &root_timeline)?;
 
         let mut defined_qnames: BTreeSet<String> = BTreeSet::new();
-        for src in &project.sources {
-            if src.language == ScriptLanguage::ActionScript3 {
-                let norm_src_lower = src
-                    .path
-                    .trim()
-                    .replace('\\', "/")
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase();
-                let expanded = expand_swf_includes(project, src.language, &src.path, &src.source)
-                    .map_err(|err| {
-                    ExportError::Options(format!("AS3 source '{}' include failed: {err}", src.path))
-                })?;
-                if included_source_paths.contains(&norm_src_lower)
-                    && !as3_source_declares_package_or_class(&expanded)
-                {
+        for (idx, src) in project.sources.iter().enumerate() {
+            if src.language == ScriptLanguage::ActionScript3
+                && let Some(prep) = prepared_scripts.as3_sources_by_idx.get(&idx)
+            {
+                if let Err(err) = &prep.expanded {
+                    return Err(ExportError::Options(format!(
+                        "AS3 source '{}' include failed: {err}",
+                        src.path
+                    )));
+                }
+                if prep.is_included_snippet {
                     continue;
                 }
-                let fallback = strip_as_extension_ci(src.path.rsplit('/').next().unwrap_or("Main"));
-                let spec =
-                    parse_as3_source_to_spec_strict(&expanded, fallback, true).map_err(|err| {
-                        ExportError::Options(format!(
+                let spec = match &prep.parsed_spec {
+                    Some(Ok(spec)) => spec.clone(),
+                    Some(Err(err)) => {
+                        return Err(ExportError::Options(format!(
                             "AS3 source '{}' failed to parse: {err}",
                             src.path
-                        ))
-                    })?;
+                        )));
+                    }
+                    None => unreachable!(),
+                };
                 let qname = spec_qname(&spec);
                 if defined_qnames.insert(qname.clone()) {
                     compiler.avm2_classes.push(spec);
@@ -1695,7 +1730,11 @@ fn compile_swf_document(
 
     body.bytes(&compiler.root_tags.buf);
 
-    let swf_bytes = wrap_swf_container(&body.buf, options.profile, options.compression)?;
+    let swf_bytes = wrap_swf_container(
+        &body.buf,
+        options.effective_swf_version(),
+        options.compression,
+    )?;
     for (family, face) in compiler.outline_fonts.substitutions {
         report.push(
             "swf_outline_font_substituted",

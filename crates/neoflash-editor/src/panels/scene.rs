@@ -149,7 +149,7 @@ impl Editor {
         let ctx = ui.ctx().clone();
         let mut state: ScenePanelState = ctx.data(|d| d.get_temp(state_id())).unwrap_or_default();
         let w = ui.available_width();
-        ui.add(c::Search::new(&mut state.filter, "Find scene").width(w));
+        super::dialog_helpers::show_search_field(ui, &mut state.filter, "Find scene", Some(w));
         let scenes = self.scene_list();
         let current = self.current_scene().to_owned();
         let query = state.filter.trim().to_lowercase();

@@ -610,9 +610,7 @@ impl SwfBytecodePlayer {
                 .is_some_and(|o| o.props.contains_key("__display_target__"));
             if has_disp_target && !live_oids.contains(&c_oid) {
                 self.detach_avm2_child_oid(c_oid);
-                if let Some(co) = self.avm1_objects.get_mut(c_oid) {
-                    co.props.remove("__display_target__");
-                }
+                self.clear_avm2_subtree_display_target(c_oid);
             }
         }
 

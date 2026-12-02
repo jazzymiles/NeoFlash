@@ -888,6 +888,7 @@ fn t192_publish_swf_profiles_compressions_and_bytecode_execution() {
         let opts = SwfPublishOptions {
             profile: SwfPublishProfile::FlashPlayer8Avm1,
             compression,
+            swf_version_override: (compression == SwfCompression::LzmaZws).then_some(13),
             outline_text: true,
             ..SwfPublishOptions::default()
         };

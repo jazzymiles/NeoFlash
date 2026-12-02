@@ -64,6 +64,14 @@ pub(crate) struct Function {
     pub(crate) declaration: bool,
 }
 
+pub(crate) fn qualified_expr_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(name) => Some(name.clone()),
+        Expr::Member(base, name) => Some(format!("{}.{name}", qualified_expr_name(base)?)),
+        _ => None,
+    }
+}
+
 pub(crate) fn dotted_const_ref(expr: &Expr) -> Option<Vec<String>> {
     match expr {
         Expr::Name(name) if !matches!(name.as_str(), "this" | "super" | "arguments") => {

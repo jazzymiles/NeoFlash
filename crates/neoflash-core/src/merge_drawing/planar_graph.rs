@@ -224,6 +224,42 @@ impl SegmentBvh {
             && pt[1] <= node.max[1] + radius
     }
 
+    pub(super) fn tighten_min_dist(
+        &self,
+        mid: [f64; 2],
+        min_dist: &mut f64,
+        mut segment_at: impl FnMut(usize) -> Option<([f64; 2], [f64; 2])>,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if !Self::node_within_dist(node, mid, *min_dist) {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.start as usize;
+                let end = start + node.count as usize;
+                for &other_idx in &self.indices[start..end] {
+                    if let Some((oa, ob)) = segment_at(other_idx) {
+                        let (_, d) = point_to_segment_projection(mid, oa, ob);
+                        if d > 1e-9 && d < *min_dist {
+                            *min_dist = d;
+                        }
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.right;
+                stack[sp + 1] = node.left;
+                sp += 2;
+            }
+        }
+    }
+
     pub(super) fn any_within_distance(
         &self,
         segments: &[([f64; 2], [f64; 2])],
@@ -381,7 +417,7 @@ impl PlanarGraph {
         let n = raw_segments.len();
         let mut params: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; n];
 
-        // 1. Sweep-line sorted by segment min_x so we only test pairs whose X-intervals overlap.
+        // 1. 2D BVH intersection query preserving canonical `(first, second)` pair orientation (`ED-24`).
         let seg_bounds: Vec<([f64; 2], [f64; 2])> = raw_segments
             .iter()
             .map(|&(a0, a1)| {
@@ -391,31 +427,45 @@ impl PlanarGraph {
                 )
             })
             .collect();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_unstable_by(|&i, &j| {
-            seg_bounds[i].0[0]
-                .total_cmp(&seg_bounds[j].0[0])
-                .then(i.cmp(&j))
-        });
-
+        let seg_bvh = SegmentBvh::from_segments(raw_segments);
         let pad = SNAP_EPS * 2.0;
-        for (idx_a, &i) in order.iter().enumerate() {
-            let (a_min, a_max) = seg_bounds[i];
-            let x_limit = a_max[0] + pad;
-            for &j in &order[(idx_a + 1)..] {
-                let (b_min, b_max) = seg_bounds[j];
-                if b_min[0] > x_limit {
-                    break;
-                }
-                if a_min[1] - pad > b_max[1] || a_max[1] + pad < b_min[1] {
+        let mut cand_js: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if seg_bvh.nodes.is_empty() {
+                break;
+            }
+            let bounds_i = seg_bounds[i];
+            cand_js.clear();
+            let mut stack = [0u32; 64];
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let node = &seg_bvh.nodes[stack[sp] as usize];
+                if !bounds_overlap((node.min, node.max), bounds_i, pad) {
                     continue;
                 }
-                let (first, second) = if i < j { (i, j) } else { (j, i) };
-                let (a0, a1) = raw_segments[first];
-                let (b0, b1) = raw_segments[second];
+                if node.count > 0 {
+                    let start = node.start as usize;
+                    let end = start + node.count as usize;
+                    for &j in &seg_bvh.indices[start..end] {
+                        if j > i && bounds_overlap(bounds_i, seg_bounds[j], pad) {
+                            cand_js.push(j);
+                        }
+                    }
+                } else if sp + 2 <= stack.len() {
+                    stack[sp] = node.right;
+                    stack[sp + 1] = node.left;
+                    sp += 2;
+                }
+            }
+            cand_js.sort_unstable();
+            cand_js.dedup();
+            let (a0, a1) = raw_segments[i];
+            for &j in &cand_js {
+                let (b0, b1) = raw_segments[j];
                 for (t, u) in segment_intersections(a0, a1, b0, b1) {
-                    params[first].push(t);
-                    params[second].push(u);
+                    params[i].push(t);
+                    params[j].push(u);
                 }
             }
         }
@@ -480,14 +530,10 @@ impl PlanarGraph {
         unique_initial.sort_unstable();
         unique_initial.dedup();
 
-        // 3. Split any edge that passes within SNAP_EPS of an existing canonical vertex using
-        // X-sorted vertices to avoid scanning vertices outside the edge's expanded AABB.
-        let mut verts_by_x: Vec<(f64, usize)> = vertices
-            .iter()
-            .enumerate()
-            .map(|(idx, pt)| (pt[0], idx))
-            .collect();
-        verts_by_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        // 3. Split any edge that passes within SNAP_EPS of an existing canonical vertex using a
+        // 2D BVH over `vertices` (`ED-24`).
+        let vert_boxes: Vec<([f64; 2], [f64; 2])> = vertices.iter().map(|&pt| (pt, pt)).collect();
+        let vert_bvh = SegmentBvh::from_segments(&vert_boxes);
 
         let mut edges: Vec<(usize, usize)> = Vec::with_capacity(unique_initial.len());
         let mut initial_split_chains: Vec<Vec<usize>> = Vec::with_capacity(unique_initial.len());
@@ -503,22 +549,42 @@ impl PlanarGraph {
             let max_x = a[0].max(b[0]) + SNAP_EPS;
             let min_y = a[1].min(b[1]) - SNAP_EPS;
             let max_y = a[1].max(b[1]) + SNAP_EPS;
-            let start = verts_by_x.partition_point(|&(x, _)| x < min_x);
             let mut splits: Vec<(f64, usize)> = vec![(0.0, u), (1.0, v)];
-            for &(x, w_idx) in &verts_by_x[start..] {
-                if x > max_x {
-                    break;
-                }
-                if w_idx == u || w_idx == v {
-                    continue;
-                }
-                let w_pt = vertices[w_idx];
-                if w_pt[1] < min_y || w_pt[1] > max_y {
-                    continue;
-                }
-                let (t, d) = point_to_segment_projection(w_pt, a, b);
-                if d <= SNAP_EPS && t > PARAM_EPS && t < 1.0 - PARAM_EPS {
-                    splits.push((t, w_idx));
+            if !vert_bvh.nodes.is_empty() {
+                let search_bounds = ([min_x, min_y], [max_x, max_y]);
+                let mut stack = [0u32; 64];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let node = &vert_bvh.nodes[stack[sp] as usize];
+                    if !bounds_overlap((node.min, node.max), search_bounds, 0.0) {
+                        continue;
+                    }
+                    if node.count > 0 {
+                        let start = node.start as usize;
+                        let end = start + node.count as usize;
+                        for &w_idx in &vert_bvh.indices[start..end] {
+                            if w_idx == u || w_idx == v {
+                                continue;
+                            }
+                            let w_pt = vertices[w_idx];
+                            if w_pt[0] < min_x
+                                || w_pt[0] > max_x
+                                || w_pt[1] < min_y
+                                || w_pt[1] > max_y
+                            {
+                                continue;
+                            }
+                            let (t, d) = point_to_segment_projection(w_pt, a, b);
+                            if d <= SNAP_EPS && t > PARAM_EPS && t < 1.0 - PARAM_EPS {
+                                splits.push((t, w_idx));
+                            }
+                        }
+                    } else if sp + 2 <= stack.len() {
+                        stack[sp] = node.right;
+                        stack[sp + 1] = node.left;
+                        sp += 2;
+                    }
                 }
             }
             splits.sort_by(|x, y| {
@@ -612,63 +678,15 @@ impl PlanarGraph {
         let ny = dx / len;
 
         let mut min_dist: f64 = 0.2;
-        if !self.edge_bvh.nodes.is_empty() {
-            let mut stack = [0u32; 64];
-            let mut sp = 1usize;
-            while sp > 0 {
-                sp -= 1;
-                let node = &self.edge_bvh.nodes[stack[sp] as usize];
-                if !SegmentBvh::node_within_dist(node, mid, min_dist) {
-                    continue;
-                }
-                if node.count > 0 {
-                    let start = node.start as usize;
-                    let end = start + node.count as usize;
-                    for &other_idx in &self.edge_bvh.indices[start..end] {
-                        if other_idx == edge_idx {
-                            continue;
-                        }
-                        let (ou, ov) = self.edges[other_idx];
-                        let (_, d) =
-                            point_to_segment_projection(mid, self.vertices[ou], self.vertices[ov]);
-                        if d > 1e-9 && d < min_dist {
-                            min_dist = d;
-                        }
-                    }
-                } else if sp + 2 <= stack.len() {
-                    stack[sp] = node.right;
-                    stack[sp + 1] = node.left;
-                    sp += 2;
-                }
-            }
-        }
-        if let Some((segs, bvh)) = context
-            && !bvh.nodes.is_empty()
-        {
-            let mut stack = [0u32; 64];
-            let mut sp = 1usize;
-            while sp > 0 {
-                sp -= 1;
-                let node = &bvh.nodes[stack[sp] as usize];
-                if !SegmentBvh::node_within_dist(node, mid, min_dist) {
-                    continue;
-                }
-                if node.count > 0 {
-                    let start = node.start as usize;
-                    let end = start + node.count as usize;
-                    for &other_idx in &bvh.indices[start..end] {
-                        let (oa, ob) = segs[other_idx];
-                        let (_, d) = point_to_segment_projection(mid, oa, ob);
-                        if d > 1e-9 && d < min_dist {
-                            min_dist = d;
-                        }
-                    }
-                } else if sp + 2 <= stack.len() {
-                    stack[sp] = node.right;
-                    stack[sp + 1] = node.left;
-                    sp += 2;
-                }
-            }
+        self.edge_bvh
+            .tighten_min_dist(mid, &mut min_dist, |other_idx| {
+                (other_idx != edge_idx).then(|| {
+                    let (ou, ov) = self.edges[other_idx];
+                    (self.vertices[ou], self.vertices[ov])
+                })
+            });
+        if let Some((segs, bvh)) = context {
+            bvh.tighten_min_dist(mid, &mut min_dist, |other_idx| Some(segs[other_idx]));
         }
         let delta = (min_dist * 0.25).clamp(1e-7, 0.05);
         let p_left = [mid[0] + nx * delta, mid[1] + ny * delta];
@@ -754,18 +772,16 @@ pub(super) fn cull_and_clip_union_segments_with_map(
     }
 
     let n_rings = rings.len();
-    // Sort ring indices by min_x for fast non-local overlap lookup.
-    let mut rings_by_x: Vec<(f64, usize)> = ring_bboxes
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, b)| b.map(|(min, _)| (min[0], idx)))
-        .collect();
-    rings_by_x.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let max_ring_width = ring_bboxes
-        .iter()
-        .flatten()
-        .map(|(min, max)| max[0] - min[0])
-        .fold(0.0_f64, f64::max);
+    // Build a 2D AABB BVH over ring bounds so wide contours never defeat Y locality (`ED-24`).
+    let mut ring_boxes: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(n_rings);
+    let mut box_to_ring: Vec<usize> = Vec::with_capacity(n_rings);
+    for (idx, b) in ring_bboxes.iter().enumerate() {
+        if let Some(bbox) = *b {
+            ring_boxes.push(bbox);
+            box_to_ring.push(idx);
+        }
+    }
+    let ring_bvh = SegmentBvh::from_segments(&ring_boxes);
 
     let point_deep_inside_ring =
         |pt: [f64; 2], other_ring: &[[f64; 2]], other_bbox: ([f64; 2], [f64; 2])| -> bool {
@@ -871,29 +887,42 @@ pub(super) fn cull_and_clip_union_segments_with_map(
                 }
             }
 
-            // 2. Check any non-local rings whose X-interval can overlap `[a_min[0], a_max[0]]`.
-            let search_min_x = a_min[0] - max_ring_width - SNAP_EPS * 2.0;
-            let search_max_x = a_max[0] + SNAP_EPS * 2.0;
-            let start = rings_by_x.partition_point(|&(x, _)| x < search_min_x);
-            for &(x, other_idx) in &rings_by_x[start..] {
-                if x > search_max_x {
-                    break;
-                }
-                if other_idx.abs_diff(r_idx) <= local_window {
-                    continue;
-                }
-                if let Some(other_bbox) = ring_bboxes[other_idx]
-                    && segment_strictly_inside_ring(
-                        a0,
-                        a1,
-                        a_min,
-                        a_max,
-                        &rings[other_idx],
-                        other_bbox,
-                    )
-                {
-                    r_edges.push(None);
-                    continue 'edge_loop;
+            // 2. Check any non-local rings whose 2D AABB overlaps `(a_min, a_max)` (`ED-24`).
+            if !ring_bvh.nodes.is_empty() {
+                let mut stack = [0u32; 64];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let node = &ring_bvh.nodes[stack[sp] as usize];
+                    if !bounds_overlap((node.min, node.max), (a_min, a_max), 0.0) {
+                        continue;
+                    }
+                    if node.count > 0 {
+                        let start = node.start as usize;
+                        let end = start + node.count as usize;
+                        for &box_idx in &ring_bvh.indices[start..end] {
+                            let other_idx = box_to_ring[box_idx];
+                            if other_idx.abs_diff(r_idx) <= local_window {
+                                continue;
+                            }
+                            let other_bbox = ring_boxes[box_idx];
+                            if segment_strictly_inside_ring(
+                                a0,
+                                a1,
+                                a_min,
+                                a_max,
+                                &rings[other_idx],
+                                other_bbox,
+                            ) {
+                                r_edges.push(None);
+                                continue 'edge_loop;
+                            }
+                        }
+                    } else if sp + 2 <= stack.len() {
+                        stack[sp] = node.right;
+                        stack[sp + 1] = node.left;
+                        sp += 2;
+                    }
                 }
             }
 
@@ -955,12 +984,8 @@ pub(super) fn build_snapped_rings(
     snapped
 }
 
-/// Dissolve a multi-contour fill (such as a Brush stroke composed of overlapping circles/quads/triangles)
-/// into its exterior boundary shells and interior holes.
-pub(super) fn dissolve_rings_to_islands(
-    rings: &[Vec<[f64; 2]>],
-    fill_rule: FillRule,
-) -> Vec<Vec<PathCommand>> {
+/// Shared boundary-cycle extraction across `dissolve_rings_to_islands` and `fill_boundary_segments`.
+fn extract_boundary_cycles(rings: &[Vec<[f64; 2]>], fill_rule: FillRule) -> Vec<Vec<[f64; 2]>> {
     if rings.is_empty() {
         return Vec::new();
     }
@@ -982,8 +1007,7 @@ pub(super) fn dissolve_rings_to_islands(
             boundary_half_edges.push((v, u));
         }
     }
-    let cycles = trace_half_edge_cycles(&graph.vertices, &boundary_half_edges);
-    let traced_rings: Vec<Vec<[f64; 2]>> = cycles
+    trace_half_edge_cycles(&graph.vertices, &boundary_half_edges)
         .into_iter()
         .map(|cycle| {
             cycle
@@ -991,8 +1015,19 @@ pub(super) fn dissolve_rings_to_islands(
                 .map(|he_idx| graph.vertices[boundary_half_edges[he_idx].0])
                 .collect()
         })
-        .collect();
-    assemble_shells_and_holes(traced_rings)
+        .collect()
+}
+
+/// Dissolve a multi-contour fill (such as a Brush stroke composed of overlapping circles/quads/triangles)
+/// into its exterior boundary shells and interior holes.
+pub(super) fn dissolve_rings_to_islands(
+    rings: &[Vec<[f64; 2]>],
+    fill_rule: FillRule,
+) -> Vec<Vec<PathCommand>> {
+    if rings.is_empty() {
+        return Vec::new();
+    }
+    assemble_shells_and_holes(extract_boundary_cycles(rings, fill_rule))
 }
 
 /// Only edges separating filled and unfilled space are fill boundaries. A compound path can
@@ -1003,36 +1038,11 @@ pub(super) fn fill_boundary_segments(
     rings: &[Vec<[f64; 2]>],
     fill_rule: FillRule,
 ) -> Vec<([f64; 2], [f64; 2])> {
-    let (culled_segments, ring_map) = cull_and_clip_union_segments_with_map(rings, fill_rule);
-    let (graph, seg_chains) = PlanarGraph::from_segments_with_chains(&culled_segments);
-    let snapped_rings = build_snapped_rings(rings, &ring_map, 0, &graph.vertices, &seg_chains);
-    let prepared = PreparedRings::new(&snapped_rings, fill_rule);
-    let boundary_half_edges: Vec<_> = graph
-        .edges
-        .iter()
-        .enumerate()
-        .filter_map(|(edge_idx, &(u, v))| {
-            let (left, right) = graph.probe_points(edge_idx)?;
-            let left_in = prepared.contains(left);
-            let right_in = prepared.contains(right);
-            match (left_in, right_in) {
-                (true, false) => Some((u, v)),
-                (false, true) => Some((v, u)),
-                _ => None,
-            }
-        })
-        .collect();
-    let rings: Vec<_> = trace_half_edge_cycles(&graph.vertices, &boundary_half_edges)
+    let simplified: Vec<_> = extract_boundary_cycles(rings, fill_rule)
         .into_iter()
-        .map(|cycle| {
-            let ring: Vec<_> = cycle
-                .into_iter()
-                .map(|index| graph.vertices[boundary_half_edges[index].0])
-                .collect();
-            simplify_ring_collinear(&ring)
-        })
+        .map(|ring| simplify_ring_collinear(&ring))
         .collect();
-    rings_to_segments(&rings)
+    rings_to_segments(&simplified)
 }
 
 /// A stroke following a fill's boundary does not cross it at every contour vertex. Require full

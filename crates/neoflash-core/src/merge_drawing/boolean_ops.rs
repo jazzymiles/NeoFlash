@@ -862,13 +862,69 @@ pub(super) fn build_combined_shape_element(
 ///   shape.
 /// - `Xor` (`Crop`): clips each underlying selected shape to the top-most selected shape's
 ///   boundary (`Intersection` of each underlying shape with the top-most shape).
-pub fn combine_elements_boolean(
+fn linear_commands_to_rings(pieces: &[Vec<PathCommand>]) -> Vec<Vec<[f64; 2]>> {
+    let mut rings = Vec::new();
+    for cmds in pieces {
+        let mut cur: Vec<[f64; 2]> = Vec::new();
+        let flush = |cur: &mut Vec<[f64; 2]>, rings: &mut Vec<Vec<[f64; 2]>>| {
+            if cur.len() >= 2 && dist_sq(cur[0], *cur.last().unwrap()) <= SNAP_EPS * SNAP_EPS {
+                cur.pop();
+            }
+            if cur.len() >= 3 && signed_ring_area(cur).abs() > AREA_EPS {
+                rings.push(std::mem::take(cur));
+            } else {
+                cur.clear();
+            }
+        };
+        for cmd in cmds {
+            match *cmd {
+                PathCommand::MoveTo { x, y } => {
+                    flush(&mut cur, &mut rings);
+                    cur.push([x, y]);
+                }
+                PathCommand::LineTo { x, y } => {
+                    let p = [x, y];
+                    if cur
+                        .last()
+                        .is_none_or(|&prev| dist_sq(prev, p) > SNAP_EPS * SNAP_EPS)
+                    {
+                        cur.push(p);
+                    }
+                }
+                PathCommand::QuadraticTo { x, y, .. } | PathCommand::CubicTo { x, y, .. } => {
+                    let p = [x, y];
+                    if cur
+                        .last()
+                        .is_none_or(|&prev| dist_sq(prev, p) > SNAP_EPS * SNAP_EPS)
+                    {
+                        cur.push(p);
+                    }
+                }
+                PathCommand::Close => {
+                    flush(&mut cur, &mut rings);
+                }
+            }
+        }
+        flush(&mut cur, &mut rings);
+    }
+    rings
+}
+
+/// Fallible boolean Combine across two or more selected elements (`ED-22`).
+///
+/// Propagates [`GeometryError`] when any input path exceeds flattening limits or any output
+/// element would exceed [`MAX_PATH_COMMANDS`] (instead of returning `Ok(vec![])` and erasing
+/// selected artwork), while keeping multi-step `Union`/`Intersection` intermediates in ring
+/// representation and returning `Ok(vec![])` for genuinely empty `Intersection`/`Difference`/`Crop`.
+pub fn try_combine_elements_boolean(
     selected: &[Element],
     op: BooleanOp,
     crop_by_top: bool,
-) -> Option<Vec<Element>> {
+) -> Result<Vec<Element>, GeometryError> {
     if selected.len() < 2 {
-        return None;
+        return Err(GeometryError::InvalidPath(
+            "Combine objects requires at least two closed vector shapes.".into(),
+        ));
     }
     let fallback_merge_stroke: Option<(Element, StrokePaint)> = selected
         .iter()
@@ -878,37 +934,47 @@ pub fn combine_elements_boolean(
             sp.width *= transform_scale_factor(&el.transform);
             Some(((*el).clone(), sp))
         });
-    let closed_non_merge_stroke_count = selected
-        .iter()
-        .filter(|el| {
-            !is_merge_stroke(el)
-                && element_world_commands(el)
-                    .is_some_and(|(cmds, _)| !flatten_closed_rings(&cmds).is_empty())
-        })
-        .count();
 
-    let mut shapes = Vec::with_capacity(selected.len());
+    let mut parsed = Vec::with_capacity(selected.len());
+    let mut closed_non_merge_stroke_count = 0usize;
     for el in selected {
-        if closed_non_merge_stroke_count >= 2 && is_merge_stroke(el) {
+        let is_ms = is_merge_stroke(el);
+        let Some((cmds, rule)) = element_world_commands(el) else {
+            return Err(GeometryError::InvalidPath(
+                "Combine objects requires closed vector shapes.".into(),
+            ));
+        };
+        validate_path_commands(&cmds)?;
+        let rings = checked_flatten_closed_rings(&cmds)?;
+        if !is_ms && !rings.is_empty() {
+            closed_non_merge_stroke_count += 1;
+        }
+        parsed.push((el, is_ms, rings, rule));
+    }
+
+    let mut shapes = Vec::with_capacity(parsed.len());
+    for (el, is_ms, rings, rule) in parsed {
+        if closed_non_merge_stroke_count >= 2 && is_ms {
             continue;
         }
-        let (cmds, rule) = element_world_commands(el)?;
-        let rings = flatten_closed_rings(&cmds);
         if rings.is_empty() {
             if closed_non_merge_stroke_count >= 2 {
                 continue;
             }
-            return None;
+            return Err(GeometryError::InvalidPath(
+                "Combine objects requires at least two closed vector shapes.".into(),
+            ));
         }
         shapes.push((el, rings, rule));
     }
     if shapes.len() < 2 {
-        return None;
+        return Err(GeometryError::InvalidPath(
+            "Combine objects requires at least two closed vector shapes.".into(),
+        ));
     }
 
     if crop_by_top || op == BooleanOp::Difference {
-        let (top_el, top_rings, top_rule) = shapes.pop()?;
-        let _ = top_el;
+        let (_top_el, top_rings, top_rule) = shapes.pop().expect("shapes.len() >= 2");
         let clip_op = if crop_by_top {
             BooleanOp::Intersection
         } else {
@@ -924,6 +990,7 @@ pub fn combine_elements_boolean(
                 sp.width *= transform_scale_factor(&base_el.transform);
             }
             for (idx, cmds) in pieces.into_iter().enumerate() {
+                validate_path_commands(&cmds)?;
                 let id = if idx == 0 {
                     base_el.id.clone()
                 } else {
@@ -933,6 +1000,7 @@ pub fn combine_elements_boolean(
                     && let Some((ref stroke_tpl, ref msp)) = fallback_merge_stroke
                 {
                     for contour_cmds in split_commands_into_contours(&cmds) {
+                        validate_path_commands(&contour_cmds)?;
                         out_strokes.push(build_stroke_element(
                             stroke_tpl,
                             new_id("element"),
@@ -954,23 +1022,18 @@ pub fn combine_elements_boolean(
             }
         }
         out.extend(out_strokes);
-        return Some(out);
+        return Ok(out);
     }
 
-    // Union or Intersection across all selected shapes sequentially.
+    // Union or Intersection across all selected shapes sequentially, keeping intermediates in
+    // ring representation so multi-island paths never fail the curve-flattening point budget.
     let (first_el, mut acc_rings, mut acc_rule) = shapes[0].clone();
-    let mut acc_cmds = Vec::new();
-    for (el, rings, rule) in shapes.into_iter().skip(1) {
-        let _ = el;
+    for (_el, rings, rule) in shapes.into_iter().skip(1) {
         let pieces = boolean_rings(&acc_rings, acc_rule, &rings, rule, op);
-        acc_cmds.clear();
-        for p in pieces {
-            acc_cmds.extend(p);
-        }
-        acc_rings = flatten_closed_rings(&acc_cmds);
+        acc_rings = linear_commands_to_rings(&pieces);
         acc_rule = FillRule::NonZero;
         if acc_rings.is_empty() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
     }
 
@@ -983,6 +1046,7 @@ pub fn combine_elements_boolean(
     let mut out = Vec::with_capacity(final_pieces.len());
     let mut out_strokes = Vec::new();
     for (idx, cmds) in final_pieces.into_iter().enumerate() {
+        validate_path_commands(&cmds)?;
         let id = if idx == 0 {
             first_el.id.clone()
         } else {
@@ -992,6 +1056,7 @@ pub fn combine_elements_boolean(
             && let Some((ref stroke_tpl, ref msp)) = fallback_merge_stroke
         {
             for contour_cmds in split_commands_into_contours(&cmds) {
+                validate_path_commands(&contour_cmds)?;
                 out_strokes.push(build_stroke_element(
                     stroke_tpl,
                     new_id("element"),
@@ -1006,7 +1071,15 @@ pub fn combine_elements_boolean(
         out.push(el);
     }
     out.extend(out_strokes);
-    Some(out)
+    Ok(out)
+}
+
+pub fn combine_elements_boolean(
+    selected: &[Element],
+    op: BooleanOp,
+    crop_by_top: bool,
+) -> Option<Vec<Element>> {
+    try_combine_elements_boolean(selected, op, crop_by_top).ok()
 }
 
 /// Extract the exact sub-arc `[t0, t1]` (`0.0 <= t0 < t1 <= 1.0`) of a single `LineTo`,

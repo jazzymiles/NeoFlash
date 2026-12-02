@@ -715,9 +715,12 @@ impl Editor {
                                     }
                                 }
                             });
-                            let cf = c::ColorField::new(&mut draft.outline_color, "Outline colour")
-                                .width(metrics::field_l())
-                                .show(ui);
+                            let cf = crate::paint_controls::show_safe_color_field(
+                                ui,
+                                &mut draft.outline_color,
+                                "Outline colour",
+                                Some(metrics::field_l()),
+                            );
                             super::dialog_helpers::track_rgba_popup(ui.ctx(), cf.response.id);
                             crate::paint_controls::show_color32_field_popup(
                                 ui,

@@ -412,9 +412,9 @@ impl Editor {
         }
     }
 
-    fn apply_zoom_action(&mut self, action: ZoomAction) {
+    pub(crate) fn apply_zoom_action(&mut self, action: ZoomAction) {
         match action {
-            ZoomAction::Hand => self.tool = Tool::Hand,
+            ZoomAction::Hand => self.set_tool(Tool::Hand),
             ZoomAction::ZoomIn => self.zoom_in(),
             ZoomAction::ZoomOut => self.zoom_out(),
             ZoomAction::ZoomReset => self.zoom_actual(),

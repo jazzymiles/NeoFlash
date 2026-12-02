@@ -1221,3 +1221,589 @@ process.stdout.write(JSON.stringify(traces));
         "expected super.compute + transitive interface is/as + false interface instanceof without running interface cinit"
     );
 }
+
+#[test]
+fn rt12_chain_segments_to_commands_chains_10k_edges_in_linear_time() {
+    use super::{DirectedSeg, chain_segments_to_commands};
+    use neoflash_core::PathCommand;
+
+    let edge_count = 10_000i32;
+    let mut segs = Vec::with_capacity(edge_count as usize);
+    for i in 0..(edge_count - 1) {
+        segs.push(DirectedSeg::Line {
+            x0: i * 20,
+            y0: (i % 7) * 20,
+            x1: (i + 1) * 20,
+            y1: ((i + 1) % 7) * 20,
+        });
+    }
+    segs.push(DirectedSeg::Line {
+        x0: (edge_count - 1) * 20,
+        y0: ((edge_count - 1) % 7) * 20,
+        x1: 0,
+        y1: 0,
+    });
+    // Deterministic permutation while keeping index 0 first so contour starts at (0, 0)
+    let tail_len = segs.len() - 1;
+    let mut scrambled = Vec::with_capacity(segs.len());
+    scrambled.push(segs[0]);
+    for step in 0..tail_len {
+        let idx = 1 + ((step * 7919) % tail_len);
+        scrambled.push(segs[idx]);
+    }
+
+    let started = Instant::now();
+    let cmds = chain_segments_to_commands(&scrambled, true);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed.as_secs_f64() < 0.5,
+        "expected O(E) contour chaining on 10k edges, took {elapsed:?}"
+    );
+    assert_eq!(cmds.len(), (edge_count as usize) + 2);
+    assert!(matches!(cmds.first(), Some(PathCommand::MoveTo { x, y }) if *x == 0.0 && *y == 0.0));
+    assert!(matches!(cmds.last(), Some(PathCommand::Close)));
+}
+
+#[test]
+fn rt13_define_bits_jpeg3_and_jpeg4_preserve_zlib_alpha_plane_as_rgba_png() {
+    const JPEG_2X1: &[u8] = &[
+        255, 216, 255, 192, 0, 17, 8, 0, 1, 0, 2, 3, 1, 17, 0, 2, 17, 1, 3, 17, 1, 255, 196, 0, 31,
+        0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        255, 196, 0, 181, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17,
+        5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193,
+        21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42,
+        52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90,
+        99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132,
+        133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164,
+        165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196,
+        197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227,
+        228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 255,
+        196, 0, 31, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 255, 196, 0, 181, 17, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2,
+        3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177,
+        193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26,
+        38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86,
+        87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121,
+        122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153,
+        154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185,
+        186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217,
+        218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249,
+        250, 255, 219, 0, 67, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 255, 219, 0, 67, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 255, 221, 0, 4, 0, 1,
+        255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 254, 31, 255, 0, 107, 47, 249, 58, 127,
+        218, 95, 254, 206, 3, 227, 47, 254, 172, 95, 17, 208, 7, 255, 217,
+    ];
+
+    let alpha_plane: [u8; 2] = [128, 0];
+    let alpha_zlib =
+        neoflash_core::as_binary::binary_transform("compress", &alpha_plane, "", "zlib", 4096)
+            .expect("zlib compress alpha plane");
+
+    // Tag 35: DefineBitsJPEG3 (char_id=1, alpha_data_offset: u32, jpeg_bytes, alpha_zlib)
+    let mut jpeg3_payload = Vec::new();
+    jpeg3_payload.extend_from_slice(&1u16.to_le_bytes());
+    jpeg3_payload.extend_from_slice(&(JPEG_2X1.len() as u32).to_le_bytes());
+    jpeg3_payload.extend_from_slice(JPEG_2X1);
+    jpeg3_payload.extend_from_slice(&alpha_zlib);
+
+    // Tag 90: DefineBitsJPEG4 (char_id=2, alpha_data_offset: u32, deblock_param: u16, jpeg_bytes, alpha_zlib)
+    let mut jpeg4_payload = Vec::new();
+    jpeg4_payload.extend_from_slice(&2u16.to_le_bytes());
+    jpeg4_payload.extend_from_slice(&(JPEG_2X1.len() as u32).to_le_bytes());
+    jpeg4_payload.extend_from_slice(&0x0100u16.to_le_bytes());
+    jpeg4_payload.extend_from_slice(JPEG_2X1);
+    jpeg4_payload.extend_from_slice(&alpha_zlib);
+
+    let swf = wrap_fws(
+        10,
+        1,
+        &[
+            make_tag(35, &jpeg3_payload),
+            make_tag(90, &jpeg4_payload),
+            minimal_place_object2_tag(1, 1),
+            minimal_place_object2_tag(2, 2),
+            make_tag(1, &[]),
+        ],
+    );
+
+    let bundle = decode_swf_bundle(&swf).expect("decode SWF with DefineBitsJPEG3 and JPEG4");
+    assert!(
+        bundle.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        bundle.warnings
+    );
+    assert_eq!(bundle.project.resources.len(), 2);
+    for res in &bundle.project.resources {
+        assert_eq!(res.media_type, "image/png");
+        let img = res.decode_image().expect("decode PNG resource");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.rgba[3], 128, "expected alpha=128 on pixel 0");
+        assert!(
+            img.rgba[0] >= 240,
+            "expected un-premultiplied channel on pixel 0, got {}",
+            img.rgba[0]
+        );
+        assert_eq!(img.rgba[7], 0, "expected transparent pixel 1");
+    }
+}
+
+#[test]
+fn rt15_dynamic_clip_depth_shrink_and_removal_unmasks_depths_on_later_frames() {
+    fn place_with_clip(depth: u16, char_id: u16, clip_depth: u16, replace: bool) -> Vec<u8> {
+        let mut flags = 0x02u8; // HasCharacter
+        if replace {
+            flags |= 0x01; // Move
+        }
+        if clip_depth > 0 {
+            flags |= 0x40; // HasClipDepth
+        }
+        let mut p = Vec::new();
+        p.push(flags);
+        p.extend_from_slice(&depth.to_le_bytes());
+        p.extend_from_slice(&char_id.to_le_bytes());
+        if clip_depth > 0 {
+            p.extend_from_slice(&clip_depth.to_le_bytes());
+        }
+        make_tag(26, &p)
+    }
+
+    // Frame 0: depth 1 clips 2..=5; depths 3 and 4 hold shapes.
+    // Frame 1: depth 1 modified to clip 2..=3 (depth 4 must now be unmasked!).
+    // Frame 2: depth 1 removed via RemoveObject2 (both depth 3 and depth 4 must be unmasked!).
+    let swf = wrap_fws(
+        9,
+        3,
+        &[
+            minimal_define_shape_tag(10),
+            minimal_define_shape_tag(11),
+            minimal_define_shape_tag(12),
+            place_with_clip(1, 10, 5, false),
+            minimal_place_object2_tag(3, 11),
+            minimal_place_object2_tag(4, 12),
+            make_tag(1, &[]),
+            place_with_clip(1, 10, 3, true),
+            make_tag(1, &[]),
+            make_tag(28, &1u16.to_le_bytes()),
+            make_tag(1, &[]),
+        ],
+    );
+
+    let bundle = decode_swf_bundle(&swf).expect("decode dynamic clip_depth SWF");
+    bundle
+        .project
+        .validate_published_bundle()
+        .expect("dynamic clip_depth bundle must pass validation");
+
+    let root_sym = bundle
+        .project
+        .symbols
+        .iter()
+        .find(|s| s.id == bundle.project.root)
+        .expect("root symbol");
+
+    let active_layer_for_char_at_frame = |char_suffix: &str, frame: u32| {
+        root_sym.timeline.layers.iter().find(|l| {
+            if l.properties.role != neoflash_core::LayerRole::Normal {
+                return false;
+            }
+            let idx = l.keyframes.partition_point(|kf| kf.frame <= frame);
+            idx.checked_sub(1).is_some_and(|i| {
+                l.keyframes[i]
+                    .elements
+                    .first()
+                    .is_some_and(|el| el.id.contains(char_suffix))
+            })
+        })
+    };
+
+    // Frame 0: both depth 3 (c11) and depth 4 (c12) are masked
+    assert!(
+        active_layer_for_char_at_frame("d3-c11", 0)
+            .expect("d3 frame 0")
+            .properties
+            .mask
+            .is_some()
+    );
+    assert!(
+        active_layer_for_char_at_frame("d4-c12", 0)
+            .expect("d4 frame 0")
+            .properties
+            .mask
+            .is_some()
+    );
+
+    // Frame 1: depth 3 remains masked, while depth 4 is now unmasked (`mask == None`)!
+    assert!(
+        active_layer_for_char_at_frame("d3-c11", 1)
+            .expect("d3 frame 1")
+            .properties
+            .mask
+            .is_some()
+    );
+    assert!(
+        active_layer_for_char_at_frame("d4-c12", 1)
+            .expect("d4 frame 1")
+            .properties
+            .mask
+            .is_none()
+    );
+
+    // Frame 2: mask removed -> both depth 3 and depth 4 are unmasked (`mask == None`)!
+    assert!(
+        active_layer_for_char_at_frame("d3-c11", 2)
+            .expect("d3 frame 2")
+            .properties
+            .mask
+            .is_none()
+    );
+    assert!(
+        active_layer_for_char_at_frame("d4-c12", 2)
+            .expect("d4 frame 2")
+            .properties
+            .mask
+            .is_none()
+    );
+}
+
+#[test]
+fn rt16_multi_abc_qualified_lookup_prefers_exact_package_over_earlier_short_name() {
+    fn build_single_class_abc(pkg: &str, short_name: &str) -> Vec<u8> {
+        let mut abc = vec![16, 0, 46, 0];
+        abc.extend_from_slice(&[1, 1, 1]); // ints, uints, doubles
+        let strs = ["", pkg, "flash.display", short_name, "MovieClip"];
+        abc.push((strs.len() + 1) as u8);
+        for s in strs {
+            abc.push(s.len() as u8);
+            abc.extend_from_slice(s.as_bytes());
+        }
+        // Namespaces: 1=Package(""), 2=Package(pkg), 3=Package("flash.display")
+        abc.extend_from_slice(&[4, 0x16, 1, 0x16, 2, 0x16, 3]);
+        abc.push(1); // ns_sets = 1
+        // Multinames: 1=QName(ns 2, short_name), 2=QName(ns 3, "MovieClip")
+        abc.extend_from_slice(&[3, 0x07, 2, 4, 0x07, 3, 5]);
+        // Methods: 0=cinit, 1=iinit, 2=script_init
+        abc.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        abc.push(0); // metadata_count = 0
+        // 1 class: mn 1 extends mn 2 (flags = 0x00, iinit = 1, cinit = 0)
+        abc.extend_from_slice(&[1, 1, 2, 0x00, 0, 1, 0, 0, 0]);
+        // 1 script: init=2, 1 trait_class slot 1 class 0
+        abc.extend_from_slice(&[1, 2, 1, 1, 0x04, 1, 0]);
+        // 3 method bodies (returnvoid = 0x47)
+        abc.push(3);
+        for mid in 0..3u8 {
+            abc.extend_from_slice(&[mid, 1, 1, 0, 1, 1, 0x47, 0, 0]);
+        }
+        let mut do_abc = vec![1, 0, 0, 0, 0]; // flags + empty name
+        do_abc.extend_from_slice(&abc);
+        make_tag(82, &do_abc)
+    }
+
+    let mut sprite1 = Vec::new();
+    sprite1.extend_from_slice(&1u16.to_le_bytes());
+    sprite1.extend_from_slice(&1u16.to_le_bytes());
+    sprite1.extend_from_slice(&make_tag(1, &[]));
+    sprite1.extend_from_slice(&[0, 0]);
+
+    let mut sprite2 = Vec::new();
+    sprite2.extend_from_slice(&2u16.to_le_bytes());
+    sprite2.extend_from_slice(&1u16.to_le_bytes());
+    sprite2.extend_from_slice(&make_tag(1, &[]));
+    sprite2.extend_from_slice(&[0, 0]);
+
+    // SymbolClass:
+    //   cid 0 -> "pkgA.MainDoc" (while ABC 1 also defines "pkgB.MainDoc" later!)
+    //   cid 1 -> "pkgB.Widget"  (while ABC 0 defines "pkgA.Widget" earlier!)
+    //   cid 2 -> "pkgC.Widget"  (nonexistent package — must warn instead of binding to pkgA/pkgB!)
+    let mut sym_cls = Vec::new();
+    sym_cls.extend_from_slice(&3u16.to_le_bytes());
+    for (cid, name) in [
+        (0u16, "pkgA.MainDoc"),
+        (1u16, "pkgB.Widget"),
+        (2u16, "pkgC.Widget"),
+    ] {
+        sym_cls.extend_from_slice(&cid.to_le_bytes());
+        sym_cls.extend_from_slice(name.as_bytes());
+        sym_cls.push(0);
+    }
+
+    let swf = wrap_fws(
+        10,
+        1,
+        &[
+            make_tag(69, &[0x08, 0, 0, 0]),
+            make_tag(39, &sprite1),
+            make_tag(39, &sprite2),
+            build_single_class_abc("pkgA", "Widget"),
+            build_single_class_abc("pkgA", "MainDoc"),
+            build_single_class_abc("pkgB", "Widget"),
+            build_single_class_abc("pkgB", "MainDoc"),
+            make_tag(76, &sym_cls),
+            make_tag(1, &[]),
+        ],
+    );
+
+    let bundle = decode_swf_bundle(&swf).expect("decode multi-ABC SWF");
+    let root_sym = bundle
+        .project
+        .symbols
+        .iter()
+        .find(|s| s.id == bundle.project.root)
+        .expect("root symbol");
+    assert_eq!(
+        root_sym.class_name.as_deref(),
+        Some("pkgA.MainDoc"),
+        "later ABC short-name match must not displace exact root document class"
+    );
+    let char1_sym = bundle
+        .project
+        .symbols
+        .iter()
+        .find(|s| s.id.ends_with("-char-1"))
+        .expect("sprite 1 symbol");
+    assert_eq!(
+        char1_sym.class_name.as_deref(),
+        Some("pkgB.Widget"),
+        "earlier ABC short-name match must not capture pkgB.Widget"
+    );
+    let char2_sym = bundle
+        .project
+        .symbols
+        .iter()
+        .find(|s| s.id.ends_with("-char-2"))
+        .expect("sprite 2 symbol");
+    assert_eq!(
+        char2_sym.class_name, None,
+        "mismatched package pkgC.Widget must not bind to pkgA/pkgB"
+    );
+    assert!(
+        bundle.warnings.iter().any(|w| w.contains("pkgC.Widget")),
+        "expected warning for unresolved pkgC.Widget, got {:?}",
+        bundle.warnings
+    );
+}
+
+#[test]
+fn rt17_and_rt18_getlex_single_getter_eval_and_avm1_stop_sounds() {
+    // Part A (RT-18): AVM1 0x09 ActionStopSounds compiles cleanly with zero warnings
+    let avm1_swf = wrap_fws(
+        8,
+        1,
+        &[
+            make_tag(12, &[0x09, 0x00]), // ActionStopSounds + End
+            make_tag(1, &[]),
+        ],
+    );
+    let avm1_bundle = decode_swf_bundle(&avm1_swf).expect("decode AVM1 ActionStopSounds SWF");
+    assert!(
+        avm1_bundle.warnings.is_empty(),
+        "ActionStopSounds must not warn as unsupported: {:?}",
+        avm1_bundle.warnings
+    );
+    assert_eq!(avm1_bundle.scripts.len(), 1);
+    assert!(
+        avm1_bundle.scripts[0].code.contains("stopAllSounds"),
+        "ActionStopSounds must invoke stopAllSounds()"
+    );
+
+    // Part B (RT-17): AVM2 getlex (0x60) on getter traits evaluates getter once (even when returning undefined)
+    let mut abc = vec![16, 0, 46, 0];
+    abc.extend_from_slice(&[2, 1, 1, 1]); // ints=[0, 1], uints, doubles
+    let strs = [
+        "",
+        "flash.display",
+        "DocGetter",
+        "MovieClip",
+        "Object",
+        "hits",
+        "probeVal",
+        "probeUndef",
+        "trace",
+    ];
+    abc.push((strs.len() + 1) as u8);
+    for s in strs {
+        abc.push(s.len() as u8);
+        abc.extend_from_slice(s.as_bytes());
+    }
+    abc.extend_from_slice(&[3, 0x16, 1, 0x16, 2]); // ns 1="", ns 2="flash.display"
+    abc.push(1); // ns_sets
+    // Multinames:
+    // 1: QName(ns 1, "DocGetter")
+    // 2: QName(ns 2, "MovieClip")
+    // 3: QName(ns 1, "Object")
+    // 4: QName(ns 1, "hits")
+    // 5: QName(ns 1, "probeVal")
+    // 6: QName(ns 1, "probeUndef")
+    // 7: QName(ns 1, "trace")
+    abc.extend_from_slice(&[
+        8, 0x07, 1, 3, 0x07, 2, 4, 0x07, 1, 5, 0x07, 1, 6, 0x07, 1, 7, 0x07, 1, 8, 0x07, 1, 9,
+    ]);
+    // Methods: 0=cinit, 1=iinit, 2=get probeVal, 3=get probeUndef, 4=script_init
+    abc.push(5);
+    for _ in 0..5 {
+        abc.extend_from_slice(&[0, 0, 0, 0]);
+    }
+    abc.push(0); // metadata_count = 0
+    // Instance 0: DocGetter extends MovieClip, iinit=1, 3 instance traits:
+    //   slot hits (mn 4), getter probeVal (mn 5, method 2), getter probeUndef (mn 6, method 3)
+    abc.extend_from_slice(&[
+        1, 1, 2, 0x00, 0, 1, 3, // class header (flags=0, intrf_count=0, iinit=1, 3 traits)
+        4, 0x00, 1, 0, 0, // slot 1: hits
+        5, 0x02, 0, 2, // getter probeVal -> method 2
+        6, 0x02, 0, 3, // getter probeUndef -> method 3
+        0, 0, // cinit=0, 0 static traits
+    ]);
+    abc.extend_from_slice(&[1, 4, 1, 1, 0x04, 1, 0]); // script
+
+    // Method bodies:
+    // 0 (cinit): returnvoid
+    // 2 (get probeVal): getlocal0, getlocal0, getproperty hits(4), pushbyte 1, add(0xA0), setproperty hits(4), getlocal0, getproperty hits(4), returnvalue(0x48)
+    let body2 = [
+        0xD0, 0xD0, 0x66, 4, 0x24, 1, 0xA0, 0x68, 4, 0xD0, 0x66, 4, 0x48,
+    ];
+    // 3 (get probeUndef): getlocal0, getlocal0, getproperty hits(4), pushbyte 10, add(0xA0), setproperty hits(4), pushundefined(0x21), returnvalue(0x48)
+    let body3 = [0xD0, 0xD0, 0x66, 4, 0x24, 10, 0xA0, 0x68, 4, 0x21, 0x48];
+    // 1 (iinit): getlocal0, pushscope, getlocal0, constructsuper 0,
+    //            getlocal0, pushbyte 0, initproperty hits(4),
+    //            getlex probeVal(5), pop,
+    //            getlex probeUndef(6), pop,
+    //            findpropstrict trace(7), getlocal0, getproperty hits(4), callpropvoid trace(7) 1,
+    //            returnvoid
+    let body1 = [
+        0xD0, 0x30, 0xD0, 0x49, 0, 0xD0, 0x24, 0, 0x68, 4, 0x60, 5, 0x29, 0x60, 6, 0x29, 0x5D, 7,
+        0xD0, 0x66, 4, 0x4F, 7, 1, 0x47,
+    ];
+    abc.push(5);
+    abc.extend_from_slice(&[0, 1, 1, 0, 1, 1, 0x47, 0, 0]);
+    abc.extend_from_slice(&[1, 4, 1, 0, 2]);
+    abc.push(body1.len() as u8);
+    abc.extend_from_slice(&body1);
+    abc.extend_from_slice(&[0, 0]);
+    abc.extend_from_slice(&[2, 4, 1, 0, 1]);
+    abc.push(body2.len() as u8);
+    abc.extend_from_slice(&body2);
+    abc.extend_from_slice(&[0, 0]);
+    abc.extend_from_slice(&[3, 4, 1, 0, 1]);
+    abc.push(body3.len() as u8);
+    abc.extend_from_slice(&body3);
+    abc.extend_from_slice(&[0, 0]);
+    abc.extend_from_slice(&[4, 1, 1, 0, 1, 1, 0x47, 0, 0]);
+
+    let mut do_abc = vec![1, 0, 0, 0, 0];
+    do_abc.extend_from_slice(&abc);
+    let mut sym_cls = Vec::new();
+    sym_cls.extend_from_slice(&1u16.to_le_bytes());
+    sym_cls.extend_from_slice(&0u16.to_le_bytes());
+    sym_cls.extend_from_slice(b"DocGetter\0");
+
+    let avm2_swf = wrap_fws(
+        10,
+        1,
+        &[
+            make_tag(69, &[0x08, 0, 0, 0]),
+            make_tag(82, &do_abc),
+            make_tag(76, &sym_cls),
+            make_tag(1, &[]),
+        ],
+    );
+    let avm2_bundle = decode_swf_bundle(&avm2_swf).expect("decode AVM2 getlex getter SWF");
+    let init_unit = avm2_bundle
+        .scripts
+        .iter()
+        .find(|u| u.location == "avm2-abc-init")
+        .expect("avm2-abc-init");
+    let ctor_unit = avm2_bundle
+        .scripts
+        .iter()
+        .find(|u| u.location.starts_with("avm2-doc-ctor"))
+        .expect("avm2-doc-ctor");
+
+    // Verify no double avm2Get on getlex exists in generated JS AND execute via Node
+    assert!(
+        !init_unit
+            .code
+            .contains("!== undefined) ? __nfSwfEnv.avm2Get("),
+        "generated getlex must not evaluate avm2Get twice"
+    );
+
+    let js_harness = format!(
+        r#"
+"use strict";
+const traces = [];
+const trace = (...a) => traces.push(a.map(String).join(" "));
+const __nfSwfEnv = Object.create(null);
+const __nfDisplay = null, __nfXML = null, __nfProgram = null, __nfLegacy = null;
+const __nfAs2Method = null, __nfAs2Value = null;
+const event = null, _root = null, _parent = null;
+const play = () => {{}}, stop = () => {{}}, gotoAndPlay = () => {{}}, gotoAndStop = () => {{}}, nextFrame = () => {{}}, prevFrame = () => {{}};
+const __nfSwfFn = fn => fn;
+const __nfSwfStubFn = () => function() {{}};
+const __nfSwfGet = (o, k) => o != null ? o[k] : undefined;
+const __nfSwfSet = (o, k, v) => {{ if (o != null) o[k] = v; return v; }};
+const __nfSwfHas = (o, k) => o != null && (k in Object(o));
+const __nfSwfHasOwn = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+const __nfSwfDelete = (o, k) => o != null ? delete o[k] : false;
+const __nfSwfKeys = o => o != null ? Object.keys(o) : [];
+const __nfSwfApply = (fn, th, a) => typeof fn === "function" ? Reflect.apply(fn, th, a || []) : undefined;
+const __nfSwfCall = (o, m, a) => (o != null && typeof o[m] === "function") ? Reflect.apply(o[m], o, a || []) : undefined;
+const __nfSwfExtends = (sub, sup) => {{
+  if (typeof sub === "function" && typeof sup === "function") {{
+    const p = Object.create(sup.prototype || null);
+    p.constructor = sub;
+    sub.prototype = p;
+  }}
+}};
+const __nfSwfSuper = () => null;
+const __nfSwfSuperConstruct = () => {{}};
+const __nfSwfTagInstance = () => {{}};
+const __nfSwfSetClassMeta = () => {{}};
+const __nfSwfSlotMeta = () => {{}};
+const __nfSwfGetSlot = () => undefined;
+const __nfSwfSetSlot = () => undefined;
+const __nfSwfGetURL = () => undefined;
+const __nfSwfNew = () => ({{}});
+const __nfSwfInstanceOf = () => false;
+const rootClip = Object.create(null);
+(function() {{ {init_code} }}).call(rootClip);
+(function() {{ {ctor_code} }}).call(rootClip);
+process.stdout.write(JSON.stringify(traces));
+"#,
+        init_code = init_unit.code,
+        ctor_code = ctor_unit.code,
+    );
+    let harness_path =
+        std::env::temp_dir().join(format!("neoflash-swf-rt17-test-{}.cjs", std::process::id()));
+    std::fs::write(&harness_path, &js_harness).expect("write temporary RT-17 JS harness");
+    let exe = if cfg!(windows) { "node.exe" } else { "node" };
+    let node_bin = std::env::var_os("PATH")
+        .and_then(|path_var| {
+            std::env::split_paths(&path_var)
+                .map(|dir| dir.join(exe))
+                .find(|candidate| candidate.is_file())
+        })
+        .or_else(|| {
+            ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from(exe));
+    let out = std::process::Command::new(node_bin)
+        .arg(&harness_path)
+        .output();
+    let _ = std::fs::remove_file(&harness_path);
+    let out = out.expect("execute RT-17 JS in node");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        r#"["11"]"#,
+        "probeVal (+1) + probeUndef (+10) must equal 11 (each getter invoked once, not 22!)"
+    );
+}

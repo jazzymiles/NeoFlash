@@ -101,15 +101,10 @@ pub(crate) fn sync_audio_output_path_extension(path: &mut PathBuf, format: Audio
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled.mp3");
-    let mut stem = raw_name;
-    for ext in [".wav", ".wave", ".mp3", ".ogg", ".flac", ".aac", ".m4a"] {
-        if raw_name.len() > ext.len()
-            && raw_name[raw_name.len() - ext.len()..].eq_ignore_ascii_case(ext)
-        {
-            stem = &raw_name[..raw_name.len() - ext.len()];
-            break;
-        }
-    }
+    let stem = crate::output_paths::strip_known_ascii_suffix(
+        raw_name,
+        &[".wav", ".wave", ".mp3", ".ogg", ".flac", ".aac", ".m4a"],
+    );
     let stem = if stem.trim().is_empty() {
         "Untitled"
     } else {

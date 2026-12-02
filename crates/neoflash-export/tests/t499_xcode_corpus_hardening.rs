@@ -903,6 +903,7 @@ fn t499_round1_audit_remediations_destination_safety_loop_closures_and_math() {
         data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==".into(),
         bitmap_export: None,
         audio_export: None,
+        video_source: None,
     });
     let owned_dir = tmp.path().join("owned_xcode_out");
     let first_rep = export_xcode_project(&demo, &owned_dir, &XcodeExportOptions::default(), None)

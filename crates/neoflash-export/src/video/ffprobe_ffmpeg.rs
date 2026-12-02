@@ -98,13 +98,21 @@ pub(super) fn parse_ffprobe_rate(value: &str) -> Option<f32> {
         .filter(|rate| rate.is_finite() && *rate > 0.0)
 }
 
-fn parse_ffprobe_raw_fields(text: &str) -> Result<ProbedStreamMetadata, String> {
+fn rotation_swaps_dimensions(raw_deg: f64) -> bool {
+    if !raw_deg.is_finite() {
+        return false;
+    }
+    matches!((raw_deg.round() as i64).rem_euclid(360), 90 | 270)
+}
+
+pub(super) fn parse_ffprobe_raw_fields(text: &str) -> Result<ProbedStreamMetadata, String> {
     let mut width = None;
     let mut height = None;
     let mut avg_fps = None;
     let mut fallback_fps = None;
     let mut duration_ms = None;
     let mut frame_count = None;
+    let mut rotation_deg: Option<f64> = None;
     for line in text.lines() {
         let Some((key, value)) = line.trim().split_once('=') else {
             continue;
@@ -122,11 +130,21 @@ fn parse_ffprobe_raw_fields(text: &str) -> Result<ProbedStreamMetadata, String> 
                     .map(|seconds| (seconds * 1000.0).ceil() as u64);
             }
             "nb_frames" => frame_count = value.parse::<usize>().ok().filter(|count| *count > 0),
+            "rotation" | "rotate" | "TAG:rotate" => {
+                if let Ok(deg) = value.trim().parse::<f64>()
+                    && deg.is_finite()
+                {
+                    rotation_deg = Some(deg);
+                }
+            }
             _ => {}
         }
     }
-    let width = width.ok_or_else(|| "ffprobe did not report video width.".to_owned())?;
-    let height = height.ok_or_else(|| "ffprobe did not report video height.".to_owned())?;
+    let mut width = width.ok_or_else(|| "ffprobe did not report video width.".to_owned())?;
+    let mut height = height.ok_or_else(|| "ffprobe did not report video height.".to_owned())?;
+    if rotation_deg.is_some_and(rotation_swaps_dimensions) {
+        std::mem::swap(&mut width, &mut height);
+    }
     let fps = avg_fps.or(fallback_fps).ok_or_else(|| {
         "ffprobe did not report a usable video frame rate; timing cannot be preserved.".to_owned()
     })?;
@@ -190,7 +208,9 @@ pub(super) fn probe_stream_metadata(
         .arg("-select_streams")
         .arg("v:0")
         .arg("-show_entries")
-        .arg("stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:format=duration")
+        .arg(
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+        )
         .arg("-of")
         .arg("default=noprint_wrappers=1:nokey=0");
     if is_flv {

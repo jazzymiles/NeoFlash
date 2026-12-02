@@ -346,15 +346,10 @@ pub(crate) fn sync_lottie_output_path_extension(path: &mut PathBuf, format: Lott
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("animation.json");
-    let mut stem = raw_name;
-    for suffix in [".lottie.json", ".json", ".lottie"] {
-        if raw_name.len() > suffix.len()
-            && raw_name[raw_name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        {
-            stem = &raw_name[..raw_name.len() - suffix.len()];
-            break;
-        }
-    }
+    let stem = crate::output_paths::strip_known_ascii_suffix(
+        raw_name,
+        &[".lottie.json", ".json", ".lottie"],
+    );
     let stem = if stem.trim().is_empty() {
         "animation"
     } else {

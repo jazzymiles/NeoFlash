@@ -903,13 +903,30 @@ impl Editor {
                 event,
             }) => {
                 let sym = self.project.symbol(symbol).unwrap_or_else(|| self.symbol());
+                let count = sym.timeline.frame_count;
                 let el = sym
                     .timeline
                     .layers
                     .iter()
                     .flat_map(|l| &l.keyframes)
-                    .flat_map(|k| &k.elements)
-                    .find(|e| &e.id == element);
+                    .find(|k| k.frame == *frame)
+                    .and_then(|k| k.elements.iter().find(|e| &e.id == element))
+                    .or_else(|| {
+                        sym.timeline.layers.iter().find_map(|l| {
+                            let end = l.properties.end_frame.unwrap_or(count).min(count);
+                            (*frame < end)
+                                .then(|| l.key_at(*frame))?
+                                .and_then(|k| k.elements.iter().find(|e| &e.id == element))
+                        })
+                    })
+                    .or_else(|| {
+                        sym.timeline
+                            .layers
+                            .iter()
+                            .flat_map(|l| &l.keyframes)
+                            .flat_map(|k| &k.elements)
+                            .find(|e| &e.id == element)
+                    });
                 let el_name = el
                     .map(|e| {
                         if e.name.is_empty() {
@@ -1205,6 +1222,38 @@ impl Editor {
                             return;
                         };
                         if let Some(sym_mut) = s.project.symbol_mut(&sym_id) {
+                            let count = sym_mut.timeline.frame_count;
+                            for l in &mut sym_mut.timeline.layers {
+                                if let Some(k) =
+                                    l.keyframes.iter_mut().find(|k| k.frame == resolved_frame)
+                                    && let Some(e) = k.elements.iter_mut().find(|e| e.id == obj_id)
+                                {
+                                    e.scripts.retain(|os| os.event != event);
+                                    if has_new_code {
+                                        e.scripts.push(ObjectScript {
+                                            event,
+                                            script: script.clone(),
+                                        });
+                                    }
+                                    return;
+                                }
+                            }
+                            for l in &mut sym_mut.timeline.layers {
+                                let end = l.properties.end_frame.unwrap_or(count).min(count);
+                                if resolved_frame < end
+                                    && let Some(k) = l.key_at_mut(resolved_frame)
+                                    && let Some(e) = k.elements.iter_mut().find(|e| e.id == obj_id)
+                                {
+                                    e.scripts.retain(|os| os.event != event);
+                                    if has_new_code {
+                                        e.scripts.push(ObjectScript {
+                                            event,
+                                            script: script.clone(),
+                                        });
+                                    }
+                                    return;
+                                }
+                            }
                             for l in &mut sym_mut.timeline.layers {
                                 for k in &mut l.keyframes {
                                     if let Some(e) = k.elements.iter_mut().find(|e| e.id == obj_id)
@@ -1265,10 +1314,12 @@ impl Editor {
         }
         let full = ui.available_rect_before_wrap();
         let navigator_h = navigator_height(full.height());
-        ui.add(nf::Search::new(
+        super::dialog_helpers::show_search_field(
+            ui,
             &mut self.actions_ui.search,
             "Search toolbox",
-        ));
+            None,
+        );
         ui.add_space(space::s1());
         let toolbox_h = (ui.available_height() - navigator_h - space::s2())
             .max(2. * neoflash_ui::metrics::control());
@@ -1624,6 +1675,23 @@ impl Editor {
                 )
             })
             .collect();
+        let mut counts: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        for layer in &symbol.timeline.layers {
+            for key in &layer.keyframes {
+                for element in &key.elements {
+                    for script in element
+                        .scripts
+                        .iter()
+                        .filter(|s| !s.script.source.trim().is_empty())
+                    {
+                        *counts
+                            .entry((element.id.clone(), format!("{:?}", script.event)))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
         let mut seen = HashSet::new();
         for layer in &symbol.timeline.layers {
             for key in &layer.keyframes {
@@ -1633,7 +1701,13 @@ impl Editor {
                         .iter()
                         .filter(|s| !s.script.source.trim().is_empty())
                     {
-                        if !seen.insert((element.id.clone(), format!("{:?}", script.event))) {
+                        let event_key = format!("{:?}", script.event);
+                        if !seen.insert((
+                            layer.id.clone(),
+                            key.frame,
+                            element.id.clone(),
+                            event_key.clone(),
+                        )) {
                             continue;
                         }
                         let name = if element.name.is_empty() {
@@ -1641,8 +1715,18 @@ impl Editor {
                         } else {
                             &element.name
                         };
+                        let multi = counts
+                            .get(&(element.id.clone(), event_key))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1;
+                        let label = if multi {
+                            format!("{name} : {:?} · Frame {}", script.event, key.frame + 1)
+                        } else {
+                            format!("{name} : {:?}", script.event)
+                        };
                         entries.push((
-                            format!("{name} : {:?}", script.event),
+                            label,
                             i16::MOVIECLIP,
                             ScriptLocation::Object {
                                 symbol: symbol.id.clone(),
@@ -2171,10 +2255,12 @@ impl Editor {
     }
 
     fn standalone_toolbox_sidebar(&mut self, ui: &mut egui::Ui, language: ScriptLanguage) {
-        ui.add(nf::Search::new(
+        super::dialog_helpers::show_search_field(
+            ui,
             &mut self.actions_ui.search,
             "Search toolbox",
-        ));
+            None,
+        );
         ui.add_space(space::s1());
         egui::ScrollArea::vertical()
             .id_salt(("standalone-actions-toolbox", &self.clipboard.session))

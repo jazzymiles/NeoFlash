@@ -7,7 +7,7 @@ use super::{
     tracks::layer_element_name,
 };
 use crate::ExportError;
-use ab_glyph::{Font, FontRef, OutlineCurve};
+use ab_glyph::{Font, FontRef};
 use neoflash_core::{
     AppearancePaintEntry, Color, Element, ElementKind, Layer, PathCommand, TextAlign,
     TextFieldState, TextFieldType, TextFormat, Timeline, Transform,
@@ -136,92 +136,7 @@ fn glyph_outline_commands(
     if ch.is_whitespace() {
         return Some(Vec::new());
     }
-    let gid = font.glyph_id(ch);
-    if gid.0 == 0 {
-        return None;
-    }
-    let outline = font.outline(gid)?;
-    if outline.curves.is_empty() {
-        return None;
-    }
-    let upm = f64::from(font.units_per_em().unwrap_or(1000.0)).max(1.0);
-    let scale = font_size.max(1.0) / upm;
-
-    let mut commands = Vec::with_capacity(outline.curves.len() + 4);
-    let mut current_pos: Option<(f64, f64)> = None;
-    let mut contour_start: Option<(f64, f64)> = None;
-    let map_pt = |pt: ab_glyph::Point| -> (f64, f64) {
-        (
-            origin_x + f64::from(pt.x) * scale,
-            baseline_y - f64::from(pt.y) * scale,
-        )
-    };
-    let same_pt = |a: (f64, f64), b: (f64, f64)| -> bool {
-        (a.0 - b.0).abs() <= 1e-4 && (a.1 - b.1).abs() <= 1e-4
-    };
-
-    for curve in &outline.curves {
-        match *curve {
-            OutlineCurve::Line(p0, p1) => {
-                let s = map_pt(p0);
-                let e = map_pt(p1);
-                if current_pos.is_none_or(|cur| !same_pt(cur, s)) {
-                    if contour_start.is_some() {
-                        commands.push(PathCommand::Close);
-                    }
-                    commands.push(PathCommand::MoveTo { x: s.0, y: s.1 });
-                    contour_start = Some(s);
-                }
-                commands.push(PathCommand::LineTo { x: e.0, y: e.1 });
-                current_pos = Some(e);
-            }
-            OutlineCurve::Quad(p0, c, p1) => {
-                let s = map_pt(p0);
-                let ctrl = map_pt(c);
-                let e = map_pt(p1);
-                if current_pos.is_none_or(|cur| !same_pt(cur, s)) {
-                    if contour_start.is_some() {
-                        commands.push(PathCommand::Close);
-                    }
-                    commands.push(PathCommand::MoveTo { x: s.0, y: s.1 });
-                    contour_start = Some(s);
-                }
-                commands.push(PathCommand::QuadraticTo {
-                    cx: ctrl.0,
-                    cy: ctrl.1,
-                    x: e.0,
-                    y: e.1,
-                });
-                current_pos = Some(e);
-            }
-            OutlineCurve::Cubic(p0, c1, c2, p1) => {
-                let s = map_pt(p0);
-                let ctrl1 = map_pt(c1);
-                let ctrl2 = map_pt(c2);
-                let e = map_pt(p1);
-                if current_pos.is_none_or(|cur| !same_pt(cur, s)) {
-                    if contour_start.is_some() {
-                        commands.push(PathCommand::Close);
-                    }
-                    commands.push(PathCommand::MoveTo { x: s.0, y: s.1 });
-                    contour_start = Some(s);
-                }
-                commands.push(PathCommand::CubicTo {
-                    cx1: ctrl1.0,
-                    cy1: ctrl1.1,
-                    cx2: ctrl2.0,
-                    cy2: ctrl2.1,
-                    x: e.0,
-                    y: e.1,
-                });
-                current_pos = Some(e);
-            }
-        }
-    }
-    if contour_start.is_some() {
-        commands.push(PathCommand::Close);
-    }
-    Some(commands)
+    crate::fonts::outline_shaped_glyph(font, font.glyph_id(ch), origin_x, baseline_y, font_size)
 }
 
 fn resolve_element_appearance_stroke(

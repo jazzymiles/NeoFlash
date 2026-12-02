@@ -590,9 +590,44 @@ impl Editor {
         ui.add(c::Badge::new(&badge, c::BadgeType::Neutral));
     }
 
-    /// Apply a procedural bitmap tile to the selected shape, or add the tile resource when there
-    /// is no selection, in one atomic Undo transaction.
-    pub(crate) fn apply_bitmap_swatch_tile(&mut self, tile_index: usize) -> Result<String, String> {
+    pub(crate) fn compute_bitmap_fill_matrix_for_element(
+        element: &neoflash_core::Element,
+        lock_fill: bool,
+    ) -> [f64; 6] {
+        if lock_fill {
+            let [a, b, c, d, e, f] = neoflash_core::transform_matrix(element.transform);
+            let det = a * d - b * c;
+            if det.is_finite() && det.abs() > 1e-9 {
+                let m = [
+                    d / det,
+                    -b / det,
+                    -c / det,
+                    a / det,
+                    (c * f - d * e) / det,
+                    (b * e - a * f) / det,
+                ];
+                if m.iter().all(|v| v.is_finite() && v.abs() <= 1e9) {
+                    return m;
+                }
+            }
+            return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        }
+        if let Some((commands, _)) = element.to_path_commands()
+            && let Ok(Some(b)) = neoflash_core::path_bounds(&commands)
+            && b.x_min.is_finite()
+            && b.y_min.is_finite()
+            && b.x_min.abs() <= 1e9
+            && b.y_min.abs() <= 1e9
+        {
+            return [1.0, 0.0, 0.0, 1.0, b.x_min, b.y_min];
+        }
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
+
+    pub(crate) fn ensure_procedural_tile_resource(
+        candidate: &mut neoflash_core::Project,
+        tile_index: usize,
+    ) -> Result<(neoflash_core::Id, neoflash_core::Color), String> {
         let tile_colors: [(Color32, Color32); 6] = [
             (
                 hsv(0.07, 0.7, 0.85, 1.0).into(),
@@ -621,8 +656,8 @@ impl Editor {
         ];
         let idx = tile_index.min(tile_colors.len() - 1);
         let (c0, c1) = tile_colors[idx];
+        let rep_color = [c0.r(), c0.g(), c0.b(), c0.a()];
         let resource_path = format!("bitmaps/tile_{}.png", idx + 1);
-        let mut candidate = self.project.clone();
         let matching_resource = candidate
             .resources
             .iter()
@@ -643,83 +678,313 @@ impl Editor {
             candidate.format_version = candidate.format_version.max(3);
             id
         };
+        Ok((res_id, rep_color))
+    }
 
-        let mut label = "Import bitmap fill";
+    pub(crate) fn apply_bitmap_resource_to_selected_on_candidate(
+        &self,
+        candidate: &mut neoflash_core::Project,
+        res_id: &str,
+        fallback_fill: neoflash_core::Color,
+    ) -> Result<bool, String> {
+        if !self.authoring_modify.color_selection {
+            return Ok(false);
+        }
+        let lock_fill = self.authoring_modify.bitmap_lock_fill;
+        let ensure_visible_fill = |proj: &mut neoflash_core::Project,
+                                   sym_id: &str,
+                                   layer_id: &str,
+                                   frame: u32,
+                                   elem_id: &str| {
+            if let Some(sym) = proj.symbol_mut(sym_id)
+                && let Some(layer) = sym.timeline.layers.iter_mut().find(|l| l.id == layer_id)
+                && let Some(key) = layer.key_at_mut(frame)
+                && let Some(el) = key.elements.iter_mut().find(|e| e.id == elem_id)
+            {
+                match &mut el.kind {
+                    neoflash_core::ElementKind::Rectangle { fill, .. }
+                    | neoflash_core::ElementKind::Ellipse { fill, .. }
+                    | neoflash_core::ElementKind::Path { fill, .. } => {
+                        if fill[3] == 0 {
+                            *fill = crate::authoring_modify::ensure_solid_non_none(fallback_fill);
+                        }
+                    }
+                    neoflash_core::ElementKind::PaintedPath {
+                        fill,
+                        fill_gradient,
+                        ..
+                    } => {
+                        *fill_gradient = None;
+                        if fill[3] == 0 {
+                            *fill = crate::authoring_modify::ensure_solid_non_none(fallback_fill);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let mut applied_any = false;
         if let Some(target) = self.selection.single().cloned() {
             if !self.target_editable(&target) {
                 return Err(
                     "Select an editable vector shape before applying a bitmap fill.".into(),
                 );
             }
-            let eligible = self
+            let sampled_el = self
                 .sampled_targets()
                 .into_iter()
                 .find(|(t, _)| t == &target)
-                .is_none_or(|(_, el)| {
-                    crate::authoring_modify::element_has_fill(
-                        &el,
-                        self.target_has_bitmap_fill(&target),
-                    ) || !crate::authoring_modify::element_has_stroke(&el)
-                });
+                .map(|(_, el)| el);
+            let eligible = sampled_el.as_ref().is_none_or(|el| {
+                crate::authoring_modify::element_has_fill(el, self.target_has_bitmap_fill(&target))
+                    || !crate::authoring_modify::element_has_stroke(el)
+            });
             if eligible {
+                let matrix = sampled_el
+                    .as_ref()
+                    .map_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], |el| {
+                        Self::compute_bitmap_fill_matrix_for_element(el, lock_fill)
+                    });
+                ensure_visible_fill(
+                    candidate,
+                    self.symbol_id(),
+                    &target.layer,
+                    self.frame,
+                    &target.element,
+                );
                 crate::bitmaps::apply_bitmap_fill_to_project(
-                    &mut candidate,
+                    candidate,
                     self.symbol_id(),
                     &target.layer,
                     self.frame,
                     neoflash_core::AuthoredBitmapFill {
                         element_id: target.element,
-                        resource_id: res_id.clone(),
-                        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        resource_id: res_id.to_owned(),
+                        matrix,
                         repeat: true,
                         smoothing: true,
                     },
                 )?;
-                label = "Bitmap fill";
+                applied_any = true;
             }
         } else if self.selection.len() > 1 {
             let sampled = self.sampled_targets();
             for target in self.selection.targets.clone() {
-                let has_fill = sampled
-                    .iter()
-                    .find(|(t, _)| t == &target)
-                    .is_some_and(|(_, el)| {
-                        crate::authoring_modify::element_has_fill(
-                            el,
-                            self.target_has_bitmap_fill(&target),
-                        )
-                    });
-                if self.target_editable(&target)
-                    && has_fill
-                    && crate::bitmaps::apply_bitmap_fill_to_project(
-                        &mut candidate,
+                let Some((_, el)) = sampled.iter().find(|(t, _)| t == &target) else {
+                    continue;
+                };
+                let has_fill = crate::authoring_modify::element_has_fill(
+                    el,
+                    self.target_has_bitmap_fill(&target),
+                );
+                if self.target_editable(&target) && has_fill {
+                    let matrix = Self::compute_bitmap_fill_matrix_for_element(el, lock_fill);
+                    ensure_visible_fill(
+                        candidate,
+                        self.symbol_id(),
+                        &target.layer,
+                        self.frame,
+                        &target.element,
+                    );
+                    if crate::bitmaps::apply_bitmap_fill_to_project(
+                        candidate,
                         self.symbol_id(),
                         &target.layer,
                         self.frame,
                         neoflash_core::AuthoredBitmapFill {
                             element_id: target.element,
-                            resource_id: res_id.clone(),
-                            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                            resource_id: res_id.to_owned(),
+                            matrix,
                             repeat: true,
                             smoothing: true,
                         },
                     )
                     .is_ok()
-                {
-                    label = "Bitmap fill";
+                    {
+                        applied_any = true;
+                    }
                 }
             }
         }
+        Ok(applied_any)
+    }
+
+    /// Apply a procedural bitmap tile to the selected shape, or add the tile resource when there
+    /// is no selection, in one atomic Undo transaction.
+    pub(crate) fn apply_bitmap_swatch_tile(&mut self, tile_index: usize) -> Result<String, String> {
+        let idx = tile_index.min(5);
+        self.finish_edits();
+        let mut candidate = self.project.clone();
+        let (res_id, rep_color) = Self::ensure_procedural_tile_resource(&mut candidate, idx)?;
+        let applied = self.apply_bitmap_resource_to_selected_on_candidate(
+            &mut candidate,
+            &res_id,
+            rep_color,
+        )?;
+        let label = if applied {
+            "Bitmap fill"
+        } else {
+            "Import bitmap fill"
+        };
         candidate.upgrade_format_for_features();
         candidate.validate().map_err(|error| error.to_string())?;
         if candidate != self.project {
-            self.finish_edits();
             self.transact_named(label, |editor| {
                 editor.project = candidate;
             });
         }
-        self.fill = [c0.r(), c0.g(), c0.b(), c0.a()];
+        self.fill = rep_color;
+        self.authoring_modify.drawing_bitmap_fill = Some(idx);
+        self.authoring_modify.drawing_bitmap_resource_id = Some(res_id.clone());
+        self.authoring_modify.drawing_fill_gradient = None;
         Ok(res_id)
+    }
+
+    /// Import an image file from disk into the Library and select/apply it as the active
+    /// `BitmapFill` in one atomic Undo step (`ED-78`).
+    pub(crate) fn import_bitmap_fill_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<String, String> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(neoflash_core::MAX_RESOURCE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Could not read '{}': {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("'{}' is empty.", path.display()));
+        }
+        if bytes.len() > neoflash_core::MAX_RESOURCE_BYTES {
+            return Err(format!(
+                "'{}' exceeds the 16 MiB bitmap resource limit.",
+                path.display()
+            ));
+        }
+        let img_fmt = image::guess_format(&bytes)
+            .map_err(|e| format!("Unsupported bitmap format in '{}': {e}", path.display()))?;
+        let (media_type, default_ext, converted_png) = match img_fmt {
+            image::ImageFormat::Png => ("image/png", "png", None),
+            image::ImageFormat::Jpeg => ("image/jpeg", "jpg", None),
+            image::ImageFormat::Gif => ("image/gif", "gif", None),
+            image::ImageFormat::WebP => ("image/webp", "webp", None),
+            _ => {
+                let dyn_img = image::load_from_memory(&bytes)
+                    .map_err(|e| format!("Invalid bitmap '{}': {e}", path.display()))?;
+                let mut png_buf = Vec::new();
+                dyn_img
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut png_buf),
+                        image::ImageFormat::Png,
+                    )
+                    .map_err(|e| format!("Failed to encode '{}': {e}", path.display()))?;
+                ("image/png", "png", Some(png_buf))
+            }
+        };
+        let payload = converted_png.as_deref().unwrap_or(&bytes);
+        let raw_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bitmap.png");
+        let sanitized_stem: String = std::path::Path::new(raw_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bitmap")
+            .chars()
+            .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+            .collect();
+        let stem = if sanitized_stem.trim().is_empty() {
+            "bitmap"
+        } else {
+            sanitized_stem.trim()
+        };
+        let preferred_path = format!("bitmaps/{stem}.{default_ext}");
+
+        let probe_unit =
+            ResourceUnit::from_bytes("probe-bmp", preferred_path.clone(), media_type, payload)
+                .map_err(|e| e.to_string())?;
+        let decoded = probe_unit.decode_image().map_err(|e| e.to_string())?;
+        let rep_color = if decoded.rgba.len() >= 4 {
+            [
+                decoded.rgba[0],
+                decoded.rgba[1],
+                decoded.rgba[2],
+                decoded.rgba[3].max(1),
+            ]
+        } else {
+            crate::authoring_modify::ensure_solid_non_none(self.fill)
+        };
+
+        self.finish_edits();
+        let mut candidate = self.project.clone();
+        let res_id = if let Some(existing) = candidate.resources.iter().find(|r| {
+            r.is_image()
+                && r.media_type == probe_unit.media_type
+                && r.data_base64 == probe_unit.data_base64
+        }) {
+            existing.id.clone()
+        } else {
+            let mut rel_path = preferred_path;
+            let mut suffix = 2usize;
+            while candidate
+                .resources
+                .iter()
+                .any(|r| r.path.eq_ignore_ascii_case(&rel_path))
+            {
+                rel_path = format!("bitmaps/{stem}-{suffix}.{default_ext}");
+                suffix += 1;
+            }
+            let id = new_id("res");
+            let unit = ResourceUnit::from_bytes(id.clone(), rel_path, media_type, payload)
+                .map_err(|e| e.to_string())?;
+            candidate.resources.push(unit);
+            candidate.format_version = candidate.format_version.max(3);
+            id
+        };
+
+        let _ = self.apply_bitmap_resource_to_selected_on_candidate(
+            &mut candidate,
+            &res_id,
+            rep_color,
+        )?;
+        candidate.upgrade_format_for_features();
+        candidate.validate().map_err(|e| e.to_string())?;
+        if candidate != self.project {
+            self.transact_named("Import bitmap fill", |editor| {
+                editor.project = candidate;
+            });
+        }
+        self.fill = rep_color;
+        self.authoring_modify.drawing_bitmap_fill.get_or_insert(0);
+        self.authoring_modify.drawing_bitmap_resource_id = Some(res_id.clone());
+        self.authoring_modify.drawing_fill_gradient = None;
+        Ok(res_id)
+    }
+
+    pub(crate) fn import_bitmap_fill_dialog(&mut self) {
+        let Some(picked) = rfd::FileDialog::new()
+            .set_title("Import Bitmap Fill")
+            .add_filter(
+                "Images",
+                &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        match self.import_bitmap_fill_path(&picked) {
+            Ok(_) => {
+                let name = picked
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bitmap");
+                self.message(format!("Imported bitmap fill '{name}'."));
+            }
+            Err(err) => self.message(err),
+        }
     }
 
     #[cfg(test)]

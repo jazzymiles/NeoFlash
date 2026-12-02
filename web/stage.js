@@ -845,13 +845,39 @@
       const extMap = new Map(extList.map(e => [e.element_id, e]));
       const elements = Array.isArray(kf.elements) ? kf.elements : [];
       const elMap = new Map(elements.map(e => [e.id, e]));
+      const isPasswordFieldElement = (el, rtTarget = null) => {
+        if (rtTarget && (safeGet(rtTarget, 'displayAsPassword') === true || safeGet(rtTarget, 'password') === true)) {
+          return true;
+        }
+        const fmt = el?.kind?.format;
+        const opts = fmt?.fieldOptions || fmt?.field_options || fmt?.field || el?.kind?.field || null;
+        return Boolean(
+          opts?.password === true
+          || opts?.display_as_password === true
+          || opts?.displayAsPassword === true
+          || fmt?.display_as_password === true
+          || fmt?.displayAsPassword === true
+          || fmt?.password === true
+          || el?.kind?.display_as_password === true
+          || el?.kind?.displayAsPassword === true
+          || el?.kind?.password === true
+        );
+      };
+      const resolveCachedTarget = (() => {
+        const cache = new Map();
+        return el => {
+          if (!el || !resolveTarget) return null;
+          if (cache.has(el)) return cache.get(el);
+          let resolved = null;
+          try { resolved = resolveTarget(el); } catch (_) { resolved = null; }
+          cache.set(el, resolved);
+          return resolved;
+        };
+      })();
 
       for (const element of elements) {
         if (!element || element.visible === false) continue;
-        let runtimeTarget = null;
-        if (resolveTarget) {
-          try { runtimeTarget = resolveTarget(element); } catch (_) { runtimeTarget = null; }
-        }
+        const runtimeTarget = resolveCachedTarget(element);
         if (runtimeTarget && safeGet(runtimeTarget, 'visible') === false) continue;
 
         const ext = extMap.get(element.id) || element.extended_accessibility || null;
@@ -893,14 +919,15 @@
           role = symKind === 'button' ? 'button' : (symKind === 'movie_clip' ? 'group' : 'img');
         }
 
+        const isPasswordField = isPasswordFieldElement(element, runtimeTarget);
         const autoLabel = !(ext && ext.no_auto_labeling) && !(runtimeAcc && runtimeAcc.noAutoLabeling);
         const explicitName = String((runtimeAcc && runtimeAcc.name) || (element.accessibility && element.accessibility.name) || '').trim();
         let ariaLabel = '';
         if (explicitName) {
           ariaLabel = explicitName;
         } else if (autoLabel) {
-          const runtimeText = safeGet(runtimeTarget, 'text');
-          const textVal = (kindType === 'text' || kindType === 'text_box') ? String(runtimeText ?? element.kind?.text ?? '').trim() : '';
+          const runtimeText = !isPasswordField ? safeGet(runtimeTarget, 'text') : undefined;
+          const textVal = !isPasswordField && (kindType === 'text' || kindType === 'text_box') ? String(runtimeText ?? element.kind?.text ?? '').trim() : '';
           if (textVal) {
             ariaLabel = textVal;
           } else if (typeof element.name === 'string' && element.name.trim()) {
@@ -915,7 +942,8 @@
         if (!ariaLabel && ext && ext.aria_labelled_by) {
           const labelEl = elMap.get(ext.aria_labelled_by);
           if (labelEl) {
-            const lText = (labelEl.kind?.type === 'text' || labelEl.kind?.type === 'text_box') ? String(labelEl.kind?.text || '').trim() : '';
+            const labelIsPwd = isPasswordFieldElement(labelEl, resolveCachedTarget(labelEl));
+            const lText = !labelIsPwd && (labelEl.kind?.type === 'text' || labelEl.kind?.type === 'text_box') ? String(labelEl.kind?.text || '').trim() : '';
             ariaLabel = lText || String(labelEl.accessibility?.name || '').trim();
           }
         }
@@ -924,7 +952,8 @@
         if (!ariaDescription && ext && ext.aria_described_by) {
           const descEl = elMap.get(ext.aria_described_by);
           if (descEl) {
-            const dText = (descEl.kind?.type === 'text' || descEl.kind?.type === 'text_box') ? String(descEl.kind?.text || '').trim() : '';
+            const descIsPwd = isPasswordFieldElement(descEl, resolveCachedTarget(descEl));
+            const dText = !descIsPwd && (descEl.kind?.type === 'text' || descEl.kind?.type === 'text_box') ? String(descEl.kind?.text || '').trim() : '';
             ariaDescription = dText || String(descEl.accessibility?.description || '').trim();
           }
         }
@@ -966,7 +995,7 @@
           role,
           roleOverride: Boolean((runtimeAcc && runtimeAcc.role) || (ext && ext.role && ext.role !== 'auto')),
           ariaLabel: ariaLabel || String(element.id || `el-${entries.length + 1}`),
-          autoTextLabel: !explicitName && autoLabel && (kindType === 'text' || kindType === 'text_box'),
+          autoTextLabel: !explicitName && autoLabel && !isPasswordField && (kindType === 'text' || kindType === 'text_box'),
           ariaDescription,
           ariaLive,
           shortcut,
@@ -2829,20 +2858,58 @@
                 : (mouseTarget && typeof mouseTarget.text === 'string' ? mouseTarget : null);
               if (txtObj) {
                 const t = txtObj.text;
-                const b = Math.max(0, Math.min(t.length, Number(txtObj.selectionBeginIndex ?? 0) | 0));
-                const e = Math.max(b, Math.min(t.length, Number(txtObj.selectionEndIndex ?? t.length) | 0));
+                const rawBegin = txtObj.selectionBeginIndex;
+                const b = Math.max(0, Math.min(t.length, Number.isFinite(Number(rawBegin)) ? (Number(rawBegin) | 0) : 0));
+                const rawEnd = txtObj.selectionEndIndex;
+                const e = Math.max(b, Math.min(t.length, Number.isFinite(Number(rawEnd)) ? (Number(rawEnd) | 0) : b));
+                const isEditable = typeof txtObj.type === 'string' ? txtObj.type === 'input' : txtObj.readOnly !== true;
+                const isSelectable = txtObj.selectable !== false;
+                const isPassword = Boolean(txtObj.displayAsPassword || txtObj.password);
+                const applyStageTextEdit = (lo, hi, ins) => {
+                  let nextIns = String(ins ?? '');
+                  if (typeof options.editTextTarget === 'function') {
+                    const handled = options.editTextTarget(txtObj, lo, hi, nextIns, null);
+                    if (handled !== null) return;
+                  }
+                  if (nextIns.length > 0 && eventsAPI.TextEvent && typeof hub.dispatch === 'function') {
+                    const te = new eventsAPI.TextEvent(eventsAPI.TextEvent.TEXT_INPUT || 'textInput', true, true, nextIns);
+                    try {
+                      if (hub.dispatch(txtObj, te) === false || te.defaultPrevented) return;
+                      nextIns = String(te.text ?? '');
+                    } catch (_) {}
+                  }
+                  const nextText = t.slice(0, lo) + nextIns + t.slice(hi);
+                  const nextCaret = lo + nextIns.length;
+                  if (typeof txtObj.replaceText === 'function') txtObj.replaceText(lo, hi, nextIns);
+                  else txtObj.text = nextText;
+                  if (typeof txtObj.setSelection === 'function') txtObj.setSelection(nextCaret, nextCaret);
+                  else { txtObj.selectionBeginIndex = nextCaret; txtObj.selectionEndIndex = nextCaret; }
+                  if (nextText !== t && typeof hub.dispatch === 'function') {
+                    try { hub.dispatch(txtObj, new Event(Event.CHANGE || 'change', true, false)); } catch (_) {}
+                  }
+                };
                 if (key === 'selectAll') {
-                  if (typeof txtObj.setSelection === 'function') txtObj.setSelection(0, t.length);
-                  else { txtObj.selectionBeginIndex = 0; txtObj.selectionEndIndex = t.length; }
+                  if (isSelectable) {
+                    if (typeof txtObj.setSelection === 'function') txtObj.setSelection(0, t.length);
+                    else { txtObj.selectionBeginIndex = 0; txtObj.selectionEndIndex = t.length; }
+                  }
                 } else if (key === 'copy') {
-                  stageContextClipboardBuffer = b < e ? t.slice(b, e) : t;
+                  if (isSelectable && !isPassword && b < e) {
+                    stageContextClipboardBuffer = t.slice(b, e);
+                  }
                 } else if (key === 'cut') {
-                  stageContextClipboardBuffer = b < e ? t.slice(b, e) : t;
-                  txtObj.text = b < e ? t.slice(0, b) + t.slice(e) : '';
+                  if (isEditable && isSelectable && !isPassword && b < e) {
+                    stageContextClipboardBuffer = t.slice(b, e);
+                    applyStageTextEdit(b, e, '');
+                  }
                 } else if (key === 'paste') {
-                  txtObj.text = t.slice(0, b) + stageContextClipboardBuffer + t.slice(e);
+                  if (isEditable && stageContextClipboardBuffer.length > 0) {
+                    applyStageTextEdit(b, e, stageContextClipboardBuffer);
+                  }
                 } else if (key === 'clear') {
-                  txtObj.text = b < e ? t.slice(0, b) + t.slice(e) : '';
+                  if (isEditable && b < e) {
+                    applyStageTextEdit(b, e, '');
+                  }
                 }
               }
             }

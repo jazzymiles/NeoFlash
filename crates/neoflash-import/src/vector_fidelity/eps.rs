@@ -905,6 +905,7 @@ struct PsGState {
     font_family: String,
     font_matrix: [f64; 6],
     current_path: Vec<PathCommand>,
+    path_uniform_ctm: Option<[f64; 6]>,
     cur_pt: (f64, f64),
     subpath_start: (f64, f64),
     clip: Option<std::sync::Arc<Element>>,
@@ -927,6 +928,7 @@ impl Default for PsGState {
             font_family: "sans-serif".to_owned(),
             font_matrix: [16.0, 0.0, 0.0, 16.0, 0.0, 0.0],
             current_path: Vec::new(),
+            path_uniform_ctm: None,
             cur_pt: (0.0, 0.0),
             subpath_start: (0.0, 0.0),
             clip: None,
@@ -980,14 +982,18 @@ pub(super) fn parse_eps_artwork(
     let mut stack: Vec<PsVal> = Vec::new();
     let mut open_containers: Vec<(bool, Vec<PsVal>)> = Vec::new(); // (is_dict, items)
 
+    let init_stage_pt = transform_point(page_matrix, 0.0, 0.0);
     let mut gstate = PsGState {
         ctm: page_matrix,
+        cur_pt: init_stage_pt,
+        subpath_start: init_stage_pt,
         ..PsGState::default()
     };
     let mut gstate_stack: Vec<PsGState> = Vec::new();
     let mut pending_clip: Option<FillRule> = None;
     let mut in_compound = false;
     let mut compound_cmds: Vec<PathCommand> = Vec::new();
+    let mut compound_uniform_ctm: Option<[f64; 6]> = None;
     let mut compound_paint: Option<(bool, bool, FillRule)> = None;
     let mut saw_xa_lower = false;
 
@@ -1022,7 +1028,8 @@ pub(super) fn parse_eps_artwork(
         }
     };
 
-    let emit_painted_path = |raw_cmds: &[PathCommand],
+    let emit_painted_path = |stage_cmds: &[PathCommand],
+                             uniform_ctm: Option<[f64; 6]>,
                              do_fill: bool,
                              do_stroke: bool,
                              fill_rule: FillRule,
@@ -1032,43 +1039,104 @@ pub(super) fn parse_eps_artwork(
                              report: &mut ImportReport,
                              vector_elements: &mut usize|
      -> Result<(), ImportError> {
-        if raw_cmds.is_empty() {
+        if stage_cmds.is_empty() {
             return Ok(());
         }
-        if raw_cmds.len() > MAX_SVG_PATH_COMMANDS {
+        if stage_cmds.len() > MAX_SVG_PATH_COMMANDS {
             return Err(ImportError::Container(format!(
                 "{source}: EPS path exceeds maximum {MAX_SVG_PATH_COMMANDS} commands."
             )));
         }
+        if gs
+            .clip_geom
+            .as_ref()
+            .is_some_and(|(clip_cmds, _)| clip_cmds.is_empty())
+        {
+            return Ok(());
+        }
         let ctm_scale = super::ctm_stroke_scale(gs.ctm);
-        let dashed_local = if do_stroke && !gs.dash_pattern.is_empty() {
+        let dashed_stage = if do_stroke && !gs.dash_pattern.is_empty() && ctm_scale > 1e-12 {
+            let scaled_dashes: Vec<f64> = gs.dash_pattern.iter().map(|&d| d * ctm_scale).collect();
             Some(super::dash_subdivide_path(
-                raw_cmds,
-                &gs.dash_pattern,
-                gs.dash_phase,
+                stage_cmds,
+                &scaled_dashes,
+                gs.dash_phase * ctm_scale,
             ))
         } else {
             None
         };
 
-        // If dashed stroke AND filled, emit fill path first, then open dashed stroke segments
-        if do_fill && dashed_local.is_some() {
-            let (fill_cmds, elem_tf) = match options.transform_handling {
-                VectorTransformHandling::BakeTransformsIntoPaths => (
-                    bake_matrix_into_commands(raw_cmds, gs.ctm),
-                    Transform::default(),
-                ),
-                VectorTransformHandling::KeepElementTransforms => {
-                    if let Some(tf) = Transform::from_matrix(gs.ctm) {
-                        (raw_cmds.to_vec(), tf)
-                    } else {
-                        (
-                            bake_matrix_into_commands(raw_cmds, gs.ctm),
-                            Transform::default(),
-                        )
-                    }
+        if options.mask_handling == VectorMaskHandling::FlattenClip
+            && let Some((ref clip_cmds, clip_rule)) = gs.clip_geom
+        {
+            if do_fill && gs.fill_color[3] > 0 {
+                let (clipped_fill, clipped_rule) = super::svg_support::clip_fill_commands(
+                    stage_cmds, fill_rule, clip_cmds, clip_rule,
+                );
+                if !clipped_fill.is_empty() && validate_path_commands(&clipped_fill).is_ok() {
+                    bucket.elements.push(Element {
+                        id: new_id("element"),
+                        name: format!("EPS Path {}", bucket.elements.len() + 1),
+                        transform: Transform::default(),
+                        kind: ElementKind::Path {
+                            commands: clipped_fill,
+                            fill_rule: clipped_rule,
+                            fill: gs.fill_color,
+                            stroke: [0, 0, 0, 0],
+                            stroke_width: 0.0,
+                        },
+                        ..Element::default()
+                    });
+                    report.statistics.elements += 1;
+                    *vector_elements += 1;
                 }
-            };
+            }
+            let sw = gs.line_width * ctm_scale;
+            if do_stroke && gs.stroke_color[3] > 0 && sw > 0.0 {
+                let stroke_src = dashed_stage.as_deref().unwrap_or(stage_cmds);
+                if stroke_src.len() > MAX_SVG_PATH_COMMANDS {
+                    return Err(ImportError::Container(format!(
+                        "{source}: Dashed EPS path exceeds maximum {MAX_SVG_PATH_COMMANDS} commands."
+                    )));
+                }
+                let clipped_stroke =
+                    super::svg_support::clip_stroke_commands(stroke_src, clip_cmds, clip_rule);
+                if !clipped_stroke.is_empty() && validate_path_commands(&clipped_stroke).is_ok() {
+                    bucket.elements.push(Element {
+                        id: new_id("element"),
+                        name: format!("EPS Path {}", bucket.elements.len() + 1),
+                        transform: Transform::default(),
+                        kind: ElementKind::Path {
+                            commands: clipped_stroke,
+                            fill_rule: FillRule::NonZero,
+                            fill: [0, 0, 0, 0],
+                            stroke: gs.stroke_color,
+                            stroke_width: sw,
+                        },
+                        ..Element::default()
+                    });
+                    report.statistics.elements += 1;
+                    *vector_elements += 1;
+                }
+            }
+            return Ok(());
+        }
+
+        let map_stage_cmds = |cmds: &[PathCommand]| -> (Vec<PathCommand>, Transform, bool) {
+            if options.transform_handling == VectorTransformHandling::KeepElementTransforms
+                && let Some(uctm) = uniform_ctm
+                && uctm == gs.ctm
+                && let Some(tf) = Transform::from_matrix(uctm)
+                && let Some(inv) = super::invert_affine_2x2_with_origin(uctm)
+            {
+                return (bake_matrix_into_commands(cmds, inv), tf, true);
+            }
+            (cmds.to_vec(), Transform::default(), false)
+        };
+
+        // If dashed stroke AND filled, emit fill path first, then open dashed stroke segments
+        if do_fill && dashed_stage.is_some() {
+            let (fill_cmds, elem_tf, _) = map_stage_cmds(stage_cmds);
             if validate_path_commands(&fill_cmds).is_ok() {
                 bucket.elements.push(Element {
                     id: new_id("element"),
@@ -1088,38 +1156,17 @@ pub(super) fn parse_eps_artwork(
             }
         }
 
-        let source_cmds = if let Some(ref d) = dashed_local {
-            d.as_slice()
-        } else {
-            raw_cmds
-        };
+        let source_cmds = dashed_stage.as_deref().unwrap_or(stage_cmds);
         if source_cmds.len() > MAX_SVG_PATH_COMMANDS {
             return Err(ImportError::Container(format!(
                 "{source}: Dashed EPS path exceeds maximum {MAX_SVG_PATH_COMMANDS} commands."
             )));
         }
 
-        let (final_cmds, elem_tf, used_elem_tf) = match options.transform_handling {
-            VectorTransformHandling::BakeTransformsIntoPaths => (
-                bake_matrix_into_commands(source_cmds, gs.ctm),
-                Transform::default(),
-                false,
-            ),
-            VectorTransformHandling::KeepElementTransforms => {
-                if let Some(tf) = Transform::from_matrix(gs.ctm) {
-                    (source_cmds.to_vec(), tf, true)
-                } else {
-                    (
-                        bake_matrix_into_commands(source_cmds, gs.ctm),
-                        Transform::default(),
-                        false,
-                    )
-                }
-            }
-        };
+        let (final_cmds, elem_tf, used_elem_tf) = map_stage_cmds(source_cmds);
 
         if validate_path_commands(&final_cmds).is_ok() {
-            let fill_col = if do_fill && dashed_local.is_none() {
+            let fill_col = if do_fill && dashed_stage.is_none() {
                 gs.fill_color
             } else {
                 [0, 0, 0, 0]
@@ -1159,35 +1206,38 @@ pub(super) fn parse_eps_artwork(
         Ok(())
     };
 
-    let apply_clip_commands = |cmds: &[PathCommand],
+    let apply_clip_commands = |stage_cmds: &[PathCommand],
                                rule: FillRule,
                                gs: &mut PsGState,
                                options: &VectorImportOptions,
                                loc: &str,
                                report: &mut ImportReport| {
-        if cmds.is_empty() {
+        if stage_cmds.is_empty() || validate_path_commands(stage_cmds).is_err() {
             return;
         }
-        let baked = bake_matrix_into_commands(cmds, gs.ctm);
-        if validate_path_commands(&baked).is_err() {
-            return;
-        }
-        gs.clip_geom = Some((baked.clone(), rule));
+        let (inter_cmds, inter_rule) = if let Some((ref prev_cmds, prev_rule)) = gs.clip_geom {
+            super::svg_support::intersect_clip_paths(prev_cmds, prev_rule, stage_cmds, rule)
+        } else {
+            (stage_cmds.to_vec(), rule)
+        };
+        gs.clip_geom = Some((inter_cmds.clone(), inter_rule));
         match options.mask_handling {
             VectorMaskHandling::MaskLayers => {
-                gs.clip = Some(std::sync::Arc::new(Element {
-                    id: new_id("element"),
-                    name: "EPS Clip Path".to_owned(),
-                    transform: Transform::default(),
-                    kind: ElementKind::Path {
-                        commands: baked,
-                        fill_rule: rule,
-                        fill: [255, 255, 255, 255],
-                        stroke: [0, 0, 0, 0],
-                        stroke_width: 0.0,
-                    },
-                    ..Element::default()
-                }));
+                gs.clip = (!inter_cmds.is_empty()).then(|| {
+                    std::sync::Arc::new(Element {
+                        id: new_id("element"),
+                        name: "EPS Clip Path".to_owned(),
+                        transform: Transform::default(),
+                        kind: ElementKind::Path {
+                            commands: inter_cmds,
+                            fill_rule: inter_rule,
+                            fill: [255, 255, 255, 255],
+                            stroke: [0, 0, 0, 0],
+                            stroke_width: 0.0,
+                        },
+                        ..Element::default()
+                    })
+                });
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Info,
                     code: "eps-clipping-path-mapped".to_owned(),
@@ -1573,6 +1623,7 @@ pub(super) fn parse_eps_artwork(
                     }
                     "newpath" => {
                         gstate.current_path.clear();
+                        gstate.path_uniform_ctm = None;
                         stack.clear();
                     }
                     "m" | "moveto" => {
@@ -1582,9 +1633,17 @@ pub(super) fn parse_eps_artwork(
                             if gstate.current_path.len() >= MAX_SVG_PATH_COMMANDS {
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
-                            gstate.current_path.push(PathCommand::MoveTo { x, y });
-                            gstate.cur_pt = (x, y);
-                            gstate.subpath_start = (x, y);
+                            if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
+                            }
+                            let (sx, sy) = transform_point(gstate.ctm, x, y);
+                            gstate
+                                .current_path
+                                .push(PathCommand::MoveTo { x: sx, y: sy });
+                            gstate.cur_pt = (sx, sy);
+                            gstate.subpath_start = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1592,13 +1651,22 @@ pub(super) fn parse_eps_artwork(
                         if stack.len() >= 2 {
                             let dy = pop_num(&mut stack).unwrap_or(0.0);
                             let dx = pop_num(&mut stack).unwrap_or(0.0);
-                            let (x, y) = (gstate.cur_pt.0 + dx, gstate.cur_pt.1 + dy);
+                            let sdx = gstate.ctm[0] * dx + gstate.ctm[2] * dy;
+                            let sdy = gstate.ctm[1] * dx + gstate.ctm[3] * dy;
+                            let (sx, sy) = (gstate.cur_pt.0 + sdx, gstate.cur_pt.1 + sdy);
                             if gstate.current_path.len() >= MAX_SVG_PATH_COMMANDS {
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
-                            gstate.current_path.push(PathCommand::MoveTo { x, y });
-                            gstate.cur_pt = (x, y);
-                            gstate.subpath_start = (x, y);
+                            if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
+                            }
+                            gstate
+                                .current_path
+                                .push(PathCommand::MoveTo { x: sx, y: sy });
+                            gstate.cur_pt = (sx, sy);
+                            gstate.subpath_start = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1610,13 +1678,19 @@ pub(super) fn parse_eps_artwork(
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
                             if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
                                 gstate.current_path.push(PathCommand::MoveTo {
                                     x: gstate.cur_pt.0,
                                     y: gstate.cur_pt.1,
                                 });
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
                             }
-                            gstate.current_path.push(PathCommand::LineTo { x, y });
-                            gstate.cur_pt = (x, y);
+                            let (sx, sy) = transform_point(gstate.ctm, x, y);
+                            gstate
+                                .current_path
+                                .push(PathCommand::LineTo { x: sx, y: sy });
+                            gstate.cur_pt = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1624,18 +1698,25 @@ pub(super) fn parse_eps_artwork(
                         if stack.len() >= 2 {
                             let dy = pop_num(&mut stack).unwrap_or(0.0);
                             let dx = pop_num(&mut stack).unwrap_or(0.0);
-                            let (x, y) = (gstate.cur_pt.0 + dx, gstate.cur_pt.1 + dy);
+                            let sdx = gstate.ctm[0] * dx + gstate.ctm[2] * dy;
+                            let sdy = gstate.ctm[1] * dx + gstate.ctm[3] * dy;
+                            let (sx, sy) = (gstate.cur_pt.0 + sdx, gstate.cur_pt.1 + sdy);
                             if gstate.current_path.len() >= MAX_SVG_PATH_COMMANDS {
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
                             if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
                                 gstate.current_path.push(PathCommand::MoveTo {
                                     x: gstate.cur_pt.0,
                                     y: gstate.cur_pt.1,
                                 });
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
                             }
-                            gstate.current_path.push(PathCommand::LineTo { x, y });
-                            gstate.cur_pt = (x, y);
+                            gstate
+                                .current_path
+                                .push(PathCommand::LineTo { x: sx, y: sy });
+                            gstate.cur_pt = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1651,20 +1732,26 @@ pub(super) fn parse_eps_artwork(
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
                             if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
                                 gstate.current_path.push(PathCommand::MoveTo {
                                     x: gstate.cur_pt.0,
                                     y: gstate.cur_pt.1,
                                 });
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
                             }
+                            let (scx1, scy1) = transform_point(gstate.ctm, cx1, cy1);
+                            let (scx2, scy2) = transform_point(gstate.ctm, cx2, cy2);
+                            let (sx, sy) = transform_point(gstate.ctm, x, y);
                             gstate.current_path.push(PathCommand::CubicTo {
-                                cx1,
-                                cy1,
-                                cx2,
-                                cy2,
-                                x,
-                                y,
+                                cx1: scx1,
+                                cy1: scy1,
+                                cx2: scx2,
+                                cy2: scy2,
+                                x: sx,
+                                y: sy,
                             });
-                            gstate.cur_pt = (x, y);
+                            gstate.cur_pt = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1677,24 +1764,35 @@ pub(super) fn parse_eps_artwork(
                             let dy1 = pop_num(&mut stack).unwrap_or(0.0);
                             let dx1 = pop_num(&mut stack).unwrap_or(0.0);
                             let (x0, y0) = gstate.cur_pt;
-                            let (x, y) = (x0 + dx, y0 + dy);
+                            let map_rel = |rx: f64, ry: f64| {
+                                (
+                                    x0 + gstate.ctm[0] * rx + gstate.ctm[2] * ry,
+                                    y0 + gstate.ctm[1] * rx + gstate.ctm[3] * ry,
+                                )
+                            };
+                            let (scx1, scy1) = map_rel(dx1, dy1);
+                            let (scx2, scy2) = map_rel(dx2, dy2);
+                            let (sx, sy) = map_rel(dx, dy);
                             if gstate.current_path.len() >= MAX_SVG_PATH_COMMANDS {
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
                             if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
                                 gstate
                                     .current_path
                                     .push(PathCommand::MoveTo { x: x0, y: y0 });
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
                             }
                             gstate.current_path.push(PathCommand::CubicTo {
-                                cx1: x0 + dx1,
-                                cy1: y0 + dy1,
-                                cx2: x0 + dx2,
-                                cy2: y0 + dy2,
-                                x,
-                                y,
+                                cx1: scx1,
+                                cy1: scy1,
+                                cx2: scx2,
+                                cy2: scy2,
+                                x: sx,
+                                y: sy,
                             });
-                            gstate.cur_pt = (x, y);
+                            gstate.cur_pt = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1708,20 +1806,25 @@ pub(super) fn parse_eps_artwork(
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
                             if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
                                 gstate.current_path.push(PathCommand::MoveTo {
                                     x: gstate.cur_pt.0,
                                     y: gstate.cur_pt.1,
                                 });
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
                             }
+                            let (scx2, scy2) = transform_point(gstate.ctm, cx2, cy2);
+                            let (sx, sy) = transform_point(gstate.ctm, x, y);
                             gstate.current_path.push(PathCommand::CubicTo {
                                 cx1: gstate.cur_pt.0,
                                 cy1: gstate.cur_pt.1,
-                                cx2,
-                                cy2,
-                                x,
-                                y,
+                                cx2: scx2,
+                                cy2: scy2,
+                                x: sx,
+                                y: sy,
                             });
-                            gstate.cur_pt = (x, y);
+                            gstate.cur_pt = (sx, sy);
                         }
                         stack.clear();
                     }
@@ -1735,20 +1838,114 @@ pub(super) fn parse_eps_artwork(
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
                             if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
                                 gstate.current_path.push(PathCommand::MoveTo {
                                     x: gstate.cur_pt.0,
                                     y: gstate.cur_pt.1,
                                 });
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
                             }
+                            let (scx1, scy1) = transform_point(gstate.ctm, cx1, cy1);
+                            let (sx, sy) = transform_point(gstate.ctm, x, y);
                             gstate.current_path.push(PathCommand::CubicTo {
-                                cx1,
-                                cy1,
-                                cx2: x,
-                                cy2: y,
-                                x,
-                                y,
+                                cx1: scx1,
+                                cy1: scy1,
+                                cx2: sx,
+                                cy2: sy,
+                                x: sx,
+                                y: sy,
                             });
-                            gstate.cur_pt = (x, y);
+                            gstate.cur_pt = (sx, sy);
+                        }
+                        stack.clear();
+                    }
+                    "arc" | "arcn" => {
+                        if stack.len() >= 5 {
+                            let ang2 = pop_num(&mut stack).unwrap_or(0.0);
+                            let ang1 = pop_num(&mut stack).unwrap_or(0.0);
+                            let r = pop_num(&mut stack).unwrap_or(0.0).max(0.0);
+                            let yc = pop_num(&mut stack).unwrap_or(0.0);
+                            let xc = pop_num(&mut stack).unwrap_or(0.0);
+                            if xc.is_finite()
+                                && yc.is_finite()
+                                && r.is_finite()
+                                && ang1.is_finite()
+                                && ang2.is_finite()
+                            {
+                                let mut ddeg = ang2 - ang1;
+                                if op == "arc" {
+                                    while ddeg < 0.0 {
+                                        ddeg += 360.0;
+                                    }
+                                } else {
+                                    while ddeg > 0.0 {
+                                        ddeg -= 360.0;
+                                    }
+                                }
+                                ddeg = ddeg.clamp(-3600.0, 3600.0);
+                                let a1_rad = ang1.to_radians();
+                                let (sx0, sy0) = transform_point(
+                                    gstate.ctm,
+                                    xc + r * a1_rad.cos(),
+                                    yc + r * a1_rad.sin(),
+                                );
+                                if gstate.current_path.is_empty() {
+                                    gstate.path_uniform_ctm = Some(gstate.ctm);
+                                    gstate
+                                        .current_path
+                                        .push(PathCommand::MoveTo { x: sx0, y: sy0 });
+                                    gstate.subpath_start = (sx0, sy0);
+                                } else {
+                                    if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                        gstate.path_uniform_ctm = None;
+                                    }
+                                    if (gstate.cur_pt.0 - sx0).hypot(gstate.cur_pt.1 - sy0) > 1e-6 {
+                                        gstate
+                                            .current_path
+                                            .push(PathCommand::LineTo { x: sx0, y: sy0 });
+                                    }
+                                }
+                                if ddeg.abs() > 1e-9 && r > 1e-12 {
+                                    let n_segs = ((ddeg.abs() / 90.0).ceil() as usize).clamp(1, 64);
+                                    if gstate.current_path.len() + n_segs > MAX_SVG_PATH_COMMANDS {
+                                        return Err(error("EPS path exceeds 32,768 commands."));
+                                    }
+                                    let seg_rad = ddeg.to_radians() / (n_segs as f64);
+                                    let alpha = (4.0 / 3.0) * (seg_rad * 0.25).tan();
+                                    let mut last_s = (sx0, sy0);
+                                    for i in 0..n_segs {
+                                        let t0 = a1_rad + (i as f64) * seg_rad;
+                                        let t1 = t0 + seg_rad;
+                                        let (s0, c0) = t0.sin_cos();
+                                        let (s1, c1) = t1.sin_cos();
+                                        let (scx1, scy1) = transform_point(
+                                            gstate.ctm,
+                                            xc + r * (c0 - alpha * s0),
+                                            yc + r * (s0 + alpha * c0),
+                                        );
+                                        let (scx2, scy2) = transform_point(
+                                            gstate.ctm,
+                                            xc + r * (c1 + alpha * s1),
+                                            yc + r * (s1 - alpha * c1),
+                                        );
+                                        let (sex, sey) =
+                                            transform_point(gstate.ctm, xc + r * c1, yc + r * s1);
+                                        gstate.current_path.push(PathCommand::CubicTo {
+                                            cx1: scx1,
+                                            cy1: scy1,
+                                            cx2: scx2,
+                                            cy2: scy2,
+                                            x: sex,
+                                            y: sey,
+                                        });
+                                        last_s = (sex, sey);
+                                    }
+                                    gstate.cur_pt = last_s;
+                                } else {
+                                    gstate.cur_pt = (sx0, sy0);
+                                }
+                            }
                         }
                         stack.clear();
                     }
@@ -1768,19 +1965,30 @@ pub(super) fn parse_eps_artwork(
                             if gstate.current_path.len() + 5 > MAX_SVG_PATH_COMMANDS {
                                 return Err(error("EPS path exceeds 32,768 commands."));
                             }
-                            gstate.current_path.push(PathCommand::MoveTo { x, y });
+                            if gstate.current_path.is_empty() {
+                                gstate.path_uniform_ctm = Some(gstate.ctm);
+                            } else if gstate.path_uniform_ctm != Some(gstate.ctm) {
+                                gstate.path_uniform_ctm = None;
+                            }
+                            let (p0x, p0y) = transform_point(gstate.ctm, x, y);
+                            let (p1x, p1y) = transform_point(gstate.ctm, x + w, y);
+                            let (p2x, p2y) = transform_point(gstate.ctm, x + w, y + h);
+                            let (p3x, p3y) = transform_point(gstate.ctm, x, y + h);
                             gstate
                                 .current_path
-                                .push(PathCommand::LineTo { x: x + w, y });
+                                .push(PathCommand::MoveTo { x: p0x, y: p0y });
                             gstate
                                 .current_path
-                                .push(PathCommand::LineTo { x: x + w, y: y + h });
+                                .push(PathCommand::LineTo { x: p1x, y: p1y });
                             gstate
                                 .current_path
-                                .push(PathCommand::LineTo { x, y: y + h });
+                                .push(PathCommand::LineTo { x: p2x, y: p2y });
+                            gstate
+                                .current_path
+                                .push(PathCommand::LineTo { x: p3x, y: p3y });
                             gstate.current_path.push(PathCommand::Close);
-                            gstate.cur_pt = (x, y);
-                            gstate.subpath_start = (x, y);
+                            gstate.cur_pt = (p0x, p0y);
+                            gstate.subpath_start = (p0x, p0y);
                         }
                         stack.clear();
                     }
@@ -1790,11 +1998,15 @@ pub(super) fn parse_eps_artwork(
                             let w = pop_num(&mut stack).unwrap_or(0.0);
                             let y = pop_num(&mut stack).unwrap_or(0.0);
                             let x = pop_num(&mut stack).unwrap_or(0.0);
+                            let (p0x, p0y) = transform_point(gstate.ctm, x, y);
+                            let (p1x, p1y) = transform_point(gstate.ctm, x + w, y);
+                            let (p2x, p2y) = transform_point(gstate.ctm, x + w, y + h);
+                            let (p3x, p3y) = transform_point(gstate.ctm, x, y + h);
                             let rect_cmds = vec![
-                                PathCommand::MoveTo { x, y },
-                                PathCommand::LineTo { x: x + w, y },
-                                PathCommand::LineTo { x: x + w, y: y + h },
-                                PathCommand::LineTo { x, y: y + h },
+                                PathCommand::MoveTo { x: p0x, y: p0y },
+                                PathCommand::LineTo { x: p1x, y: p1y },
+                                PathCommand::LineTo { x: p2x, y: p2y },
+                                PathCommand::LineTo { x: p3x, y: p3y },
                                 PathCommand::Close,
                             ];
                             if op == "rectclip" {
@@ -1814,6 +2026,7 @@ pub(super) fn parse_eps_artwork(
                                 );
                                 emit_painted_path(
                                     &rect_cmds,
+                                    Some(gstate.ctm),
                                     op == "rectfill",
                                     op == "rectstroke",
                                     FillRule::NonZero,
@@ -1830,6 +2043,7 @@ pub(super) fn parse_eps_artwork(
                     "*u" => {
                         in_compound = true;
                         compound_cmds.clear();
+                        compound_uniform_ctm = None;
                         compound_paint = None;
                         stack.clear();
                     }
@@ -1845,6 +2059,7 @@ pub(super) fn parse_eps_artwork(
                             );
                             emit_painted_path(
                                 &compound_cmds,
+                                compound_uniform_ctm.take(),
                                 do_fill,
                                 do_stroke,
                                 rule,
@@ -1856,6 +2071,7 @@ pub(super) fn parse_eps_artwork(
                             )?;
                         }
                         compound_cmds.clear();
+                        compound_uniform_ctm = None;
                         stack.clear();
                     }
                     "clip" | "eoclip" => {
@@ -1905,9 +2121,15 @@ pub(super) fn parse_eps_artwork(
                             {
                                 return Err(error("EPS compound path exceeds 32,768 commands."));
                             }
+                            if compound_cmds.is_empty() {
+                                compound_uniform_ctm = gstate.path_uniform_ctm;
+                            } else if compound_uniform_ctm != gstate.path_uniform_ctm {
+                                compound_uniform_ctm = None;
+                            }
                             compound_cmds.extend_from_slice(&gstate.current_path);
                         }
                         gstate.current_path.clear();
+                        gstate.path_uniform_ctm = None;
                         stack.clear();
                     }
                     "f" | "F" | "f*" | "fill" | "eofill" | "s" | "S" | "stroke" | "B" | "B*"
@@ -1946,6 +2168,11 @@ pub(super) fn parse_eps_artwork(
                             {
                                 return Err(error("EPS compound path exceeds 32,768 commands."));
                             }
+                            if compound_cmds.is_empty() {
+                                compound_uniform_ctm = gstate.path_uniform_ctm;
+                            } else if compound_uniform_ctm != gstate.path_uniform_ctm {
+                                compound_uniform_ctm = None;
+                            }
                             compound_cmds.extend_from_slice(&gstate.current_path);
                             compound_paint = Some((do_fill, do_stroke, fill_rule));
                         } else {
@@ -1956,6 +2183,7 @@ pub(super) fn parse_eps_artwork(
                             );
                             emit_painted_path(
                                 &gstate.current_path,
+                                gstate.path_uniform_ctm,
                                 do_fill,
                                 do_stroke,
                                 fill_rule,
@@ -1967,6 +2195,7 @@ pub(super) fn parse_eps_artwork(
                             )?;
                         }
                         gstate.current_path.clear();
+                        gstate.path_uniform_ctm = None;
                         stack.clear();
                     }
                     "shfill" => {
@@ -2108,15 +2337,16 @@ pub(super) fn parse_eps_artwork(
                                     &mut buckets,
                                     gstate.clip.as_deref(),
                                 );
-                                let pos_m = [
-                                    gstate.font_matrix[0],
-                                    gstate.font_matrix[1],
-                                    gstate.font_matrix[2],
-                                    gstate.font_matrix[3],
-                                    gstate.cur_pt.0 + gstate.font_matrix[4],
-                                    gstate.cur_pt.1 + gstate.font_matrix[5],
+                                let fm = gstate.font_matrix;
+                                let ctm = gstate.ctm;
+                                let stage_m = [
+                                    ctm[0] * fm[0] + ctm[2] * fm[1],
+                                    ctm[1] * fm[0] + ctm[3] * fm[1],
+                                    ctm[0] * fm[2] + ctm[2] * fm[3],
+                                    ctm[1] * fm[2] + ctm[3] * fm[3],
+                                    gstate.cur_pt.0 + ctm[0] * fm[4] + ctm[2] * fm[5],
+                                    gstate.cur_pt.1 + ctm[1] * fm[4] + ctm[3] * fm[5],
                                 ];
-                                let stage_m = affine_multiply(gstate.ctm, pos_m);
                                 let fs = stage_m[2]
                                     .hypot(stage_m[3])
                                     .max(stage_m[0].hypot(stage_m[1]))

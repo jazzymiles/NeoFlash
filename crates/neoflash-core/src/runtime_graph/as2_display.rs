@@ -345,69 +345,81 @@ impl Player {
         if self.graph.dynamic.contains_key(target) || self.graph.as2_promoted.contains_key(target) {
             return Ok(());
         }
-        let (name, transform, visible, kind, symbol_id, frame) =
-            if let Some(address) = self.graph.linked_paths.get(target).cloned() {
-                let scoped = self
-                    .graph
-                    .namespaces
-                    .get(&address.namespace)
-                    .ok_or_else(|| error("swapDepths linked namespace is no longer active"))?;
-                let node = scoped
-                    .player
-                    .previous
-                    .get(&address.path)
-                    .ok_or_else(|| error("swapDepths target placement is no longer active"))?;
-                let mut t = node.transform;
-                let mut vis = node.visible;
-                let mut nm = node.name.clone();
-                if let Some(patch) = scoped.player.overrides.get(&address.path) {
-                    patch.apply(&mut t);
-                    if let Some(v) = patch.visible {
-                        vis = v;
-                    }
-                    if let Some(n) = &patch.name {
-                        nm = n.clone();
-                    }
+        let meta = if let Some(address) = self.graph.linked_paths.get(target).cloned() {
+            let scoped = self
+                .graph
+                .namespaces
+                .get(&address.namespace)
+                .ok_or_else(|| error("swapDepths linked namespace is no longer active"))?;
+            let node = scoped
+                .player
+                .previous
+                .get(&address.path)
+                .ok_or_else(|| error("swapDepths target placement is no longer active"))?;
+            let mut t = node.transform;
+            let mut vis = node.visible;
+            let mut nm = node.name.clone();
+            if let Some(patch) = scoped.player.overrides.get(&address.path) {
+                patch.apply(&mut t);
+                if let Some(v) = patch.visible {
+                    vis = v;
                 }
-                (
-                    nm,
-                    t,
-                    vis,
-                    node.kind.clone(),
-                    node.symbol_id.clone(),
-                    node.frame,
-                )
-            } else if let Some(path) = self.graph.paths.get(target).cloned() {
-                if path.is_empty() {
-                    return Err(error("swapDepths cannot promote the root timeline"));
+                if let Some(n) = &patch.name {
+                    nm = n.clone();
                 }
-                let node = self
-                    .previous
-                    .get(&path)
-                    .ok_or_else(|| error("swapDepths target placement is no longer active"))?;
-                let mut t = node.transform;
-                let mut vis = node.visible;
-                let mut nm = node.name.clone();
-                if let Some(patch) = self.overrides.get(&path) {
-                    patch.apply(&mut t);
-                    if let Some(v) = patch.visible {
-                        vis = v;
-                    }
-                    if let Some(n) = &patch.name {
-                        nm = n.clone();
-                    }
+            }
+            let snap = scoped
+                .player
+                .snapshot_subtree_playback_state(&address.path, node.frame);
+            PromotedAuthoredMeta {
+                name: nm,
+                transform: t,
+                visible: vis,
+                kind: node.kind.clone(),
+                symbol_id: node.symbol_id.clone(),
+                frame: snap.frame,
+                playing: snap.playing,
+                programmatically_played: snap.programmatically_played,
+                sub_clocks: snap.sub_clocks,
+                sub_overrides: snap.sub_overrides,
+            }
+        } else if let Some(path) = self.graph.paths.get(target).cloned() {
+            if path.is_empty() {
+                return Err(error("swapDepths cannot promote the root timeline"));
+            }
+            let node = self
+                .previous
+                .get(&path)
+                .ok_or_else(|| error("swapDepths target placement is no longer active"))?;
+            let mut t = node.transform;
+            let mut vis = node.visible;
+            let mut nm = node.name.clone();
+            if let Some(patch) = self.overrides.get(&path) {
+                patch.apply(&mut t);
+                if let Some(v) = patch.visible {
+                    vis = v;
                 }
-                (
-                    nm,
-                    t,
-                    vis,
-                    node.kind.clone(),
-                    node.symbol_id.clone(),
-                    node.frame,
-                )
-            } else {
-                return Err(error("swapDepths requires a live MovieClip"));
-            };
+                if let Some(n) = &patch.name {
+                    nm = n.clone();
+                }
+            }
+            let snap = self.snapshot_subtree_playback_state(&path, node.frame);
+            PromotedAuthoredMeta {
+                name: nm,
+                transform: t,
+                visible: vis,
+                kind: node.kind.clone(),
+                symbol_id: node.symbol_id.clone(),
+                frame: snap.frame,
+                playing: snap.playing,
+                programmatically_played: snap.programmatically_played,
+                sub_clocks: snap.sub_clocks,
+                sub_overrides: snap.sub_overrides,
+            }
+        } else {
+            return Err(error("swapDepths requires a live MovieClip"));
+        };
+        let transform = meta.transform;
         if !self.graph.affines.contains_key(target)
             && let Ok(affine) = transform::AffineState::new(transform_matrix(transform))
         {
@@ -417,17 +429,7 @@ impl Player {
             .color_transforms
             .entry(target.clone())
             .or_insert_with(|| transform.color_transform.with_alpha(transform.alpha));
-        self.graph.as2_promoted.insert(
-            target.clone(),
-            PromotedAuthoredMeta {
-                name,
-                transform,
-                visible,
-                kind,
-                symbol_id,
-                frame,
-            },
-        );
+        self.graph.as2_promoted.insert(target.clone(), meta);
         if let Some(parent) = self.graph.parent(target) {
             let suffix = self.graph.suffix.entry(parent).or_default();
             if !suffix.contains(target) {
@@ -553,7 +555,9 @@ impl Player {
         while let Some(ns_id) = ns_queue.pop() {
             if let Some(mut ns) = self.graph.namespaces.remove(&ns_id) {
                 let sounds = ns.player.stop_and_drain_scoped_sounds(&ns_id);
+                let videos = ns.player.stop_and_drain_scoped_videos(&ns_id);
                 self.sound.extend(sounds);
+                self.video.extend(videos);
                 if let Some(prefix) = ns.mounted_prefix {
                     self.graph.retired_published_prefixes.insert(prefix);
                 }
@@ -577,16 +581,18 @@ impl Player {
             }
         }
 
-        let loader_sounds = self.graph.retire_loader_children(&descendants);
+        let (loader_sounds, loader_videos) = self.graph.retire_loader_children(&descendants);
         self.sound.extend(loader_sounds);
+        self.video.extend(loader_videos);
         self.graph.retire_dynamic_descendants(&descendants);
 
         // Convert or clean `reference` into a lightweight detached shell so immediate
         // `.parent === null` queries succeed while zero graphics, children, text or bitmaps leak.
-        let root_loader_sounds = self
+        let (root_loader_sounds, root_loader_videos) = self
             .graph
             .retire_loader_children(&BTreeSet::from([reference.clone()]));
         self.sound.extend(root_loader_sounds);
+        self.video.extend(root_loader_videos);
         self.graph.convert_removed_target_to_shell(reference);
 
         let retired_vec: Vec<ObjectRef> = descendants.into_iter().collect();

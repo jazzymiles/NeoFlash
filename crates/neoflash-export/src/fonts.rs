@@ -4,8 +4,9 @@ use ab_glyph::{Font, FontRef, OutlineCurve, PxScale};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use neoflash_core::{
-    ElementKind, FillRule, PathCommand, Project, ResourceUnit, TextFieldState, TextFieldType,
-    TextFormat,
+    Color, Element, ElementKind, FillRule, InstancePlayback, Keyframe, Layer, LayerProperties,
+    PathCommand, Project, ResourceUnit, Symbol, SymbolKind, TextFieldState, TextFieldType,
+    TextFormat, Timeline,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -523,6 +524,7 @@ pub fn shape_opentype_line_with_direction(
     });
     let bidi = unicode_bidi::BidiInfo::new(text, default_level);
     let mut placements = Vec::with_capacity(text.chars().count());
+    let mut script_probe = harfrust::UnicodeBuffer::new();
 
     for para in &bidi.paragraphs {
         if para.range.is_empty() {
@@ -539,60 +541,114 @@ pub fn shape_opentype_line_with_direction(
             } else {
                 harfrust::Direction::LeftToRight
             };
-            let mut buffer = harfrust::UnicodeBuffer::new();
-            if run.start > para.range.start {
-                buffer.set_pre_context(&text[para.range.start..run.start]);
-            }
-            if run.end < para.range.end {
-                buffer.set_post_context(&text[run.end..para.range.end]);
-            }
-            for (rel_byte, ch) in text[run.clone()].char_indices() {
-                if ch == '\r' {
+            let script_subruns = itemize_visual_run_by_script(text, run, is_rtl, &mut script_probe);
+            for (sub_range, resolved_script) in script_subruns {
+                if sub_range.is_empty() {
                     continue;
                 }
-                buffer.add(ch, (run.start + rel_byte) as u32);
-            }
-            if buffer.is_empty() {
-                continue;
-            }
-            buffer.set_direction(direction);
-            buffer.guess_segment_properties();
-            let options = harfrust::ShapeOptions::new().features(&features);
-            let glyph_buffer = shaper.shape(buffer, options);
-            let infos = glyph_buffer.glyph_infos();
-            let positions = glyph_buffer.glyph_positions();
-            for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
-                let mut x_advance = if text[run.clone()]
-                    .get((info.cluster as usize).saturating_sub(run.start)..)
-                    .and_then(|s| s.chars().next())
-                    == Some('\t')
-                {
-                    (font_size * 2.0).max(0.0)
-                } else {
-                    f64::from(pos.x_advance) * scale
-                };
-                let y_advance = f64::from(pos.y_advance) * scale;
-                let x_offset = f64::from(pos.x_offset) * scale;
-                let y_offset = f64::from(pos.y_offset) * scale;
-                let is_cluster_end = infos
-                    .get(idx + 1)
-                    .is_none_or(|next| next.cluster != info.cluster);
-                if is_cluster_end && letter_spacing != 0.0 {
-                    x_advance += letter_spacing;
+                let mut buffer = harfrust::UnicodeBuffer::new();
+                if sub_range.start > para.range.start {
+                    buffer.set_pre_context(&text[para.range.start..sub_range.start]);
                 }
-                placements.push(ShapedGlyphPlacement {
-                    glyph_id: u16::try_from(info.glyph_id).unwrap_or(0),
-                    cluster: info.cluster,
-                    x_advance,
-                    y_advance,
-                    x_offset,
-                    y_offset,
-                });
+                if sub_range.end < para.range.end {
+                    buffer.set_post_context(&text[sub_range.end..para.range.end]);
+                }
+                for (rel_byte, ch) in text[sub_range.clone()].char_indices() {
+                    if ch == '\r' {
+                        continue;
+                    }
+                    buffer.add(ch, (sub_range.start + rel_byte) as u32);
+                }
+                if buffer.is_empty() {
+                    continue;
+                }
+                buffer.set_direction(direction);
+                if let Some(script) = resolved_script {
+                    buffer.set_script(script);
+                }
+                buffer.guess_segment_properties();
+                let options = harfrust::ShapeOptions::new().features(&features);
+                let glyph_buffer = shaper.shape(buffer, options);
+                let infos = glyph_buffer.glyph_infos();
+                let positions = glyph_buffer.glyph_positions();
+                for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
+                    let mut x_advance = if text
+                        .get(info.cluster as usize..)
+                        .and_then(|s| s.chars().next())
+                        == Some('\t')
+                    {
+                        (font_size * 2.0).max(0.0)
+                    } else {
+                        f64::from(pos.x_advance) * scale
+                    };
+                    let y_advance = f64::from(pos.y_advance) * scale;
+                    let x_offset = f64::from(pos.x_offset) * scale;
+                    let y_offset = f64::from(pos.y_offset) * scale;
+                    let is_cluster_end = infos
+                        .get(idx + 1)
+                        .is_none_or(|next| next.cluster != info.cluster);
+                    if is_cluster_end && letter_spacing != 0.0 {
+                        x_advance += letter_spacing;
+                    }
+                    placements.push(ShapedGlyphPlacement {
+                        glyph_id: u16::try_from(info.glyph_id).unwrap_or(0),
+                        cluster: info.cluster,
+                        x_advance,
+                        y_advance,
+                        x_offset,
+                        y_offset,
+                    });
+                }
             }
         }
     }
 
     Some(placements)
+}
+
+fn itemize_visual_run_by_script(
+    text: &str,
+    run: std::ops::Range<usize>,
+    is_rtl: bool,
+    probe: &mut harfrust::UnicodeBuffer,
+) -> Vec<(std::ops::Range<usize>, Option<harfrust::Script>)> {
+    let slice = &text[run.clone()];
+    let mut char_scripts: Vec<(usize, usize, Option<harfrust::Script>)> = Vec::new();
+    for (rel_start, ch) in slice.char_indices() {
+        let abs_start = run.start + rel_start;
+        let abs_end = abs_start + ch.len_utf8();
+        probe.clear();
+        probe.add(ch, 0);
+        probe.guess_segment_properties();
+        let sc = probe.script();
+        let resolved = (sc != harfrust::script::UNKNOWN).then_some(sc);
+        char_scripts.push((abs_start, abs_end, resolved));
+    }
+    if char_scripts.is_empty() {
+        return Vec::new();
+    }
+    let Some(first_script) = char_scripts.iter().find_map(|&(_, _, sc)| sc) else {
+        return vec![(run, None)];
+    };
+    let mut active_script = first_script;
+    let mut subruns: Vec<(std::ops::Range<usize>, Option<harfrust::Script>)> = Vec::new();
+    for (abs_start, abs_end, sc_opt) in char_scripts {
+        if let Some(sc) = sc_opt {
+            active_script = sc;
+        }
+        match subruns.last_mut() {
+            Some((prev_range, prev_sc)) if *prev_sc == Some(active_script) => {
+                prev_range.end = abs_end;
+            }
+            _ => {
+                subruns.push((abs_start..abs_end, Some(active_script)));
+            }
+        }
+    }
+    if is_rtl {
+        subruns.reverse();
+    }
+    subruns
 }
 
 /// Measures the maximum horizontal advance width of `text` (splitting on `\n`) using `harfrust` +
@@ -1020,6 +1076,509 @@ pub fn extract_text_outline_commands_with_diagnostics(
     )
 }
 
+fn rgb_u32_to_rgba(rgb: u32, alpha: u8) -> Color {
+    [
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+        alpha,
+    ]
+}
+
+fn rect_path_commands(x: f64, y: f64, width: f64, height: f64) -> Vec<PathCommand> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Vec::new();
+    }
+    vec![
+        PathCommand::MoveTo { x, y },
+        PathCommand::LineTo { x: x + width, y },
+        PathCommand::LineTo {
+            x: x + width,
+            y: y + height,
+        },
+        PathCommand::LineTo { x, y: y + height },
+        PathCommand::Close,
+    ]
+}
+
+fn circle_path_commands(cx: f64, cy: f64, radius: f64) -> Vec<PathCommand> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
+    const KAPPA: f64 = 0.552_284_749_830_793_6;
+    let k = radius * KAPPA;
+    vec![
+        PathCommand::MoveTo {
+            x: cx + radius,
+            y: cy,
+        },
+        PathCommand::CubicTo {
+            cx1: cx + radius,
+            cy1: cy + k,
+            cx2: cx + k,
+            cy2: cy + radius,
+            x: cx,
+            y: cy + radius,
+        },
+        PathCommand::CubicTo {
+            cx1: cx - k,
+            cy1: cy + radius,
+            cx2: cx - radius,
+            cy2: cy + k,
+            x: cx - radius,
+            y: cy,
+        },
+        PathCommand::CubicTo {
+            cx1: cx - radius,
+            cy1: cy - k,
+            cx2: cx - k,
+            cy2: cy - radius,
+            x: cx,
+            y: cy - radius,
+        },
+        PathCommand::CubicTo {
+            cx1: cx + k,
+            cy1: cy - radius,
+            cx2: cx + radius,
+            cy2: cy - k,
+            x: cx + radius,
+            y: cy,
+        },
+        PathCommand::Close,
+    ]
+}
+
+fn rotate_path_commands_around(commands: &mut [PathCommand], cx: f64, cy: f64, degrees: f64) {
+    if !degrees.is_finite() || degrees.abs() <= 1e-4 {
+        return;
+    }
+    let rad = degrees.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let rot_pt = |x: &mut f64, y: &mut f64| {
+        let dx = *x - cx;
+        let dy = *y - cy;
+        *x = cx + dx * cos_r - dy * sin_r;
+        *y = cy + dx * sin_r + dy * cos_r;
+    };
+    for cmd in commands {
+        match cmd {
+            PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => rot_pt(x, y),
+            PathCommand::QuadraticTo { cx, cy, x, y } => {
+                rot_pt(cx, cy);
+                rot_pt(x, y);
+            }
+            PathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } => {
+                rot_pt(cx1, cy1);
+                rot_pt(cx2, cy2);
+                rot_pt(x, y);
+            }
+            PathCommand::Close => {}
+        }
+    }
+}
+
+fn text_box_interactivity_reason(
+    element: &Element,
+    field: &TextFieldState,
+) -> Option<&'static str> {
+    if !element.name.trim().is_empty() {
+        return Some("named scriptable TextField");
+    }
+    if field.field_type == TextFieldType::Input {
+        return Some("Input TextField");
+    }
+    if field.display_as_password {
+        return Some("password TextField");
+    }
+    if field.max_chars > 0 || field.restrict.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Some("input-restricted TextField");
+    }
+    if field
+        .variable
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Some("variable-bound TextField");
+    }
+    if field.html {
+        return Some("HTML TextField");
+    }
+    if !field.format.url.is_empty() || field.format_runs.iter().any(|r| !r.format.url.is_empty()) {
+        return Some("hyperlink TextField");
+    }
+    if field.selectable {
+        return Some("selectable Dynamic TextField");
+    }
+    None
+}
+
+fn push_merged_fill_primitive(out: &mut Vec<ElementKind>, fill: Color, commands: Vec<PathCommand>) {
+    if commands.is_empty() || fill[3] == 0 {
+        return;
+    }
+    if let Some(ElementKind::Path {
+        commands: prev_cmds,
+        fill: prev_fill,
+        stroke_width,
+        ..
+    }) = out.last_mut()
+        && *prev_fill == fill
+        && *stroke_width == 0.0
+    {
+        prev_cmds.extend(commands);
+        return;
+    }
+    out.push(ElementKind::Path {
+        commands,
+        fill_rule: FillRule::NonZero,
+        fill,
+        stroke: [0, 0, 0, 0],
+        stroke_width: 0.0,
+    });
+}
+
+fn extract_run_glyph_commands(
+    location: &str,
+    run: &neoflash_core::TextRun,
+    fmt: &TextFormat,
+    outline_slice: &[u8],
+    base_rtl: Option<bool>,
+) -> Result<Vec<PathCommand>, Vec<String>> {
+    let table_diags =
+        TextFormat::validate_text_outlines_for_font(location, &fmt.font, &run.text, outline_slice);
+    if !table_diags.is_empty() {
+        return Err(table_diags);
+    }
+    if let Ok(font) = FontRef::try_from_slice(outline_slice) {
+        let units = f64::from(font.units_per_em().unwrap_or(1000.0)).max(1.0);
+        let ascent_unscaled = f64::from(font.ascent_unscaled());
+        let scale = fmt.size.max(1.0) / units;
+        let kerning = fmt.kerning.unwrap_or(true);
+        let mut commands = Vec::new();
+        if let Some(shaped_run) = shape_opentype_line_with_direction(
+            outline_slice,
+            0,
+            &run.text,
+            fmt.size.max(1.0),
+            kerning,
+            fmt.letter_spacing,
+            base_rtl,
+        ) {
+            let spans = cluster_char_spans(&run.text, &shaped_run);
+            let mut cursor_x = run.x;
+            let mut baseline_y = run.y + ascent_unscaled * scale;
+            for shaped in &shaped_run {
+                let cluster_slice = spans
+                    .get(&shaped.cluster)
+                    .and_then(|&(s, e)| run.text.get(s..e))
+                    .unwrap_or("");
+                let all_ignorable = !cluster_slice.is_empty()
+                    && cluster_slice.chars().all(is_ignorable_or_whitespace);
+                if shaped.glyph_id == 0 {
+                    if !all_ignorable {
+                        let missing_cp = cluster_slice
+                            .chars()
+                            .find(|c| !is_ignorable_or_whitespace(*c))
+                            .map_or(0, |c| c as u32);
+                        return Err(vec![format!(
+                            "{location}: font '{}' is missing outline glyph coverage for U+{missing_cp:04X}",
+                            fmt.font
+                        )]);
+                    }
+                    cursor_x += shaped.x_advance;
+                    baseline_y -= shaped.y_advance;
+                    continue;
+                }
+                match outline_shaped_glyph(
+                    &font,
+                    ab_glyph::GlyphId(shaped.glyph_id),
+                    cursor_x + shaped.x_offset,
+                    baseline_y - shaped.y_offset,
+                    fmt.size,
+                ) {
+                    Some(glyph) => commands.extend(glyph),
+                    None if all_ignorable => {}
+                    None => {
+                        let missing_cp = cluster_slice
+                            .chars()
+                            .find(|c| !is_ignorable_or_whitespace(*c))
+                            .map_or(0, |c| c as u32);
+                        return Err(vec![format!(
+                            "{location}: font '{}' is missing outline glyph coverage for U+{missing_cp:04X}",
+                            fmt.font
+                        )]);
+                    }
+                }
+                cursor_x += shaped.x_advance;
+                baseline_y -= shaped.y_advance;
+            }
+        } else {
+            let mut x = run.x;
+            let mut prev = None;
+            for ch in run.text.chars() {
+                let gid = font.glyph_id(ch);
+                if kerning && let Some(prev) = prev {
+                    x += f64::from(font.kern_unscaled(prev, gid)) / units * fmt.size;
+                }
+                let glyph = outline_glyph(&font, ch, x, run.y, fmt.size).ok_or_else(|| {
+                    vec![format!(
+                        "{location}: font '{}' is missing outline glyph coverage for U+{:04X}",
+                        fmt.font, ch as u32
+                    )]
+                })?;
+                commands.extend(glyph);
+                x +=
+                    f64::from(font.h_advance_unscaled(gid)) / units * fmt.size + fmt.letter_spacing;
+                prev = Some(gid);
+            }
+        }
+        if run.rotation.abs() > 1e-4 {
+            let cx = run.x + fmt.size.max(1.0) * 0.3;
+            let cy = run.y + fmt.size.max(1.0) * 0.6;
+            rotate_path_commands_around(&mut commands, cx, cy, run.rotation);
+        }
+        return Ok(commands);
+    }
+    let mut cmds = extract_text_outline_commands_with_diagnostics(
+        location,
+        &run.text,
+        &fmt.font,
+        fmt.size,
+        Some(outline_slice),
+    )?;
+    for cmd in &mut cmds {
+        match cmd {
+            PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => {
+                *x += run.x;
+                *y += run.y;
+            }
+            PathCommand::QuadraticTo { cx, cy, x, y } => {
+                *cx += run.x;
+                *cy += run.y;
+                *x += run.x;
+                *y += run.y;
+            }
+            PathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } => {
+                *cx1 += run.x;
+                *cy1 += run.y;
+                *cx2 += run.x;
+                *cy2 += run.y;
+                *x += run.x;
+                *y += run.y;
+            }
+            PathCommand::Close => {}
+        }
+    }
+    if run.rotation.abs() > 1e-4 {
+        let cx = run.x + fmt.size.max(1.0) * 0.3;
+        let cy = run.y + fmt.size.max(1.0) * 0.6;
+        rotate_path_commands_around(&mut cmds, cx, cy, run.rotation);
+    }
+    Ok(cmds)
+}
+
+fn extract_text_field_outline_primitives_with_faces<'a, F>(
+    location: &str,
+    field: &TextFieldState,
+    mut resolve_face_bytes: F,
+) -> Result<Vec<ElementKind>, Vec<String>>
+where
+    F: FnMut(&TextFormat) -> &'a [u8],
+{
+    let base_raw = resolve_face_bytes(&field.format);
+    let base_sfnt = neoflash_core::sfnt_view_bytes(base_raw);
+    let base_slice = base_sfnt.as_deref().unwrap_or(base_raw);
+
+    let layout_res = neoflash_core::layout_text(field, |strings, fmt| {
+        let raw = resolve_face_bytes(fmt);
+        let sfnt = neoflash_core::sfnt_view_bytes(raw);
+        let slice = sfnt.as_deref().unwrap_or(raw);
+        if harfrust::FontRef::from_index(slice, 0).is_ok() {
+            return Ok(strings
+                .iter()
+                .map(|s| {
+                    measure_opentype_text(
+                        slice,
+                        0,
+                        s,
+                        fmt.size.max(1.0),
+                        fmt.kerning.unwrap_or(true),
+                        fmt.letter_spacing,
+                    )
+                    .unwrap_or(0.0)
+                })
+                .collect());
+        }
+        if let Ok(font) = FontRef::try_from_slice(slice) {
+            let units = font.units_per_em().unwrap_or(1000.0);
+            let kerning = fmt.kerning.unwrap_or(true);
+            return Ok(strings
+                .iter()
+                .map(|s| {
+                    let mut prev = None;
+                    let mut advance = 0.0;
+                    for ch in s.chars() {
+                        let id = font.glyph_id(ch);
+                        if kerning && let Some(prev) = prev {
+                            advance += font.kern_unscaled(prev, id);
+                        }
+                        advance += font.h_advance_unscaled(id);
+                        prev = Some(id);
+                    }
+                    f64::from(advance / units) * fmt.size
+                })
+                .collect());
+        }
+        Ok(strings
+            .iter()
+            .map(|s| (s.chars().count() as f64) * fmt.size * 0.6)
+            .collect())
+    });
+
+    let layout = match layout_res {
+        Ok(layout) => layout,
+        Err(e) => {
+            if FontRef::try_from_slice(base_slice).is_err() {
+                let cmds = extract_text_outline_commands_with_diagnostics(
+                    location,
+                    &field.text,
+                    &field.format.font,
+                    field.format.size,
+                    Some(base_slice),
+                )?;
+                let fill = rgb_u32_to_rgba(field.format.color, field.alpha);
+                return Ok(vec![ElementKind::Path {
+                    commands: cmds,
+                    fill_rule: FillRule::NonZero,
+                    fill,
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                }]);
+            }
+            return Err(vec![format!("{location}: {e}")]);
+        }
+    };
+
+    let mut primitives: Vec<ElementKind> = Vec::new();
+    let alpha = field.alpha;
+
+    if let Some(bg_rgb) = layout.surface.background {
+        push_merged_fill_primitive(
+            &mut primitives,
+            rgb_u32_to_rgba(bg_rgb, alpha),
+            rect_path_commands(0.0, 0.0, layout.surface.width, layout.surface.height),
+        );
+    }
+
+    for hl in &layout.highlights {
+        let rgb = hl.color.unwrap_or(0xFFFF00);
+        push_merged_fill_primitive(
+            &mut primitives,
+            rgb_u32_to_rgba(rgb, alpha),
+            rect_path_commands(hl.x, hl.y, hl.width, hl.height),
+        );
+    }
+
+    let base_rtl =
+        (!field.direction.is_empty()).then(|| field.direction.eq_ignore_ascii_case("rtl"));
+    let runs: Vec<neoflash_core::TextRun> = if !layout.runs.is_empty() {
+        layout.runs
+    } else {
+        layout
+            .lines
+            .into_iter()
+            .map(|line| neoflash_core::TextRun {
+                text: line.text,
+                x: line.x,
+                y: line.y,
+                format: None,
+                rotation: 0.0,
+            })
+            .collect()
+    };
+
+    if runs.is_empty() && !field.text.is_empty() {
+        let diags = TextFormat::validate_text_outlines_for_font(
+            location,
+            &field.format.font,
+            &field.text,
+            base_slice,
+        );
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+    }
+
+    for run in &runs {
+        let fmt = run.format.as_ref().unwrap_or(&field.format);
+        let raw = resolve_face_bytes(fmt);
+        let sfnt = neoflash_core::sfnt_view_bytes(raw);
+        let slice = sfnt.as_deref().unwrap_or(raw);
+        let cmds = extract_run_glyph_commands(location, run, fmt, slice, base_rtl)?;
+        push_merged_fill_primitive(&mut primitives, rgb_u32_to_rgba(fmt.color, alpha), cmds);
+    }
+
+    let bullet_color = rgb_u32_to_rgba(field.format.color, alpha);
+    for &[bx, by, br] in &layout.bullets {
+        push_merged_fill_primitive(
+            &mut primitives,
+            bullet_color,
+            circle_path_commands(bx, by, br),
+        );
+    }
+
+    for dec in &layout.decorations {
+        let rgb = dec.color.unwrap_or(field.format.color);
+        push_merged_fill_primitive(
+            &mut primitives,
+            rgb_u32_to_rgba(rgb, alpha),
+            rect_path_commands(dec.x, dec.y, dec.width, dec.height),
+        );
+    }
+
+    if let Some(border_rgb) = layout.surface.border
+        && layout.surface.width > 0.0
+        && layout.surface.height > 0.0
+    {
+        let bw = if layout.surface.border_width > 0.0 {
+            layout.surface.border_width
+        } else {
+            field.border_width.max(1.0)
+        };
+        let border_cmds = rect_path_commands(
+            0.5,
+            0.5,
+            (layout.surface.width - 1.0).max(0.0),
+            (layout.surface.height - 1.0).max(0.0),
+        );
+        if !border_cmds.is_empty() {
+            primitives.push(ElementKind::Path {
+                commands: border_cmds,
+                fill_rule: FillRule::NonZero,
+                fill: [0, 0, 0, 0],
+                stroke: rgb_u32_to_rgba(border_rgb, alpha),
+                stroke_width: bw,
+            });
+        }
+    }
+
+    Ok(primitives)
+}
+
 /// Extracts vector outline `PathCommand`s for a `TextFieldState`, validating embedded font tables
 /// and glyph coverage and returning actionable located diagnostics on failure.
 pub fn extract_text_field_outline_commands_with_diagnostics(
@@ -1027,123 +1586,27 @@ pub fn extract_text_field_outline_commands_with_diagnostics(
     field: &TextFieldState,
     font_bytes: Option<&[u8]>,
 ) -> Result<Vec<PathCommand>, Vec<String>> {
-    let bytes = font_bytes.unwrap_or_else(|| fallback_font(&field.format.font, field.format.bold));
-    let sfnt_bytes = neoflash_core::sfnt_view_bytes(bytes);
-    let outline_slice = sfnt_bytes.as_deref().unwrap_or(bytes);
-    let table_diags = TextFormat::validate_text_outlines_for_font(
-        location,
-        &field.format.font,
-        &field.text,
-        outline_slice,
-    );
-    if !table_diags.is_empty() {
-        return Err(table_diags);
-    }
-    if let Ok(font) = FontRef::try_from_slice(outline_slice) {
-        let layout = positioned_text_runs(field, outline_slice)
-            .map_err(|e| vec![format!("{location}: {e}")])?;
-        let units = f64::from(font.units_per_em().unwrap_or(1000.0)).max(1.0);
-        let ascent_unscaled = f64::from(font.ascent_unscaled());
-        let base_rtl =
-            (!field.direction.is_empty()).then(|| field.direction.eq_ignore_ascii_case("rtl"));
-        let mut commands = Vec::new();
-        for run in layout {
-            let fmt = run.format.as_ref().unwrap_or(&field.format);
-            let scale = fmt.size.max(1.0) / units;
-            let kerning = fmt.kerning.unwrap_or(true);
-            if let Some(shaped_run) = shape_opentype_line_with_direction(
-                outline_slice,
-                0,
-                &run.text,
-                fmt.size.max(1.0),
-                kerning,
-                fmt.letter_spacing,
-                base_rtl,
-            ) {
-                let spans = cluster_char_spans(&run.text, &shaped_run);
-                let mut cursor_x = run.x;
-                let mut baseline_y = run.y + ascent_unscaled * scale;
-                for shaped in &shaped_run {
-                    let cluster_slice = spans
-                        .get(&shaped.cluster)
-                        .and_then(|&(s, e)| run.text.get(s..e))
-                        .unwrap_or("");
-                    let all_ignorable = !cluster_slice.is_empty()
-                        && cluster_slice.chars().all(is_ignorable_or_whitespace);
-                    if shaped.glyph_id == 0 {
-                        if !all_ignorable {
-                            let missing_cp = cluster_slice
-                                .chars()
-                                .find(|c| !is_ignorable_or_whitespace(*c))
-                                .map_or(0, |c| c as u32);
-                            return Err(vec![format!(
-                                "{location}: font '{}' is missing outline glyph coverage for U+{missing_cp:04X}",
-                                fmt.font
-                            )]);
-                        }
-                        cursor_x += shaped.x_advance;
-                        baseline_y -= shaped.y_advance;
-                        continue;
-                    }
-                    match outline_shaped_glyph(
-                        &font,
-                        ab_glyph::GlyphId(shaped.glyph_id),
-                        cursor_x + shaped.x_offset,
-                        baseline_y - shaped.y_offset,
-                        fmt.size,
-                    ) {
-                        Some(glyph) => commands.extend(glyph),
-                        None if all_ignorable => {}
-                        None => {
-                            let missing_cp = cluster_slice
-                                .chars()
-                                .find(|c| !is_ignorable_or_whitespace(*c))
-                                .map_or(0, |c| c as u32);
-                            return Err(vec![format!(
-                                "{location}: font '{}' is missing outline glyph coverage for U+{missing_cp:04X}",
-                                fmt.font
-                            )]);
-                        }
-                    }
-                    cursor_x += shaped.x_advance;
-                    baseline_y -= shaped.y_advance;
-                }
-            } else {
-                let mut x = run.x;
-                let mut prev = None;
-                for ch in run.text.chars() {
-                    let gid = font.glyph_id(ch);
-                    if kerning && let Some(prev) = prev {
-                        x += f64::from(font.kern_unscaled(prev, gid)) / units * fmt.size;
-                    }
-                    let glyph = outline_glyph(&font, ch, x, run.y, fmt.size).ok_or_else(|| {
-                        vec![format!(
-                            "{location}: font '{}' is missing outline glyph coverage for U+{:04X}",
-                            fmt.font, ch as u32
-                        )]
-                    })?;
-                    commands.extend(glyph);
-                    x += f64::from(font.h_advance_unscaled(gid)) / units * fmt.size
-                        + fmt.letter_spacing;
-                    prev = Some(gid);
-                }
-            }
+    let primitives = extract_text_field_outline_primitives_with_faces(location, field, |fmt| {
+        font_bytes.unwrap_or_else(|| fallback_font(&fmt.font, fmt.bold))
+    })?;
+    let mut commands = Vec::new();
+    for prim in primitives {
+        if let ElementKind::Path {
+            commands: part_cmds,
+            ..
+        } = prim
+        {
+            commands.extend(part_cmds);
         }
-        return Ok(commands);
     }
-    extract_text_outline_commands_with_diagnostics(
-        location,
-        &field.text,
-        &field.format.font,
-        field.format.size,
-        Some(outline_slice),
-    )
+    Ok(commands)
 }
 
 /// Converts static text elements in `project` to `ElementKind::Path` outlines while emitting
-/// actionable located diagnostics (`symbol/layer/frame/element`) and retaining visible text
-/// fallback whenever a font uses unsupported bitmap/color tables (`CBDT`, `sbix`, `COLR`) or
-/// is missing glyph coverage.
+/// actionable located diagnostics (`symbol/layer/frame/element`) and retaining live interactive
+/// `TextBox` fields (`Input`, selectable `Dynamic`, named, variable-bound, HTML, password, or
+/// hyperlink) and visible text fallback whenever a font uses unsupported bitmap/color tables
+/// (`CBDT`, `sbix`, `COLR`) or is missing glyph coverage.
 pub fn convert_project_text_to_outlines_with_diagnostics(
     project: &mut Project,
 ) -> (usize, Vec<String>) {
@@ -1168,19 +1631,35 @@ pub fn convert_project_text_to_outlines_with_diagnostics(
             font_bytes_by_family.insert(res.id.to_ascii_lowercase(), bytes);
         }
     }
+    let resolve_face_slice = |fmt: &TextFormat| -> &[u8] {
+        font_bytes_by_face
+            .get(&face_key(&fmt.font, requested_style(fmt.bold, fmt.italic)))
+            .or_else(|| font_bytes_by_face.get(&face_key(&fmt.font, "Regular")))
+            .or_else(|| font_bytes_by_family.get(&fmt.font.to_ascii_lowercase()))
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| fallback_font(&fmt.font, fmt.bold))
+    };
+
+    let mut existing_symbol_ids: BTreeSet<String> =
+        project.symbols.iter().map(|s| s.id.clone()).collect();
+    let mut synthesized_symbols: Vec<Symbol> = Vec::new();
     let mut converted = 0usize;
     let mut diagnostics = Vec::new();
+
     for symbol in &mut project.symbols {
         let sym_name = symbol.id.clone();
         for (layer_idx, layer) in symbol.timeline.layers.iter_mut().enumerate() {
+            let layer_has_tween = layer.keyframes.iter().any(|k| k.tween.is_some());
             for keyframe in &mut layer.keyframes {
                 let frame_no = keyframe.frame;
-                for element in &mut keyframe.elements {
+                let old_elements = std::mem::take(&mut keyframe.elements);
+                let mut next_elements = Vec::with_capacity(old_elements.len());
+                for mut element in old_elements {
                     let location = format!(
                         "{sym_name}/layer[{layer_idx}]/frame[{frame_no}]/element[{}]",
                         element.id
                     );
-                    let replacement = match &element.kind {
+                    match &element.kind {
                         ElementKind::Text {
                             text,
                             font_family,
@@ -1200,69 +1679,126 @@ pub fn convert_project_text_to_outlines_with_diagnostics(
                                 *font_size,
                                 bytes,
                             ) {
-                                Ok(commands) => Some(ElementKind::Path {
-                                    commands,
-                                    fill_rule: FillRule::NonZero,
-                                    fill: *color,
-                                    stroke: [0, 0, 0, 0],
-                                    stroke_width: 0.0,
-                                }),
+                                Ok(commands) => {
+                                    element.kind = ElementKind::Path {
+                                        commands,
+                                        fill_rule: FillRule::NonZero,
+                                        fill: *color,
+                                        stroke: [0, 0, 0, 0],
+                                        stroke_width: 0.0,
+                                    };
+                                    converted += 1;
+                                }
                                 Err(diags) => {
                                     diagnostics.extend(diags);
-                                    None
                                 }
                             }
+                            next_elements.push(element);
                         }
-                        ElementKind::TextBox { .. } if element.name.trim().is_empty() => {
-                            if let Some(field) = TextFieldState::from_kind(&element.kind) {
-                                let bytes = font_bytes_by_face
-                                    .get(&face_key(
-                                        &field.format.font,
-                                        requested_style(field.format.bold, field.format.italic),
-                                    ))
-                                    .or_else(|| {
-                                        font_bytes_by_family
-                                            .get(&field.format.font.to_ascii_lowercase())
-                                    })
-                                    .map(Vec::as_slice);
-                                match extract_text_field_outline_commands_with_diagnostics(
-                                    &location, &field, bytes,
-                                ) {
-                                    Ok(commands) => {
-                                        let rgb = field.format.color;
-                                        let fill = [
-                                            ((rgb >> 16) & 0xFF) as u8,
-                                            ((rgb >> 8) & 0xFF) as u8,
-                                            (rgb & 0xFF) as u8,
-                                            field.alpha,
-                                        ];
-                                        Some(ElementKind::Path {
-                                            commands,
+                        ElementKind::TextBox { .. } => {
+                            let Some(field) = TextFieldState::from_kind(&element.kind) else {
+                                next_elements.push(element);
+                                continue;
+                            };
+                            if let Some(reason) = text_box_interactivity_reason(&element, &field) {
+                                diagnostics.push(format!(
+                                    "{location}: interactive {reason} remains a live TextBox under Font Outlines"
+                                ));
+                                next_elements.push(element);
+                                continue;
+                            }
+                            match extract_text_field_outline_primitives_with_faces(
+                                &location,
+                                &field,
+                                resolve_face_slice,
+                            ) {
+                                Ok(mut primitives) => {
+                                    if primitives.is_empty() {
+                                        primitives.push(ElementKind::Path {
+                                            commands: Vec::new(),
                                             fill_rule: FillRule::NonZero,
-                                            fill,
+                                            fill: rgb_u32_to_rgba(field.format.color, field.alpha),
                                             stroke: [0, 0, 0, 0],
                                             stroke_width: 0.0,
-                                        })
+                                        });
                                     }
-                                    Err(diags) => {
-                                        diagnostics.extend(diags);
-                                        None
+                                    if primitives.len() == 1 {
+                                        element.kind = primitives.pop().unwrap();
+                                        next_elements.push(element);
+                                    } else if layer_has_tween {
+                                        let mut synth_id = format!("__nf_outlined_{}", element.id);
+                                        let mut seq = 2usize;
+                                        while !existing_symbol_ids.insert(synth_id.clone()) {
+                                            synth_id =
+                                                format!("__nf_outlined_{}_{seq}", element.id);
+                                            seq += 1;
+                                        }
+                                        let child_elements: Vec<Element> = primitives
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(p_idx, kind)| Element {
+                                                id: format!("{}-part-{p_idx}", element.id),
+                                                kind,
+                                                ..Element::default()
+                                            })
+                                            .collect();
+                                        synthesized_symbols.push(Symbol {
+                                            id: synth_id.clone(),
+                                            name: format!("Outlined {}", element.id),
+                                            folder: String::new(),
+                                            kind: SymbolKind::Graphic,
+                                            timeline: Timeline {
+                                                frame_count: 1,
+                                                layers: vec![Layer {
+                                                    id: format!("{synth_id}-layer"),
+                                                    name: "Layer 1".to_owned(),
+                                                    visible: true,
+                                                    locked: false,
+                                                    keyframes: vec![Keyframe {
+                                                        frame: 0,
+                                                        elements: child_elements,
+                                                        ..Keyframe::default()
+                                                    }],
+                                                    properties: LayerProperties::default(),
+                                                }],
+                                                scripts: Vec::new(),
+                                                guides: Vec::new(),
+                                            },
+                                            linkage_id: None,
+                                            class_name: None,
+                                        });
+                                        element.kind = ElementKind::Instance {
+                                            symbol_id: synth_id,
+                                            playback: InstancePlayback::SingleFrame(0),
+                                        };
+                                        next_elements.push(element);
+                                    } else {
+                                        let base_el = element;
+                                        for (p_idx, kind) in primitives.into_iter().enumerate() {
+                                            let mut part = base_el.clone();
+                                            if p_idx > 0 {
+                                                part.id = format!("{}-outline-{p_idx}", base_el.id);
+                                            }
+                                            part.kind = kind;
+                                            next_elements.push(part);
+                                        }
                                     }
+                                    converted += 1;
                                 }
-                            } else {
-                                None
+                                Err(diags) => {
+                                    diagnostics.extend(diags);
+                                    next_elements.push(element);
+                                }
                             }
                         }
-                        _ => None,
-                    };
-                    if let Some(next_kind) = replacement {
-                        element.kind = next_kind;
-                        converted += 1;
+                        _ => next_elements.push(element),
                     }
                 }
+                keyframe.elements = next_elements;
             }
         }
     }
+    project.symbols.extend(synthesized_symbols);
     (converted, diagnostics)
 }
 
@@ -2799,10 +3335,16 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
         let (outlined, diags) = convert_project_text_to_outlines_with_diagnostics(project);
         bundle.outlined_elements = outlined;
         bundle.outline_diagnostics = diags;
+        project.resources.retain(|r| {
+            !is_font_resource(r) && !r.path.eq_ignore_ascii_case(FONT_EMBEDDING_METADATA_PATH)
+        });
         return bundle;
     }
 
     if policy == FontExportPolicy::Device {
+        project.resources.retain(|r| {
+            !is_font_resource(r) && !r.path.eq_ignore_ascii_case(FONT_EMBEDDING_METADATA_PATH)
+        });
         return bundle;
     }
 
@@ -3214,16 +3756,21 @@ mod tests {
                 ..Element::default()
             });
         // U+1F680 ROCKET is not covered by Inter-Regular.ttf
+        let mut missing_fmt = TextFormat {
+            font: "Inter".to_owned(),
+            size: 20.0,
+            ..TextFormat::default()
+        };
+        missing_fmt.set_field_options(Some(AuthoredTextFieldOptions {
+            selectable: false,
+            ..AuthoredTextFieldOptions::default()
+        }));
         add_text_box(
             &mut project,
             "missing-glyph-box",
             "",
             "Hi \u{1F680}",
-            TextFormat {
-                font: "Inter".to_owned(),
-                size: 20.0,
-                ..TextFormat::default()
-            },
+            missing_fmt,
         );
 
         let bundle = apply_font_policy(&mut project, FontExportPolicy::Outlines);

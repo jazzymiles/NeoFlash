@@ -21,8 +21,12 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
+import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
@@ -37,6 +41,12 @@ MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 CACHE_REFERENCE = re.compile(
     r"\.cache/downloads/([A-Za-z0-9_.+-]+_[0-9a-f]{64}\.tar\.xz)"
 )
+BUILD_IDENTITY_PREFIX = b"__NEOFLASH_BUILD_IDENTITY__:v1:"
+BUILD_IDENTITY_RE = re.compile(
+    rb"__NEOFLASH_BUILD_IDENTITY__:v1:version=([^\r\n:]+):commit=([^\r\n:]+):build=([0-9]+)"
+)
+SEMVER_CORE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
+_replace_file = os.replace
 
 
 class PortablePackageError(RuntimeError):
@@ -82,6 +92,187 @@ def require_output_child(path: Path, root: Path, label: str) -> None:
         raise PortablePackageError(
             f"refusing unsafe {label}; expected a child of {allowed}: {resolved}"
         )
+
+
+def require_output_child_any(path: Path, roots: Iterable[Path], label: str) -> None:
+    resolved = path.resolve()
+    allowed_roots = [root.resolve() for root in roots]
+    if ".git" in resolved.parts or not any(
+        resolved != allowed and resolved.is_relative_to(allowed)
+        for allowed in allowed_roots
+    ):
+        joined = ", ".join(str(r) for r in allowed_roots)
+        raise PortablePackageError(
+            f"refusing unsafe {label}; expected a child of [{joined}]: {resolved}"
+        )
+
+
+def format_build_identity_marker(version: str, commit: str, build_number: int) -> bytes:
+    if type(build_number) is not int or build_number < 1:
+        raise PortablePackageError(f"invalid build_number for identity marker: {build_number!r}")
+    ver_clean = version.strip()
+    commit_clean = commit.strip()
+    if not ver_clean or not commit_clean:
+        raise PortablePackageError("version and commit must be non-empty for identity marker")
+    return (
+        f"__NEOFLASH_BUILD_IDENTITY__:v1:version={ver_clean}:"
+        f"commit={commit_clean}:build={build_number}\n"
+    ).encode("utf-8")
+
+
+def verify_executable_build_identity(
+    executable: Path,
+    *,
+    platform: str,
+    version: str,
+    commit: str,
+    build_number: int,
+    verify_cli: bool = False,
+    label: str = "NeoFlash executable",
+) -> None:
+    require_file(executable, label)
+    commit_clean = commit.strip()
+    ver_clean = version.strip()
+    if not ver_clean or not commit_clean or commit_clean in ("dev", "unknown"):
+        raise PortablePackageError(
+            f"refusing to package {label} with unpinned commit/version ({ver_clean!r}, {commit_clean!r})"
+        )
+    if type(build_number) is not int or build_number < 1:
+        raise PortablePackageError(
+            f"refusing to package {label} with non-positive build_number: {build_number!r}"
+        )
+
+    data = executable.read_bytes()
+    marker_verified = False
+    if BUILD_IDENTITY_PREFIX in data:
+        matches = BUILD_IDENTITY_RE.findall(data)
+        if not matches:
+            raise PortablePackageError(f"{label} carries a malformed build identity marker: {executable}")
+        expected_tuple = (ver_clean.encode("utf-8"), commit_clean.encode("utf-8"), str(build_number).encode("ascii"))
+        for found in matches:
+            if found != expected_tuple:
+                got_ver = found[0].decode("utf-8", errors="replace")
+                got_commit = found[1].decode("utf-8", errors="replace")
+                got_build = int(found[2].decode("ascii"))
+                raise PortablePackageError(
+                    f"{label} embedded build identity (version={got_ver!r}, commit={got_commit!r}, "
+                    f"build_number={got_build}) does not match manifest "
+                    f"(version={ver_clean!r}, commit={commit_clean!r}, build_number={build_number})"
+                )
+        marker_verified = True
+    else:
+        if commit_clean.encode("utf-8") not in data or ver_clean.encode("utf-8") not in data:
+            raise PortablePackageError(
+                f"{label} does not embed expected version={ver_clean!r} and commit={commit_clean!r}: {executable}"
+            )
+
+    native_can_run = (
+        (platform == "linux-x64" and sys.platform.startswith("linux"))
+        or (platform == "windows-x64" and os.name == "nt")
+    )
+    if verify_cli or not marker_verified:
+        if not verify_cli and not native_can_run:
+            raise PortablePackageError(
+                f"{label} lacks embedded build identity marker required for cross-OS verification: {executable}"
+            )
+        with tempfile.TemporaryDirectory(prefix="neoflash-id-probe-") as tmp_raw:
+            probe_dir = Path(tmp_raw) / "isolated"
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            exe_name = "neoflash-editor.exe" if platform == "windows-x64" else "neoflash-editor"
+            probe_exe = probe_dir / exe_name
+            shutil.copy2(executable, probe_exe)
+            if os.name != "nt":
+                probe_exe.chmod(0o755)
+            try:
+                proc = subprocess.run(
+                    [str(probe_exe), "--headless", "version"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except OSError as error:
+                raise PortablePackageError(
+                    f"could not execute {label} --headless version for identity check: {error}"
+                ) from error
+            if proc.returncode != 0:
+                raise PortablePackageError(
+                    f"{label} --headless version failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                )
+            try:
+                payload = json.loads(proc.stdout)
+            except json.JSONDecodeError as error:
+                raise PortablePackageError(
+                    f"{label} --headless version emitted invalid JSON: {proc.stdout!r}"
+                ) from error
+            if (
+                not isinstance(payload, dict)
+                or payload.get("ok") is not True
+                or payload.get("version") != ver_clean
+                or payload.get("commit") != commit_clean
+                or payload.get("build_number") != build_number
+            ):
+                raise PortablePackageError(
+                    f"{label} headless identity {payload!r} does not match manifest "
+                    f"(version={ver_clean!r}, commit={commit_clean!r}, build_number={build_number})"
+                )
+
+
+def derive_msix_identity_version(version: str, build_number: int) -> str:
+    """Derive monotonic 4-part Windows Appx/MSIX Identity.Version ({major}.{minor}.{patch}.{build_u16})."""
+    if type(build_number) is not int or build_number < 1 or build_number > 65535:
+        raise PortablePackageError(
+            f"MSIX Identity.Version requires an integer build_number in 1..=65535, got {build_number!r}"
+        )
+    match = SEMVER_CORE_RE.fullmatch(version.strip())
+    if not match:
+        raise PortablePackageError(
+            f"cannot derive 4-part MSIX Identity.Version from non-semver version {version!r}"
+        )
+    major, minor, patch = (int(part) for part in match.groups())
+    for label, comp in (("major", major), ("minor", minor), ("patch", patch)):
+        if comp < 0 or comp > 65535:
+            raise PortablePackageError(
+                f"MSIX Identity.Version {label} component out of UInt16 range (0..=65535): {comp}"
+            )
+    return f"{major}.{minor}.{patch}.{build_number}"
+
+
+def apply_msix_manifest_identity(
+    manifest_path: Path,
+    *,
+    version: str,
+    build_number: int,
+    publisher: str | None = None,
+) -> str:
+    require_file(manifest_path, "Windows AppxManifest.xml")
+    msix_version = derive_msix_identity_version(version, build_number)
+    ET.register_namespace("", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+    ET.register_namespace("uap", "http://schemas.microsoft.com/appx/manifest/uap/windows10")
+    ET.register_namespace(
+        "rescap",
+        "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
+    )
+    try:
+        tree = ET.parse(manifest_path)
+    except ET.ParseError as error:
+        raise PortablePackageError(f"invalid AppxManifest.xml {manifest_path}: {error}") from error
+    root = tree.getroot()
+    ns = {"appx": "http://schemas.microsoft.com/appx/manifest/foundation/windows10"}
+    identity = root.find("appx:Identity", ns)
+    if identity is None:
+        identity = root.find("Identity")
+    if identity is None:
+        raise PortablePackageError(f"AppxManifest.xml lacks <Identity> element: {manifest_path}")
+    identity.set("Version", msix_version)
+    if publisher is not None:
+        if not publisher.strip():
+            raise PortablePackageError("MSIX Publisher subject must not be empty")
+        identity.set("Publisher", publisher.strip())
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    manifest_path.write_bytes(xml_bytes + b"\n")
+    return msix_version
 
 
 def parse_sha_manifest(text: str, label: str) -> dict[str, str]:
@@ -471,9 +662,26 @@ if ([string]::IsNullOrWhiteSpace($TargetDir) -or ($TargetDir.TrimEnd('\\') -ieq 
     throw "Refusing unsafe installation directory: $TargetDir"
 }}
 
-$NormalizedSource = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\\')
-$NormalizedTarget = $TargetDir.TrimEnd('\\')
+$NormalizedSource = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\\', '/')
+$NormalizedTarget = $TargetDir.TrimEnd('\\', '/')
 if ($NormalizedSource -ine $NormalizedTarget) {{
+    if (Test-Path -LiteralPath $TargetDir) {{
+        $TargetItem = Get-Item -LiteralPath $TargetDir -Force
+        if (($TargetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {{
+            throw "Refusing to install into a symlink or reparse point: $TargetDir"
+        }}
+        if (-not $TargetItem.PSIsContainer) {{
+            throw "Refusing to overwrite existing file at installation path: $TargetDir"
+        }}
+        $ExistingEntries = @(Get-ChildItem -LiteralPath $TargetDir -Force)
+        if ($ExistingEntries.Count -gt 0) {{
+            $BuildMetaMarker = Join-Path $TargetDir 'BUILD_METADATA.json'
+            $SumsMarker = Join-Path $TargetDir 'PACKAGE-SHA256SUMS.txt'
+            if (-not ((Test-Path -LiteralPath $BuildMetaMarker -PathType Leaf) -and (Test-Path -LiteralPath $SumsMarker -PathType Leaf))) {{
+                throw "Refusing to overwrite non-empty directory without NeoFlash package markers (BUILD_METADATA.json and PACKAGE-SHA256SUMS.txt): $TargetDir"
+            }}
+        }}
+    }}
     $ParentDir = Split-Path -Parent $TargetDir
     New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
     $StagingDir = "$TargetDir.staging-$PID"
@@ -564,7 +772,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $UninstallKey = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NeoFlash"
-if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {{
+$ExplicitInstallDir = -not [string]::IsNullOrWhiteSpace($InstallDir)
+if ($ExplicitInstallDir) {{
     $TargetDir = [System.IO.Path]::GetFullPath($InstallDir)
 }} elseif (Test-Path -LiteralPath $UninstallKey) {{
     $RegLoc = (Get-ItemProperty -Path $UninstallKey -Name "InstallLocation" -ErrorAction SilentlyContinue).InstallLocation
@@ -575,6 +784,33 @@ if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {{
     }}
 }} else {{
     $TargetDir = Join-Path $env:LOCALAPPDATA "Programs\\NeoFlash"
+}}
+
+$TargetExists = $false
+if (-not [string]::IsNullOrWhiteSpace($TargetDir)) {{
+    $RootCheck = [System.IO.Path]::GetPathRoot($TargetDir)
+    if (-not [string]::IsNullOrWhiteSpace($RootCheck) -and ($TargetDir.TrimEnd('\\', '/') -ieq $RootCheck.TrimEnd('\\', '/'))) {{
+        throw "Refusing unsafe uninstall target directory: $TargetDir"
+    }}
+    if (Test-Path -LiteralPath $TargetDir) {{
+        $TargetItem = Get-Item -LiteralPath $TargetDir -Force
+        if (($TargetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {{
+            throw "Refusing to uninstall symlink or reparse point: $TargetDir"
+        }}
+        if (-not $TargetItem.PSIsContainer) {{
+            throw "Refusing to uninstall non-directory path: $TargetDir"
+        }}
+        $BuildMetaMarker = Join-Path $TargetDir 'BUILD_METADATA.json'
+        $SumsMarker = Join-Path $TargetDir 'PACKAGE-SHA256SUMS.txt'
+        if (-not ((Test-Path -LiteralPath $BuildMetaMarker -PathType Leaf) -and (Test-Path -LiteralPath $SumsMarker -PathType Leaf))) {{
+            throw "Refusing to delete directory without NeoFlash package markers (BUILD_METADATA.json and PACKAGE-SHA256SUMS.txt): $TargetDir"
+        }}
+        $TargetExists = $true
+    }} elseif ($ExplicitInstallDir) {{
+        throw "Refusing to uninstall: specified installation directory does not exist: $TargetDir"
+    }}
+}} elseif ($ExplicitInstallDir) {{
+    throw "Refusing empty explicit -InstallDir."
 }}
 
 if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {{
@@ -597,18 +833,9 @@ if (Test-Path -LiteralPath $UninstallKey) {{
     Remove-Item -LiteralPath $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
 }}
 
-if (-not [string]::IsNullOrWhiteSpace($TargetDir) -and (Test-Path -LiteralPath $TargetDir -PathType Container)) {{
-    $RootCheck = [System.IO.Path]::GetPathRoot($TargetDir)
-    if ($TargetDir.TrimEnd('\\') -ieq $RootCheck.TrimEnd('\\')) {{
-        throw "Refusing unsafe uninstall target directory: $TargetDir"
-    }}
-    $BuildMetaMarker = Join-Path $TargetDir 'BUILD_METADATA.json'
-    $SumsMarker = Join-Path $TargetDir 'PACKAGE-SHA256SUMS.txt'
-    if (-not ((Test-Path -LiteralPath $BuildMetaMarker) -and (Test-Path -LiteralPath $SumsMarker))) {{
-        throw "Refusing to delete directory without NeoFlash package markers (BUILD_METADATA.json and PACKAGE-SHA256SUMS.txt): $TargetDir"
-    }}
-    $ScriptParent = [System.IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\\')
-    $NormalizedTarget = $TargetDir.TrimEnd('\\')
+if ($TargetExists) {{
+    $ScriptParent = [System.IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\\', '/')
+    $NormalizedTarget = $TargetDir.TrimEnd('\\', '/')
     if ($ScriptParent.StartsWith($NormalizedTarget, [System.StringComparison]::OrdinalIgnoreCase)) {{
         $env:NEOFLASH_UNINSTALL_TARGET = $TargetDir
         $DeferredCleanup = 'Start-Sleep -Milliseconds 1200; $t = $env:NEOFLASH_UNINSTALL_TARGET; if (-not [string]::IsNullOrWhiteSpace($t) -and (Test-Path -LiteralPath (Join-Path $t ''BUILD_METADATA.json'')) -and (Test-Path -LiteralPath (Join-Path $t ''PACKAGE-SHA256SUMS.txt''))) {{ Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue }}'
@@ -1326,6 +1553,23 @@ def validate_source_archive(path: Path) -> dict[str, Any]:
         raise PortablePackageError(
             "corresponding-source dependency set does not match generated GPL build inputs"
         )
+    pinned_dependency_sources = PINS.get("dependency_sources")
+    if not isinstance(pinned_dependency_sources, dict) or set(
+        pinned_dependency_sources
+    ) != selected_mounts:
+        raise PortablePackageError(
+            "corresponding-source dependency set does not match pinned dependency_sources"
+        )
+    for dep_name, dep_spec in pinned_dependency_sources.items():
+        dep_rel = f"{dependency_prefix}{dep_name}"
+        if (
+            not isinstance(dep_spec, dict)
+            or actual_hashes.get(dep_rel) != dep_spec.get("sha256")
+            or files[dep_rel].size != dep_spec.get("bytes")
+        ):
+            raise PortablePackageError(
+                f"pinned dependency source mismatch for {dep_name}"
+            )
     required_families = (
         any(name.startswith("release-build-scripts/") for name in actual_hashes),
         bool(component_sources),
@@ -1375,6 +1619,15 @@ def stage_package(args: argparse.Namespace) -> None:
     check_binary_magic(args.executable, args.platform, "NeoFlash executable")
     if args.platform == "windows-x64":
         audit_windows_pe_imports(args.executable, "NeoFlash executable")
+    verify_executable_build_identity(
+        args.executable,
+        platform=args.platform,
+        version=args.version,
+        commit=args.commit,
+        build_number=args.build_number,
+        verify_cli=bool(getattr(args, "verify_executable_cli", False)),
+        label="NeoFlash executable",
+    )
     require_file(args.runtime_dir / "neoflash_web.js", "web runtime JavaScript")
     require_file(args.runtime_dir / "neoflash_web_bg.wasm", "web runtime WebAssembly")
     validate_media_root(args.media_root, args.platform)
@@ -1496,9 +1749,34 @@ def iter_stage_files(stage_dir: Path) -> Iterable[Path]:
     )
 
 
-def validate_staged_package(stage_dir: Path, platform: str) -> dict[str, Any]:
+def validate_staged_package(
+    stage_dir: Path,
+    platform: str,
+    *,
+    verify_cli: bool = False,
+) -> dict[str, Any]:
     executable_name = "neoflash-editor.exe" if platform == "windows-x64" else "neoflash-editor"
     check_binary_magic(stage_dir / executable_name, platform, "staged NeoFlash executable")
+    build_meta = load_json(stage_dir / "BUILD_METADATA.json", "build metadata")
+    meta_ver = build_meta.get("version")
+    meta_commit = build_meta.get("commit")
+    meta_build = build_meta.get("build_number")
+    if (
+        not isinstance(meta_ver, str)
+        or not isinstance(meta_commit, str)
+        or type(meta_build) is not int
+        or meta_build < 1
+    ):
+        raise PortablePackageError("BUILD_METADATA.json lacks valid version, commit, or build_number")
+    verify_executable_build_identity(
+        stage_dir / executable_name,
+        platform=platform,
+        version=meta_ver,
+        commit=meta_commit,
+        build_number=meta_build,
+        verify_cli=verify_cli,
+        label="staged NeoFlash executable",
+    )
     authenticode_info: dict[str, Any] | None = None
     if platform == "windows-x64":
         audit_windows_pe_imports(stage_dir / executable_name, "staged NeoFlash executable")
@@ -1601,53 +1879,216 @@ def deterministic_tar_gz(stage_dir: Path, archive_path: Path, root_name: str) ->
     temp.replace(archive_path)
 
 
+def _link_or_copy_file(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.unlink(missing_ok=True)
+    try:
+        os.link(source, dest)
+    except OSError:
+        shutil.copyfile(source, dest)
+
+
+def promote_staged_files(
+    staged_pairs: list[tuple[Path, Path]],
+    *,
+    retire_existing: Iterable[Path] = (),
+) -> None:
+    """Atomically promote ``(staged_temp, final_dest)`` pairs with backup and rollback."""
+    if not staged_pairs:
+        raise PortablePackageError("no staged files provided for promotion")
+    seen_dests: set[Path] = set()
+    for staged, dest in staged_pairs:
+        require_file(staged, f"staged output for {dest.name}")
+        resolved_dest = dest.resolve()
+        if resolved_dest in seen_dests:
+            raise PortablePackageError(f"duplicate promotion destination: {dest}")
+        seen_dests.add(resolved_dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+    token = uuid.uuid4().hex
+    backed_up: list[tuple[Path, Path]] = []
+    installed: list[Path] = []
+    try:
+        for idx, (_staged, dest) in enumerate(staged_pairs):
+            if dest.exists() or dest.is_symlink():
+                if dest.is_dir() and not dest.is_symlink():
+                    raise PortablePackageError(f"refusing to overwrite directory with file: {dest}")
+                backup = dest.parent / f".{dest.name}.backup-{token}-{idx}"
+                backup.unlink(missing_ok=True)
+                os.replace(dest, backup)
+                backed_up.append((backup, dest))
+
+        for idx, extra in enumerate(retire_existing):
+            if extra.resolve() in seen_dests:
+                continue
+            if extra.exists() or extra.is_symlink():
+                if extra.is_dir() and not extra.is_symlink():
+                    continue
+                backup = extra.parent / f".{extra.name}.retire-{token}-{idx}"
+                backup.unlink(missing_ok=True)
+                os.replace(extra, backup)
+                backed_up.append((backup, extra))
+
+        for staged, dest in staged_pairs:
+            _replace_file(staged, dest)
+            installed.append(dest)
+    except Exception:
+        for installed_dest in reversed(installed):
+            try:
+                installed_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for backup, orig_dest in reversed(backed_up):
+            try:
+                if backup.exists() or backup.is_symlink():
+                    os.replace(backup, orig_dest)
+            except OSError:
+                pass
+        for staged, _dest in staged_pairs:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    for backup, _orig_dest in backed_up:
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def promote_release_directory(
+    staged_out_dir: Path,
+    dist_dir: Path,
+    *,
+    checksum_name: str,
+) -> list[Path]:
+    """Verify a complete staged platform release directory and promote it into ``dist_dir``."""
+    if not staged_out_dir.is_dir():
+        raise PortablePackageError(f"staged output directory does not exist: {staged_out_dir}")
+    checksum_src = staged_out_dir / checksum_name
+    require_file(checksum_src, "staged external checksum manifest")
+    sums = parse_sha_manifest(checksum_src.read_text(encoding="utf-8"), str(checksum_src))
+    actual_files = {
+        item.name
+        for item in staged_out_dir.iterdir()
+        if item.is_file() and item.name != checksum_name and not item.name.startswith(".")
+    }
+    if set(sums) != actual_files:
+        raise PortablePackageError(
+            f"staged output directory inventory {sorted(actual_files)} disagrees with {checksum_name} {sorted(sums)}"
+        )
+    for rel_name, expected_sha in sums.items():
+        candidate = staged_out_dir / rel_name
+        if sha256_file(candidate) != expected_sha:
+            raise PortablePackageError(f"staged artifact hash mismatch before promotion: {rel_name}")
+
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    staged_pairs: list[tuple[Path, Path]] = []
+    ordered_names = sorted(sums) + [checksum_name]
+    try:
+        for idx, name in enumerate(ordered_names):
+            src = staged_out_dir / name
+            dst = dist_dir / name
+            tmp_in_dist = dist_dir / f".{name}.incoming-{token}-{idx}"
+            _link_or_copy_file(src, tmp_in_dist)
+            if name.endswith(".AppImage"):
+                tmp_in_dist.chmod(0o755)
+            staged_pairs.append((tmp_in_dist, dst))
+
+        retire: list[Path] = []
+        if any(name.endswith("_amd64.deb") for name in sums):
+            retire.extend(sorted(dist_dir.glob("neoflash_*_amd64.deb")))
+        promote_staged_files(staged_pairs, retire_existing=retire)
+    finally:
+        for tmp_in_dist, _dst in staged_pairs:
+            tmp_in_dist.unlink(missing_ok=True)
+
+    promoted_sums = parse_sha_manifest(
+        (dist_dir / checksum_name).read_text(encoding="utf-8"),
+        str(dist_dir / checksum_name),
+    )
+    for rel_name, expected_sha in promoted_sums.items():
+        if sha256_file(dist_dir / rel_name) != expected_sha:
+            raise PortablePackageError(f"post-promotion checksum mismatch in dist/: {rel_name}")
+    return [dist_dir / name for name in ordered_names]
+
+
 def finalize_package(args: argparse.Namespace) -> None:
-    media_info = validate_staged_package(args.stage_dir, args.platform)
+    verify_cli = bool(getattr(args, "verify_executable_cli", False))
+    media_info = validate_staged_package(args.stage_dir, args.platform, verify_cli=verify_cli)
     source_info = validate_source_archive(args.media_source_archive)
     validate_media_source_pair(media_info, source_info)
     write_internal_manifest(args.stage_dir)
 
+    args.archive.parent.mkdir(parents=True, exist_ok=True)
+    args.source_output.parent.mkdir(parents=True, exist_ok=True)
+    args.checksum_file.parent.mkdir(parents=True, exist_ok=True)
+
+    token = uuid.uuid4().hex
     if args.archive.suffix == ".zip":
-        deterministic_zip(args.stage_dir, args.archive, args.package_name)
+        staged_archive = args.archive.parent / f".{args.archive.name}.stage-{token}.zip"
     elif args.archive.name.endswith(".tar.gz"):
-        deterministic_tar_gz(args.stage_dir, args.archive, args.package_name)
+        staged_archive = args.archive.parent / f".{args.archive.name}.stage-{token}.tar.gz"
     else:
         raise PortablePackageError("portable archive must end in .zip or .tar.gz")
+    staged_source = args.source_output.parent / f".{args.source_output.name}.stage-{token}"
+    staged_checksum = args.checksum_file.parent / f".{args.checksum_file.name}.stage-{token}"
 
-    args.source_output.parent.mkdir(parents=True, exist_ok=True)
-    source_temp = args.source_output.with_suffix(args.source_output.suffix + ".tmp")
-    source_temp.unlink(missing_ok=True)
     try:
-        os.link(args.media_source_archive, source_temp)
-    except OSError:
-        shutil.copyfile(args.media_source_archive, source_temp)
-    source_temp.replace(args.source_output)
-    lines = [
-        f"{sha256_file(args.archive)}  {args.archive.name}",
-        f"{sha256_file(args.source_output)}  {args.source_output.name}",
-    ]
-    args.checksum_file.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        if args.archive.suffix == ".zip":
+            deterministic_zip(args.stage_dir, staged_archive, args.package_name)
+        else:
+            deterministic_tar_gz(args.stage_dir, staged_archive, args.package_name)
+
+        _link_or_copy_file(args.media_source_archive, staged_source)
+        lines = [
+            f"{sha256_file(staged_archive)}  {args.archive.name}",
+            f"{sha256_file(staged_source)}  {args.source_output.name}",
+        ]
+        staged_checksum.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        promote_staged_files(
+            [
+                (staged_archive, args.archive),
+                (staged_source, args.source_output),
+                (staged_checksum, args.checksum_file),
+            ]
+        )
+    finally:
+        for temp_path in (staged_archive, staged_source, staged_checksum):
+            temp_path.unlink(missing_ok=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("stage", "record-signing", "finalize", "all"))
-    parser.add_argument("--platform", required=True, choices=("windows-x64", "linux-x64"))
+    parser.add_argument(
+        "action",
+        choices=("stage", "record-signing", "finalize", "all", "promote-release", "apply-msix-version"),
+    )
+    parser.add_argument("--platform", choices=("windows-x64", "linux-x64"))
     parser.add_argument("--project-root", required=True, type=Path)
     parser.add_argument("--version", default="0.1.0-beta.1")
     parser.add_argument("--profile", choices=("release", "debug"), default="release")
-    parser.add_argument("--commit", required=True)
-    parser.add_argument("--build-number", required=True, type=int)
-    parser.add_argument("--executable", required=True, type=Path)
-    parser.add_argument("--runtime-dir", required=True, type=Path)
-    parser.add_argument("--media-root", required=True, type=Path)
-    parser.add_argument("--media-source-archive", required=True, type=Path)
-    parser.add_argument("--rust-licenses", required=True, type=Path)
-    parser.add_argument("--stage-dir", required=True, type=Path)
-    parser.add_argument("--package-name", required=True)
-    parser.add_argument("--archive", required=True, type=Path)
-    parser.add_argument("--source-output", required=True, type=Path)
-    parser.add_argument("--checksum-file", required=True, type=Path)
+    parser.add_argument("--commit")
+    parser.add_argument("--build-number", type=int)
+    parser.add_argument("--executable", type=Path)
+    parser.add_argument("--verify-executable-cli", action="store_true")
+    parser.add_argument("--runtime-dir", type=Path)
+    parser.add_argument("--media-root", type=Path)
+    parser.add_argument("--media-source-archive", type=Path)
+    parser.add_argument("--rust-licenses", type=Path)
+    parser.add_argument("--stage-dir", type=Path)
+    parser.add_argument("--package-name")
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--source-output", type=Path)
+    parser.add_argument("--checksum-file", type=Path)
+    parser.add_argument("--staged-out-dir", type=Path)
+    parser.add_argument("--dist-dir", type=Path)
+    parser.add_argument("--checksum-name")
+    parser.add_argument("--msix-manifest", type=Path)
+    parser.add_argument("--msix-publisher")
     parser.add_argument("--signing-credential-source", choices=("cert_store_sha1", "pfx_file"))
     parser.add_argument("--signing-timestamp-url", default=DEFAULT_WINDOWS_TIMESTAMP_URL)
     parser.add_argument("--signing-pre-hashes", type=Path)
@@ -1658,27 +2099,79 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    for field in (
-        "project_root",
-        "executable",
-        "runtime_dir",
-        "media_root",
-        "media_source_archive",
-        "rust_licenses",
-        "stage_dir",
-        "archive",
-        "source_output",
-        "checksum_file",
-    ):
-        setattr(args, field, getattr(args, field).resolve())
-    if args.signing_pre_hashes is not None:
-        args.signing_pre_hashes = args.signing_pre_hashes.resolve()
+    args.project_root = args.project_root.resolve()
     try:
+        if args.action == "promote-release":
+            if args.staged_out_dir is None or args.dist_dir is None or not args.checksum_name:
+                raise PortablePackageError(
+                    "promote-release requires --staged-out-dir, --dist-dir, and --checksum-name"
+                )
+            staged_out = args.staged_out_dir.resolve()
+            dist_dir = args.dist_dir.resolve()
+            require_output_child(staged_out, args.project_root / "target", "staged output directory")
+            if dist_dir != (args.project_root / "dist").resolve():
+                require_output_child(dist_dir, args.project_root / "dist", "distribution directory")
+            safe_archive_root(args.checksum_name)
+            promote_release_directory(staged_out, dist_dir, checksum_name=args.checksum_name)
+            print(dist_dir / args.checksum_name)
+            return 0
+
+        if args.action == "apply-msix-version":
+            if args.msix_manifest is None or args.build_number is None:
+                raise PortablePackageError(
+                    "apply-msix-version requires --msix-manifest, --version, and --build-number"
+                )
+            manifest = args.msix_manifest.resolve()
+            require_output_child(manifest, args.project_root / "target", "staged MSIX manifest")
+            msix_ver = apply_msix_manifest_identity(
+                manifest,
+                version=args.version,
+                build_number=args.build_number,
+                publisher=args.msix_publisher,
+            )
+            print(msix_ver)
+            return 0
+
+        required_fields = (
+            "platform",
+            "commit",
+            "build_number",
+            "executable",
+            "runtime_dir",
+            "media_root",
+            "media_source_archive",
+            "rust_licenses",
+            "stage_dir",
+            "package_name",
+            "archive",
+            "source_output",
+            "checksum_file",
+        )
+        missing = [name for name in required_fields if getattr(args, name) is None]
+        if missing:
+            raise PortablePackageError(f"missing required arguments for {args.action}: {', '.join(missing)}")
+
+        for field in (
+            "executable",
+            "runtime_dir",
+            "media_root",
+            "media_source_archive",
+            "rust_licenses",
+            "stage_dir",
+            "archive",
+            "source_output",
+            "checksum_file",
+        ):
+            setattr(args, field, getattr(args, field).resolve())
+        if args.signing_pre_hashes is not None:
+            args.signing_pre_hashes = args.signing_pre_hashes.resolve()
+
         safe_archive_root(args.package_name)
+        allowed_out_roots = (args.project_root / "dist", args.project_root / "target")
         require_output_child(args.stage_dir, args.project_root / "target", "staging directory")
-        require_output_child(args.archive, args.project_root / "dist", "portable archive")
-        require_output_child(args.source_output, args.project_root / "dist", "source archive")
-        require_output_child(args.checksum_file, args.project_root / "dist", "checksum file")
+        require_output_child_any(args.archive, allowed_out_roots, "portable archive")
+        require_output_child_any(args.source_output, allowed_out_roots, "source archive")
+        require_output_child_any(args.checksum_file, allowed_out_roots, "checksum file")
         if args.action in ("stage", "all"):
             stage_package(args)
         if args.action == "record-signing":

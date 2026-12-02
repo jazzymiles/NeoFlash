@@ -27,6 +27,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -101,7 +102,11 @@ export function resolveFirefoxBinary() {
   return null;
 }
 
-function newestMtimeMs(targetPath) {
+export function sha256File(targetPath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex');
+}
+
+export function newestMtimeMs(targetPath) {
   if (!fs.existsSync(targetPath)) return 0;
   const stat = fs.statSync(targetPath);
   if (!stat.isDirectory()) return stat.mtimeMs;
@@ -114,19 +119,55 @@ function newestMtimeMs(targetPath) {
   return newest;
 }
 
+export function webRuntimeInputPaths(rootDir = ROOT_DIR) {
+  return [
+    path.join(rootDir, 'web'),
+    path.join(rootDir, 'scripts', 'build-web.sh'),
+    path.join(rootDir, 'crates', 'neoflash-web', 'src'),
+    path.join(rootDir, 'crates', 'neoflash-web', 'Cargo.toml'),
+    path.join(rootDir, 'crates', 'neoflash-core', 'src'),
+    path.join(rootDir, 'crates', 'neoflash-core', 'Cargo.toml'),
+    path.join(rootDir, 'Cargo.toml'),
+    path.join(rootDir, 'Cargo.lock'),
+  ];
+}
+
+export function isWebRuntimeFresh(
+  rootDir = ROOT_DIR,
+  runtimeDir = path.join(rootDir, 'target', 'web-runtime'),
+) {
+  const wasmFile = path.join(runtimeDir, 'neoflash_web_bg.wasm');
+  const runtimeJs = path.join(runtimeDir, 'neoflash_web.js');
+  const intrinsicsJs = path.join(runtimeDir, 'as-intrinsics.js');
+  if (!fs.existsSync(wasmFile) || !fs.existsSync(runtimeJs) || !fs.existsSync(intrinsicsJs)) {
+    return false;
+  }
+  const webSrcNewest = Math.max(...webRuntimeInputPaths(rootDir).map(newestMtimeMs));
+  const runtimeBuiltMtime = Math.min(
+    newestMtimeMs(wasmFile),
+    newestMtimeMs(runtimeJs),
+    newestMtimeMs(intrinsicsJs),
+  );
+  return runtimeBuiltMtime >= webSrcNewest;
+}
+
+export function readWebRuntimeDigests(runtimeDir = RUNTIME_DIR) {
+  const runtimeJs = path.join(runtimeDir, 'neoflash_web.js');
+  const wasmFile = path.join(runtimeDir, 'neoflash_web_bg.wasm');
+  if (!fs.existsSync(runtimeJs) || !fs.existsSync(wasmFile)) {
+    throw new Error(`Missing web-runtime build artifacts under ${runtimeDir}`);
+  }
+  return {
+    neoflash_web_js_sha256: sha256File(runtimeJs),
+    neoflash_web_bg_wasm_sha256: sha256File(wasmFile),
+  };
+}
+
 function ensureBuildArtifacts(quiet = false) {
   const env = augmentedEnv();
   const stdio = quiet ? 'pipe' : 'inherit';
 
-  const wasmFile = path.join(RUNTIME_DIR, 'neoflash_web_bg.wasm');
-  const runtimeJs = path.join(RUNTIME_DIR, 'neoflash_web.js');
-  const webSrcNewest = Math.max(
-    newestMtimeMs(path.join(ROOT_DIR, 'web')),
-    newestMtimeMs(path.join(ROOT_DIR, 'crates', 'neoflash-web', 'src')),
-  );
-  const runtimeBuiltMtime = Math.min(newestMtimeMs(wasmFile), newestMtimeMs(runtimeJs));
-
-  if (!fs.existsSync(wasmFile) || !fs.existsSync(runtimeJs) || runtimeBuiltMtime < webSrcNewest) {
+  if (!isWebRuntimeFresh(ROOT_DIR, RUNTIME_DIR)) {
     if (!quiet) console.log('[firefox-gate] Building web runtime (./scripts/build-web.sh)...');
     execFileSync(path.join(ROOT_DIR, 'scripts', 'build-web.sh'), [], {
       cwd: ROOT_DIR,
@@ -135,11 +176,13 @@ function ensureBuildArtifacts(quiet = false) {
     });
   }
 
+  const webSrcNewest = Math.max(...webRuntimeInputPaths(ROOT_DIR).map(newestMtimeMs));
   const exportSrcNewest = Math.max(
     webSrcNewest,
     newestMtimeMs(path.join(ROOT_DIR, 'crates', 'neoflash-export', 'src')),
+    newestMtimeMs(path.join(ROOT_DIR, 'crates', 'neoflash-export', 'Cargo.toml')),
     newestMtimeMs(path.join(ROOT_DIR, 'crates', 'neoflash-script', 'src')),
-    newestMtimeMs(path.join(ROOT_DIR, 'crates', 'neoflash-core', 'src')),
+    newestMtimeMs(path.join(ROOT_DIR, 'crates', 'neoflash-script', 'Cargo.toml')),
   );
   if (!fs.existsSync(EXPORTER_BIN) || newestMtimeMs(EXPORTER_BIN) < exportSrcNewest) {
     if (!quiet) console.log('[firefox-gate] Building neoflash-export...');
@@ -2433,6 +2476,19 @@ function assertExportedPackageStructure(dir, sizeLevel, isScriptless = false) {
   }
 }
 
+export const FIREFOX_SCENARIO_IDS = Object.freeze([
+  'file-full-canvas',
+  'file-full-dom',
+  'file-balanced-canvas',
+  'file-balanced-dom',
+  'file-compact-canvas',
+  'file-compact-dom',
+  'http-shared-canvas',
+  'http-shared-dom',
+  'file-compact-scriptless-canvas',
+  'file-compact-scriptless-dom',
+]);
+
 // ---------------------------------------------------------------------------
 // Main gate entry point
 // ---------------------------------------------------------------------------
@@ -2440,6 +2496,23 @@ export async function runFirefoxHtml5Gate(options = {}) {
   const quiet = Boolean(options.quiet);
   const outDir = options.outDir || DEFAULT_OUT_DIR;
   const filter = options.filter || '';
+  if (options.httpOnly && options.fileOnly) {
+    throw new Error('Cannot combine --http-only and --file-only');
+  }
+  if (process.env.NEOFLASH_GATE_CONCURRENCY !== undefined) {
+    const rawConc = String(process.env.NEOFLASH_GATE_CONCURRENCY).trim();
+    if (!/^[1-9]\d*$/.test(rawConc) || !Number.isSafeInteger(Number(rawConc))) {
+      throw new Error(
+        `Invalid NEOFLASH_GATE_CONCURRENCY=${JSON.stringify(process.env.NEOFLASH_GATE_CONCURRENCY)}; expected integer >= 1`,
+      );
+    }
+  }
+  const plannedScenarioIds = filter
+    ? FIREFOX_SCENARIO_IDS.filter(id => id.includes(filter))
+    : [...FIREFOX_SCENARIO_IDS];
+  if (plannedScenarioIds.length === 0) {
+    throw new Error(`No Firefox HTML5 scenarios matched filter ${JSON.stringify(filter)}`);
+  }
 
   const firefoxBin = resolveFirefoxBinary();
   if (!firefoxBin) {
@@ -2596,8 +2669,18 @@ export async function runFirefoxHtml5Gate(options = {}) {
       renderMode,
     }));
 
-    for (const spec of suiteScenarios) {
-      if (filter && !spec.id.includes(filter)) continue;
+    const selectedSuiteScenarios = filter
+      ? suiteScenarios.filter(spec => spec.id.includes(filter))
+      : suiteScenarios;
+    const selectedBannerScenarios = filter
+      ? bannerScenarios.filter(spec => spec.id.includes(filter))
+      : bannerScenarios;
+    const totalSelected = selectedSuiteScenarios.length + selectedBannerScenarios.length;
+    if (totalSelected === 0) {
+      throw new Error(`No Firefox HTML5 scenarios matched filter ${JSON.stringify(filter)}`);
+    }
+
+    for (const spec of selectedSuiteScenarios) {
       const t0 = Date.now();
       const res = await runSuiteScenario(bidi, spec);
       res.durationMs = Date.now() - t0;
@@ -2605,13 +2688,25 @@ export async function runFirefoxHtml5Gate(options = {}) {
       if (!quiet) console.log(`  [PASS] ${spec.id} (${res.durationMs} ms)`);
     }
 
-    for (const spec of bannerScenarios) {
-      if (filter && !spec.id.includes(filter)) continue;
+    for (const spec of selectedBannerScenarios) {
       const t0 = Date.now();
       const res = await runCompactBannerScenario(bidi, spec);
       res.durationMs = Date.now() - t0;
       results.push(res);
       if (!quiet) console.log(`  [PASS] ${spec.id} (${res.durationMs} ms)`);
+    }
+
+    const passedRuns = results.filter(r => r && r.passed).length;
+    const failedRuns = results.length - passedRuns;
+    if (
+      results.length === 0 ||
+      results.length !== totalSelected ||
+      passedRuns + failedRuns !== totalSelected ||
+      failedRuns > 0
+    ) {
+      throw new Error(
+        `Incomplete Firefox gate execution: selected=${totalSelected}, executed=${results.length}, passed=${passedRuns}, failed=${failedRuns}`,
+      );
     }
 
     // Confirm Shared HTTP requests genuinely fetched /shared-runtime/neoflash_web_bg.wasm
@@ -2626,10 +2721,14 @@ export async function runFirefoxHtml5Gate(options = {}) {
       );
     }
 
+    const webRuntime = readWebRuntimeDigests(RUNTIME_DIR);
     const report = {
       skipped: false,
       firefoxVersion: versionOutput,
       firefoxBinary: firefoxBin,
+      neoflash_web_js_sha256: webRuntime.neoflash_web_js_sha256,
+      neoflash_web_bg_wasm_sha256: webRuntime.neoflash_web_bg_wasm_sha256,
+      webRuntime,
       scenarioCount: results.length,
       scenarios: results,
     };
@@ -2646,24 +2745,52 @@ export async function runFirefoxHtml5Gate(options = {}) {
   }
 }
 
-async function cliMain() {
-  const args = process.argv.slice(2);
+export function parseFirefoxCliArgs(args) {
   let quiet = false;
   let filter = '';
+  let httpOnly = false;
+  let fileOnly = false;
+  let help = false;
   for (const arg of args) {
     if (arg === '--quiet' || arg === '-q') quiet = true;
     else if (arg.startsWith('--filter=')) filter = arg.slice('--filter='.length);
-    else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/verify-firefox-html5-gate.mjs [--quiet] [--filter=<substring>]');
-      return;
-    } else {
+    else if (arg === '--http-only') httpOnly = true;
+    else if (arg === '--file-only') fileOnly = true;
+    else if (arg === '--help' || arg === '-h') help = true;
+    else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  await runFirefoxHtml5Gate({ quiet, filter });
+  if (httpOnly && fileOnly) {
+    throw new Error('Cannot combine --http-only and --file-only');
+  }
+  if (httpOnly || fileOnly) {
+    throw new Error(
+      `Unsupported flag ${httpOnly ? '--http-only' : '--file-only'}; use --filter=http-shared or --filter=file-`,
+    );
+  }
+  return { quiet, filter, help };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+async function cliMain() {
+  const parsed = parseFirefoxCliArgs(process.argv.slice(2));
+  if (parsed.help) {
+    console.log('Usage: node scripts/verify-firefox-html5-gate.mjs [--quiet] [--filter=<substring>]');
+    return;
+  }
+  await runFirefoxHtml5Gate({ quiet: parsed.quiet, filter: parsed.filter });
+}
+
+const invokedFirefoxCli = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (invokedFirefoxCli) {
   cliMain().catch(err => {
     console.error('[firefox-gate] FAILED:', err?.stack || err);
     process.exit(1);

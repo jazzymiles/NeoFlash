@@ -7,10 +7,11 @@ use super::emit_as2::{classify_as3_event_type, is_stage_expr};
 use super::emit_as3::{SynthesizedLinkage, op_prec};
 use super::hir::{
     AccessorKind, HirType, LiftedObjectHandler, LiftedTriggerKind, ParsedClass, ParsedScript,
-    ProjectStageIndex, TypeEnv, decode_string_literal, fold_100_to_01, is_atomic_expr,
-    key_press_spec_to_code, map_as2_direct_prop_to_modern, map_as2_key_constant,
-    map_as2_percent_prop_to_modern, map_as3_keyboard_constant, sanitize_as_class_ident,
-    short_type_name, stmts_use_key_is_down,
+    ProjectStageIndex, TypeEnv, decode_string_literal, extract_as2_callback_target, fold_100_to_01,
+    is_as2_drawing_method, is_atomic_expr, key_press_spec_to_code, listener_target_key,
+    map_as2_direct_prop_to_modern, map_as2_key_constant, map_as2_percent_prop_to_modern,
+    map_as3_keyboard_constant, match_clip_factory, sanitize_as_class_ident, short_type_name,
+    stmts_use_key_is_down,
 };
 use super::{ConversionIssue, ConversionIssueKind};
 use crate::actionscript::ast::{Case, CatchClause, Expr, Function, PropertyKey, Stmt};
@@ -23,6 +24,90 @@ pub(crate) struct JsEmitOutput {
     pub(crate) module_path: Option<String>,
     pub(crate) issues: Vec<ConversionIssue>,
     pub(crate) synthesized_linkages: Vec<SynthesizedLinkage>,
+}
+
+/// Qualified-name-keyed ES module registry for converted project classes and linkage symbols (`RT-57`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JsModuleRegistry {
+    pub(crate) qualified_to_path: BTreeMap<String, String>,
+    pub(crate) qualified_to_export: BTreeMap<String, String>,
+    pub(crate) qualified_to_linkage: BTreeMap<String, String>,
+    pub(crate) short_to_qualified: BTreeMap<String, Vec<String>>,
+}
+
+impl JsModuleRegistry {
+    pub(crate) fn register(&mut self, qname: &str, export_name: &str, mod_path: String) {
+        self.qualified_to_path.insert(qname.to_owned(), mod_path);
+        self.qualified_to_export
+            .insert(qname.to_owned(), export_name.to_owned());
+        let list = self
+            .short_to_qualified
+            .entry(export_name.to_owned())
+            .or_default();
+        if !list.contains(&qname.to_owned()) {
+            list.push(qname.to_owned());
+        }
+    }
+
+    pub(crate) fn lookup_qname(
+        &self,
+        raw: &str,
+        current_pkg: &str,
+        imports: &[String],
+        stage: &ProjectStageIndex,
+    ) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(qname) = stage.resolve_type_qname(trimmed, current_pkg, imports)
+            && self.qualified_to_path.contains_key(&qname)
+        {
+            return Some(qname);
+        }
+        if self.qualified_to_path.contains_key(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+        let short = short_type_name(trimmed);
+        for imp in imports {
+            let imp = imp.trim();
+            if !imp.ends_with(".*")
+                && short_type_name(imp) == short
+                && self.qualified_to_path.contains_key(imp)
+            {
+                return Some(imp.to_owned());
+            }
+        }
+        let same_pkg = if current_pkg.is_empty() {
+            short.to_owned()
+        } else {
+            format!("{current_pkg}.{short}")
+        };
+        if self.qualified_to_path.contains_key(&same_pkg) {
+            return Some(same_pkg);
+        }
+        for imp in imports {
+            if let Some(pkg) = imp.trim().strip_suffix(".*") {
+                let cand = if pkg.is_empty() {
+                    short.to_owned()
+                } else {
+                    format!("{pkg}.{short}")
+                };
+                if self.qualified_to_path.contains_key(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        if self.qualified_to_path.contains_key(short) {
+            return Some(short.to_owned());
+        }
+        if let Some(list) = self.short_to_qualified.get(short)
+            && list.len() == 1
+        {
+            return Some(list[0].clone());
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,15 +124,19 @@ struct JsEmitter<'a> {
     raw_source: &'a str,
     source_is_as3: bool,
     stage: &'a ProjectStageIndex,
-    /// Map from project class short name -> normalized `.js` path (e.g. `"Widget"` -> `"app/Widget.js"`).
-    module_paths_by_short: &'a BTreeMap<String, String>,
+    registry: &'a JsModuleRegistry,
+    current_package: String,
+    script_imports: Vec<String>,
     current_module_path: &'a str,
     env: TypeEnv,
     class_ctx: Option<JsClassContext>,
-    imported_classes: BTreeSet<String>,
+    /// Qualified class name -> `(target_module_path, exported_ident, local_alias_ident)`.
+    imported_bindings: BTreeMap<String, (String, String, String)>,
+    used_local_class_idents: BTreeSet<String>,
     used_flash_builtins: BTreeMap<String, &'static str>,
     used_trace: bool,
     needs_sprite_shim: bool,
+    needs_as2_color_shim: bool,
     use_key_down_shim: bool,
     in_key_handler_event: Option<String>,
     issues: Vec<ConversionIssue>,
@@ -74,7 +163,9 @@ impl<'a> JsEmitter<'a> {
         raw_source: &'a str,
         source_is_as3: bool,
         stage: &'a ProjectStageIndex,
-        module_paths_by_short: &'a BTreeMap<String, String>,
+        registry: &'a JsModuleRegistry,
+        current_package: String,
+        script_imports: Vec<String>,
         current_module_path: &'a str,
         symbol_id: Option<String>,
         class_name: Option<String>,
@@ -84,14 +175,18 @@ impl<'a> JsEmitter<'a> {
             raw_source,
             source_is_as3,
             stage,
-            module_paths_by_short,
+            registry,
+            current_package,
+            script_imports,
             current_module_path,
             env: TypeEnv::new(symbol_id, class_name),
             class_ctx: None,
-            imported_classes: BTreeSet::new(),
+            imported_bindings: BTreeMap::new(),
+            used_local_class_idents: BTreeSet::new(),
             used_flash_builtins: BTreeMap::new(),
             used_trace: false,
             needs_sprite_shim: false,
+            needs_as2_color_shim: false,
             use_key_down_shim: false,
             in_key_handler_event: None,
             issues: Vec::new(),
@@ -187,21 +282,91 @@ impl<'a> JsEmitter<'a> {
         });
     }
 
-    fn note_class_reference(&mut self, raw_type: &str) {
+    /// Resolve a project class/interface reference to a collision-safe local JS identifier,
+    /// recording the exact target module path and export/alias in `self.imported_bindings`.
+    fn resolve_project_class(&mut self, raw_type: &str) -> Option<String> {
+        let qname = self.registry.lookup_qname(
+            raw_type,
+            &self.current_package,
+            &self.script_imports,
+            self.stage,
+        )?;
+        if self.env.class_name.as_deref() == Some(qname.as_str()) {
+            return Some(short_type_name(&qname).to_owned());
+        }
+        if let Some((_, _, alias)) = self.imported_bindings.get(&qname) {
+            return Some(alias.clone());
+        }
+        let mod_path = self.registry.qualified_to_path.get(&qname)?.clone();
+        let exported = self
+            .registry
+            .qualified_to_export
+            .get(&qname)
+            .cloned()
+            .unwrap_or_else(|| short_type_name(&qname).to_owned());
+        let alias = self.allocate_class_alias(&qname, &exported);
+        self.imported_bindings
+            .insert(qname, (mod_path, exported, alias.clone()));
+        Some(alias)
+    }
+
+    fn bind_synthesized_module(&mut self, qname: &str, mod_path: String) -> String {
+        if let Some((_, _, alias)) = self.imported_bindings.get(qname) {
+            return alias.clone();
+        }
+        let exported = short_type_name(qname).to_owned();
+        let alias = self.allocate_class_alias(qname, &exported);
+        self.imported_bindings
+            .insert(qname.to_owned(), (mod_path, exported, alias.clone()));
+        alias
+    }
+
+    fn allocate_class_alias(&mut self, qname: &str, preferred: &str) -> String {
+        if !self.used_local_class_idents.contains(preferred)
+            && !self.is_local_or_outer_var(preferred)
+        {
+            self.used_local_class_idents.insert(preferred.to_owned());
+            return preferred.to_owned();
+        }
+        let base_alias = format!(
+            "_pkg_{}",
+            qname
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        let mut candidate = base_alias.clone();
+        let mut idx = 2usize;
+        while self.used_local_class_idents.contains(&candidate)
+            || self.is_local_or_outer_var(&candidate)
+        {
+            candidate = format!("{base_alias}_{idx}");
+            idx += 1;
+        }
+        self.used_local_class_idents.insert(candidate.clone());
+        candidate
+    }
+
+    /// Resolve any project or built-in type reference to its local JS identifier and record its binding.
+    fn resolve_type_ident(&mut self, raw_type: &str) -> String {
+        if let Some(local_cls) = self.resolve_project_class(raw_type) {
+            return local_cls;
+        }
         let short = short_type_name(raw_type.trim());
-        if self.module_paths_by_short.contains_key(short) {
-            if self
-                .class_ctx
-                .as_ref()
-                .is_none_or(|ctx| ctx.short_name != short)
-            {
-                self.imported_classes.insert(short.to_owned());
-            }
-        } else if short == "Sprite" {
+        if short == "Sprite" {
             self.needs_sprite_shim = true;
         } else if let Some(qname) = flash_builtin_qname(short) {
             self.used_flash_builtins.insert(short.to_owned(), qname);
         }
+        short.to_owned()
+    }
+
+    fn note_class_reference(&mut self, raw_type: &str) {
+        let _ = self.resolve_type_ident(raw_type);
     }
 
     fn format_flash_builtin_bindings(&self, skip_name: Option<&str>) -> Vec<String> {
@@ -210,17 +375,69 @@ impl<'a> JsEmitter<'a> {
             if skip_name == Some(short.as_str()) {
                 continue;
             }
+            let safe_lookup = format!(
+                "(() => {{ try {{ return typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"{qname}\") : null; }} catch (_) {{ return null; }} }})()"
+            );
             if short == "ByteArray" {
                 out.push(format!(
-                    "const ByteArray = (typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"{qname}\") : null) || globalThis.ByteArray || Uint8Array;"
+                    "const ByteArray = {safe_lookup} || globalThis.ByteArray || Uint8Array;"
+                ));
+            } else if short == "ColorTransform" {
+                out.push(format!(
+                    "const ColorTransform = {safe_lookup} || globalThis.ColorTransform || class ColorTransform {{ constructor(redMultiplier = 1, greenMultiplier = 1, blueMultiplier = 1, alphaMultiplier = 1, redOffset = 0, greenOffset = 0, blueOffset = 0, alphaOffset = 0) {{ this.redMultiplier = redMultiplier; this.greenMultiplier = greenMultiplier; this.blueMultiplier = blueMultiplier; this.alphaMultiplier = alphaMultiplier; this.redOffset = redOffset; this.greenOffset = greenOffset; this.blueOffset = blueOffset; this.alphaOffset = alphaOffset; }} }};"
                 ));
             } else {
                 out.push(format!(
-                    "const {short} = (typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"{qname}\") : null) || globalThis.{short};"
+                    "const {short} = {safe_lookup} || globalThis.{short};"
                 ));
             }
         }
         out
+    }
+
+    fn as2_color_shim_block() -> &'static str {
+        "const Color = globalThis.Color || class Color {\n\
+         \x20   constructor(target) {\n\
+         \x20       this._target = target || null;\n\
+         \x20   }\n\
+         \x20   setTransform(t) {\n\
+         \x20       if (!this._target || !t) return;\n\
+         \x20       const ct = new ColorTransform(\n\
+         \x20           (t.ra ?? 100) / 100,\n\
+         \x20           (t.ga ?? 100) / 100,\n\
+         \x20           (t.ba ?? 100) / 100,\n\
+         \x20           (t.aa ?? 100) / 100,\n\
+         \x20           t.rb ?? 0,\n\
+         \x20           t.gb ?? 0,\n\
+         \x20           t.bb ?? 0,\n\
+         \x20           t.ab ?? 0\n\
+         \x20       );\n\
+         \x20       if (!this._target.transform) this._target.transform = {};\n\
+         \x20       this._target.transform.colorTransform = ct;\n\
+         \x20   }\n\
+         \x20   getTransform() {\n\
+         \x20       const ct = this._target && this._target.transform && this._target.transform.colorTransform;\n\
+         \x20       if (!ct) return { ra: 100, rb: 0, ga: 100, gb: 0, ba: 100, bb: 0, aa: 100, ab: 0 };\n\
+         \x20       return {\n\
+         \x20           ra: (ct.redMultiplier ?? 1) * 100,\n\
+         \x20           rb: ct.redOffset ?? 0,\n\
+         \x20           ga: (ct.greenMultiplier ?? 1) * 100,\n\
+         \x20           gb: ct.greenOffset ?? 0,\n\
+         \x20           ba: (ct.blueMultiplier ?? 1) * 100,\n\
+         \x20           bb: ct.blueOffset ?? 0,\n\
+         \x20           aa: (ct.alphaMultiplier ?? 1) * 100,\n\
+         \x20           ab: ct.alphaOffset ?? 0\n\
+         \x20       };\n\
+         \x20   }\n\
+         \x20   setRGB(rgb) {\n\
+         \x20       const n = rgb >>> 0;\n\
+         \x20       this.setTransform({ ra: 0, ga: 0, ba: 0, aa: 100, rb: (n >> 16) & 255, gb: (n >> 8) & 255, bb: n & 255, ab: 0 });\n\
+         \x20   }\n\
+         \x20   getRGB() {\n\
+         \x20       const t = this.getTransform();\n\
+         \x20       return ((t.rb & 255) << 16) | ((t.gb & 255) << 8) | (t.bb & 255);\n\
+         \x20   }\n\
+         };"
     }
 
     fn key_down_shim_block(&self) -> String {
@@ -236,7 +453,7 @@ impl<'a> JsEmitter<'a> {
     }
 
     fn sprite_shim_block() -> &'static str {
-        "const Sprite = (typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"flash.display.Sprite\") : null) || globalThis.Sprite || class Sprite {\n\
+        "const Sprite = (() => { try { return typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"flash.display.Sprite\") : null; } catch (_) { return null; } })() || globalThis.Sprite || globalThis.MovieClip || class Sprite {\n\
          \x20   constructor() {\n\
          \x20       this.name = \"\";\n\
          \x20       this.x = 0;\n\
@@ -248,6 +465,7 @@ impl<'a> JsEmitter<'a> {
          \x20       this.visible = true;\n\
          \x20       this.filters = [];\n\
          \x20       this.children = [];\n\
+         \x20       this.transform = { colorTransform: null };\n\
          \x20       this.graphics = {\n\
          \x20           clear() {},\n\
          \x20           lineStyle() {},\n\
@@ -303,27 +521,20 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
-    /// Hoist any `var` declared inside nested `if`/`while`/`try` blocks that is also referenced
-    /// outside that nested block in the same function, so ES6 `let` preserves AS `var` reachability.
+    /// Hoist any `var` declared inside nested blocks, `for (var ...)`, or `for (var ... in ...)`
+    /// to the enclosing function/script root scope so ES6 `let` preserves ActionScript `var` reachability (`RT-67`).
     fn collect_hoisted_vars(&self, stmts: &[Stmt]) -> Vec<String> {
-        let mut top_declared = BTreeSet::new();
-        for stmt in stmts {
-            if let Stmt::Var(vars) = stmt.unlocated() {
-                for (vname, _, _) in vars {
-                    top_declared.insert(vname.clone());
-                }
-            }
+        let at_fn_root =
+            self.fn_scope_indices.last().copied().unwrap_or(0) + 1 == self.block_scopes.len();
+        if !at_fn_root {
+            return Vec::new();
         }
 
         let mut nested_vars = Vec::new();
         let mut nested_set = BTreeSet::new();
         for stmt in stmts {
             match stmt.unlocated() {
-                Stmt::Var(_)
-                | Stmt::For(_, _, _, _)
-                | Stmt::ForIn(_, _, _, _)
-                | Stmt::Function(_)
-                | Stmt::LegacyEvent(_, _) => {}
+                Stmt::Var(_) | Stmt::Function(_) | Stmt::LegacyEvent(_, _) => {}
                 other => {
                     collect_nested_var_decls(other, &mut nested_vars, &mut nested_set);
                 }
@@ -332,7 +543,7 @@ impl<'a> JsEmitter<'a> {
 
         let mut hoisted = Vec::new();
         for v in nested_vars {
-            if !top_declared.contains(&v) && !self.is_declared_in_current_fn(&v) {
+            if !self.is_declared_in_current_fn(&v) {
                 hoisted.push(v);
             }
         }
@@ -356,6 +567,44 @@ impl<'a> JsEmitter<'a> {
             }
         }
         out.join("\n")
+    }
+
+    fn emit_js_catch_type_guard(&mut self, err_var: &str, raw_ty: &str) -> Option<String> {
+        let trimmed = raw_ty.trim();
+        if matches!(trimmed, "" | "*" | "Object") {
+            return None;
+        }
+        let short = short_type_name(trimmed);
+        Some(match short {
+            "String" => format!("typeof {err_var} === \"string\" || {err_var} instanceof String"),
+            "Number" => format!("typeof {err_var} === \"number\" || {err_var} instanceof Number"),
+            "int" => format!("typeof {err_var} === \"number\" && ({err_var} | 0) === {err_var}"),
+            "uint" => format!("typeof {err_var} === \"number\" && ({err_var} >>> 0) === {err_var}"),
+            "Boolean" => {
+                format!("typeof {err_var} === \"boolean\" || {err_var} instanceof Boolean")
+            }
+            "Function" => format!("typeof {err_var} === \"function\""),
+            "Array" => format!("Array.isArray({err_var})"),
+            "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+            | "EvalError" | "URIError" => format!("{err_var} instanceof {short}"),
+            "ArgumentError"
+            | "SecurityError"
+            | "VerifyError"
+            | "DefinitionError"
+            | "IOError"
+            | "EOFError"
+            | "MemoryError"
+            | "IllegalOperationError" => {
+                self.note_class_reference(short);
+                format!(
+                    "(typeof {short} === \"function\" && {err_var} instanceof {short}) || Boolean({err_var} && {err_var}.name === \"{short}\")"
+                )
+            }
+            _ => {
+                let cls = self.resolve_type_ident(trimmed);
+                format!("{err_var} instanceof {cls}")
+            }
+        })
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> String {
@@ -537,11 +786,11 @@ impl<'a> JsEmitter<'a> {
                         if already {
                             vname
                         } else {
-                            format!("const {vname}")
+                            format!("let {vname}")
                         }
                     }
                     Stmt::Expr(e) => self.emit_expr_with_offset(e, offset),
-                    _ => "const _k".into(),
+                    _ => "let _k".into(),
                 };
                 let coll_ty = self.env.infer_expr(coll, self.stage);
                 let coll_str = self.emit_expr_with_offset(coll, offset);
@@ -613,7 +862,12 @@ impl<'a> JsEmitter<'a> {
                 self.pop_block_scope();
                 let mut out = format!("{pad}try {{\n{b}\n{pad}}}");
                 if let Some(first_catch) = catches.first() {
-                    if catches.len() == 1 {
+                    let is_single_catch_all = catches.len() == 1
+                        && first_catch
+                            .ty
+                            .as_deref()
+                            .is_none_or(|t| matches!(t.trim(), "" | "*" | "Object"));
+                    if is_single_catch_all {
                         let cname = sanitize_js_ident(&first_catch.name);
                         self.push_block_scope();
                         self.mark_declared(&first_catch.name);
@@ -624,39 +878,52 @@ impl<'a> JsEmitter<'a> {
                         self.pop_block_scope();
                         out.push_str(&format!(" catch ({cname}) {{\n{cb}\n{pad}}}"));
                     } else {
-                        // Multiple typed AS3 catches -> dispatch inside a single ES6 catch(_err)
+                        // Typed single-clause or multi-clause AS3 catch -> ordered dispatch inside ES6 `catch (_err)` (`RT-69`)
                         self.push_block_scope();
                         self.mark_declared("_err");
                         self.indent += 1;
                         let in_pad = self.pad();
                         let mut branches = Vec::new();
+                        let mut has_catch_all = false;
                         for (idx, CatchClause { name, ty, body, .. }) in catches.iter().enumerate()
                         {
+                            let guard = ty
+                                .as_deref()
+                                .and_then(|t| self.emit_js_catch_type_guard("_err", t));
                             self.push_block_scope();
                             let cname = sanitize_js_ident(name);
                             self.mark_declared(name);
+                            let catch_hir = ty
+                                .as_deref()
+                                .map_or(HirType::Object, HirType::from_annotation);
+                            self.env.define(name.clone(), catch_hir);
                             self.indent += 1;
                             let inner_pad = self.pad();
                             let bind_line = if cname != "_err" {
-                                format!("{inner_pad}const {cname} = _err;\n")
+                                format!("{inner_pad}let {cname} = _err;\n")
                             } else {
                                 String::new()
                             };
                             let cb = self.emit_stmt_list(body);
                             self.indent -= 1;
                             self.pop_block_scope();
-                            let kw = if idx == 0 { "if" } else { "else if" };
-                            if let Some(ty_str) =
-                                ty.as_deref().filter(|t| *t != "*" && *t != "Object")
-                            {
-                                let short = short_type_name(ty_str);
-                                self.note_class_reference(short);
-                                branches.push(format!(
-                                    "{kw} (_err instanceof {short}) {{\n{bind_line}{cb}\n{in_pad}}}"
-                                ));
+
+                            if let Some(cond) = guard {
+                                let kw = if idx == 0 { "if" } else { "else if" };
+                                branches
+                                    .push(format!("{kw} ({cond}) {{\n{bind_line}{cb}\n{in_pad}}}"));
                             } else {
-                                branches.push(format!("else {{\n{bind_line}{cb}\n{in_pad}}}"));
+                                has_catch_all = true;
+                                if idx == 0 {
+                                    branches.push(format!("{{\n{bind_line}{cb}\n{in_pad}}}"));
+                                } else {
+                                    branches.push(format!("else {{\n{bind_line}{cb}\n{in_pad}}}"));
+                                }
+                                break;
                             }
+                        }
+                        if !has_catch_all {
+                            branches.push(format!("else {{\n{in_pad}    throw _err;\n{in_pad}}}"));
                         }
                         self.indent -= 1;
                         self.pop_block_scope();
@@ -710,6 +977,7 @@ impl<'a> JsEmitter<'a> {
                     self.emit_lifted_handler(&LiftedObjectHandler {
                         instance_name: None,
                         parent_is_this: true,
+                        is_as1: false,
                         trigger,
                         body: handler.body.clone(),
                     })
@@ -864,34 +1132,46 @@ impl<'a> JsEmitter<'a> {
             let (ctor_name, literal_linkage) = if let Some(linkage_id) =
                 decode_string_literal(&args[0])
             {
-                let cls_name = if let Some(info) = self.stage.linkages.get(&linkage_id) {
-                    let short = short_type_name(&info.class_name).to_owned();
-                    self.synthesized_linkages.insert(
-                        linkage_id.clone(),
-                        SynthesizedLinkage {
-                            linkage_id: linkage_id.clone(),
-                            class_name: short.clone(),
-                            symbol_kind: info.symbol_kind,
-                        },
-                    );
-                    short
-                } else {
-                    let synth = sanitize_as_class_ident(&linkage_id);
-                    self.synthesized_linkages.insert(
-                        linkage_id.clone(),
-                        SynthesizedLinkage {
-                            linkage_id: linkage_id.clone(),
-                            class_name: synth.clone(),
-                            symbol_kind: neoflash_core::SymbolKind::MovieClip,
-                        },
-                    );
-                    synth
-                };
-                self.imported_classes.insert(cls_name.clone());
+                let (cls_qname, local_ctor) =
+                    if let Some(info) = self.stage.linkages.get(&linkage_id) {
+                        let qname = self
+                            .stage
+                            .resolve_type_qname(&info.class_name, "", &[])
+                            .unwrap_or_else(|| info.class_name.clone());
+                        self.synthesized_linkages.insert(
+                            linkage_id.clone(),
+                            SynthesizedLinkage {
+                                linkage_id: linkage_id.clone(),
+                                class_name: qname.clone(),
+                                symbol_kind: info.symbol_kind,
+                            },
+                        );
+                        let local = self.resolve_project_class(&qname).unwrap_or_else(|| {
+                            self.bind_synthesized_module(
+                                &qname,
+                                format!("{}.js", qname.replace('.', "/")),
+                            )
+                        });
+                        (qname, local)
+                    } else {
+                        let synth = sanitize_as_class_ident(&linkage_id);
+                        self.synthesized_linkages.insert(
+                            linkage_id.clone(),
+                            SynthesizedLinkage {
+                                linkage_id: linkage_id.clone(),
+                                class_name: synth.clone(),
+                                symbol_kind: neoflash_core::SymbolKind::MovieClip,
+                            },
+                        );
+                        let local = self.resolve_project_class(&synth).unwrap_or_else(|| {
+                            self.bind_synthesized_module(&synth, format!("{synth}.js"))
+                        });
+                        (synth, local)
+                    };
                 self.mark_declared(raw_var_name);
                 self.env
-                    .define(raw_var_name.to_owned(), HirType::Class(cls_name.clone()));
-                (cls_name, Some(linkage_id))
+                    .define(raw_var_name.to_owned(), HirType::Class(cls_qname));
+                (local_ctor, Some(linkage_id))
             } else {
                 self.needs_sprite_shim = true;
                 self.mark_declared(raw_var_name);
@@ -960,24 +1240,45 @@ impl<'a> JsEmitter<'a> {
     fn try_emit_special_expr_stmt(&mut self, expr: &Expr, offset: usize) -> Option<String> {
         let pad = self.pad();
 
-        // 0. AS2 `tf.html = true` and `Stage.scaleMode = ...` / `Stage.align = ...`
+        // 0. AS2 `tf.html = true`, `Stage.scaleMode = ...`, and `this.mc = createEmptyMovieClip(...)` type tracking
         if !self.source_is_as3
             && let Expr::Assign(op, lhs, rhs) = expr
             && op == "="
-            && let Expr::Member(base, prop) = lhs.as_ref()
         {
-            if prop == "html" {
-                return Some(format!(
-                    "{pad}/* [NeoFlash Convert] TextField.html is implicit via htmlText in JS */"
-                ));
+            if let Expr::Call(callee, _, _) = rhs.as_ref() {
+                let assigned_ty = if match_clip_factory(callee, "createEmptyMovieClip").is_some() {
+                    Some(HirType::Sprite)
+                } else if match_clip_factory(callee, "attachMovie").is_some() {
+                    Some(HirType::MovieClip)
+                } else if match_clip_factory(callee, "createTextField").is_some() {
+                    Some(HirType::TextField)
+                } else {
+                    None
+                };
+                if let Some(ty) = assigned_ty {
+                    match lhs.as_ref() {
+                        Expr::Name(n) => self.env.define(n.clone(), ty),
+                        Expr::Member(b, p) if matches!(b.as_ref(), Expr::Name(n) if n == "this") => {
+                            self.env.define(p.clone(), ty);
+                        }
+                        _ => {}
+                    }
+                }
             }
-            if matches!(base.as_ref(), Expr::Name(n) if n == "Stage")
-                && matches!(prop.as_str(), "scaleMode" | "align" | "displayState")
-            {
-                let rhs_js = self.emit_expr_with_offset(rhs, offset);
-                return Some(format!(
-                    "{pad}if (this.stage) {{ this.stage.{prop} = {rhs_js}; }}"
-                ));
+            if let Expr::Member(base, prop) = lhs.as_ref() {
+                if prop == "html" {
+                    return Some(format!(
+                        "{pad}/* [NeoFlash Convert] TextField.html is implicit via htmlText in JS */"
+                    ));
+                }
+                if matches!(base.as_ref(), Expr::Name(n) if n == "Stage")
+                    && matches!(prop.as_str(), "scaleMode" | "align" | "displayState")
+                {
+                    let rhs_js = self.emit_expr_with_offset(rhs, offset);
+                    return Some(format!(
+                        "{pad}if (this.stage) {{ this.stage.{prop} = {rhs_js}; }}"
+                    ));
+                }
             }
         }
 
@@ -1389,11 +1690,7 @@ impl<'a> JsEmitter<'a> {
                 let p_safe = if p.is_empty() { "(?:)".to_owned() } else { p };
                 format!("/{p_safe}/{fl}")
             }
-            Expr::TypeValue(name, _) => {
-                let short = short_type_name(name);
-                self.note_class_reference(short);
-                short.to_owned()
-            }
+            Expr::TypeValue(name, _) => self.resolve_type_ident(name),
             Expr::Name(name) => self.emit_ident_expr(name),
             Expr::Member(base, prop) => self.emit_member_expr(base, prop, offset),
             Expr::Index(base, idx) => {
@@ -1452,8 +1749,20 @@ impl<'a> JsEmitter<'a> {
                 if !self.source_is_as3
                     && let Some((base_js, modern)) = self.match_as2_percent_lvalue(target, offset)
                 {
-                    let delta = if op == "++" { "+=" } else { "-=" };
-                    return format!("({base_js}.{modern} {delta} 0.01)");
+                    let sign = if op == "++" { "+" } else { "-" };
+                    let ret_var = if *prefix { "_next" } else { "_old" };
+                    let is_simple_base = base_js == "this"
+                        || base_js
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+                    if is_simple_base {
+                        return format!(
+                            "(() => {{ const _old = {base_js}.{modern} * 100; const _next = _old {sign} 1; {base_js}.{modern} = _next / 100; return {ret_var}; }})()"
+                        );
+                    }
+                    return format!(
+                        "((_t) => {{ const _old = _t.{modern} * 100; const _next = _old {sign} 1; _t.{modern} = _next / 100; return {ret_var}; }})({base_js})"
+                    );
                 }
                 let t = self.emit_subexpr(target, 17, offset);
                 if *prefix {
@@ -1559,52 +1868,7 @@ impl<'a> JsEmitter<'a> {
                 format!("{l} instanceof {r}")
             }
             Expr::TypeTest(op, inner, ty_name, tt_off) => {
-                let short = short_type_name(ty_name);
-                let inner_js = self.emit_subexpr(inner, 10, *tt_off);
-                if op == "as" {
-                    match short {
-                        "Number" | "int" | "uint" => {
-                            format!("(typeof {inner_js} === \"number\" ? {inner_js} : null)")
-                        }
-                        "String" => {
-                            format!("(typeof {inner_js} === \"string\" ? {inner_js} : null)")
-                        }
-                        "Boolean" => {
-                            format!("(typeof {inner_js} === \"boolean\" ? {inner_js} : null)")
-                        }
-                        "Array" => format!("(Array.isArray({inner_js}) ? {inner_js} : null)"),
-                        "Object" | "*" => inner_js,
-                        other => {
-                            self.note_class_reference(other);
-                            format!("({inner_js} instanceof {other} ? {inner_js} : null)")
-                        }
-                    }
-                } else {
-                    match short {
-                        "Number" => format!("(typeof {inner_js} === \"number\")"),
-                        "int" => {
-                            format!(
-                                "(typeof {inner_js} === \"number\" && ({inner_js} | 0) === {inner_js})"
-                            )
-                        }
-                        "uint" => {
-                            format!(
-                                "(typeof {inner_js} === \"number\" && ({inner_js} >>> 0) === {inner_js})"
-                            )
-                        }
-                        "String" => format!("(typeof {inner_js} === \"string\")"),
-                        "Boolean" => format!("(typeof {inner_js} === \"boolean\")"),
-                        "Function" => format!("(typeof {inner_js} === \"function\")"),
-                        "Array" => format!("Array.isArray({inner_js})"),
-                        "Object" => {
-                            format!("({inner_js} !== null && typeof {inner_js} === \"object\")")
-                        }
-                        other => {
-                            self.note_class_reference(other);
-                            format!("({inner_js} instanceof {other})")
-                        }
-                    }
-                }
+                self.emit_type_test_expr(op, inner, ty_name, *tt_off)
             }
             Expr::Function(f) => {
                 self.push_fn_scope();
@@ -1794,9 +2058,8 @@ impl<'a> JsEmitter<'a> {
         }
 
         // Project class reference
-        if self.module_paths_by_short.contains_key(name) {
-            self.note_class_reference(name);
-            return name.to_owned();
+        if let Some(local_cls) = self.resolve_project_class(name) {
+            return local_cls;
         }
         if name == "Sprite" {
             self.needs_sprite_shim = true;
@@ -1805,6 +2068,142 @@ impl<'a> JsEmitter<'a> {
         }
 
         sanitize_js_ident(name)
+    }
+
+    fn emit_type_test_expr(
+        &mut self,
+        op: &str,
+        inner: &Expr,
+        ty_name: &str,
+        tt_off: usize,
+    ) -> String {
+        let trimmed = ty_name.trim();
+        let short = short_type_name(trimmed);
+        let is_repeatable = matches!(inner, Expr::Literal(_) | Expr::Name(_));
+
+        if op == "as" {
+            if short == "*" {
+                return self.emit_expr_with_offset(inner, tt_off);
+            }
+            let bind_or_inline = |emitter: &mut Self, build: &dyn Fn(&str) -> String| -> String {
+                if is_repeatable {
+                    let sub = emitter.emit_subexpr(inner, 10, tt_off);
+                    build(&sub)
+                } else {
+                    let arg = emitter.emit_expr_with_offset(inner, tt_off);
+                    let body = build("_v");
+                    format!("((_v) => {body})({arg})")
+                }
+            };
+            match short {
+                "Number" => bind_or_inline(self, &|v| {
+                    format!("(typeof {v} === \"number\" ? {v} : null)")
+                }),
+                "int" => bind_or_inline(self, &|v| {
+                    format!("(typeof {v} === \"number\" && ({v} | 0) === {v} ? {v} : null)")
+                }),
+                "uint" => bind_or_inline(self, &|v| {
+                    format!("(typeof {v} === \"number\" && ({v} >>> 0) === {v} ? {v} : null)")
+                }),
+                "String" => bind_or_inline(self, &|v| {
+                    format!("(typeof {v} === \"string\" ? {v} : null)")
+                }),
+                "Boolean" => bind_or_inline(self, &|v| {
+                    format!("(typeof {v} === \"boolean\" ? {v} : null)")
+                }),
+                "Function" => bind_or_inline(self, &|v| {
+                    format!("(typeof {v} === \"function\" ? {v} : null)")
+                }),
+                "Array" => bind_or_inline(self, &|v| format!("(Array.isArray({v}) ? {v} : null)")),
+                "Object" => bind_or_inline(self, &|v| {
+                    format!("({v} !== null && {v} !== undefined ? {v} : null)")
+                }),
+                _ => {
+                    let cls = self.resolve_type_ident(trimmed);
+                    bind_or_inline(self, &|v| format!("({v} instanceof {cls} ? {v} : null)"))
+                }
+            }
+        } else if op == "instanceof" {
+            let sub = self.emit_subexpr(inner, 10, tt_off);
+            let cls = self.resolve_type_ident(trimmed);
+            format!("({sub} instanceof {cls})")
+        } else {
+            let single_or_multi =
+                |emitter: &mut Self, multi_ref: bool, build: &dyn Fn(&str) -> String| -> String {
+                    if !multi_ref || is_repeatable {
+                        let sub = emitter.emit_subexpr(inner, 10, tt_off);
+                        build(&sub)
+                    } else {
+                        let arg = emitter.emit_expr_with_offset(inner, tt_off);
+                        let body = build("_v");
+                        format!("((_v) => {body})({arg})")
+                    }
+                };
+            match short {
+                "*" => {
+                    if is_repeatable {
+                        "true".into()
+                    } else {
+                        let arg = self.emit_expr_with_offset(inner, tt_off);
+                        format!("((_v) => true)({arg})")
+                    }
+                }
+                "Number" => {
+                    single_or_multi(self, false, &|v| format!("(typeof {v} === \"number\")"))
+                }
+                "int" => single_or_multi(self, true, &|v| {
+                    format!("(typeof {v} === \"number\" && ({v} | 0) === {v})")
+                }),
+                "uint" => single_or_multi(self, true, &|v| {
+                    format!("(typeof {v} === \"number\" && ({v} >>> 0) === {v})")
+                }),
+                "String" => {
+                    single_or_multi(self, false, &|v| format!("(typeof {v} === \"string\")"))
+                }
+                "Boolean" => {
+                    single_or_multi(self, false, &|v| format!("(typeof {v} === \"boolean\")"))
+                }
+                "Function" => {
+                    single_or_multi(self, false, &|v| format!("(typeof {v} === \"function\")"))
+                }
+                "Array" => single_or_multi(self, false, &|v| format!("Array.isArray({v})")),
+                "Object" => single_or_multi(self, true, &|v| {
+                    format!("({v} !== null && {v} !== undefined)")
+                }),
+                _ => {
+                    let cls = self.resolve_type_ident(trimmed);
+                    single_or_multi(self, false, &|v| format!("({v} instanceof {cls})"))
+                }
+            }
+        }
+    }
+
+    fn try_resolve_qualified_expr(&self, expr: &Expr) -> Option<String> {
+        let (root, full) = flatten_dotted_expr(expr)?;
+        if matches!(
+            root.as_str(),
+            "this" | "super" | "_root" | "_level0" | "_global"
+        ) || self.is_local_or_outer_var(&root)
+        {
+            return None;
+        }
+        if let Some(ctx) = &self.class_ctx
+            && (ctx.instance_fields.contains(&root)
+                || ctx.static_fields.contains(&root)
+                || ctx.instance_methods.contains(&root)
+                || ctx.static_methods.contains(&root))
+        {
+            return None;
+        }
+        if let Some(sym_id) = &self.env.symbol_id
+            && self.stage.child_type(sym_id, &root).is_some()
+        {
+            return None;
+        }
+        self.registry
+            .qualified_to_path
+            .contains_key(&full)
+            .then_some(full)
     }
 
     fn emit_lvalue_expr(&mut self, lhs: &Expr, offset: usize) -> String {
@@ -1869,7 +2268,64 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
+    fn emit_as2_drawing_args(&mut self, method: &str, args: &[Expr], offset: usize) -> String {
+        match method {
+            "beginFill" if args.len() >= 2 => {
+                let mut parts = vec![
+                    self.emit_expr_with_offset(&args[0], offset),
+                    self.emit_scaled_100_to_01(&args[1], offset),
+                ];
+                for extra in &args[2..] {
+                    parts.push(self.emit_expr_with_offset(extra, offset));
+                }
+                parts.join(", ")
+            }
+            "beginGradientFill" if args.len() >= 5 => {
+                let fill_type = self.emit_expr_with_offset(&args[0], offset);
+                let colors = self.emit_expr_with_offset(&args[1], offset);
+                let alphas = if let Expr::Array(items) = &args[2] {
+                    let scaled: Vec<String> = items
+                        .iter()
+                        .map(|opt| match opt {
+                            Some(e) => self.emit_scaled_100_to_01(e, offset),
+                            None => "1".into(),
+                        })
+                        .collect();
+                    format!("[{}]", scaled.join(", "))
+                } else {
+                    let raw_a = self.emit_expr_with_offset(&args[2], offset);
+                    format!("({raw_a}).map((_a) => _a / 100)")
+                };
+                let mut parts = vec![fill_type, colors, alphas];
+                for extra in &args[3..] {
+                    parts.push(self.emit_expr_with_offset(extra, offset));
+                }
+                parts.join(", ")
+            }
+            "lineStyle" if args.len() >= 3 => {
+                let mut parts = vec![
+                    self.emit_expr_with_offset(&args[0], offset),
+                    self.emit_expr_with_offset(&args[1], offset),
+                    self.emit_scaled_100_to_01(&args[2], offset),
+                ];
+                for extra in &args[3..] {
+                    parts.push(self.emit_expr_with_offset(extra, offset));
+                }
+                parts.join(", ")
+            }
+            _ => self.emit_args(args, offset),
+        }
+    }
+
     fn emit_member_expr(&mut self, base: &Expr, prop: &str, offset: usize) -> String {
+        // 0. Package-qualified project class reference (`a.Brush` / `pkg.sub.Helper`) -> collision-safe imported alias (`RT-57`)
+        let candidate_member = Expr::Member(Box::new(base.clone()), prop.to_owned());
+        if let Some(qname) = self.try_resolve_qualified_expr(&candidate_member)
+            && let Some(local_cls) = self.resolve_project_class(&qname)
+        {
+            return local_cls;
+        }
+
         // 1. AS2 `Key.*` and AS3 `Keyboard.*` constants -> integer keyCode literals
         if let Expr::Name(cls) = base {
             if cls == "Key"
@@ -2033,10 +2489,42 @@ impl<'a> JsEmitter<'a> {
                     return format!("this[{inner}]");
                 }
                 other
+                    if !self.source_is_as3
+                        && is_as2_drawing_method(other)
+                        && !self.is_local_or_outer_var(other) =>
+                {
+                    let can_draw_on_this = if let Some(cls_qname) = &self.env.class_name {
+                        self.stage.class_extends_display_container(
+                            cls_qname,
+                            &self.current_package,
+                            &self.script_imports,
+                        ) && !self.stage.class_defines_method(
+                            cls_qname,
+                            &self.current_package,
+                            &self.script_imports,
+                            other,
+                        )
+                    } else {
+                        true
+                    };
+                    if can_draw_on_this {
+                        let mapped_args = self.emit_as2_drawing_args(other, args, offset);
+                        return format!("this.graphics.{other}({mapped_args})");
+                    }
+                }
+                other
                     if self.source_is_as3
                         && args.len() == 1
                         && !self.is_local_or_outer_var(other)
-                        && (self.module_paths_by_short.contains_key(other)
+                        && (self
+                            .registry
+                            .lookup_qname(
+                                other,
+                                &self.current_package,
+                                &self.script_imports,
+                                self.stage,
+                            )
+                            .is_some()
                             || matches!(
                                 other,
                                 "MovieClip"
@@ -2055,6 +2543,14 @@ impl<'a> JsEmitter<'a> {
                 }
                 _ => {}
             }
+        }
+
+        // AS3 package-qualified cast `a.Brush(expr)` -> `expr`
+        if self.source_is_as3
+            && args.len() == 1
+            && self.try_resolve_qualified_expr(callee).is_some()
+        {
+            return self.emit_expr_with_offset(&args[0], offset);
         }
 
         // 2. Member calls (`addEventListener`, AS2 `Key.*`, AS2 drawing API, `createEmptyMovieClip`)
@@ -2095,68 +2591,18 @@ impl<'a> JsEmitter<'a> {
                     }
                 }
 
-                // AS2 Drawing API on MovieClip -> `.graphics.*` with `0..100` -> `0..1` alpha
-                if matches!(
-                    method.as_str(),
-                    "clear"
-                        | "beginFill"
-                        | "beginGradientFill"
-                        | "beginBitmapFill"
-                        | "lineStyle"
-                        | "moveTo"
-                        | "lineTo"
-                        | "curveTo"
-                        | "endFill"
-                ) && !matches!(base.as_ref(), Expr::Member(_, g) if g == "graphics")
-                    && !matches!(base.as_ref(), Expr::Name(n) if n == "graphics")
+                // AS2 Drawing API on confirmed MovieClip/Sprite receivers ONLY (`RT-60`)
+                if is_as2_drawing_method(method)
+                    && self.stage.is_as2_drawing_receiver(
+                        base,
+                        &self.env,
+                        &self.current_package,
+                        &self.script_imports,
+                        method,
+                    )
                 {
                     let b = self.emit_subexpr(base, 18, offset);
-                    let mapped_args = match method.as_str() {
-                        "beginFill" if args.len() >= 2 => {
-                            let mut parts = vec![
-                                self.emit_expr_with_offset(&args[0], offset),
-                                self.emit_scaled_100_to_01(&args[1], offset),
-                            ];
-                            for extra in &args[2..] {
-                                parts.push(self.emit_expr_with_offset(extra, offset));
-                            }
-                            parts.join(", ")
-                        }
-                        "beginGradientFill" if args.len() >= 5 => {
-                            let fill_type = self.emit_expr_with_offset(&args[0], offset);
-                            let colors = self.emit_expr_with_offset(&args[1], offset);
-                            let alphas = if let Expr::Array(items) = &args[2] {
-                                let scaled: Vec<String> = items
-                                    .iter()
-                                    .map(|opt| match opt {
-                                        Some(e) => self.emit_scaled_100_to_01(e, offset),
-                                        None => "1".into(),
-                                    })
-                                    .collect();
-                                format!("[{}]", scaled.join(", "))
-                            } else {
-                                let raw_a = self.emit_expr_with_offset(&args[2], offset);
-                                format!("({raw_a}).map((_a) => _a / 100)")
-                            };
-                            let mut parts = vec![fill_type, colors, alphas];
-                            for extra in &args[3..] {
-                                parts.push(self.emit_expr_with_offset(extra, offset));
-                            }
-                            parts.join(", ")
-                        }
-                        "lineStyle" if args.len() >= 3 => {
-                            let mut parts = vec![
-                                self.emit_expr_with_offset(&args[0], offset),
-                                self.emit_expr_with_offset(&args[1], offset),
-                                self.emit_scaled_100_to_01(&args[2], offset),
-                            ];
-                            for extra in &args[3..] {
-                                parts.push(self.emit_expr_with_offset(extra, offset));
-                            }
-                            parts.join(", ")
-                        }
-                        _ => self.emit_args(args, offset),
-                    };
+                    let mapped_args = self.emit_as2_drawing_args(method, args, offset);
                     return format!("{b}.graphics.{method}({mapped_args})");
                 }
 
@@ -2273,6 +2719,17 @@ impl<'a> JsEmitter<'a> {
                 self.note_class_reference("Sound");
                 "new Sound()".into()
             }
+            "Color"
+                if !self.source_is_as3
+                    && self
+                        .registry
+                        .lookup_qname(ty, &self.current_package, &self.script_imports, self.stage)
+                        .is_none() =>
+            {
+                self.needs_as2_color_shim = true;
+                self.note_class_reference("ColorTransform");
+                format!("new Color({})", self.emit_args(args, offset))
+            }
             "Stage3D" | "Context3D" => {
                 self.record_issue(
                     ConversionIssueKind::ManualAttention,
@@ -2281,13 +2738,18 @@ impl<'a> JsEmitter<'a> {
                 );
                 format!("/* FIXME [NeoFlash Convert]: new {short}() */ null")
             }
-            "Sprite" => {
+            "Sprite"
+                if self
+                    .registry
+                    .lookup_qname(ty, &self.current_package, &self.script_imports, self.stage)
+                    .is_none() =>
+            {
                 self.needs_sprite_shim = true;
                 format!("new Sprite({})", self.emit_args(args, offset))
             }
-            other => {
-                self.note_class_reference(other);
-                format!("new {other}({})", self.emit_args(args, offset))
+            _ => {
+                let ctor = self.resolve_type_ident(ty);
+                format!("new {ctor}({})", self.emit_args(args, offset))
             }
         }
     }
@@ -2443,10 +2905,14 @@ impl<'a> JsEmitter<'a> {
 
     fn format_es_imports(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        for cls in &self.imported_classes {
-            if let Some(target_path) = self.module_paths_by_short.get(cls) {
-                let spec = relative_module_specifier(self.current_module_path, target_path);
-                lines.push(format!("import {{ {cls} }} from \"{spec}\";"));
+        for (target_path, exported, alias) in self.imported_bindings.values() {
+            let spec = relative_module_specifier(self.current_module_path, target_path);
+            if exported == alias {
+                lines.push(format!("import {{ {exported} }} from \"{spec}\";"));
+            } else {
+                lines.push(format!(
+                    "import {{ {exported} as {alias} }} from \"{spec}\";"
+                ));
             }
         }
         lines
@@ -2459,7 +2925,7 @@ pub(crate) fn emit_js_timeline_script(
     symbol_id: &str,
     location: &str,
     stage: &ProjectStageIndex,
-    module_paths_by_short: &BTreeMap<String, String>,
+    registry: &JsModuleRegistry,
 ) -> JsEmitOutput {
     let source_is_as3 = parsed.language == ScriptLanguage::ActionScript3;
     let mut emitter = JsEmitter::new(
@@ -2467,7 +2933,9 @@ pub(crate) fn emit_js_timeline_script(
         &parsed.expanded_source,
         source_is_as3,
         stage,
-        module_paths_by_short,
+        registry,
+        String::new(),
+        parsed.imports.clone(),
         "",
         Some(symbol_id.to_owned()),
         None,
@@ -2522,6 +2990,9 @@ pub(crate) fn emit_js_timeline_script(
         sections.push(exported_fns.join("\n"));
     }
 
+    if emitter.needs_as2_color_shim {
+        sections.insert(0, JsEmitter::as2_color_shim_block().to_owned());
+    }
     if emitter.needs_sprite_shim {
         sections.insert(0, JsEmitter::sprite_shim_block().to_owned());
     }
@@ -2553,8 +3024,7 @@ pub(crate) fn emit_js_class(
     unit_path: &str,
     location: &str,
     stage: &ProjectStageIndex,
-    module_paths_by_short: &BTreeMap<String, String>,
-    class_to_linkage: &BTreeMap<String, String>,
+    registry: &JsModuleRegistry,
 ) -> JsEmitOutput {
     let mod_path = to_js_module_path(unit_path, &parsed.qualified_name);
     let mod_path_ref = mod_path.clone();
@@ -2565,11 +3035,16 @@ pub(crate) fn emit_js_class(
         &parsed.source,
         source_is_as3,
         stage,
-        module_paths_by_short,
+        registry,
+        parsed.package.clone(),
+        parsed.imports.clone(),
         &mod_path_ref,
         None,
         Some(parsed.qualified_name.clone()),
     );
+    emitter
+        .used_local_class_idents
+        .insert(parsed.short_name.clone());
 
     if parsed.is_interface {
         return JsEmitOutput {
@@ -2590,16 +3065,16 @@ pub(crate) fn emit_js_class(
 
     // Inherit base class fields/methods from ProjectStageIndex so implicit `this.` works across inheritance!
     let mut cur_base = parsed.base_class.clone();
+    let mut cur_pkg = parsed.package.clone();
+    let mut cur_imps = parsed.imports.clone();
     let mut visited = BTreeSet::new();
     while let Some(b) = cur_base {
-        if !visited.insert(b.clone()) {
+        let qname = stage
+            .resolve_type_qname(&b, &cur_pkg, &cur_imps)
+            .unwrap_or_else(|| b.clone());
+        if !visited.insert(qname.clone()) {
             break;
         }
-        let qname = stage
-            .project_classes
-            .get(&b)
-            .cloned()
-            .unwrap_or_else(|| b.clone());
         if let Some(fmap) = stage.class_fields.get(&qname) {
             for k in fmap.keys() {
                 instance_fields.insert(k.clone());
@@ -2610,6 +3085,10 @@ pub(crate) fn emit_js_class(
                 instance_methods.insert(m.clone());
             }
         }
+        cur_pkg = qname
+            .rsplit_once('.')
+            .map_or_else(String::new, |(p, _)| p.to_owned());
+        cur_imps = stage.class_imports.get(&qname).cloned().unwrap_or_default();
         cur_base = stage.class_bases.get(&qname).cloned();
     }
 
@@ -2636,28 +3115,28 @@ pub(crate) fn emit_js_class(
         }
     }
 
-    let extends_short = parsed.base_class.as_deref().and_then(|b| {
-        let s = short_type_name(b);
-        if s == "Object" {
-            None
-        } else {
-            Some(s.to_owned())
-        }
-    });
-
     let mut need_display_base_shim: Option<String> = None;
-    if let Some(ext) = &extends_short {
-        if module_paths_by_short.contains_key(ext) {
-            emitter.note_class_reference(ext);
-        } else if ext == "Sprite" {
+    let extends_ident = parsed.base_class.as_deref().and_then(|b| {
+        let s = short_type_name(b);
+        if s == "Object" && !b.contains('.') {
+            return None;
+        }
+        if let Some(local_cls) = emitter.resolve_project_class(b) {
+            return Some(local_cls);
+        }
+        if s == "Sprite" {
             emitter.needs_sprite_shim = true;
-        } else if matches!(
-            ext.as_str(),
+            return Some("Sprite".to_owned());
+        }
+        if matches!(
+            s,
             "MovieClip" | "SimpleButton" | "Button" | "EventDispatcher" | "DisplayObject"
         ) {
-            need_display_base_shim = Some(ext.clone());
+            need_display_base_shim = Some(s.to_owned());
+            return Some(s.to_owned());
         }
-    }
+        Some(emitter.resolve_type_ident(b))
+    });
 
     emitter.class_ctx = Some(JsClassContext {
         short_name: parsed.short_name.clone(),
@@ -2723,7 +3202,7 @@ pub(crate) fn emit_js_class(
         let params_str = emitter.emit_fn_params(&m.function, m.function.offset);
         emitter.indent = 2;
         let mut body_parts = Vec::new();
-        if is_ctor && extends_short.is_some() && !stmts_contain_super_call(&m.function.body) {
+        if is_ctor && extends_ident.is_some() && !stmts_contain_super_call(&m.function.body) {
             body_parts.push(format!("{}super();", emitter.pad()));
         }
         let body_str = emitter.emit_stmt_list(&m.function.body);
@@ -2744,7 +3223,7 @@ pub(crate) fn emit_js_class(
         }
     }
 
-    let extends_clause = extends_short
+    let extends_clause = extends_ident
         .as_ref()
         .map(|b| format!(" extends {b}"))
         .unwrap_or_default();
@@ -2766,11 +3245,17 @@ pub(crate) fn emit_js_class(
         );
     }
     preambles.extend(emitter.format_flash_builtin_bindings(need_display_base_shim.as_deref()));
+    if emitter.needs_as2_color_shim {
+        preambles.push(JsEmitter::as2_color_shim_block().to_owned());
+    }
     if emitter.needs_sprite_shim {
         preambles.push(JsEmitter::sprite_shim_block().to_owned());
     }
     if let Some(base_cls) = need_display_base_shim {
-        let linked_id = class_to_linkage.get(&parsed.short_name).map(String::as_str);
+        let linked_id = registry
+            .qualified_to_linkage
+            .get(&parsed.qualified_name)
+            .map(String::as_str);
         preambles.push(display_base_shim_block(&base_cls, linked_id));
     }
 
@@ -2799,8 +3284,8 @@ pub(crate) fn display_base_shim_block(base_cls: &str, linkage_id: Option<&str>) 
         let link_json = serde_json::to_string(link).unwrap_or_else(|_| format!("\"{link}\""));
         format!(
             "        if (typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\") {{\n\
-             \x20           const _as2 = __nfProgram.type(\"__nfAs2Method\");\n\
-             \x20           const _Mc = __nfProgram.type(\"flash.display.MovieClip\");\n\
+             \x20           let _as2 = null, _Mc = null;\n\
+             \x20           try {{ _as2 = __nfProgram.type(\"__nfAs2Method\"); _Mc = __nfProgram.type(\"flash.display.MovieClip\"); }} catch (_) {{}}\n\
              \x20           if (typeof _as2 === \"function\" && typeof _Mc === \"function\") {{\n\
              \x20               const _tmp = new _Mc();\n\
              \x20               const _clip = _as2(_tmp, \"attachMovie\")({link_json}, \"instance\", 0);\n\
@@ -2813,7 +3298,7 @@ pub(crate) fn display_base_shim_block(base_cls: &str, linkage_id: Option<&str>) 
         String::new()
     };
     format!(
-        "const _Native{base_cls} = (typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"{qname}\") : null) || globalThis.{base_cls};\n\
+        "const _Native{base_cls} = (() => {{ try {{ return typeof __nfProgram === \"object\" && __nfProgram && typeof __nfProgram.type === \"function\" ? __nfProgram.type(\"{qname}\") : null; }} catch (_) {{ return null; }} }})() || globalThis.{base_cls};\n\
          function _bindDerivedDisplay(_inst, _ctor, _stopProto) {{\n\
          \x20   let _proto = _ctor && _ctor.prototype;\n\
          \x20   while (_proto && _proto !== _stopProto && _proto !== Object.prototype) {{\n\
@@ -2853,6 +3338,7 @@ pub(crate) fn display_base_shim_block(base_cls: &str, linkage_id: Option<&str>) 
          \x20       this.rotation = 0;\n\
          \x20       this.visible = true;\n\
          \x20       this.children = [];\n\
+         \x20       this.transform = {{ colorTransform: null }};\n\
          \x20   }}\n\
          \x20   addChild(c) {{ this.children.push(c); return c; }}\n\
          \x20   removeChild(c) {{ return c; }}\n\
@@ -2926,6 +3412,14 @@ fn flash_builtin_qname(short: &str) -> Option<&'static str> {
         "KeyboardEvent" => Some("flash.events.KeyboardEvent"),
         "TimerEvent" => Some("flash.events.TimerEvent"),
         "NetStatusEvent" => Some("flash.events.NetStatusEvent"),
+        "ArgumentError" => Some("ArgumentError"),
+        "SecurityError" => Some("SecurityError"),
+        "VerifyError" => Some("VerifyError"),
+        "DefinitionError" => Some("DefinitionError"),
+        "IOError" => Some("flash.errors.IOError"),
+        "EOFError" => Some("flash.errors.EOFError"),
+        "MemoryError" => Some("flash.errors.MemoryError"),
+        "IllegalOperationError" => Some("flash.errors.IllegalOperationError"),
         _ => None,
     }
 }
@@ -2974,6 +3468,19 @@ pub(crate) fn relative_module_specifier(from_module_path: &str, to_module_path: 
     rel.join("/")
 }
 
+fn flatten_dotted_expr(expr: &Expr) -> Option<(String, String)> {
+    match expr {
+        Expr::Member(base, prop) => match base.as_ref() {
+            Expr::Name(root) => Some((root.clone(), format!("{root}.{prop}"))),
+            inner => {
+                let (root, prefix) = flatten_dotted_expr(inner)?;
+                Some((root, format!("{prefix}.{prop}")))
+            }
+        },
+        _ => None,
+    }
+}
+
 fn sanitize_js_ident(raw: &str) -> String {
     match raw {
         "let" | "yield" | "await" | "enum" | "implements" | "interface" | "package" | "private"
@@ -3008,39 +3515,6 @@ fn stmts_contain_super_call(stmts: &[Stmt]) -> bool {
         Stmt::Block(b) => stmts_contain_super_call(b),
         _ => false,
     })
-}
-
-fn match_clip_factory(callee: &Expr, method_name: &str) -> Option<Expr> {
-    match callee {
-        Expr::Member(base, m) if m == method_name => Some((**base).clone()),
-        Expr::Name(m) if m == method_name => Some(Expr::Name("this".into())),
-        _ => None,
-    }
-}
-
-fn listener_target_key(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Name(n) => Some(n.clone()),
-        Expr::Member(b, p) if matches!(b.as_ref(), Expr::Name(n) if n == "this") => {
-            Some(format!("this.{p}"))
-        }
-        _ => None,
-    }
-}
-
-fn extract_as2_callback_target(lhs: &Expr) -> Option<(Expr, &str)> {
-    match lhs {
-        Expr::Member(base, prop) => Some(((**base).clone(), prop.as_str())),
-        Expr::Name(prop)
-            if matches!(
-                prop.as_str(),
-                "onEnterFrame" | "onKeyDown" | "onKeyUp" | "onResize" | "onRelease" | "onPress"
-            ) =>
-        {
-            Some((Expr::Name("this".into()), prop.as_str()))
-        }
-        _ => None,
-    }
 }
 
 fn is_nullish_expr(expr: &Expr) -> bool {

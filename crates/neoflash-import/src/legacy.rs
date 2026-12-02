@@ -295,7 +295,13 @@ fn read(
                     .contents_revision
                     .and_then(version)
                     .map(str::to_owned);
-                let prefix = contents::inspect(&data, &mut stream, &inventory, retain_contents);
+                let prefix = contents::inspect(
+                    &data,
+                    &mut stream,
+                    &inventory,
+                    retain_contents,
+                    retain_timeline,
+                );
                 if retain_contents {
                     contents_prefix = Some(prefix);
                 }

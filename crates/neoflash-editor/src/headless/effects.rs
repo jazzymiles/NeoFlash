@@ -6,12 +6,13 @@
 
 use super::CliError;
 use neoflash_export::SequenceCommitLease;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 const SEQUENCE_MANIFEST_FILENAME: &str = ".neoflash-sequences.json";
 const SEQUENCE_LOCK_FILENAME: &str = ".neoflash-sequences.lock";
@@ -123,6 +124,7 @@ struct EffectState {
     planned: Vec<PathBuf>,
     planned_exact: Vec<PathBuf>,
     planned_numbered_files: Vec<PlannedNumberedFiles>,
+    planned_sequence_directories: BTreeSet<PathBuf>,
     numbered_files_journal: Vec<NumberedFilesJournal>,
     leased_sequence_directories: BTreeSet<PathBuf>,
     sequence_leases: Vec<(PathBuf, SequenceCommitLease)>,
@@ -295,16 +297,40 @@ impl EffectState {
         Ok(())
     }
 
-    fn acquire_sequence_lease(&mut self, directory: &Path) -> io::Result<()> {
+    fn acquire_sequence_lease_with_timeout(
+        &mut self,
+        directory: &Path,
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
         if self.leased_sequence_directories.contains(directory) {
             return Ok(());
         }
+        if let Ok(canon) = fs::canonicalize(directory)
+            && self.leased_sequence_directories.contains(&canon)
+        {
+            self.leased_sequence_directories
+                .insert(directory.to_path_buf());
+            return Ok(());
+        }
+        if !directory.exists() {
+            self.capture_path_and_missing_parents(directory)?;
+        }
         fs::create_dir_all(directory)?;
-        let lease = SequenceCommitLease::acquire(directory)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let canon = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+        if self.leased_sequence_directories.contains(&canon) {
+            self.leased_sequence_directories
+                .insert(directory.to_path_buf());
+            return Ok(());
+        }
+        let lease = match timeout {
+            Some(limit) => SequenceCommitLease::acquire_bounded(&canon, limit),
+            None => SequenceCommitLease::acquire(&canon),
+        }
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        self.leased_sequence_directories.insert(canon.clone());
         self.leased_sequence_directories
             .insert(directory.to_path_buf());
-        self.sequence_leases.push((directory.to_path_buf(), lease));
+        self.sequence_leases.push((canon, lease));
         Ok(())
     }
 
@@ -485,6 +511,31 @@ impl HeadlessEffectTransaction {
         Ok(())
     }
 
+    /// Register a sequence output directory ahead of batch step execution so `activate()` acquires
+    /// all multi-step sequence locks in global canonical path order (`ED-96`).
+    pub(crate) fn preplan_sequence_directory(
+        &self,
+        directory: impl AsRef<Path>,
+    ) -> Result<(), CliError> {
+        let (directory, transient_paths) =
+            resolve_effect_path(directory.as_ref(), true).map_err(effect_error)?;
+        let mut state = lock_state(&self.state)?;
+        for transient in transient_paths {
+            plan_or_capture_path(&mut state, transient).map_err(effect_error)?;
+        }
+        if state.active {
+            state
+                .acquire_sequence_lease_with_timeout(
+                    &directory,
+                    Some(dynamic_sequence_lock_timeout()),
+                )
+                .map_err(effect_error)?;
+        } else {
+            state.planned_sequence_directories.insert(directory);
+        }
+        Ok(())
+    }
+
     /// Track one output family (`name.ext`, `name_0001.ext`, atlas `name_2.ext`, …) without
     /// snapshotting unrelated siblings in the destination directory.
     pub(crate) fn plan_numbered_files(
@@ -524,7 +575,10 @@ impl HeadlessEffectTransaction {
         };
         if state.active {
             state
-                .acquire_sequence_lease(&directory)
+                .acquire_sequence_lease_with_timeout(
+                    &directory,
+                    Some(dynamic_sequence_lock_timeout()),
+                )
                 .map_err(effect_error)?;
         }
         // A previously captured ancestor tree already owns the command-start baseline for every
@@ -593,15 +647,23 @@ impl HeadlessEffectTransaction {
         if state.active {
             return Ok(());
         }
-        // Hold every stable sequence lock before inspecting any frame or manifest. This keeps the
-        // command baseline coherent with concurrent exporters through the eventual commit/rollback.
-        let sequence_directories = state
-            .planned_numbered_files
-            .iter()
-            .map(|plan| plan.directory.clone())
-            .collect::<BTreeSet<_>>();
-        for directory in sequence_directories {
-            if let Err(error) = state.acquire_sequence_lease(&directory) {
+        // Hold every stable sequence lock in global canonical path order before inspecting any
+        // frame or manifest. This keeps the command baseline coherent and deadlock-free across
+        // concurrent exporters through commit or rollback.
+        let mut ordered_sequence_directories = BTreeMap::<PathBuf, PathBuf>::new();
+        for dir in state.planned_sequence_directories.iter().chain(
+            state
+                .planned_numbered_files
+                .iter()
+                .map(|plan| &plan.directory),
+        ) {
+            let sort_key = canonical_sequence_sort_key(dir);
+            ordered_sequence_directories
+                .entry(sort_key)
+                .or_insert_with(|| dir.clone());
+        }
+        for directory in ordered_sequence_directories.into_values() {
+            if let Err(error) = state.acquire_sequence_lease_with_timeout(&directory, None) {
                 return Err(clear_after_activation_error(&mut state, error));
             }
         }
@@ -741,6 +803,25 @@ fn reject_snapshot_containing_backup_base(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn dynamic_sequence_lock_timeout() -> Duration {
+    if let Ok(raw) = std::env::var("NEOFLASH_SEQUENCE_LOCK_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.clamp(10, 60_000));
+    }
+    Duration::from_secs(10)
+}
+
+fn canonical_sequence_sort_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let Ok((resolved, _)) = resolve_directory_path(path) {
+        return resolved;
+    }
+    path.to_path_buf()
 }
 
 fn plan_or_capture_path(state: &mut EffectState, path: PathBuf) -> io::Result<()> {

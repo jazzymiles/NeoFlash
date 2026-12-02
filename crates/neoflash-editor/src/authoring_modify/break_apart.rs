@@ -130,21 +130,191 @@ impl Editor {
                     let parent = instance.transform;
                     let parent_matrix = transform_matrix(parent);
                     let mut children = Vec::new();
+                    let resolve_governing_mask_layer = |layer: &Layer| -> Option<&Layer> {
+                        let mut cur = Some(layer);
+                        for _ in 0..=symbol.timeline.layers.len() {
+                            let node = cur?;
+                            if let Some(mask_id) = &node.properties.mask
+                                && let Some(mask_layer) = symbol.timeline.layers.iter().find(|ml| {
+                                    &ml.id == mask_id && ml.properties.role == LayerRole::Mask
+                                })
+                            {
+                                if layer_effectively_visible(&symbol.timeline, mask_layer) {
+                                    return Some(mask_layer);
+                                }
+                                return None;
+                            }
+                            cur = node.properties.parent.as_ref().and_then(|pid| {
+                                symbol.timeline.layers.iter().find(|pl| &pl.id == pid)
+                            });
+                        }
+                        None
+                    };
                     for layer in &symbol.timeline.layers {
                         if !layer_effectively_visible(&symbol.timeline, layer)
-                            || !matches!(layer.properties.role, LayerRole::Normal | LayerRole::Mask)
+                            || layer.properties.role != LayerRole::Normal
                         {
                             continue;
                         }
+                        let mask_union: Option<(Option<Element>, bool)> = if let Some(mask_layer) =
+                            resolve_governing_mask_layer(layer)
+                        {
+                            if !mask_layer.properties.mask_mode.is_geometry() {
+                                self.message(
+                                        "Break Apart cannot flatten Alpha or Luminance layer masks into vector paths; edit inside the symbol instead.",
+                                    );
+                                return;
+                            }
+                            let mask_sampled = sample_layer_in_at_fps(
+                                &symbol.timeline,
+                                mask_layer,
+                                child_frame,
+                                f64::from(self.project.fps),
+                            );
+                            let mut mask_shapes: Vec<Element> = Vec::new();
+                            for mel in mask_sampled {
+                                if !mel.visible {
+                                    continue;
+                                }
+                                let Some((cmds, rule)) = element_world_commands(&mel) else {
+                                    self.message(
+                                            "Break Apart cannot flatten non-vector mask artwork; edit inside the symbol instead.",
+                                        );
+                                    return;
+                                };
+                                if flatten_closed_rings(&cmds).is_empty() {
+                                    continue;
+                                }
+                                mask_shapes.push(Element {
+                                    id: new_id("mask-tmp"),
+                                    kind: ElementKind::Path {
+                                        commands: cmds,
+                                        fill_rule: rule,
+                                        fill: [255, 255, 255, 255],
+                                        stroke: [0; 4],
+                                        stroke_width: 0.0,
+                                    },
+                                    ..Element::default()
+                                });
+                            }
+                            let union_el = if mask_shapes.is_empty() {
+                                None
+                            } else if mask_shapes.len() == 1 {
+                                mask_shapes.pop()
+                            } else {
+                                let Ok(unioned) = try_combine_elements_boolean(
+                                    &mask_shapes,
+                                    BooleanOp::Union,
+                                    false,
+                                ) else {
+                                    self.message(
+                                            "Break Apart failed: mask geometry exceeds path complexity limits.",
+                                        );
+                                    return;
+                                };
+                                if unioned.is_empty() {
+                                    None
+                                } else {
+                                    let mut merged_cmds = Vec::new();
+                                    for u in unioned {
+                                        if let Some((uc, _)) = u.to_path_commands() {
+                                            merged_cmds.extend(uc);
+                                        }
+                                    }
+                                    if validate_path_commands(&merged_cmds).is_err() {
+                                        self.message(
+                                                "Break Apart failed: mask geometry exceeds path command limits.",
+                                            );
+                                        return;
+                                    }
+                                    Some(Element {
+                                        id: new_id("mask-union"),
+                                        kind: ElementKind::Path {
+                                            commands: merged_cmds,
+                                            fill_rule: FillRule::NonZero,
+                                            fill: [255, 255, 255, 255],
+                                            stroke: [0; 4],
+                                            stroke_width: 0.0,
+                                        },
+                                        ..Element::default()
+                                    })
+                                }
+                            };
+                            Some((union_el, mask_layer.properties.mask_invert))
+                        } else {
+                            None
+                        };
+
                         let active_key = layer.key_at(child_frame);
+                        let layer_blend = layer_effective_blend_mode(&symbol.timeline, layer);
                         let mut id_map: HashMap<Id, Id> = HashMap::new();
-                        for mut child in sample_layer_in_at_fps(
+                        let raw_sampled = sample_layer_in_at_fps(
                             &symbol.timeline,
                             layer,
                             child_frame,
                             f64::from(self.project.fps),
-                        ) {
-                            let old_id = child.id.clone();
+                        );
+                        let mut prepared_children: Vec<(Id, Element)> = Vec::new();
+                        for raw_child in raw_sampled {
+                            let old_id = raw_child.id.clone();
+                            if let Some((ref mask_el_opt, invert)) = mask_union {
+                                if !raw_child.visible {
+                                    continue;
+                                }
+                                let Some(mask_el) = mask_el_opt else {
+                                    if invert {
+                                        prepared_children.push((old_id, raw_child));
+                                    }
+                                    continue;
+                                };
+                                let can_boolean_clip = matches!(
+                                    &raw_child.kind,
+                                    ElementKind::Rectangle { stroke_width, .. }
+                                        | ElementKind::Ellipse { stroke_width, .. }
+                                        | ElementKind::Path { stroke_width, .. }
+                                        | ElementKind::PaintedPath { stroke_width, .. }
+                                        if *stroke_width <= 0.0
+                                ) && element_world_commands(&raw_child)
+                                    .is_some_and(|(c, _)| !flatten_closed_rings(&c).is_empty());
+                                if !can_boolean_clip {
+                                    self.message(
+                                        "Break Apart cannot clip stroked or non-vector masked content without losing mask fidelity; edit inside the symbol instead.",
+                                    );
+                                    return;
+                                }
+                                let op = if invert {
+                                    BooleanOp::Difference
+                                } else {
+                                    BooleanOp::Intersection
+                                };
+                                let Ok(clipped_pieces) = try_combine_elements_boolean(
+                                    &[raw_child.clone(), mask_el.clone()],
+                                    op,
+                                    false,
+                                ) else {
+                                    self.message(
+                                        "Break Apart failed: masked geometry exceeds path complexity limits.",
+                                    );
+                                    return;
+                                };
+                                for mut piece in clipped_pieces {
+                                    piece.name = raw_child.name.clone();
+                                    piece.visible = raw_child.visible;
+                                    piece.blend_mode = raw_child.blend_mode;
+                                    piece.filters = raw_child.filters.clone();
+                                    piece.cache_as_bitmap = raw_child.cache_as_bitmap;
+                                    piece.transform.alpha = raw_child.transform.alpha;
+                                    piece.transform.color_transform =
+                                        raw_child.transform.color_transform;
+                                    prepared_children.push((old_id.clone(), piece));
+                                }
+                            } else {
+                                prepared_children.push((old_id, raw_child));
+                            }
+                        }
+
+                        for (old_id, mut child) in prepared_children {
+                            let child_sym_matrix = transform_matrix(child.transform);
                             let Some(mut transform) =
                                 affine_transform(child.transform, parent_matrix)
                             else {
@@ -164,20 +334,57 @@ impl Editor {
                             if transform.skew != 0.0 {
                                 uses_skew = true;
                             }
+                            if matches!(child.kind, ElementKind::PaintedPath { .. }) {
+                                uses_skew = true;
+                            }
                             child.transform = transform;
                             child.visible &= instance.visible;
+                            if child.blend_mode.is_normal() && !layer_blend.is_normal() {
+                                child.blend_mode = layer_blend;
+                            }
                             if child.blend_mode.is_normal() && !instance.blend_mode.is_normal() {
                                 child.blend_mode = instance.blend_mode;
                             }
+                            if child.filters.is_empty() && !layer.properties.filters.is_empty() {
+                                child.filters = layer.properties.filters.clone();
+                            }
                             let new_child_id = new_id("object");
                             child.id = new_child_id.clone();
-                            id_map.insert(old_id.clone(), new_child_id.clone());
+                            id_map
+                                .entry(old_id.clone())
+                                .or_insert_with(|| new_child_id.clone());
                             if let Some(key) = active_key
                                 && let Some(bf) =
                                     key.bitmap_fills.iter().find(|bf| bf.element_id == old_id)
                             {
                                 let mut mapped_bf = bf.clone();
                                 mapped_bf.element_id = new_child_id;
+                                if mask_union.is_some() {
+                                    // Clipped pieces were baked into symbol coordinates (`child_sym_matrix == I`),
+                                    // so preserve the original child's symbol-space bitmap transform.
+                                    if let Some(orig_child) = sample_layer_in_at_fps(
+                                        &symbol.timeline,
+                                        layer,
+                                        child_frame,
+                                        f64::from(self.project.fps),
+                                    )
+                                    .into_iter()
+                                    .find(|c| c.id == old_id)
+                                    {
+                                        let orig_m = transform_matrix(orig_child.transform);
+                                        let [a, b, c, d, e, f] = orig_m;
+                                        let [ga, gb, gc, gd, ge, gf] = mapped_bf.matrix;
+                                        let _ = child_sym_matrix;
+                                        mapped_bf.matrix = [
+                                            a * ga + c * gb,
+                                            b * ga + d * gb,
+                                            a * gc + c * gd,
+                                            b * gc + d * gd,
+                                            a * ge + c * gf + e,
+                                            b * ge + d * gf + f,
+                                        ];
+                                    }
+                                }
                                 unpacked_bitmap_fills.push((target.layer.clone(), mapped_bf));
                             }
                             children.push(child);

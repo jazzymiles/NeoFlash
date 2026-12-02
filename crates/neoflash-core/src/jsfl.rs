@@ -413,6 +413,8 @@ pub enum JsflValue {
     Library(DocHandle),
     Timeline(TimelineHandle),
     Layer(LayerHandle),
+    /// Lazy zero-allocation `layer.frames` view (`O(1)` `.length` and `frames[i]`, `ED-114`).
+    LayerFrames(LayerHandle),
     Frame(FrameHandle),
     Item(ItemHandle),
     Element(ElementHandle),
@@ -437,7 +439,14 @@ impl JsflValue {
             Self::Number(n) => Some(*n),
             Self::Bool(true) => Some(1.0),
             Self::Bool(false) | Self::Null => Some(0.0),
-            Self::String(s) => s.trim().parse::<f64>().ok(),
+            Self::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Some(0.0)
+                } else {
+                    t.parse::<f64>().ok()
+                }
+            }
             _ => None,
         }
     }
@@ -470,6 +479,7 @@ impl JsflValue {
             Self::Library(h) => format!("[object Library({})]", h.0),
             Self::Timeline(h) => format!("[object Timeline({})]", h.symbol_id),
             Self::Layer(h) => format!("[object Layer({})]", h.layer_id),
+            Self::LayerFrames(h) => format!("[object LayerFrames({})]", h.layer_id),
             Self::Frame(h) => format!("[object Frame({}:{})]", h.layer_id, h.frame),
             Self::Item(h) => format!("[object Item({})]", h.item_id),
             Self::Element(h) => format!("[object Element({})]", h.element_id),
@@ -833,6 +843,10 @@ impl<'a> JsflVm<'a> {
         }
     }
 
+    fn has_var(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains_key(name))
+    }
+
     fn define_var(&mut self, name: String, val: JsflValue) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, val);
@@ -975,18 +989,99 @@ impl<'a> JsflVm<'a> {
             }
             StmtKind::ForOf {
                 var_name,
+                declare,
                 iterable,
                 body,
             } => {
+                if *declare && !self.has_var(var_name) {
+                    self.define_var(var_name.clone(), JsflValue::Undefined);
+                }
                 let iter_val = self.eval_expr(iterable)?;
+                if let JsflValue::LayerFrames(lh) = iter_val {
+                    let _ = self.resolve_layer(&lh, stmt.span)?;
+                    let fc = self
+                        .symbol_ref(&lh.symbol_id, stmt.span)?
+                        .timeline
+                        .frame_count;
+                    for f in 0..fc {
+                        self.step(stmt.span)?;
+                        self.set_var(
+                            var_name,
+                            JsflValue::Frame(FrameHandle {
+                                doc: lh.doc,
+                                symbol_id: lh.symbol_id.clone(),
+                                layer_id: lh.layer_id.clone(),
+                                frame: f,
+                            }),
+                        );
+                        match self.exec_stmt(body)? {
+                            Flow::None | Flow::Continue => {}
+                            Flow::Break => break,
+                            Flow::Return(v) => return Ok(Flow::Return(v)),
+                        }
+                    }
+                    return Ok(Flow::None);
+                }
                 let items: Vec<JsflValue> = match iter_val {
                     JsflValue::Array(arr) => arr,
+                    JsflValue::String(s) => s
+                        .chars()
+                        .map(|ch| JsflValue::String(ch.to_string()))
+                        .collect(),
                     JsflValue::Object(map) => map.keys().cloned().map(JsflValue::String).collect(),
                     _ => Vec::new(),
                 };
                 for item in items {
                     self.step(stmt.span)?;
                     self.set_var(var_name, item);
+                    match self.exec_stmt(body)? {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                }
+                Ok(Flow::None)
+            }
+            StmtKind::ForIn {
+                var_name,
+                declare,
+                iterable,
+                body,
+            } => {
+                if *declare && !self.has_var(var_name) {
+                    self.define_var(var_name.clone(), JsflValue::Undefined);
+                }
+                let iter_val = self.eval_expr(iterable)?;
+                if let JsflValue::LayerFrames(lh) = iter_val {
+                    let _ = self.resolve_layer(&lh, stmt.span)?;
+                    let fc = self
+                        .symbol_ref(&lh.symbol_id, stmt.span)?
+                        .timeline
+                        .frame_count;
+                    for f in 0..fc {
+                        self.step(stmt.span)?;
+                        self.set_var(var_name, JsflValue::String(f.to_string()));
+                        match self.exec_stmt(body)? {
+                            Flow::None | Flow::Continue => {}
+                            Flow::Break => break,
+                            Flow::Return(v) => return Ok(Flow::Return(v)),
+                        }
+                    }
+                    return Ok(Flow::None);
+                }
+                let keys: Vec<JsflValue> = match iter_val {
+                    JsflValue::Array(arr) => (0..arr.len())
+                        .map(|i| JsflValue::String(i.to_string()))
+                        .collect(),
+                    JsflValue::String(s) => (0..s.encode_utf16().count())
+                        .map(|i| JsflValue::String(i.to_string()))
+                        .collect(),
+                    JsflValue::Object(map) => map.keys().cloned().map(JsflValue::String).collect(),
+                    _ => Vec::new(),
+                };
+                for key in keys {
+                    self.step(stmt.span)?;
+                    self.set_var(var_name, key);
                     match self.exec_stmt(body)? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
@@ -1081,6 +1176,23 @@ impl<'a> JsflVm<'a> {
                 }
                 match &callee.kind {
                     ExprKind::Member { object, property } => {
+                        if matches!(property.as_str(), "push" | "pop")
+                            && let ExprKind::Ident(var_name) = &object.kind
+                            && let JsflValue::Array(mut items) =
+                                self.get_var(var_name, expr.span)?
+                        {
+                            self.step(expr.span)?;
+                            if property == "push" {
+                                self.alloc_heap(eval_args.len(), expr.span)?;
+                                items.extend(eval_args);
+                                let new_len = items.len() as f64;
+                                self.set_var(var_name, JsflValue::Array(items));
+                                return Ok(JsflValue::Number(new_len));
+                            }
+                            let popped = items.pop().unwrap_or(JsflValue::Undefined);
+                            self.set_var(var_name, JsflValue::Array(items));
+                            return Ok(popped);
+                        }
                         let recv = self.eval_expr(object)?;
                         self.call_method(&recv, property, &eval_args, expr.span)
                     }
@@ -1191,31 +1303,90 @@ impl<'a> JsflVm<'a> {
             BinaryOp::Rem => Ok(JsflValue::Number(
                 l.as_number().unwrap_or(f64::NAN) % r.as_number().unwrap_or(f64::NAN),
             )),
-            BinaryOp::Eq | BinaryOp::StrictEq => Ok(JsflValue::Bool(Self::values_equal(&l, &r))),
-            BinaryOp::Ne | BinaryOp::StrictNe => Ok(JsflValue::Bool(!Self::values_equal(&l, &r))),
-            BinaryOp::Lt => Ok(JsflValue::Bool(
-                l.as_number().unwrap_or(f64::NAN) < r.as_number().unwrap_or(f64::NAN),
-            )),
-            BinaryOp::Le => Ok(JsflValue::Bool(
-                l.as_number().unwrap_or(f64::NAN) <= r.as_number().unwrap_or(f64::NAN),
-            )),
-            BinaryOp::Gt => Ok(JsflValue::Bool(
-                l.as_number().unwrap_or(f64::NAN) > r.as_number().unwrap_or(f64::NAN),
-            )),
-            BinaryOp::Ge => Ok(JsflValue::Bool(
-                l.as_number().unwrap_or(f64::NAN) >= r.as_number().unwrap_or(f64::NAN),
-            )),
+            BinaryOp::Eq => Ok(JsflValue::Bool(Self::abstract_equal(&l, &r))),
+            BinaryOp::StrictEq => Ok(JsflValue::Bool(Self::strict_equal(&l, &r))),
+            BinaryOp::Ne => Ok(JsflValue::Bool(!Self::abstract_equal(&l, &r))),
+            BinaryOp::StrictNe => Ok(JsflValue::Bool(!Self::strict_equal(&l, &r))),
+            BinaryOp::Lt => Ok(JsflValue::Bool(match (&l, &r) {
+                (JsflValue::String(ls), JsflValue::String(rs)) => {
+                    ls.encode_utf16().lt(rs.encode_utf16())
+                }
+                _ => l.as_number().unwrap_or(f64::NAN) < r.as_number().unwrap_or(f64::NAN),
+            })),
+            BinaryOp::Le => Ok(JsflValue::Bool(match (&l, &r) {
+                (JsflValue::String(ls), JsflValue::String(rs)) => {
+                    ls.encode_utf16().le(rs.encode_utf16())
+                }
+                _ => l.as_number().unwrap_or(f64::NAN) <= r.as_number().unwrap_or(f64::NAN),
+            })),
+            BinaryOp::Gt => Ok(JsflValue::Bool(match (&l, &r) {
+                (JsflValue::String(ls), JsflValue::String(rs)) => {
+                    ls.encode_utf16().gt(rs.encode_utf16())
+                }
+                _ => l.as_number().unwrap_or(f64::NAN) > r.as_number().unwrap_or(f64::NAN),
+            })),
+            BinaryOp::Ge => Ok(JsflValue::Bool(match (&l, &r) {
+                (JsflValue::String(ls), JsflValue::String(rs)) => {
+                    ls.encode_utf16().ge(rs.encode_utf16())
+                }
+                _ => l.as_number().unwrap_or(f64::NAN) >= r.as_number().unwrap_or(f64::NAN),
+            })),
             BinaryOp::And | BinaryOp::Or => unreachable!(),
         }
     }
 
-    fn values_equal(a: &JsflValue, b: &JsflValue) -> bool {
+    fn strict_equal(a: &JsflValue, b: &JsflValue) -> bool {
         match (a, b) {
-            (JsflValue::Number(x), JsflValue::Number(y)) => (x - y).abs() <= 1e-9,
-            (JsflValue::Null, JsflValue::Undefined) | (JsflValue::Undefined, JsflValue::Null) => {
+            (JsflValue::Undefined, JsflValue::Undefined) | (JsflValue::Null, JsflValue::Null) => {
                 true
             }
-            _ => a == b,
+            (JsflValue::Bool(x), JsflValue::Bool(y)) => x == y,
+            (JsflValue::Number(x), JsflValue::Number(y)) => x == y,
+            (JsflValue::String(x), JsflValue::String(y)) => x == y,
+            (JsflValue::Array(x), JsflValue::Array(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(lx, ry)| Self::strict_equal(lx, ry))
+            }
+            (JsflValue::Object(x), JsflValue::Object(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .all(|(k, lv)| y.get(k).is_some_and(|rv| Self::strict_equal(lv, rv)))
+            }
+            (JsflValue::Doc(x), JsflValue::Doc(y))
+            | (JsflValue::Library(x), JsflValue::Library(y)) => x == y,
+            (JsflValue::Timeline(x), JsflValue::Timeline(y)) => x == y,
+            (JsflValue::Layer(x), JsflValue::Layer(y))
+            | (JsflValue::LayerFrames(x), JsflValue::LayerFrames(y)) => x == y,
+            (JsflValue::Frame(x), JsflValue::Frame(y)) => x == y,
+            (JsflValue::Item(x), JsflValue::Item(y)) => x == y,
+            (JsflValue::Element(x), JsflValue::Element(y)) => x == y,
+            (JsflValue::FlGlobal, JsflValue::FlGlobal)
+            | (JsflValue::OutputPanel, JsflValue::OutputPanel)
+            | (JsflValue::FlFile, JsflValue::FlFile) => true,
+            _ => false,
+        }
+    }
+
+    fn abstract_equal(a: &JsflValue, b: &JsflValue) -> bool {
+        match (a, b) {
+            (JsflValue::Undefined, JsflValue::Undefined)
+            | (JsflValue::Null, JsflValue::Null)
+            | (JsflValue::Null, JsflValue::Undefined)
+            | (JsflValue::Undefined, JsflValue::Null) => true,
+            (JsflValue::Number(x), JsflValue::Number(y)) => x == y,
+            (JsflValue::String(x), JsflValue::String(y)) => x == y,
+            (JsflValue::Bool(x), JsflValue::Bool(y)) => x == y,
+            (JsflValue::Number(x), JsflValue::String(_)) => b.as_number().is_some_and(|y| *x == y),
+            (JsflValue::String(_), JsflValue::Number(y)) => a.as_number().is_some_and(|x| x == *y),
+            (JsflValue::Bool(flag), other) => {
+                Self::abstract_equal(&JsflValue::Number(if *flag { 1.0 } else { 0.0 }), other)
+            }
+            (other, JsflValue::Bool(flag)) => {
+                Self::abstract_equal(other, &JsflValue::Number(if *flag { 1.0 } else { 0.0 }))
+            }
+            _ => Self::strict_equal(a, b),
         }
     }
 }
@@ -1391,11 +1562,42 @@ impl<'a> JsflVm<'a> {
                     .unwrap_or(f64::NAN);
                 return Ok(JsflValue::Number(val));
             }
-            "parseFloat" | "Number" => {
-                let val = args
+            "parseFloat" => {
+                let s = args
                     .first()
-                    .and_then(JsflValue::as_number)
-                    .unwrap_or(f64::NAN);
+                    .map(JsflValue::to_display_string)
+                    .unwrap_or_default();
+                let trimmed = s.trim_start();
+                let val = if trimmed.is_empty() {
+                    f64::NAN
+                } else {
+                    trimmed.parse::<f64>().unwrap_or_else(|_| {
+                        let mut end = 0usize;
+                        let bytes = trimmed.as_bytes();
+                        if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+                            end += 1;
+                        }
+                        let mut saw_dot = false;
+                        while end < bytes.len() {
+                            if bytes[end].is_ascii_digit() {
+                                end += 1;
+                            } else if bytes[end] == b'.' && !saw_dot {
+                                saw_dot = true;
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        trimmed[..end].parse::<f64>().unwrap_or(f64::NAN)
+                    })
+                };
+                return Ok(JsflValue::Number(val));
+            }
+            "Number" => {
+                let val = match args.first() {
+                    None => 0.0,
+                    Some(v) => v.as_number().unwrap_or(f64::NAN),
+                };
                 return Ok(JsflValue::Number(val));
             }
             "String" => {
@@ -1540,22 +1742,23 @@ impl<'a> JsflVm<'a> {
                     format!("Stale FrameHandle: layer '{}' was deleted.", h.layer_id),
                 )
             })?;
-        let kf = layer.key_at(h.frame).ok_or_else(|| {
-            self.err(
-                span,
-                format!(
-                    "Stale FrameHandle '{}:{}': no keyframe span.",
-                    h.layer_id, h.frame
-                ),
-            )
-        })?;
+        let split = layer.keyframes.partition_point(|k| k.frame <= h.frame);
+        let kf = split
+            .checked_sub(1)
+            .and_then(|idx| layer.keyframes.get(idx))
+            .ok_or_else(|| {
+                self.err(
+                    span,
+                    format!(
+                        "Stale FrameHandle '{}:{}': no keyframe span.",
+                        h.layer_id, h.frame
+                    ),
+                )
+            })?;
         let next_start = layer
             .keyframes
-            .iter()
-            .filter(|k| k.frame > kf.frame)
-            .map(|k| k.frame)
-            .min()
-            .unwrap_or(sym.timeline.frame_count);
+            .get(split)
+            .map_or(sym.timeline.frame_count, |k| k.frame);
         let duration = next_start.saturating_sub(kf.frame).max(1);
         Ok((layer, kf, duration))
     }
@@ -1662,16 +1865,60 @@ impl<'a> JsflVm<'a> {
     ) -> Result<JsflValue, JsflDiagnostic> {
         match obj {
             JsflValue::Array(items) => {
+                if let JsflValue::String(s) = idx
+                    && s == "length"
+                {
+                    return Ok(JsflValue::Number(items.len() as f64));
+                }
                 let Some(n) = idx.as_number() else {
                     return Ok(JsflValue::Undefined);
                 };
-                if n < 0.0 {
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
                     return Ok(JsflValue::Undefined);
                 }
                 Ok(items
                     .get(n as usize)
                     .cloned()
                     .unwrap_or(JsflValue::Undefined))
+            }
+            JsflValue::LayerFrames(lh) => {
+                if let JsflValue::String(s) = idx
+                    && s == "length"
+                {
+                    return self.get_property(obj, "length", span);
+                }
+                let _ = self.resolve_layer(lh, span)?;
+                let fc = self.symbol_ref(&lh.symbol_id, span)?.timeline.frame_count;
+                let Some(n) = idx.as_number() else {
+                    return Ok(JsflValue::Undefined);
+                };
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n >= f64::from(fc) {
+                    return Ok(JsflValue::Undefined);
+                }
+                Ok(JsflValue::Frame(FrameHandle {
+                    doc: lh.doc,
+                    symbol_id: lh.symbol_id.clone(),
+                    layer_id: lh.layer_id.clone(),
+                    frame: n as u32,
+                }))
+            }
+            JsflValue::String(s) => {
+                if let JsflValue::String(prop) = idx
+                    && prop == "length"
+                {
+                    return self.get_property(obj, "length", span);
+                }
+                let Some(n) = idx.as_number() else {
+                    return Ok(JsflValue::Undefined);
+                };
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                    return Ok(JsflValue::Undefined);
+                }
+                let target = n as usize;
+                let Some(unit) = s.encode_utf16().nth(target) else {
+                    return Ok(JsflValue::Undefined);
+                };
+                Ok(JsflValue::String(String::from_utf16_lossy(&[unit])))
             }
             JsflValue::Object(map) => {
                 let k = idx.to_display_string();
@@ -1682,6 +1929,18 @@ impl<'a> JsflVm<'a> {
                 self.get_property(obj, &prop, span)
             }
         }
+    }
+}
+
+fn js_to_int_or_inf(n: f64) -> isize {
+    if n.is_nan() || n == 0.0 {
+        0
+    } else if n == f64::INFINITY || n >= (isize::MAX as f64) {
+        isize::MAX
+    } else if n == f64::NEG_INFINITY || n <= (isize::MIN as f64) {
+        isize::MIN
+    } else {
+        n.trunc() as isize
     }
 }
 
@@ -1724,13 +1983,154 @@ impl<'a> JsflVm<'a> {
                 "toLowerCase" => Ok(JsflValue::String(s.to_lowercase())),
                 "toUpperCase" => Ok(JsflValue::String(s.to_uppercase())),
                 "trim" => Ok(JsflValue::String(s.trim().to_owned())),
+                "charAt" => {
+                    let pos = args
+                        .first()
+                        .and_then(JsflValue::as_number)
+                        .map(js_to_int_or_inf)
+                        .unwrap_or(0);
+                    if pos < 0 {
+                        return Ok(JsflValue::String(String::new()));
+                    }
+                    let out = s
+                        .encode_utf16()
+                        .nth(pos as usize)
+                        .map(|u| String::from_utf16_lossy(&[u]))
+                        .unwrap_or_default();
+                    Ok(JsflValue::String(out))
+                }
+                "charCodeAt" => {
+                    let pos = args
+                        .first()
+                        .and_then(JsflValue::as_number)
+                        .map(js_to_int_or_inf)
+                        .unwrap_or(0);
+                    if pos < 0 {
+                        return Ok(JsflValue::Number(f64::NAN));
+                    }
+                    let code = s
+                        .encode_utf16()
+                        .nth(pos as usize)
+                        .map_or(f64::NAN, f64::from);
+                    Ok(JsflValue::Number(code))
+                }
+                "substring" => {
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    let len = units.len() as isize;
+                    let raw_start = args
+                        .first()
+                        .and_then(JsflValue::as_number)
+                        .map(js_to_int_or_inf)
+                        .unwrap_or(0)
+                        .clamp(0, len) as usize;
+                    let raw_end = match args.get(1) {
+                        None | Some(JsflValue::Undefined) => units.len(),
+                        Some(v) => v
+                            .as_number()
+                            .map(js_to_int_or_inf)
+                            .unwrap_or(0)
+                            .clamp(0, len) as usize,
+                    };
+                    let (a, b) = if raw_start <= raw_end {
+                        (raw_start, raw_end)
+                    } else {
+                        (raw_end, raw_start)
+                    };
+                    Ok(JsflValue::String(String::from_utf16_lossy(&units[a..b])))
+                }
+                "slice" => {
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    let len = units.len() as isize;
+                    let map_idx = |raw: isize| -> usize {
+                        if raw < 0 {
+                            (len + raw).max(0) as usize
+                        } else {
+                            raw.min(len) as usize
+                        }
+                    };
+                    let a = map_idx(
+                        args.first()
+                            .and_then(JsflValue::as_number)
+                            .map(js_to_int_or_inf)
+                            .unwrap_or(0),
+                    );
+                    let b = match args.get(1) {
+                        None | Some(JsflValue::Undefined) => units.len(),
+                        Some(v) => map_idx(v.as_number().map(js_to_int_or_inf).unwrap_or(0)),
+                    };
+                    if a >= b {
+                        Ok(JsflValue::String(String::new()))
+                    } else {
+                        Ok(JsflValue::String(String::from_utf16_lossy(&units[a..b])))
+                    }
+                }
+                "substr" => {
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    let len = units.len() as isize;
+                    let raw_start = args
+                        .first()
+                        .and_then(JsflValue::as_number)
+                        .map(js_to_int_or_inf)
+                        .unwrap_or(0);
+                    let start = if raw_start < 0 {
+                        (len + raw_start).max(0) as usize
+                    } else {
+                        raw_start.min(len) as usize
+                    };
+                    let count = match args.get(1) {
+                        None | Some(JsflValue::Undefined) => units.len().saturating_sub(start),
+                        Some(v) => v.as_number().map(js_to_int_or_inf).unwrap_or(0).max(0) as usize,
+                    };
+                    let end = start.saturating_add(count).min(units.len());
+                    Ok(JsflValue::String(String::from_utf16_lossy(
+                        &units[start..end],
+                    )))
+                }
                 "indexOf" => {
                     let needle = args
                         .first()
                         .map(JsflValue::to_display_string)
                         .unwrap_or_default();
-                    let idx = s.find(&needle).map(|i| i as i64).unwrap_or(-1);
-                    Ok(JsflValue::Number(idx as f64))
+                    let hay_units: Vec<u16> = s.encode_utf16().collect();
+                    let needle_units: Vec<u16> = needle.encode_utf16().collect();
+                    let from = args
+                        .get(1)
+                        .and_then(JsflValue::as_number)
+                        .map(js_to_int_or_inf)
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let found = if needle_units.is_empty() {
+                        Some(from.min(hay_units.len()) as i64)
+                    } else if from > hay_units.len() || needle_units.len() > hay_units.len() - from
+                    {
+                        None
+                    } else {
+                        hay_units[from..]
+                            .windows(needle_units.len())
+                            .position(|w| w == needle_units.as_slice())
+                            .map(|off| (from + off) as i64)
+                    };
+                    Ok(JsflValue::Number(found.unwrap_or(-1) as f64))
+                }
+                "split" => {
+                    let Some(sep_val) = args.first() else {
+                        return Ok(JsflValue::Array(vec![JsflValue::String(s.clone())]));
+                    };
+                    if matches!(sep_val, JsflValue::Undefined) {
+                        return Ok(JsflValue::Array(vec![JsflValue::String(s.clone())]));
+                    }
+                    let sep = sep_val.to_display_string();
+                    let parts: Vec<JsflValue> = if sep.is_empty() {
+                        s.encode_utf16()
+                            .map(|u| JsflValue::String(String::from_utf16_lossy(&[u])))
+                            .collect()
+                    } else {
+                        s.split(&sep)
+                            .map(|p| JsflValue::String(p.to_owned()))
+                            .collect()
+                    };
+                    self.alloc_heap(parts.len() + 1, span)?;
+                    Ok(JsflValue::Array(parts))
                 }
                 "replace" => {
                     let from = args
@@ -1744,6 +2144,25 @@ impl<'a> JsflVm<'a> {
                     Ok(JsflValue::String(s.replacen(&from, &to, 1)))
                 }
                 _ => Err(self.err(span, format!("Unsupported String method '{method}'."))),
+            },
+            JsflValue::LayerFrames(lh) => match method {
+                "indexOf" => {
+                    let _ = self.resolve_layer(lh, span)?;
+                    let fc = self.symbol_ref(&lh.symbol_id, span)?.timeline.frame_count;
+                    let pos = match args.first() {
+                        Some(JsflValue::Frame(fh))
+                            if fh.doc == lh.doc
+                                && fh.symbol_id == lh.symbol_id
+                                && fh.layer_id == lh.layer_id
+                                && fh.frame < fc =>
+                        {
+                            fh.frame as i64
+                        }
+                        _ => -1,
+                    };
+                    Ok(JsflValue::Number(pos as f64))
+                }
+                _ => Err(self.err(span, format!("Unsupported Array method '{method}'."))),
             },
             JsflValue::Array(items) => match method {
                 "join" => {
@@ -1762,7 +2181,7 @@ impl<'a> JsflVm<'a> {
                     let target = args.first().cloned().unwrap_or(JsflValue::Undefined);
                     let pos = items
                         .iter()
-                        .position(|item| Self::values_equal(item, &target))
+                        .position(|item| Self::strict_equal(item, &target))
                         .map(|i| i as i64)
                         .unwrap_or(-1);
                     Ok(JsflValue::Number(pos as f64))

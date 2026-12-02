@@ -264,7 +264,12 @@ impl Editor {
             let search = (ui.available_width()
                 - 2. * (neoflash_ui::metrics::control() + space::s2()))
             .max(neoflash_ui::metrics::field_s());
-            let search_resp = ui.add(nf::Search::new(&mut filter, "Filter output").width(search));
+            let search_resp = crate::panels::dialog_helpers::show_search_field(
+                ui,
+                &mut filter,
+                "Filter output",
+                Some(search),
+            );
             if search_resp.changed() {
                 ui.ctx().request_repaint();
             }

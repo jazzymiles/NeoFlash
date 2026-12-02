@@ -10,6 +10,14 @@ use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Element descriptor inside a TypeScript tuple type (`[A, B?, ...C[]]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TsTupleElement {
+    pub ty: TsType,
+    pub optional: bool,
+    pub rest: bool,
+}
+
 /// Structured representation of a TypeScript static type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TsType {
@@ -26,7 +34,7 @@ pub enum TsType {
     LiteralNumber(String),
     LiteralBoolean(bool),
     Array(Box<TsType>),
-    Tuple(Vec<TsType>),
+    Tuple(Vec<TsTupleElement>),
     Union(Vec<TsType>),
     Intersection(Vec<TsType>),
     Object(BTreeMap<String, TsPropertySig>),
@@ -47,8 +55,14 @@ pub struct TsFunctionSig {
     pub type_params: Vec<String>,
     pub params: Vec<TsType>,
     pub min_params: usize,
-    pub has_rest: bool,
+    pub rest_param: Option<Box<TsType>>,
     pub return_type: Box<TsType>,
+}
+
+impl TsFunctionSig {
+    pub fn has_rest(&self) -> bool {
+        self.rest_param.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +81,9 @@ pub struct ModuleTypeExports {
     pub types: BTreeMap<String, TsType>,
     pub type_params: BTreeMap<String, Vec<String>>,
     pub constructors: BTreeMap<String, TsFunctionSig>,
+    pub class_parents: BTreeMap<String, (String, Vec<TsType>)>,
+    pub class_interfaces: BTreeMap<String, Vec<(String, Vec<TsType>)>>,
+    pub interface_extends: BTreeMap<String, Vec<(String, Vec<TsType>)>>,
     pub default_export: Option<TsType>,
 }
 
@@ -87,7 +104,18 @@ impl TsType {
             Self::LiteralBoolean(b) => b.to_string(),
             Self::Array(elem) => format!("{}[]", elem.display_name()),
             Self::Tuple(items) => {
-                let inner: Vec<String> = items.iter().map(Self::display_name).collect();
+                let inner: Vec<String> = items
+                    .iter()
+                    .map(|el| {
+                        if el.rest {
+                            format!("...{}", el.ty.display_name())
+                        } else if el.optional {
+                            format!("{}?", el.ty.display_name())
+                        } else {
+                            el.ty.display_name()
+                        }
+                    })
+                    .collect();
                 format!("[{}]", inner.join(", "))
             }
             Self::Union(parts) => {
@@ -113,9 +141,17 @@ impl TsType {
                 }
             }
             Self::Function(sig) => {
-                let params: Vec<String> = sig.params.iter().map(Self::display_name).collect();
+                let tparams = if sig.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", sig.type_params.join(", "))
+                };
+                let mut params: Vec<String> = sig.params.iter().map(Self::display_name).collect();
+                if let Some(rest) = &sig.rest_param {
+                    params.push(format!("...{}[]", rest.display_name()));
+                }
                 format!(
-                    "({}) => {}",
+                    "{tparams}({}) => {}",
                     params.join(", "),
                     sig.return_type.display_name()
                 )
@@ -143,9 +179,16 @@ impl TsType {
                 .map(|idx| args.get(idx).cloned().unwrap_or(Self::Any))
                 .unwrap_or_else(|| self.clone()),
             Self::Array(elem) => Self::Array(Box::new(elem.substitute(params, args))),
-            Self::Tuple(items) => {
-                Self::Tuple(items.iter().map(|i| i.substitute(params, args)).collect())
-            }
+            Self::Tuple(items) => Self::Tuple(
+                items
+                    .iter()
+                    .map(|el| TsTupleElement {
+                        ty: el.ty.substitute(params, args),
+                        optional: el.optional,
+                        rest: el.rest,
+                    })
+                    .collect(),
+            ),
             Self::Union(parts) => {
                 Self::Union(parts.iter().map(|p| p.substitute(params, args)).collect())
             }
@@ -183,7 +226,16 @@ impl TsType {
             Self::LiteralString(_) => Self::String,
             Self::LiteralBoolean(_) => Self::Boolean,
             Self::Array(elem) => Self::Array(Box::new(elem.widen())),
-            Self::Tuple(items) => Self::Tuple(items.iter().map(Self::widen).collect()),
+            Self::Tuple(items) => Self::Tuple(
+                items
+                    .iter()
+                    .map(|el| TsTupleElement {
+                        ty: el.ty.widen(),
+                        optional: el.optional,
+                        rest: el.rest,
+                    })
+                    .collect(),
+            ),
             Self::Union(parts) => {
                 let mut out = Vec::new();
                 for p in parts.iter().map(Self::widen) {
@@ -276,7 +328,10 @@ impl TsFunctionSig {
                 .map(|p| p.substitute(&shadowed, &shadowed_args))
                 .collect(),
             min_params: self.min_params,
-            has_rest: self.has_rest,
+            rest_param: self
+                .rest_param
+                .as_ref()
+                .map(|r| Box::new(r.substitute(&shadowed, &shadowed_args))),
             return_type: Box::new(self.return_type.substitute(&shadowed, &shadowed_args)),
         }
     }
@@ -411,8 +466,10 @@ pub struct TypeChecker<'s> {
     pub generic_type_params: BTreeMap<String, Vec<String>>,
     pub type_param_scopes: Vec<BTreeSet<String>>,
     pub constructors: BTreeMap<String, TsFunctionSig>,
-    pub class_parents: BTreeMap<String, String>,
-    pub class_interfaces: BTreeMap<String, Vec<String>>,
+    pub class_parents: BTreeMap<String, (String, Vec<TsType>)>,
+    pub class_interfaces: BTreeMap<String, Vec<(String, Vec<TsType>)>>,
+    pub interface_extends: BTreeMap<String, Vec<(String, Vec<TsType>)>>,
+    class_has_explicit_ctor: BTreeSet<String>,
     pub scopes: Vec<BTreeMap<String, TsVarInfo>>,
     pub return_stack: Vec<(TsType, bool)>,
     pub diagnostics: Vec<Diagnostic>,
@@ -539,6 +596,8 @@ impl<'s> TypeChecker<'s> {
             constructors: BTreeMap::new(),
             class_parents: BTreeMap::new(),
             class_interfaces: BTreeMap::new(),
+            interface_extends: BTreeMap::new(),
+            class_has_explicit_ctor: BTreeSet::new(),
             scopes: vec![root_scope],
             return_stack: Vec::new(),
             diagnostics: Vec::new(),
@@ -592,6 +651,13 @@ impl<'s> TypeChecker<'s> {
             self.type_param_scopes.push(set);
         }
         names
+    }
+
+    fn push_type_param_names(&mut self, names: &[String]) {
+        if !names.is_empty() {
+            self.type_param_scopes
+                .push(names.iter().cloned().collect::<BTreeSet<_>>());
+        }
     }
 
     fn pop_type_params(&mut self, names: &[String]) {
@@ -673,6 +739,14 @@ impl<'s> TypeChecker<'s> {
         out
     }
 
+    fn tuple_rest_elem_type(&self, rest_ty: &TsType) -> TsType {
+        match self.resolve_type(rest_ty) {
+            TsType::Array(elem) => *elem,
+            TsType::Any => TsType::Any,
+            other => other,
+        }
+    }
+
     fn resolve_type(&self, ty: &TsType) -> TsType {
         self.resolve_type_bounded(ty, 0)
     }
@@ -695,10 +769,13 @@ impl<'s> TypeChecker<'s> {
                         if &sub == ty {
                             return ty.clone();
                         }
-                        return sub;
+                        return self.resolve_type_bounded(&sub, depth + 1);
                     }
                     if args.is_empty() {
-                        return resolved.clone();
+                        if resolved == ty {
+                            return ty.clone();
+                        }
+                        return self.resolve_type_bounded(resolved, depth + 1);
                     }
                 }
                 ty.clone()
@@ -706,6 +783,16 @@ impl<'s> TypeChecker<'s> {
             TsType::Array(inner) => {
                 TsType::Array(Box::new(self.resolve_type_bounded(inner, depth + 1)))
             }
+            TsType::Tuple(items) => TsType::Tuple(
+                items
+                    .iter()
+                    .map(|el| TsTupleElement {
+                        ty: self.resolve_type_bounded(&el.ty, depth + 1),
+                        optional: el.optional,
+                        rest: el.rest,
+                    })
+                    .collect(),
+            ),
             TsType::Union(parts) => TsType::Union(
                 parts
                     .iter()
@@ -719,6 +806,33 @@ impl<'s> TypeChecker<'s> {
                     .collect(),
             ),
             other => other.clone(),
+        }
+    }
+
+    fn parse_tuple_element(&mut self, el: &TSTupleElement<'_>) -> TsTupleElement {
+        match el {
+            TSTupleElement::TSOptionalType(opt) => TsTupleElement {
+                ty: self.parse_ts_type(&opt.type_annotation),
+                optional: true,
+                rest: false,
+            },
+            TSTupleElement::TSRestType(rest) => TsTupleElement {
+                ty: self.parse_ts_type(&rest.type_annotation),
+                optional: false,
+                rest: true,
+            },
+            TSTupleElement::TSNamedTupleMember(named) => {
+                let mut inner = self.parse_tuple_element(&named.element_type);
+                if named.optional {
+                    inner.optional = true;
+                }
+                inner
+            }
+            _ => TsTupleElement {
+                ty: self.parse_ts_type(el.to_ts_type()),
+                optional: false,
+                rest: false,
+            },
         }
     }
 
@@ -755,18 +869,7 @@ impl<'s> TypeChecker<'s> {
                 let elems = tuple
                     .element_types
                     .iter()
-                    .map(|el| match el {
-                        TSTupleElement::TSOptionalType(opt) => {
-                            self.parse_ts_type(&opt.type_annotation)
-                        }
-                        TSTupleElement::TSRestType(rest) => {
-                            self.parse_ts_type(&rest.type_annotation)
-                        }
-                        TSTupleElement::TSNamedTupleMember(named) => {
-                            self.parse_ts_type(named.element_type.to_ts_type())
-                        }
-                        _ => self.parse_ts_type(el.to_ts_type()),
-                    })
+                    .map(|el| self.parse_tuple_element(el))
                     .collect();
                 TsType::Tuple(elems)
             }
@@ -784,8 +887,11 @@ impl<'s> TypeChecker<'s> {
                 TsType::Object(props)
             }
             TSType::TSFunctionType(func) => {
-                let sig =
+                let tparams = self.push_type_params(func.type_parameters.as_ref());
+                let mut sig =
                     self.parse_function_params_and_return(&func.params, Some(&func.return_type));
+                self.pop_type_params(&tparams);
+                sig.type_params = tparams;
                 TsType::Function(sig)
             }
             TSType::TSTypeReference(type_ref) => {
@@ -903,7 +1009,15 @@ impl<'s> TypeChecker<'s> {
             }
             param_types.push(ty);
         }
-        let has_rest = params.rest.is_some();
+        let rest_param = params.rest.as_ref().map(|rest| {
+            let ann_ty = rest
+                .argument
+                .type_annotation
+                .as_ref()
+                .map(|ann| self.parse_ts_type(&ann.type_annotation))
+                .unwrap_or_else(|| TsType::Array(Box::new(TsType::Any)));
+            Box::new(self.tuple_rest_elem_type(&ann_ty))
+        });
         let ret = return_type
             .map(|ann| self.parse_ts_type(&ann.type_annotation))
             .unwrap_or(TsType::Any);
@@ -911,9 +1025,183 @@ impl<'s> TypeChecker<'s> {
             type_params: Vec::new(),
             params: param_types,
             min_params,
-            has_rest,
+            rest_param,
             return_type: Box::new(ret),
         }
+    }
+
+    fn is_tuple_assignable(
+        &self,
+        s_elems: &[TsTupleElement],
+        t_elems: &[TsTupleElement],
+        active: &mut Vec<(TsType, TsType, usize)>,
+        productive_steps: usize,
+        depth: usize,
+    ) -> bool {
+        let s_has_rest = s_elems.iter().any(|e| e.rest);
+        let t_rest_idx = t_elems.iter().position(|e| e.rest);
+        if s_has_rest && t_rest_idx.is_none() {
+            return false;
+        }
+        let t_min_required = t_elems.iter().filter(|e| !e.optional && !e.rest).count();
+        let s_min_guaranteed = s_elems.iter().filter(|e| !e.optional && !e.rest).count();
+        if s_min_guaranteed < t_min_required {
+            // Check whether missing positions in `t_elems` accept `undefined`.
+            if s_has_rest {
+                return false;
+            }
+            for t_el in t_elems.iter().skip(s_min_guaranteed) {
+                if !t_el.optional
+                    && !t_el.rest
+                    && !self.is_assignable_guarded(
+                        &TsType::Undefined,
+                        &t_el.ty,
+                        active,
+                        productive_steps + 1,
+                        depth + 1,
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        if t_rest_idx.is_none() {
+            let s_fixed_max = s_elems.iter().filter(|e| !e.rest).count();
+            if s_fixed_max > t_elems.len() {
+                return false;
+            }
+        }
+        let t_rest_elem = t_rest_idx.map(|ri| self.tuple_rest_elem_type(&t_elems[ri].ty));
+        for (idx, s_el) in s_elems.iter().enumerate() {
+            if s_el.rest {
+                let Some(ref target_rest) = t_rest_elem else {
+                    return false;
+                };
+                let s_rest_elem = self.tuple_rest_elem_type(&s_el.ty);
+                if !self.is_assignable_guarded(
+                    &s_rest_elem,
+                    target_rest,
+                    active,
+                    productive_steps + 1,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                if let Some(ri) = t_rest_idx {
+                    for t_mid in t_elems.iter().take(ri).skip(idx) {
+                        if !self.is_assignable_guarded(
+                            &s_rest_elem,
+                            &t_mid.ty,
+                            active,
+                            productive_steps + 1,
+                            depth + 1,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let target_slot: Option<(&TsType, bool)> = match t_rest_idx {
+                    Some(ri) if idx >= ri => t_rest_elem.as_ref().map(|tr| (tr, true)),
+                    _ => t_elems.get(idx).map(|te| (&te.ty, te.optional)),
+                };
+                let Some((t_ty, t_opt)) = target_slot else {
+                    return false;
+                };
+                if !self.is_assignable_guarded(
+                    &s_el.ty,
+                    t_ty,
+                    active,
+                    productive_steps + 1,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                if s_el.optional
+                    && !t_opt
+                    && !self.is_assignable_guarded(
+                        &TsType::Undefined,
+                        t_ty,
+                        active,
+                        productive_steps + 1,
+                        depth + 1,
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn type_args_assignable(
+        &self,
+        s_args: &[TsType],
+        t_args: &[TsType],
+        active: &mut Vec<(TsType, TsType, usize)>,
+        productive_steps: usize,
+        depth: usize,
+    ) -> bool {
+        if s_args.is_empty() || t_args.is_empty() {
+            return true;
+        }
+        s_args.len() == t_args.len()
+            && s_args.iter().zip(t_args.iter()).all(|(s, t)| {
+                self.is_assignable_guarded(s, t, active, productive_steps + 1, depth + 1)
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_heritage_assignable(
+        &self,
+        s_name: &str,
+        s_args: &[TsType],
+        t_name: &str,
+        t_args: &[TsType],
+        active: &mut Vec<(TsType, TsType, usize)>,
+        productive_steps: usize,
+        depth: usize,
+    ) -> Option<bool> {
+        // BFS/DFS over instantiated `(type_name, inst_args)` across `class_parents`,
+        // `class_interfaces`, and `interface_extends`.
+        let mut queue: Vec<(String, Vec<TsType>)> = vec![(s_name.to_owned(), s_args.to_vec())];
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut matched_name = false;
+        while let Some((cur_name, cur_args)) = queue.pop() {
+            if !visited.insert(cur_name.clone()) {
+                continue;
+            }
+            if cur_name == t_name {
+                matched_name = true;
+                if self.type_args_assignable(&cur_args, t_args, active, productive_steps, depth) {
+                    return Some(true);
+                }
+            }
+            let cur_tparams = self.generic_type_params.get(&cur_name);
+            let inst = |raw_args: &[TsType]| -> Vec<TsType> {
+                match cur_tparams {
+                    Some(tp) if !tp.is_empty() => raw_args
+                        .iter()
+                        .map(|a| a.substitute(tp, &cur_args))
+                        .collect(),
+                    _ => raw_args.to_vec(),
+                }
+            };
+            if let Some((parent_name, parent_args)) = self.class_parents.get(&cur_name) {
+                queue.push((parent_name.clone(), inst(parent_args)));
+            }
+            if let Some(ifaces) = self.class_interfaces.get(&cur_name) {
+                for (iface_name, iface_args) in ifaces {
+                    queue.push((iface_name.clone(), inst(iface_args)));
+                }
+            }
+            if let Some(exts) = self.interface_extends.get(&cur_name) {
+                for (ext_name, ext_args) in exts {
+                    queue.push((ext_name.clone(), inst(ext_args)));
+                }
+            }
+        }
+        if matched_name { Some(false) } else { None }
     }
 
     /// Check whether `source` is assignable to `target`.
@@ -982,52 +1270,47 @@ impl<'s> TypeChecker<'s> {
                 self.is_assignable_guarded(s_elem, t_elem, active, productive_steps + 1, depth + 1)
             }
             (TsType::Tuple(s_elems), TsType::Array(t_elem)) => s_elems.iter().all(|s| {
-                self.is_assignable_guarded(s, t_elem, active, productive_steps + 1, depth + 1)
+                let elem_ty = if s.rest {
+                    self.tuple_rest_elem_type(&s.ty)
+                } else {
+                    s.ty.clone()
+                };
+                self.is_assignable_guarded(
+                    &elem_ty,
+                    t_elem,
+                    active,
+                    productive_steps + 1,
+                    depth + 1,
+                ) && (!s.optional
+                    || self.is_assignable_guarded(
+                        &TsType::Undefined,
+                        t_elem,
+                        active,
+                        productive_steps + 1,
+                        depth + 1,
+                    ))
             }),
             (TsType::Tuple(s_elems), TsType::Tuple(t_elems)) => {
-                s_elems.len() == t_elems.len()
-                    && s_elems.iter().zip(t_elems.iter()).all(|(s, t)| {
-                        self.is_assignable_guarded(s, t, active, productive_steps + 1, depth + 1)
-                    })
+                self.is_tuple_assignable(s_elems, t_elems, active, productive_steps, depth)
             }
             (TsType::Named(s_name, s_args), TsType::Named(t_name, t_args)) => {
                 if s_name == t_name {
-                    let same_res = if s_args.is_empty() || t_args.is_empty() {
-                        true
-                    } else {
-                        s_args.len() == t_args.len()
-                            && s_args.iter().zip(t_args.iter()).all(|(s, t)| {
-                                self.is_assignable_guarded(
-                                    s,
-                                    t,
-                                    active,
-                                    productive_steps + 1,
-                                    depth + 1,
-                                )
-                            })
-                    };
+                    let same_res =
+                        self.type_args_assignable(s_args, t_args, active, productive_steps, depth);
                     active.pop();
                     return same_res;
                 }
-                // Check class inheritance chain (`s_name extends ... -> t_name`)
-                // or interface implementation (`s_name implements t_name`).
-                let mut cur = Some(s_name.as_str());
-                let mut visited = BTreeSet::new();
-                while let Some(c) = cur {
-                    if !visited.insert(c) {
-                        break;
-                    }
-                    if c == t_name {
-                        active.pop();
-                        return true;
-                    }
-                    if let Some(ifaces) = self.class_interfaces.get(c)
-                        && ifaces.iter().any(|i| i == t_name)
-                    {
-                        active.pop();
-                        return true;
-                    }
-                    cur = self.class_parents.get(c).map(String::as_str);
+                if let Some(heritage_res) = self.check_heritage_assignable(
+                    s_name,
+                    s_args,
+                    t_name,
+                    t_args,
+                    active,
+                    productive_steps,
+                    depth,
+                ) {
+                    active.pop();
+                    return heritage_res;
                 }
                 // Structural comparison if either resolves to a registered interface/type alias/class.
                 let s_resolved = self.types.get(s_name).map(|sr| {
@@ -1122,7 +1405,16 @@ impl<'s> TypeChecker<'s> {
                                 active,
                                 productive_steps + 1,
                                 depth + 1,
-                            ) {
+                            ) || (s_prop.optional
+                                && !t_prop.optional
+                                && !self.is_assignable_guarded(
+                                    &TsType::Undefined,
+                                    &t_prop.ty,
+                                    active,
+                                    productive_steps + 1,
+                                    depth + 1,
+                                ))
+                            {
                                 ok = false;
                                 break;
                             }
@@ -1145,24 +1437,82 @@ impl<'s> TypeChecker<'s> {
                 }
                 ok
             }
-            (TsType::Function(s_sig), TsType::Function(t_sig)) => {
-                if s_sig.min_params > t_sig.params.len() && !t_sig.has_rest {
+            (TsType::Function(raw_s_sig), TsType::Function(t_sig)) => {
+                let s_sig = if !raw_s_sig.type_params.is_empty()
+                    && raw_s_sig.type_params.len() == t_sig.type_params.len()
+                {
+                    let rename_args: Vec<TsType> = t_sig
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .map(TsType::TypeParam)
+                        .collect();
+                    let tp = raw_s_sig.type_params.clone();
+                    let mut inst = TsFunctionSig {
+                        type_params: Vec::new(),
+                        ..raw_s_sig.clone()
+                    };
+                    inst = inst.substitute(&tp, &rename_args);
+                    inst.type_params = t_sig.type_params.clone();
+                    inst
+                } else if !raw_s_sig.type_params.is_empty() && t_sig.type_params.is_empty() {
+                    let mut inferred = BTreeMap::new();
+                    for (idx, t_param) in t_sig.params.iter().enumerate() {
+                        if let Some(s_param) = raw_s_sig
+                            .params
+                            .get(idx)
+                            .or(raw_s_sig.rest_param.as_deref())
+                        {
+                            unify_type_param(s_param, t_param, &mut inferred);
+                        }
+                    }
+                    let tp = raw_s_sig.type_params.clone();
+                    let targs: Vec<TsType> = tp
+                        .iter()
+                        .map(|p| inferred.remove(p).unwrap_or(TsType::Any))
+                        .collect();
+                    let inst = TsFunctionSig {
+                        type_params: Vec::new(),
+                        ..raw_s_sig.clone()
+                    };
+                    inst.substitute(&tp, &targs)
+                } else {
+                    raw_s_sig.clone()
+                };
+
+                if (s_sig.min_params > t_sig.params.len() && !t_sig.has_rest())
+                    || (t_sig.has_rest() && !s_sig.has_rest())
+                {
                     false
                 } else {
-                    let params_ok =
-                        s_sig
-                            .params
-                            .iter()
-                            .zip(t_sig.params.iter())
-                            .all(|(s_param, t_param)| {
-                                self.is_assignable_guarded(
-                                    t_param,
-                                    s_param,
-                                    active,
-                                    productive_steps + 1,
-                                    depth + 1,
-                                )
-                            });
+                    let mut params_ok = true;
+                    for (idx, t_param) in t_sig.params.iter().enumerate() {
+                        if let Some(s_param) = s_sig.params.get(idx).or(s_sig.rest_param.as_deref())
+                            && !self.is_assignable_guarded(
+                                t_param,
+                                s_param,
+                                active,
+                                productive_steps + 1,
+                                depth + 1,
+                            )
+                        {
+                            params_ok = false;
+                            break;
+                        }
+                    }
+                    if params_ok
+                        && let (Some(s_rest), Some(t_rest)) =
+                            (s_sig.rest_param.as_deref(), t_sig.rest_param.as_deref())
+                        && !self.is_assignable_guarded(
+                            t_rest,
+                            s_rest,
+                            active,
+                            productive_steps + 1,
+                            depth + 1,
+                        )
+                    {
+                        params_ok = false;
+                    }
                     if !params_ok {
                         false
                     } else if *t_sig.return_type == TsType::Void {
@@ -1184,9 +1534,125 @@ impl<'s> TypeChecker<'s> {
         result
     }
 
+    fn seed_type_header(
+        &mut self,
+        name: String,
+        tparams_decl: Option<&oxc_allocator::Box<'_, TSTypeParameterDeclaration<'_>>>,
+        placeholder: TsType,
+    ) {
+        if let Some(tp) = tparams_decl {
+            let names: Vec<String> = tp.params.iter().map(|p| p.name.name.to_string()).collect();
+            if !names.is_empty() {
+                self.generic_type_params.insert(name.clone(), names);
+            }
+        }
+        self.types.entry(name).or_insert(placeholder);
+    }
+
     /// Pre-collect top-level type declarations (interfaces, type aliases, classes, functions)
-    /// in a statement list so forward references within the same scope work naturally.
+    /// in two passes so forward references and inherited generic contracts in any declaration
+    /// order resolve accurately (`RT-51`).
     fn collect_declarations(&mut self, stmts: &[Statement<'_>], is_module_top: bool) {
+        // Pass 1: Seed all type/interface/enum/class names and their generic type parameter lists
+        // before resolving any type annotations or heritage clauses.
+        let mut scope_interfaces = Vec::new();
+        let mut scope_classes = Vec::new();
+        for stmt in stmts {
+            match stmt {
+                Statement::TSInterfaceDeclaration(iface) => {
+                    let n = iface.id.name.to_string();
+                    scope_interfaces.push(n.clone());
+                    self.seed_type_header(
+                        n,
+                        iface.type_parameters.as_ref(),
+                        TsType::Object(BTreeMap::new()),
+                    );
+                }
+                Statement::TSTypeAliasDeclaration(alias) => {
+                    self.seed_type_header(
+                        alias.id.name.to_string(),
+                        alias.type_parameters.as_ref(),
+                        TsType::Any,
+                    );
+                }
+                Statement::TSEnumDeclaration(enum_decl) => {
+                    self.seed_type_header(
+                        enum_decl.id.name.to_string(),
+                        None,
+                        TsType::Union(vec![TsType::Number, TsType::String]),
+                    );
+                }
+                Statement::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        let n = id.name.to_string();
+                        scope_classes.push(n.clone());
+                        self.seed_type_header(
+                            n,
+                            class.type_parameters.as_ref(),
+                            TsType::Object(BTreeMap::new()),
+                        );
+                    }
+                }
+                Statement::ExportNamedDeclaration(export) => {
+                    if let Some(decl) = &export.declaration {
+                        match decl {
+                            Declaration::TSInterfaceDeclaration(iface) => {
+                                let n = iface.id.name.to_string();
+                                scope_interfaces.push(n.clone());
+                                self.seed_type_header(
+                                    n,
+                                    iface.type_parameters.as_ref(),
+                                    TsType::Object(BTreeMap::new()),
+                                );
+                            }
+                            Declaration::TSTypeAliasDeclaration(alias) => {
+                                self.seed_type_header(
+                                    alias.id.name.to_string(),
+                                    alias.type_parameters.as_ref(),
+                                    TsType::Any,
+                                );
+                            }
+                            Declaration::TSEnumDeclaration(enum_decl) => {
+                                self.seed_type_header(
+                                    enum_decl.id.name.to_string(),
+                                    None,
+                                    TsType::Union(vec![TsType::Number, TsType::String]),
+                                );
+                            }
+                            Declaration::ClassDeclaration(class) => {
+                                if let Some(id) = &class.id {
+                                    let n = id.name.to_string();
+                                    scope_classes.push(n.clone());
+                                    self.seed_type_header(
+                                        n,
+                                        class.type_parameters.as_ref(),
+                                        TsType::Object(BTreeMap::new()),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(export) => {
+                    if let ExportDefaultDeclarationKind::ClassDeclaration(class) =
+                        &export.declaration
+                        && let Some(id) = &class.id
+                    {
+                        let n = id.name.to_string();
+                        scope_classes.push(n.clone());
+                        self.seed_type_header(
+                            n,
+                            class.type_parameters.as_ref(),
+                            TsType::Object(BTreeMap::new()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2a: Resolve own bodies of enums, type aliases, interfaces, and classes.
         for stmt in stmts {
             match stmt {
                 Statement::TSInterfaceDeclaration(iface) => {
@@ -1201,6 +1667,45 @@ impl<'s> TypeChecker<'s> {
                 Statement::ClassDeclaration(class) => {
                     self.register_class_header(class, is_module_top);
                 }
+                Statement::ExportNamedDeclaration(export) => {
+                    if let Some(decl) = &export.declaration {
+                        match decl {
+                            Declaration::TSInterfaceDeclaration(iface) => {
+                                self.register_interface(iface, true);
+                            }
+                            Declaration::TSTypeAliasDeclaration(alias) => {
+                                self.register_type_alias(alias, true);
+                            }
+                            Declaration::TSEnumDeclaration(enum_decl) => {
+                                self.register_enum(enum_decl, true);
+                            }
+                            Declaration::ClassDeclaration(class) => {
+                                self.register_class_header(class, true);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(export) => {
+                    if let ExportDefaultDeclarationKind::ClassDeclaration(class) =
+                        &export.declaration
+                    {
+                        self.register_class_header(class, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2b: Propagate inherited interface & class members (including forward-declared bases
+        // and instantiated generic base type arguments) and inherited constructors.
+        self.propagate_interface_inheritance(&scope_interfaces);
+        self.propagate_class_inheritance(&scope_classes);
+
+        // Pass 2c: Register function declarations and record module exports once all types/classes
+        // in the scope have finalized definitions.
+        for stmt in stmts {
+            match stmt {
                 Statement::FunctionDeclaration(func) => {
                     self.register_function_header(func, is_module_top);
                 }
@@ -1209,17 +1714,18 @@ impl<'s> TypeChecker<'s> {
                         match decl {
                             Declaration::TSInterfaceDeclaration(iface) => {
                                 let name = iface.id.name.to_string();
-                                self.register_interface(iface, true);
                                 if let Some(ty) = self.types.get(&name).cloned() {
                                     self.exports.types.insert(name.clone(), ty);
                                 }
                                 if let Some(tp) = self.generic_type_params.get(&name).cloned() {
-                                    self.exports.type_params.insert(name, tp);
+                                    self.exports.type_params.insert(name.clone(), tp);
+                                }
+                                if let Some(exts) = self.interface_extends.get(&name).cloned() {
+                                    self.exports.interface_extends.insert(name, exts);
                                 }
                             }
                             Declaration::TSTypeAliasDeclaration(alias) => {
                                 let name = alias.id.name.to_string();
-                                self.register_type_alias(alias, true);
                                 if let Some(ty) = self.types.get(&name).cloned() {
                                     self.exports.types.insert(name.clone(), ty);
                                 }
@@ -1229,7 +1735,6 @@ impl<'s> TypeChecker<'s> {
                             }
                             Declaration::TSEnumDeclaration(enum_decl) => {
                                 let name = enum_decl.id.name.to_string();
-                                self.register_enum(enum_decl, true);
                                 if let Some(ty) = self.types.get(&name).cloned() {
                                     self.exports.types.insert(name.clone(), ty);
                                 }
@@ -1238,7 +1743,6 @@ impl<'s> TypeChecker<'s> {
                                 }
                             }
                             Declaration::ClassDeclaration(class) => {
-                                self.register_class_header(class, true);
                                 if let Some(id) = &class.id {
                                     let name = id.name.to_string();
                                     if let Some(ty) = self.types.get(&name).cloned() {
@@ -1252,7 +1756,13 @@ impl<'s> TypeChecker<'s> {
                                         self.exports.type_params.insert(name.clone(), tp);
                                     }
                                     if let Some(ctor) = self.constructors.get(&name).cloned() {
-                                        self.exports.constructors.insert(name, ctor);
+                                        self.exports.constructors.insert(name.clone(), ctor);
+                                    }
+                                    if let Some(p) = self.class_parents.get(&name).cloned() {
+                                        self.exports.class_parents.insert(name.clone(), p);
+                                    }
+                                    if let Some(i) = self.class_interfaces.get(&name).cloned() {
+                                        self.exports.class_interfaces.insert(name, i);
                                     }
                                 }
                             }
@@ -1272,14 +1782,16 @@ impl<'s> TypeChecker<'s> {
                 Statement::ExportDefaultDeclaration(export) => match &export.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
                         self.register_function_header(func, true);
-                        let sig = self.parse_function_params_and_return(
+                        let tparams = self.push_type_params(func.type_parameters.as_ref());
+                        let mut sig = self.parse_function_params_and_return(
                             &func.params,
                             func.return_type.as_ref(),
                         );
+                        self.pop_type_params(&tparams);
+                        sig.type_params = tparams;
                         self.exports.default_export = Some(TsType::Function(sig));
                     }
                     ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                        self.register_class_header(class, true);
                         if let Some(id) = &class.id {
                             let name = id.name.to_string();
                             self.exports.default_export = Some(TsType::Named(name, Vec::new()));
@@ -1292,6 +1804,115 @@ impl<'s> TypeChecker<'s> {
         }
     }
 
+    fn propagate_interface_inheritance(&mut self, names: &[String]) {
+        for _ in 0..names.len().max(1) {
+            let mut changed = false;
+            for name in names {
+                let Some(exts) = self.interface_extends.get(name).cloned() else {
+                    continue;
+                };
+                let Some(TsType::Object(mut cur_props)) = self.types.get(name).cloned() else {
+                    continue;
+                };
+                for (base_name, base_args) in exts {
+                    let Some(base_ty) = self.types.get(&base_name) else {
+                        continue;
+                    };
+                    let inst_ty = self
+                        .generic_type_params
+                        .get(&base_name)
+                        .map_or_else(|| base_ty.clone(), |tp| base_ty.substitute(tp, &base_args));
+                    if let TsType::Object(base_props) = inst_ty {
+                        for (k, v) in base_props {
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                cur_props.entry(k)
+                            {
+                                e.insert(v);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.types.insert(name.clone(), TsType::Object(cur_props));
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn propagate_class_inheritance(&mut self, names: &[String]) {
+        for _ in 0..names.len().max(1) {
+            let mut changed = false;
+            for class_name in names {
+                let Some((parent_name, parent_args)) = self.class_parents.get(class_name).cloned()
+                else {
+                    continue;
+                };
+                if let Some(parent_ty) = self.types.get(&parent_name).cloned()
+                    && let Some(TsType::Object(mut cur_props)) = self.types.get(class_name).cloned()
+                {
+                    let inst_parent = self.generic_type_params.get(&parent_name).map_or_else(
+                        || parent_ty.clone(),
+                        |tp| parent_ty.substitute(tp, &parent_args),
+                    );
+                    if let TsType::Object(parent_props) = inst_parent {
+                        let mut prop_added = false;
+                        for (k, v) in parent_props {
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                cur_props.entry(k)
+                            {
+                                e.insert(v);
+                                prop_added = true;
+                            }
+                        }
+                        if prop_added {
+                            self.types
+                                .insert(class_name.clone(), TsType::Object(cur_props));
+                            changed = true;
+                        }
+                    }
+                }
+                if !self.class_has_explicit_ctor.contains(class_name)
+                    && let Some(parent_ctor) = self.constructors.get(&parent_name).cloned()
+                {
+                    let class_tparams = self
+                        .generic_type_params
+                        .get(class_name)
+                        .cloned()
+                        .unwrap_or_default();
+                    let class_ret_args: Vec<TsType> = class_tparams
+                        .iter()
+                        .cloned()
+                        .map(TsType::TypeParam)
+                        .collect();
+                    let mut inherited = match self.generic_type_params.get(&parent_name) {
+                        Some(ptp) if !ptp.is_empty() => {
+                            let base = TsFunctionSig {
+                                type_params: Vec::new(),
+                                ..parent_ctor
+                            };
+                            base.substitute(ptp, &parent_args)
+                        }
+                        _ => parent_ctor,
+                    };
+                    inherited.type_params = class_tparams;
+                    inherited.return_type =
+                        Box::new(TsType::Named(class_name.clone(), class_ret_args));
+                    if self.constructors.get(class_name) != Some(&inherited) {
+                        self.constructors.insert(class_name.clone(), inherited);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn register_interface(&mut self, iface: &TSInterfaceDeclaration<'_>, _export: bool) {
         let name = iface.id.name.to_string();
         let tparams = self.push_type_params(iface.type_parameters.as_ref());
@@ -1299,19 +1920,30 @@ impl<'s> TypeChecker<'s> {
             self.generic_type_params
                 .insert(name.clone(), tparams.clone());
         }
-        // Temporarily insert placeholder for recursive interfaces.
-        self.types
-            .entry(name.clone())
-            .or_insert_with(|| TsType::Object(BTreeMap::new()));
-        let mut props = self.parse_signatures(&iface.body.body);
+        let mut props = match self.types.get(&name) {
+            Some(TsType::Object(existing)) => existing.clone(),
+            _ => BTreeMap::new(),
+        };
+        for (k, v) in self.parse_signatures(&iface.body.body) {
+            props.insert(k, v);
+        }
+        let mut exts = self
+            .interface_extends
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
         for ext in &iface.extends {
-            if let Expression::Identifier(ext_id) = &ext.expression
-                && let Some(TsType::Object(base_props)) = self.types.get(ext_id.name.as_str())
-            {
-                for (k, v) in base_props.clone() {
-                    props.entry(k).or_insert(v);
-                }
+            if let Some(ext_name) = expr_to_type_name(&ext.expression) {
+                let ext_args: Vec<TsType> = ext
+                    .type_arguments
+                    .as_ref()
+                    .map(|ta| ta.params.iter().map(|t| self.parse_ts_type(t)).collect())
+                    .unwrap_or_default();
+                exts.push((ext_name, ext_args));
             }
+        }
+        if !exts.is_empty() {
+            self.interface_extends.insert(name.clone(), exts);
         }
         self.pop_type_params(&tparams);
         self.types.insert(name, TsType::Object(props));
@@ -1332,6 +1964,8 @@ impl<'s> TypeChecker<'s> {
     fn register_enum(&mut self, enum_decl: &TSEnumDeclaration<'_>, _export: bool) {
         let name = enum_decl.id.name.to_string();
         let mut props = BTreeMap::new();
+        let mut saw_number = false;
+        let mut saw_string = false;
         for member in &enum_decl.body.members {
             let member_name = match &member.id {
                 TSEnumMemberName::Identifier(ident) => ident.name.to_string(),
@@ -1341,8 +1975,14 @@ impl<'s> TypeChecker<'s> {
                 _ => continue,
             };
             let member_ty = match &member.initializer {
-                Some(Expression::StringLiteral(_)) => TsType::String,
-                _ => TsType::Number,
+                Some(Expression::StringLiteral(_)) => {
+                    saw_string = true;
+                    TsType::String
+                }
+                _ => {
+                    saw_number = true;
+                    TsType::Number
+                }
             };
             props.insert(
                 member_name,
@@ -1353,10 +1993,12 @@ impl<'s> TypeChecker<'s> {
                 },
             );
         }
-        self.types.insert(
-            name.clone(),
-            TsType::Union(vec![TsType::Number, TsType::String]),
-        );
+        let enum_ty = match (saw_number, saw_string) {
+            (false, true) => TsType::String,
+            (true, false) | (false, false) => TsType::Number,
+            (true, true) => TsType::Union(vec![TsType::Number, TsType::String]),
+        };
+        self.types.insert(name.clone(), enum_ty);
         self.declare_var(
             name,
             TsType::Object(props),
@@ -1386,41 +2028,40 @@ impl<'s> TypeChecker<'s> {
             .or_insert_with(|| TsType::Object(BTreeMap::new()));
 
         let mut props = BTreeMap::new();
-        if let Some(Expression::Identifier(super_id)) = &class.super_class {
-            let parent_name = super_id.name.to_string();
+        if let Some(super_expr) = &class.super_class
+            && let Some(parent_name) = expr_to_type_name(super_expr)
+        {
+            let super_args: Vec<TsType> = class
+                .super_type_arguments
+                .as_ref()
+                .map(|ta| ta.params.iter().map(|t| self.parse_ts_type(t)).collect())
+                .unwrap_or_default();
             self.class_parents
-                .insert(class_name.clone(), parent_name.clone());
-            if let Some(TsType::Object(parent_props)) = self.types.get(&parent_name) {
-                props.extend(parent_props.clone());
-            }
+                .insert(class_name.clone(), (parent_name, super_args));
         }
         let mut implemented = Vec::new();
         for imp in &class.implements {
             let iface_name = ts_type_name_to_string(&imp.expression);
-            implemented.push(iface_name);
+            let iface_args: Vec<TsType> = imp
+                .type_arguments
+                .as_ref()
+                .map(|ta| ta.params.iter().map(|t| self.parse_ts_type(t)).collect())
+                .unwrap_or_default();
+            implemented.push((iface_name, iface_args));
         }
         if !implemented.is_empty() {
             self.class_interfaces
                 .insert(class_name.clone(), implemented);
         }
 
-        let mut ctor_sig = self
-            .class_parents
-            .get(&class_name)
-            .and_then(|parent| self.constructors.get(parent).cloned())
-            .map(|mut sig| {
-                sig.type_params = class_tparams.clone();
-                sig.return_type =
-                    Box::new(TsType::Named(class_name.clone(), class_ret_args.clone()));
-                sig
-            })
-            .unwrap_or_else(|| TsFunctionSig {
-                type_params: class_tparams.clone(),
-                params: Vec::new(),
-                min_params: 0,
-                has_rest: false,
-                return_type: Box::new(TsType::Named(class_name.clone(), class_ret_args.clone())),
-            });
+        let mut ctor_sig = TsFunctionSig {
+            type_params: class_tparams.clone(),
+            params: Vec::new(),
+            min_params: 0,
+            rest_param: None,
+            return_type: Box::new(TsType::Named(class_name.clone(), class_ret_args.clone())),
+        };
+        let mut has_explicit_ctor = false;
 
         for elem in &class.body.body {
             match elem {
@@ -1446,6 +2087,7 @@ impl<'s> TypeChecker<'s> {
                 }
                 ClassElement::MethodDefinition(method) => {
                     if method.kind == MethodDefinitionKind::Constructor {
+                        has_explicit_ctor = true;
                         let mut sig =
                             self.parse_function_params_and_return(&method.value.params, None);
                         sig.type_params = class_tparams.clone();
@@ -1506,6 +2148,9 @@ impl<'s> TypeChecker<'s> {
             }
         }
 
+        if has_explicit_ctor {
+            self.class_has_explicit_ctor.insert(class_name.clone());
+        }
         self.pop_type_params(&class_tparams);
         self.types.insert(class_name.clone(), TsType::Object(props));
         self.constructors.insert(class_name.clone(), ctor_sig);
@@ -1662,11 +2307,80 @@ impl<'s> TypeChecker<'s> {
                 self.check_statement(&f.body, false);
                 self.pop_scope();
             }
+            Statement::ForInStatement(f) => {
+                self.push_scope();
+                self.infer_expr(&f.right);
+                match &f.left {
+                    ForStatementLeft::VariableDeclaration(decl) => {
+                        let is_const = decl.kind == VariableDeclarationKind::Const;
+                        for d in &decl.declarations {
+                            if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
+                                let declared =
+                                    d.id.type_annotation
+                                        .as_ref()
+                                        .map(|ann| self.parse_ts_type(&ann.type_annotation));
+                                if let Some(ann_ty) = &declared
+                                    && !self.is_assignable(&TsType::String, ann_ty)
+                                {
+                                    self.error(
+                                        d.span.start,
+                                        format!(
+                                            "Type 'string' is not assignable to type '{}'.",
+                                            ann_ty.display_name()
+                                        ),
+                                    );
+                                }
+                                self.declare_var(
+                                    id.name.to_string(),
+                                    declared.unwrap_or(TsType::String),
+                                    is_const,
+                                    d.span.start,
+                                    d.id.type_annotation.is_some(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(AssignmentTarget::AssignmentTargetIdentifier(id)) =
+                            f.left.as_assignment_target()
+                        {
+                            if let Some(info) = self.lookup_var_readonly(id.name.as_str()).cloned()
+                            {
+                                if info.is_const {
+                                    self.error(
+                                        id.span.start,
+                                        format!(
+                                            "Cannot assign to '{}' because it is a constant.",
+                                            id.name
+                                        ),
+                                    );
+                                } else if !self.is_assignable(&TsType::String, &info.ty) {
+                                    self.error(
+                                        id.span.start,
+                                        format!(
+                                            "Type 'string' is not assignable to type '{}'.",
+                                            info.ty.display_name()
+                                        ),
+                                    );
+                                }
+                            } else {
+                                self.error(
+                                    id.span.start,
+                                    format!("Cannot find name '{}'.", id.name),
+                                );
+                            }
+                        }
+                    }
+                }
+                self.check_statement(&f.body, false);
+                self.pop_scope();
+            }
             Statement::ForOfStatement(f) => {
                 self.push_scope();
                 let right_ty = self.infer_expr(&f.right);
                 let elem_ty = match self.resolve_type(&right_ty) {
                     TsType::Array(elem) => *elem,
+                    TsType::Tuple(items) => self.tuple_union_element_type(&items),
                     TsType::String => TsType::String,
                     _ => TsType::Any,
                 };
@@ -1707,7 +2421,7 @@ impl<'s> TypeChecker<'s> {
                                     {
                                         let item_ty = match &resolved_elem {
                                             TsType::Tuple(items) => {
-                                                items.get(idx).cloned().unwrap_or(TsType::Any)
+                                                self.tuple_element_at(items, idx)
                                             }
                                             TsType::Array(inner) => (**inner).clone(),
                                             _ => TsType::Any,
@@ -1725,9 +2439,31 @@ impl<'s> TypeChecker<'s> {
                             _ => {}
                         }
                     }
+                } else if let Some(AssignmentTarget::AssignmentTargetIdentifier(id)) =
+                    f.left.as_assignment_target()
+                    && let Some(info) = self.lookup_var_readonly(id.name.as_str()).cloned()
+                {
+                    if info.is_const {
+                        self.error(
+                            id.span.start,
+                            format!("Cannot assign to '{}' because it is a constant.", id.name),
+                        );
+                    } else if !self.is_assignable(&elem_ty, &info.ty) {
+                        self.error(
+                            id.span.start,
+                            format!(
+                                "Type '{}' is not assignable to type '{}'.",
+                                elem_ty.display_name(),
+                                info.ty.display_name()
+                            ),
+                        );
+                    }
                 }
                 self.check_statement(&f.body, false);
                 self.pop_scope();
+            }
+            Statement::LabeledStatement(lbl) => {
+                self.check_statement(&lbl.body, false);
             }
             Statement::SwitchStatement(s) => {
                 self.infer_expr(&s.discriminant);
@@ -1829,6 +2565,116 @@ impl<'s> TypeChecker<'s> {
         }
     }
 
+    fn tuple_element_at(&self, items: &[TsTupleElement], idx: usize) -> TsType {
+        if let Some(rest_idx) = items.iter().position(|e| e.rest)
+            && idx >= rest_idx
+        {
+            return self.tuple_rest_elem_type(&items[rest_idx].ty);
+        }
+        match items.get(idx) {
+            Some(el) if el.optional => simplify_union(vec![el.ty.clone(), TsType::Undefined]),
+            Some(el) => el.ty.clone(),
+            None => TsType::Any,
+        }
+    }
+
+    fn tuple_union_element_type(&self, items: &[TsTupleElement]) -> TsType {
+        if items.is_empty() {
+            return TsType::Any;
+        }
+        let mut parts = Vec::new();
+        for el in items {
+            if el.rest {
+                parts.push(self.tuple_rest_elem_type(&el.ty));
+            } else {
+                parts.push(el.ty.clone());
+                if el.optional {
+                    parts.push(TsType::Undefined);
+                }
+            }
+        }
+        simplify_union(parts)
+    }
+
+    fn declare_binding_pattern(
+        &mut self,
+        pat: &BindingPattern<'_>,
+        ty: &TsType,
+        is_const: bool,
+        has_explicit_type: bool,
+    ) {
+        match &pat.kind {
+            BindingPatternKind::BindingIdentifier(id) => {
+                self.declare_var(
+                    id.name.to_string(),
+                    ty.clone(),
+                    is_const,
+                    id.span.start,
+                    has_explicit_type,
+                );
+            }
+            BindingPatternKind::AssignmentPattern(assign) => {
+                let default_ty = self.infer_expr(&assign.right).widen();
+                let target_ty = if *ty == TsType::Any {
+                    default_ty
+                } else {
+                    ty.clone()
+                };
+                self.declare_binding_pattern(&assign.left, &target_ty, is_const, true);
+            }
+            BindingPatternKind::ArrayPattern(arr) => {
+                let resolved = self.resolve_type(ty);
+                for (idx, elem_pat) in arr.elements.iter().enumerate() {
+                    if let Some(p) = elem_pat {
+                        let item_ty = match &resolved {
+                            TsType::Tuple(items) => self.tuple_element_at(items, idx),
+                            TsType::Array(inner) => (**inner).clone(),
+                            _ => TsType::Any,
+                        };
+                        self.declare_binding_pattern(p, &item_ty, is_const, true);
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    let rest_ty = match &resolved {
+                        TsType::Array(inner) => TsType::Array(inner.clone()),
+                        TsType::Tuple(items) => {
+                            let elem = self.tuple_union_element_type(items);
+                            TsType::Array(Box::new(elem))
+                        }
+                        _ => TsType::Array(Box::new(TsType::Any)),
+                    };
+                    self.declare_binding_pattern(&rest.argument, &rest_ty, is_const, true);
+                }
+            }
+            BindingPatternKind::ObjectPattern(obj) => {
+                let resolved = self.resolve_type(ty);
+                for prop in &obj.properties {
+                    let prop_ty = match (&resolved, property_key_name(&prop.key)) {
+                        (TsType::Object(props), Some(k)) => {
+                            props.get(&k).map_or(TsType::Any, |s| {
+                                if s.optional {
+                                    simplify_union(vec![s.ty.clone(), TsType::Undefined])
+                                } else {
+                                    s.ty.clone()
+                                }
+                            })
+                        }
+                        _ => TsType::Any,
+                    };
+                    self.declare_binding_pattern(&prop.value, &prop_ty, is_const, true);
+                }
+                if let Some(rest) = &obj.rest {
+                    self.declare_binding_pattern(
+                        &rest.argument,
+                        &TsType::Object(BTreeMap::new()),
+                        is_const,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
     fn check_variable_declaration(&mut self, decl: &VariableDeclaration<'_>, _is_top: bool) {
         let is_const = decl.kind == VariableDeclarationKind::Const;
         for d in &decl.declarations {
@@ -1866,35 +2712,12 @@ impl<'s> TypeChecker<'s> {
                 (None, None) => TsType::Any,
             };
 
-            if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
-                self.declare_var(
-                    id.name.to_string(),
-                    final_ty,
-                    is_const,
-                    id.span.start,
-                    d.id.type_annotation.is_some(),
-                );
-            } else if let BindingPatternKind::ArrayPattern(arr) = &d.id.kind {
-                let resolved_final = self.resolve_type(&final_ty);
-                for (idx, pat) in arr.elements.iter().enumerate() {
-                    if let Some(p) = pat
-                        && let BindingPatternKind::BindingIdentifier(id) = &p.kind
-                    {
-                        let item_ty = match &resolved_final {
-                            TsType::Tuple(items) => items.get(idx).cloned().unwrap_or(TsType::Any),
-                            TsType::Array(inner) => (**inner).clone(),
-                            _ => TsType::Any,
-                        };
-                        self.declare_var(
-                            id.name.to_string(),
-                            item_ty,
-                            is_const,
-                            id.span.start,
-                            true,
-                        );
-                    }
-                }
-            }
+            self.declare_binding_pattern(
+                &d.id,
+                &final_ty,
+                is_const,
+                d.id.type_annotation.is_some(),
+            );
         }
     }
 
@@ -1920,20 +2743,38 @@ impl<'s> TypeChecker<'s> {
                 {
                     let before = self.diagnostics.len();
                     for prop in &obj.properties {
-                        if let ObjectPropertyKind::ObjectProperty(p) = prop
-                            && let Some(key) = property_key_name(&p.key)
-                        {
-                            let val_ty = self.infer_expr_with_hint(&p.value, Some(&t_args[1]));
-                            if !self.is_assignable(&val_ty, &t_args[1]) {
-                                self.error(
-                                    p.value.span().start,
-                                    format!(
-                                        "Type '{}' is not assignable to property '{}' of type '{}'.",
-                                        val_ty.display_name(),
-                                        key,
-                                        t_args[1].display_name()
-                                    ),
-                                );
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                if let Some(key) = property_key_name(&p.key) {
+                                    let val_ty =
+                                        self.infer_expr_with_hint(&p.value, Some(&t_args[1]));
+                                    if !self.is_assignable(&val_ty, &t_args[1]) {
+                                        self.error(
+                                            p.value.span().start,
+                                            format!(
+                                                "Type '{}' is not assignable to property '{}' of type '{}'.",
+                                                val_ty.display_name(),
+                                                key,
+                                                t_args[1].display_name()
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    self.infer_expr(&p.value);
+                                }
+                            }
+                            ObjectPropertyKind::SpreadProperty(spread) => {
+                                let spread_ty = self.infer_expr(&spread.argument);
+                                if !self.is_assignable(&spread_ty, &resolved) {
+                                    self.error(
+                                        spread.span.start,
+                                        format!(
+                                            "Type '{}' is not assignable to '{}'.",
+                                            spread_ty.display_name(),
+                                            target.display_name()
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1943,16 +2784,56 @@ impl<'s> TypeChecker<'s> {
                     return TsType::Any;
                 }
                 (Expression::ArrayExpression(arr), TsType::Tuple(elem_targets)) => {
+                    let rest_pos = elem_targets.iter().position(|e| e.rest);
+                    let rest_hint =
+                        rest_pos.map(|ri| self.tuple_rest_elem_type(&elem_targets[ri].ty));
                     let mut elems = Vec::new();
-                    for (idx, el) in arr.elements.iter().enumerate() {
-                        if let Some(e) = el.as_expression() {
-                            let hint = elem_targets.get(idx);
-                            let inferred = self.infer_expr_with_hint(e, hint);
-                            elems.push(if hint.is_some() {
-                                inferred
-                            } else {
-                                inferred.widen()
-                            });
+                    for el in &arr.elements {
+                        match el {
+                            ArrayExpressionElement::SpreadElement(spread) => {
+                                let spread_ty = self.infer_expr(&spread.argument);
+                                match self.resolve_type(&spread_ty) {
+                                    TsType::Tuple(sub_items) => elems.extend(sub_items),
+                                    TsType::Array(inner) => elems.push(TsTupleElement {
+                                        ty: TsType::Array(inner),
+                                        optional: false,
+                                        rest: true,
+                                    }),
+                                    TsType::Any => elems.push(TsTupleElement {
+                                        ty: TsType::Array(Box::new(TsType::Any)),
+                                        optional: false,
+                                        rest: true,
+                                    }),
+                                    other => {
+                                        self.error(
+                                            spread.span.start,
+                                            format!(
+                                                "Spread element must have an array or tuple type, got '{}'.",
+                                                other.display_name()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(e) = el.as_expression() {
+                                    let cur_idx = elems.len();
+                                    let hint: Option<&TsType> = match rest_pos {
+                                        Some(ri) if cur_idx >= ri => rest_hint.as_ref(),
+                                        _ => elem_targets.get(cur_idx).map(|te| &te.ty),
+                                    };
+                                    let inferred = self.infer_expr_with_hint(e, hint);
+                                    elems.push(TsTupleElement {
+                                        ty: if hint.is_some() {
+                                            inferred
+                                        } else {
+                                            inferred.widen()
+                                        },
+                                        optional: false,
+                                        rest: false,
+                                    });
+                                }
+                            }
                         }
                     }
                     return TsType::Tuple(elems);
@@ -1960,17 +2841,61 @@ impl<'s> TypeChecker<'s> {
                 (Expression::ArrayExpression(arr), TsType::Array(elem_target)) => {
                     let before = self.diagnostics.len();
                     for el in &arr.elements {
-                        if let Some(e) = el.as_expression() {
-                            let actual = self.infer_expr_with_hint(e, Some(elem_target));
-                            if !self.is_assignable(&actual, elem_target) {
-                                self.error(
-                                    e.span().start,
-                                    format!(
-                                        "Type '{}' is not assignable to array element type '{}'.",
-                                        actual.display_name(),
-                                        elem_target.display_name()
-                                    ),
-                                );
+                        match el {
+                            ArrayExpressionElement::SpreadElement(spread) => {
+                                let spread_ty = self.infer_expr(&spread.argument);
+                                match self.resolve_type(&spread_ty) {
+                                    TsType::Array(inner) => {
+                                        if !self.is_assignable(&inner, elem_target) {
+                                            self.error(
+                                                spread.span.start,
+                                                format!(
+                                                    "Type '{}' is not assignable to array element type '{}'.",
+                                                    inner.display_name(),
+                                                    elem_target.display_name()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    TsType::Tuple(items) => {
+                                        let item_union = self.tuple_union_element_type(&items);
+                                        if !self.is_assignable(&item_union, elem_target) {
+                                            self.error(
+                                                spread.span.start,
+                                                format!(
+                                                    "Type '{}' is not assignable to array element type '{}'.",
+                                                    item_union.display_name(),
+                                                    elem_target.display_name()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    TsType::Any => {}
+                                    other => {
+                                        self.error(
+                                            spread.span.start,
+                                            format!(
+                                                "Spread element must have an array or tuple type, got '{}'.",
+                                                other.display_name()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(e) = el.as_expression() {
+                                    let actual = self.infer_expr_with_hint(e, Some(elem_target));
+                                    if !self.is_assignable(&actual, elem_target) {
+                                        self.error(
+                                            e.span().start,
+                                            format!(
+                                                "Type '{}' is not assignable to array element type '{}'.",
+                                                actual.display_name(),
+                                                elem_target.display_name()
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -1978,6 +2903,9 @@ impl<'s> TypeChecker<'s> {
                         return target.clone();
                     }
                     return TsType::Any;
+                }
+                (Expression::ArrowFunctionExpression(arrow), TsType::Function(exp_sig)) => {
+                    return self.infer_arrow_function(arrow, Some(exp_sig));
                 }
                 _ => {}
             }
@@ -1994,54 +2922,123 @@ impl<'s> TypeChecker<'s> {
             return;
         }
         let mut provided = BTreeSet::new();
+        let mut saw_any_spread = false;
         for prop in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && let Some(key) = property_key_name(&p.key)
-            {
-                provided.insert(key.clone());
-                let prop_hint = expected_props.get(&key).map(|ep| ep.ty.clone());
-                let val_ty = self.infer_expr_with_hint(&p.value, prop_hint.as_ref());
-                if let Some(expected_prop) = expected_props.get(&key) {
-                    if !self.is_assignable(&val_ty, &expected_prop.ty) {
-                        self.error(
-                            p.value.span().start,
-                            format!(
-                                "Type '{}' is not assignable to property '{}' of type '{}'.",
-                                val_ty.display_name(),
-                                key,
-                                expected_prop.ty.display_name()
-                            ),
-                        );
+            match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    if let Some(key) = property_key_name(&p.key) {
+                        provided.insert(key.clone());
+                        let prop_hint = expected_props.get(&key).map(|ep| ep.ty.clone());
+                        let val_ty = self.infer_expr_with_hint(&p.value, prop_hint.as_ref());
+                        if let Some(expected_prop) = expected_props.get(&key) {
+                            if !self.is_assignable(&val_ty, &expected_prop.ty) {
+                                self.error(
+                                    p.value.span().start,
+                                    format!(
+                                        "Type '{}' is not assignable to property '{}' of type '{}'.",
+                                        val_ty.display_name(),
+                                        key,
+                                        expected_prop.ty.display_name()
+                                    ),
+                                );
+                            }
+                        } else {
+                            let candidates: Vec<&str> =
+                                expected_props.keys().map(String::as_str).collect();
+                            let hint = suggest_identifier(&key, candidates)
+                                .map(|(best, _)| format!(" Did you mean '{best}'?"))
+                                .unwrap_or_default();
+                            self.error(
+                                p.span.start,
+                                format!(
+                                    "Object literal may only specify known properties, and '{}' does not exist on type '{}'.{hint}",
+                                    key,
+                                    target.display_name()
+                                ),
+                            );
+                        }
+                    } else {
+                        if p.computed
+                            && let Some(expr_key) = p.key.as_expression()
+                        {
+                            self.infer_expr(expr_key);
+                        }
+                        self.infer_expr(&p.value);
                     }
-                } else {
-                    let candidates: Vec<&str> = expected_props.keys().map(String::as_str).collect();
-                    let hint = suggest_identifier(&key, candidates)
-                        .map(|(best, _)| format!(" Did you mean '{best}'?"))
-                        .unwrap_or_default();
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    let spread_ty = self.infer_expr(&spread.argument);
+                    match self.resolve_type(&spread_ty) {
+                        TsType::Object(spread_props) => {
+                            if spread_props.is_empty() {
+                                // `object` keyword without known keys doesn't guarantee required fields
+                            }
+                            for (s_key, s_prop) in spread_props {
+                                if !s_prop.optional {
+                                    provided.insert(s_key.clone());
+                                } else {
+                                    provided.remove(&s_key);
+                                }
+                                if let Some(expected_prop) = expected_props.get(&s_key) {
+                                    let opt_mismatch = s_prop.optional
+                                        && !expected_prop.optional
+                                        && !self
+                                            .is_assignable(&TsType::Undefined, &expected_prop.ty);
+                                    if !self.is_assignable(&s_prop.ty, &expected_prop.ty)
+                                        || opt_mismatch
+                                    {
+                                        let actual_disp = if opt_mismatch {
+                                            format!("{} | undefined", s_prop.ty.display_name())
+                                        } else {
+                                            s_prop.ty.display_name()
+                                        };
+                                        self.error(
+                                            spread.span.start,
+                                            format!(
+                                                "Type '{}' is not assignable to property '{}' of type '{}'.",
+                                                actual_disp,
+                                                s_key,
+                                                expected_prop.ty.display_name()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        TsType::Any => {
+                            saw_any_spread = true;
+                        }
+                        TsType::Named(n, _) if is_builtin_type_name(&n) => {
+                            saw_any_spread = true;
+                        }
+                        other => {
+                            self.error(
+                                spread.span.start,
+                                format!(
+                                    "Spread types may only be created from object types, got '{}'.",
+                                    other.display_name()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !saw_any_spread {
+            for (req_key, req_prop) in &expected_props {
+                if !req_prop.optional
+                    && !self.is_assignable(&TsType::Undefined, &req_prop.ty)
+                    && !provided.contains(req_key)
+                {
                     self.error(
-                        p.span.start,
+                        obj.span.start,
                         format!(
-                            "Object literal may only specify known properties, and '{}' does not exist on type '{}'.{hint}",
-                            key,
+                            "Property '{}' is missing in object literal for type '{}'.",
+                            req_key,
                             target.display_name()
                         ),
                     );
                 }
-            }
-        }
-        for (req_key, req_prop) in &expected_props {
-            if !req_prop.optional
-                && !self.is_assignable(&TsType::Undefined, &req_prop.ty)
-                && !provided.contains(req_key)
-            {
-                self.error(
-                    obj.span.start,
-                    format!(
-                        "Property '{}' is missing in object literal for type '{}'.",
-                        req_key,
-                        target.display_name()
-                    ),
-                );
             }
         }
     }
@@ -2072,30 +3069,39 @@ impl<'s> TypeChecker<'s> {
                 }
                 BindingPatternKind::AssignmentPattern(assign) => {
                     let default_ty = self.infer_expr(&assign.right).widen();
-                    if let BindingPatternKind::BindingIdentifier(id) = &assign.left.kind {
-                        let ty = param
-                            .pattern
-                            .type_annotation
-                            .as_ref()
-                            .or(assign.left.type_annotation.as_ref())
-                            .map(|ann| self.parse_ts_type(&ann.type_annotation))
-                            .unwrap_or(default_ty);
-                        self.declare_var(id.name.to_string(), ty, false, param.span.start, true);
-                    }
+                    let ty = param
+                        .pattern
+                        .type_annotation
+                        .as_ref()
+                        .or(assign.left.type_annotation.as_ref())
+                        .map(|ann| self.parse_ts_type(&ann.type_annotation))
+                        .unwrap_or(default_ty);
+                    self.declare_binding_pattern(&assign.left, &ty, false, true);
                 }
-                _ => {}
+                _ => {
+                    let ty = param
+                        .pattern
+                        .type_annotation
+                        .as_ref()
+                        .map(|ann| self.parse_ts_type(&ann.type_annotation))
+                        .unwrap_or(TsType::Any);
+                    self.declare_binding_pattern(
+                        &param.pattern,
+                        &ty,
+                        false,
+                        param.pattern.type_annotation.is_some(),
+                    );
+                }
             }
         }
-        if let Some(rest) = &func.params.rest
-            && let BindingPatternKind::BindingIdentifier(id) = &rest.argument.kind
-        {
+        if let Some(rest) = &func.params.rest {
             let ty = rest
                 .argument
                 .type_annotation
                 .as_ref()
                 .map(|ann| self.parse_ts_type(&ann.type_annotation))
                 .unwrap_or_else(|| TsType::Array(Box::new(TsType::Any)));
-            self.declare_var(id.name.to_string(), ty, false, rest.span.start, true);
+            self.declare_binding_pattern(&rest.argument, &ty, false, true);
         }
 
         let ret_ty = (*sig.return_type).clone();
@@ -2136,8 +3142,33 @@ impl<'s> TypeChecker<'s> {
             .cloned()
             .map(TsType::TypeParam)
             .collect();
-        // Verify `implements` contracts.
+        // Verify `extends` and `implements` contracts.
         if let Some(TsType::Object(class_props)) = self.types.get(&class_name).cloned() {
+            if let Some((parent_name, parent_args)) = self.class_parents.get(&class_name).cloned()
+                && let Some(parent_ty) = self.types.get(&parent_name).cloned()
+            {
+                let inst_parent = self.generic_type_params.get(&parent_name).map_or_else(
+                    || parent_ty.clone(),
+                    |tp| parent_ty.substitute(tp, &parent_args),
+                );
+                if let TsType::Object(parent_props) = inst_parent {
+                    let parent_disp = TsType::Named(parent_name, parent_args).display_name();
+                    for (member_name, class_prop) in &class_props {
+                        if let Some(parent_prop) = parent_props.get(member_name)
+                            && !self.is_assignable(&class_prop.ty, &parent_prop.ty)
+                        {
+                            self.error(
+                                class.span.start,
+                                format!(
+                                    "Class '{class_name}' incorrectly extends base class '{parent_disp}': member '{member_name}' has type '{}', expected '{}'.",
+                                    class_prop.ty.display_name(),
+                                    parent_prop.ty.display_name()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
             for imp in &class.implements {
                 let iface_name = ts_type_name_to_string(&imp.expression);
                 let iface_args: Vec<TsType> = imp
@@ -2165,7 +3196,10 @@ impl<'s> TypeChecker<'s> {
                                 );
                             }
                             Some(class_prop) => {
-                                if !self.is_assignable(&class_prop.ty, &iface_prop.ty) {
+                                if !self.is_assignable(&class_prop.ty, &iface_prop.ty)
+                                    || (class_prop.optional
+                                        && !self.is_assignable(&TsType::Undefined, &iface_prop.ty))
+                                {
                                     self.error(
                                         class.span.start,
                                         format!(
@@ -2233,6 +3267,217 @@ impl<'s> TypeChecker<'s> {
         out
     }
 
+    fn infer_arrow_function(
+        &mut self,
+        arrow: &ArrowFunctionExpression<'_>,
+        contextual_sig: Option<&TsFunctionSig>,
+    ) -> TsType {
+        let inherited_tparams: Vec<String> = if arrow.type_parameters.is_none() {
+            contextual_sig
+                .map(|cs| cs.type_params.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.push_type_param_names(&inherited_tparams);
+        let explicit_tparams = self.push_type_params(arrow.type_parameters.as_ref());
+        let mut sig =
+            self.parse_function_params_and_return(&arrow.params, arrow.return_type.as_ref());
+        sig.type_params = if !explicit_tparams.is_empty() {
+            explicit_tparams.clone()
+        } else {
+            inherited_tparams.clone()
+        };
+        if let Some(cs) = contextual_sig {
+            for (idx, param) in arrow.params.items.iter().enumerate() {
+                if param.pattern.type_annotation.is_none()
+                    && let Some(ctx_ty) = cs.params.get(idx).or(cs.rest_param.as_deref())
+                    && let Some(slot) = sig.params.get_mut(idx)
+                {
+                    *slot = ctx_ty.clone();
+                }
+            }
+            if let Some(rest) = &arrow.params.rest
+                && rest.argument.type_annotation.is_none()
+                && let Some(ctx_rest) = &cs.rest_param
+            {
+                sig.rest_param = Some(ctx_rest.clone());
+            }
+        }
+        self.push_scope();
+        for (idx, param) in arrow.params.items.iter().enumerate() {
+            let param_ty = sig.params.get(idx).cloned().unwrap_or(TsType::Any);
+            match &param.pattern.kind {
+                BindingPatternKind::BindingIdentifier(id) => {
+                    self.declare_var(
+                        id.name.to_string(),
+                        param_ty,
+                        false,
+                        param.span.start,
+                        param.pattern.type_annotation.is_some() || contextual_sig.is_some(),
+                    );
+                }
+                BindingPatternKind::AssignmentPattern(assign) => {
+                    let default_ty = self.infer_expr(&assign.right).widen();
+                    let ty = if param_ty == TsType::Any {
+                        default_ty
+                    } else {
+                        param_ty
+                    };
+                    self.declare_binding_pattern(&assign.left, &ty, false, true);
+                }
+                _ => {
+                    self.declare_binding_pattern(&param.pattern, &param_ty, false, true);
+                }
+            }
+        }
+        if let Some(rest) = &arrow.params.rest {
+            let elem_ty = sig.rest_param.as_deref().cloned().unwrap_or(TsType::Any);
+            self.declare_binding_pattern(
+                &rest.argument,
+                &TsType::Array(Box::new(elem_ty)),
+                false,
+                true,
+            );
+        }
+        let ctx_ret_hint = if arrow.return_type.is_some() {
+            Some((*sig.return_type).clone())
+        } else {
+            contextual_sig.map(|cs| (*cs.return_type).clone())
+        };
+        if arrow.expression {
+            if let Some(Statement::ExpressionStatement(expr_stmt)) = arrow.body.statements.first() {
+                let body_ty =
+                    self.infer_expr_with_hint(&expr_stmt.expression, ctx_ret_hint.as_ref());
+                if arrow.return_type.is_some() {
+                    if !self.is_assignable(&body_ty, &sig.return_type) {
+                        self.error(
+                            expr_stmt.span.start,
+                            format!(
+                                "Type '{}' is not assignable to return type '{}'.",
+                                body_ty.display_name(),
+                                sig.return_type.display_name()
+                            ),
+                        );
+                    }
+                } else {
+                    sig.return_type = Box::new(if contextual_sig.is_some() {
+                        body_ty
+                    } else {
+                        body_ty.widen()
+                    });
+                }
+            }
+        } else {
+            let ret_ty = ctx_ret_hint.unwrap_or_else(|| (*sig.return_type).clone());
+            let has_explicit_ret = arrow.return_type.is_some();
+            self.return_stack.push((ret_ty.clone(), false));
+            for stmt in &arrow.body.statements {
+                self.check_statement(stmt, false);
+            }
+            let (_, saw_return) = self.return_stack.pop().unwrap();
+            if has_explicit_ret
+                && !matches!(
+                    ret_ty,
+                    TsType::Void | TsType::Any | TsType::Unknown | TsType::Undefined
+                )
+                && !self.is_assignable(&TsType::Undefined, &ret_ty)
+                && !saw_return
+                && !body_always_throws(&arrow.body.statements)
+            {
+                self.error(
+                    arrow.span.start,
+                    format!(
+                        "Function declared with return type '{}' must return a value.",
+                        ret_ty.display_name()
+                    ),
+                );
+            }
+            if !has_explicit_ret && contextual_sig.is_some() {
+                sig.return_type = Box::new(ret_ty);
+            }
+        }
+        self.pop_scope();
+        self.pop_type_params(&explicit_tparams);
+        self.pop_type_params(&inherited_tparams);
+        TsType::Function(sig)
+    }
+
+    fn combine_logical_and(&self, left: &TsType, right: &TsType) -> TsType {
+        let resolved_left = self.resolve_type(left);
+        if resolved_left == TsType::Any {
+            return TsType::Any;
+        }
+        let mut outcomes = Vec::new();
+        let mut can_be_truthy = false;
+        collect_and_outcomes(&resolved_left, &mut outcomes, &mut can_be_truthy);
+        if can_be_truthy {
+            outcomes.push(right.clone());
+        }
+        simplify_union(outcomes)
+    }
+
+    fn combine_logical_or(&self, left: &TsType, right: &TsType) -> TsType {
+        let resolved_left = self.resolve_type(left);
+        if resolved_left == TsType::Any {
+            return TsType::Any;
+        }
+        let mut outcomes = Vec::new();
+        let mut can_be_falsy = false;
+        collect_or_outcomes(&resolved_left, left, &mut outcomes, &mut can_be_falsy);
+        if can_be_falsy {
+            outcomes.push(right.clone());
+        }
+        simplify_union(outcomes)
+    }
+
+    fn combine_nullish_coalesce(&self, left: &TsType, right: &TsType) -> TsType {
+        let resolved_left = self.resolve_type(left);
+        if resolved_left == TsType::Any {
+            return TsType::Any;
+        }
+        let mut outcomes = Vec::new();
+        let mut can_be_nullish = false;
+        collect_non_nullish(&resolved_left, left, &mut outcomes, &mut can_be_nullish);
+        if can_be_nullish || outcomes.is_empty() {
+            outcomes.push(right.clone());
+        }
+        simplify_union(outcomes)
+    }
+
+    fn collect_call_args(
+        &mut self,
+        arguments: &[Argument<'_>],
+        non_generic_sig: Option<&TsFunctionSig>,
+    ) -> Vec<CallArg> {
+        let mut out = Vec::with_capacity(arguments.len());
+        let mut saw_spread = false;
+        for (idx, arg) in arguments.iter().enumerate() {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    saw_spread = true;
+                    let ty = self.infer_expr(&spread.argument);
+                    out.push(CallArg::Spread(spread.span.start, ty));
+                }
+                _ => {
+                    if let Some(e) = arg.as_expression() {
+                        let hint = if saw_spread {
+                            non_generic_sig.and_then(|s| s.rest_param.as_deref())
+                        } else {
+                            non_generic_sig
+                                .and_then(|s| s.params.get(idx).or(s.rest_param.as_deref()))
+                        };
+                        out.push(CallArg::Single(
+                            e.span().start,
+                            self.infer_expr_with_hint(e, hint),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn infer_expr_inner(&mut self, expr: &Expression<'_>) -> TsType {
         match expr {
             Expression::NumericLiteral(n) => TsType::LiteralNumber(n.value.to_string()),
@@ -2280,36 +3525,91 @@ impl<'s> TypeChecker<'s> {
             Expression::ArrayExpression(arr) => {
                 let mut elem_types = Vec::new();
                 for el in &arr.elements {
-                    if let Some(e) = el.as_expression() {
-                        elem_types.push(self.infer_expr(e).widen());
+                    match el {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            let spread_ty = self.infer_expr(&spread.argument);
+                            match self.resolve_type(&spread_ty) {
+                                TsType::Array(inner) => elem_types.push(inner.widen()),
+                                TsType::Tuple(items) => {
+                                    elem_types.push(self.tuple_union_element_type(&items).widen());
+                                }
+                                TsType::Any => elem_types.push(TsType::Any),
+                                other => {
+                                    self.error(
+                                        spread.span.start,
+                                        format!(
+                                            "Spread element must have an array or tuple type, got '{}'.",
+                                            other.display_name()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(e) = el.as_expression() {
+                                elem_types.push(self.infer_expr(e).widen());
+                            }
+                        }
                     }
                 }
                 if elem_types.is_empty() {
                     TsType::Array(Box::new(TsType::Any))
                 } else {
-                    let first = elem_types[0].clone();
-                    if elem_types.iter().all(|t| t == &first) {
-                        TsType::Array(Box::new(first))
-                    } else {
-                        TsType::Array(Box::new(TsType::Union(elem_types)))
-                    }
+                    TsType::Array(Box::new(simplify_union(elem_types)))
                 }
             }
             Expression::ObjectExpression(obj) => {
                 let mut props = BTreeMap::new();
                 for prop in &obj.properties {
-                    if let ObjectPropertyKind::ObjectProperty(p) = prop
-                        && let Some(key) = property_key_name(&p.key)
-                    {
-                        let ty = self.infer_expr(&p.value).widen();
-                        props.insert(
-                            key,
-                            TsPropertySig {
-                                ty,
-                                optional: false,
-                                readonly: false,
-                            },
-                        );
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            if let Some(key) = property_key_name(&p.key) {
+                                let ty = self.infer_expr(&p.value).widen();
+                                props.insert(
+                                    key,
+                                    TsPropertySig {
+                                        ty,
+                                        optional: false,
+                                        readonly: false,
+                                    },
+                                );
+                            } else {
+                                if p.computed
+                                    && let Some(expr_key) = p.key.as_expression()
+                                {
+                                    self.infer_expr(expr_key);
+                                }
+                                self.infer_expr(&p.value);
+                            }
+                        }
+                        ObjectPropertyKind::SpreadProperty(spread) => {
+                            let spread_ty = self.infer_expr(&spread.argument);
+                            match self.resolve_type(&spread_ty) {
+                                TsType::Object(spread_props) => {
+                                    for (k, sp) in spread_props {
+                                        props.insert(
+                                            k,
+                                            TsPropertySig {
+                                                ty: sp.ty,
+                                                optional: sp.optional,
+                                                readonly: false,
+                                            },
+                                        );
+                                    }
+                                }
+                                TsType::Any => {}
+                                TsType::Named(n, _) if is_builtin_type_name(&n) => {}
+                                other => {
+                                    self.error(
+                                        spread.span.start,
+                                        format!(
+                                            "Spread types may only be created from object types, got '{}'.",
+                                            other.display_name()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 TsType::Object(props)
@@ -2342,6 +3642,15 @@ impl<'s> TypeChecker<'s> {
                 let arg = match &up.argument {
                     SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
                         self.lookup_var(id.name.as_str()).unwrap_or(TsType::Any)
+                    }
+                    SimpleAssignmentTarget::StaticMemberExpression(mem) => {
+                        self.infer_expr(&mem.object);
+                        TsType::Any
+                    }
+                    SimpleAssignmentTarget::ComputedMemberExpression(comp) => {
+                        self.infer_expr(&comp.object);
+                        self.infer_expr(&comp.expression);
+                        TsType::Any
                     }
                     _ => TsType::Any,
                 };
@@ -2480,14 +3789,9 @@ impl<'s> TypeChecker<'s> {
                     let left = acc;
                     let right = self.infer_expr(rhs);
                     acc = match operator {
-                        LogicalOperator::And => right,
-                        LogicalOperator::Or | LogicalOperator::Coalesce => {
-                            if left == right {
-                                left
-                            } else {
-                                TsType::Union(vec![left, right])
-                            }
-                        }
+                        LogicalOperator::And => self.combine_logical_and(&left, &right),
+                        LogicalOperator::Or => self.combine_logical_or(&left, &right),
+                        LogicalOperator::Coalesce => self.combine_nullish_coalesce(&left, &right),
                     };
                 }
                 acc
@@ -2496,7 +3800,7 @@ impl<'s> TypeChecker<'s> {
                 self.infer_expr(&cond.test);
                 let c = self.infer_expr(&cond.consequent);
                 let a = self.infer_expr(&cond.alternate);
-                if c == a { c } else { TsType::Union(vec![c, a]) }
+                simplify_union(vec![c, a])
             }
             Expression::AssignmentExpression(assign) => {
                 let rhs = self.infer_expr(&assign.right);
@@ -2670,25 +3974,25 @@ impl<'s> TypeChecker<'s> {
                 match self.resolve_type(&obj_ty) {
                     TsType::Array(elem) => match prop_name {
                         "length" => TsType::Number,
-                        "push" => TsType::Function(TsFunctionSig {
+                        "push" | "unshift" => TsType::Function(TsFunctionSig {
                             type_params: Vec::new(),
-                            params: vec![*elem],
+                            params: Vec::new(),
                             min_params: 0,
-                            has_rest: true,
+                            rest_param: Some(elem),
                             return_type: Box::new(TsType::Number),
                         }),
                         "pop" | "shift" => TsType::Function(TsFunctionSig {
                             type_params: Vec::new(),
                             params: Vec::new(),
                             min_params: 0,
-                            has_rest: false,
+                            rest_param: None,
                             return_type: Box::new(TsType::Union(vec![*elem, TsType::Undefined])),
                         }),
                         "join" => TsType::Function(TsFunctionSig {
                             type_params: Vec::new(),
                             params: vec![TsType::String],
                             min_params: 0,
-                            has_rest: false,
+                            rest_param: None,
                             return_type: Box::new(TsType::String),
                         }),
                         _ => TsType::Any,
@@ -2700,7 +4004,7 @@ impl<'s> TypeChecker<'s> {
                                 type_params: Vec::new(),
                                 params: Vec::new(),
                                 min_params: 0,
-                                has_rest: true,
+                                rest_param: Some(Box::new(TsType::Any)),
                                 return_type: Box::new(TsType::String),
                             })
                         }
@@ -2708,7 +4012,11 @@ impl<'s> TypeChecker<'s> {
                     },
                     TsType::Object(props) if !props.is_empty() => {
                         if let Some(sig) = props.get(prop_name) {
-                            sig.ty.clone()
+                            if sig.optional {
+                                simplify_union(vec![sig.ty.clone(), TsType::Undefined])
+                            } else {
+                                sig.ty.clone()
+                            }
                         } else {
                             let candidates: Vec<&str> = props.keys().map(String::as_str).collect();
                             let hint = suggest_identifier(prop_name, candidates)
@@ -2756,11 +4064,9 @@ impl<'s> TypeChecker<'s> {
                         if let Expression::NumericLiteral(n) = &comp.expression
                             && n.value >= 0.0
                         {
-                            elems.get(n.value as usize).cloned().unwrap_or(TsType::Any)
-                        } else if elems.is_empty() {
-                            TsType::Any
+                            self.tuple_element_at(&elems, n.value as usize)
                         } else {
-                            TsType::Union(elems)
+                            self.tuple_union_element_type(&elems)
                         }
                     }
                     TsType::Named(name, args) if name == "Record" && args.len() == 2 => {
@@ -2791,23 +4097,13 @@ impl<'s> TypeChecker<'s> {
                     TsType::Function(raw_sig) if raw_sig.type_params.is_empty() => Some(raw_sig),
                     _ => None,
                 };
-                let mut arg_types = Vec::with_capacity(call.arguments.len());
-                for (idx, arg) in call.arguments.iter().enumerate() {
-                    if let Some(e) = arg.as_expression() {
-                        let hint = non_generic_sig.and_then(|s| {
-                            s.params
-                                .get(idx)
-                                .or_else(|| if s.has_rest { s.params.last() } else { None })
-                        });
-                        arg_types.push((e.span().start, self.infer_expr_with_hint(e, hint)));
-                    }
-                }
+                let arg_types = self.collect_call_args(&call.arguments, non_generic_sig);
                 if let TsType::Function(raw_sig) = resolved_callee {
                     let sig = if !raw_sig.type_params.is_empty() {
                         let targs = if !explicit_targs.is_empty() {
                             explicit_targs
                         } else {
-                            infer_generic_args(&raw_sig, &arg_types)
+                            self.infer_generic_args(&raw_sig, &arg_types)
                         };
                         let tp = raw_sig.type_params.clone();
                         let mut inst = TsFunctionSig {
@@ -2831,12 +4127,16 @@ impl<'s> TypeChecker<'s> {
                     .as_ref()
                     .map(|ta| ta.params.iter().map(|t| self.parse_ts_type(t)).collect())
                     .unwrap_or_default();
-                let mut arg_types = Vec::with_capacity(new_expr.arguments.len());
-                for arg in &new_expr.arguments {
-                    if let Some(e) = arg.as_expression() {
-                        arg_types.push((e.span().start, self.infer_expr(e)));
-                    }
-                }
+                let non_generic_ctor = match &new_expr.callee {
+                    Expression::Identifier(id) => self
+                        .constructors
+                        .get(id.name.as_str())
+                        .filter(|s| s.type_params.is_empty())
+                        .cloned(),
+                    _ => None,
+                };
+                let arg_types =
+                    self.collect_call_args(&new_expr.arguments, non_generic_ctor.as_ref());
                 if let Expression::Identifier(id) = &new_expr.callee {
                     let name = id.name.as_str();
                     if let Some(raw_sig) = self.constructors.get(name).cloned() {
@@ -2844,7 +4144,7 @@ impl<'s> TypeChecker<'s> {
                             let targs = if !explicit_targs.is_empty() {
                                 explicit_targs.clone()
                             } else {
-                                infer_generic_args(&raw_sig, &arg_types)
+                                self.infer_generic_args(&raw_sig, &arg_types)
                             };
                             let tp = raw_sig.type_params.clone();
                             let inst = TsFunctionSig {
@@ -2869,64 +4169,13 @@ impl<'s> TypeChecker<'s> {
                 }
                 TsType::Any
             }
-            Expression::ArrowFunctionExpression(arrow) => {
-                let arrow_tparams = self.push_type_params(arrow.type_parameters.as_ref());
-                let mut sig = self
-                    .parse_function_params_and_return(&arrow.params, arrow.return_type.as_ref());
-                sig.type_params = arrow_tparams.clone();
-                self.push_scope();
-                for param in &arrow.params.items {
-                    if let BindingPatternKind::BindingIdentifier(id) = &param.pattern.kind {
-                        let ty = param
-                            .pattern
-                            .type_annotation
-                            .as_ref()
-                            .map(|ann| self.parse_ts_type(&ann.type_annotation))
-                            .unwrap_or(TsType::Any);
-                        self.declare_var(
-                            id.name.to_string(),
-                            ty,
-                            false,
-                            param.span.start,
-                            param.pattern.type_annotation.is_some(),
-                        );
-                    }
-                }
-                if arrow.expression {
-                    if let Some(Statement::ExpressionStatement(expr_stmt)) =
-                        arrow.body.statements.first()
-                    {
-                        let body_ty = self.infer_expr(&expr_stmt.expression);
-                        if arrow.return_type.is_some() {
-                            if !self.is_assignable(&body_ty, &sig.return_type) {
-                                self.error(
-                                    expr_stmt.span.start,
-                                    format!(
-                                        "Type '{}' is not assignable to return type '{}'.",
-                                        body_ty.display_name(),
-                                        sig.return_type.display_name()
-                                    ),
-                                );
-                            }
-                        } else {
-                            sig.return_type = Box::new(body_ty.widen());
-                        }
-                    }
-                } else {
-                    let ret_ty = (*sig.return_type).clone();
-                    self.return_stack.push((ret_ty, false));
-                    for stmt in &arrow.body.statements {
-                        self.check_statement(stmt, false);
-                    }
-                    self.return_stack.pop();
-                }
-                self.pop_scope();
-                self.pop_type_params(&arrow_tparams);
-                TsType::Function(sig)
-            }
+            Expression::ArrowFunctionExpression(arrow) => self.infer_arrow_function(arrow, None),
             Expression::FunctionExpression(func) => {
-                let sig =
+                let fn_tparams = self.push_type_params(func.type_parameters.as_ref());
+                let mut sig =
                     self.parse_function_params_and_return(&func.params, func.return_type.as_ref());
+                self.pop_type_params(&fn_tparams);
+                sig.type_params = fn_tparams;
                 self.check_function(func);
                 TsType::Function(sig)
             }
@@ -2946,11 +4195,17 @@ impl<'s> TypeChecker<'s> {
 
     fn check_jsx_element(&mut self, jsx: &JSXElement<'_>) {
         for attr in &jsx.opening_element.attributes {
-            if let JSXAttributeItem::Attribute(a) = attr
-                && let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
-                && let Some(expr) = container.expression.as_expression()
-            {
-                self.infer_expr(expr);
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
+                        && let Some(expr) = container.expression.as_expression()
+                    {
+                        self.infer_expr(expr);
+                    }
+                }
+                JSXAttributeItem::SpreadAttribute(spread) => {
+                    self.infer_expr(&spread.argument);
+                }
             }
         }
         for child in &jsx.children {
@@ -2975,34 +4230,171 @@ impl<'s> TypeChecker<'s> {
         }
     }
 
-    fn check_call_arguments(
-        &mut self,
-        call_span: u32,
-        sig: &TsFunctionSig,
-        args: &[(u32, TsType)],
-    ) {
+    fn infer_generic_args(&self, sig: &TsFunctionSig, args: &[CallArg]) -> Vec<TsType> {
+        let mut inferred = BTreeMap::new();
+        let mut pos = 0usize;
+        for arg in args {
+            match arg {
+                CallArg::Single(_, arg_ty) => {
+                    if let Some(param_ty) = sig.params.get(pos).or(sig.rest_param.as_deref()) {
+                        unify_type_param(param_ty, arg_ty, &mut inferred);
+                    }
+                    pos += 1;
+                }
+                CallArg::Spread(_, spread_ty) => match self.resolve_type(spread_ty) {
+                    TsType::Tuple(elems) => {
+                        for el in elems {
+                            if el.rest {
+                                let elem_ty = self.tuple_rest_elem_type(&el.ty);
+                                if let Some(param_ty) =
+                                    sig.params.get(pos).or(sig.rest_param.as_deref())
+                                {
+                                    unify_type_param(param_ty, &elem_ty, &mut inferred);
+                                }
+                            } else {
+                                if let Some(param_ty) =
+                                    sig.params.get(pos).or(sig.rest_param.as_deref())
+                                {
+                                    unify_type_param(param_ty, &el.ty, &mut inferred);
+                                }
+                                pos += 1;
+                            }
+                        }
+                    }
+                    TsType::Array(elem_ty) => {
+                        if let Some(param_ty) = sig.params.get(pos).or(sig.rest_param.as_deref()) {
+                            unify_type_param(param_ty, &elem_ty, &mut inferred);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        sig.type_params
+            .iter()
+            .map(|tp| inferred.remove(tp).unwrap_or(TsType::Any))
+            .collect()
+    }
+
+    fn report_arity_error(&mut self, call_span: u32, sig: &TsFunctionSig, actual_count: usize) {
         let max_params = sig.params.len();
-        if args.len() < sig.min_params || (!sig.has_rest && args.len() > max_params) {
-            let expected_str = if sig.min_params == max_params && !sig.has_rest {
-                format!("{}", sig.min_params)
-            } else if sig.has_rest {
-                format!("at least {}", sig.min_params)
-            } else {
-                format!("{}-{}", sig.min_params, max_params)
-            };
-            self.error(
-                call_span,
-                format!(
-                    "Expected {expected_str} argument(s), but got {}.",
-                    args.len()
-                ),
-            );
+        let expected_str = if sig.min_params == max_params && !sig.has_rest() {
+            format!("{}", sig.min_params)
+        } else if sig.has_rest() {
+            format!("at least {}", sig.min_params)
+        } else {
+            format!("{}-{}", sig.min_params, max_params)
+        };
+        self.error(
+            call_span,
+            format!("Expected {expected_str} argument(s), but got {actual_count}."),
+        );
+    }
+
+    fn check_call_arguments(&mut self, call_span: u32, sig: &TsFunctionSig, args: &[CallArg]) {
+        let max_params = sig.params.len();
+        let mut min_args = 0usize;
+        let mut max_args: Option<usize> = Some(0);
+        let mut type_checks: Vec<(u32, TsType, TsType)> = Vec::new();
+        let mut saw_invalid_spread = false;
+
+        for arg in args {
+            match arg {
+                CallArg::Single(span, arg_ty) => {
+                    let cur_idx = max_args.unwrap_or(min_args);
+                    if let Some(param_ty) = sig.params.get(cur_idx).or(sig.rest_param.as_deref()) {
+                        type_checks.push((*span, arg_ty.clone(), param_ty.clone()));
+                    }
+                    min_args += 1;
+                    if let Some(m) = &mut max_args {
+                        *m += 1;
+                    }
+                }
+                CallArg::Spread(span, spread_ty) => match self.resolve_type(spread_ty) {
+                    TsType::Tuple(elems) => {
+                        for el in elems {
+                            if el.rest {
+                                let elem_ty = self.tuple_rest_elem_type(&el.ty);
+                                for p_ty in sig.params.iter().skip(min_args) {
+                                    type_checks.push((*span, elem_ty.clone(), p_ty.clone()));
+                                }
+                                if let Some(rest_ty) = sig.rest_param.as_deref() {
+                                    type_checks.push((*span, elem_ty, rest_ty.clone()));
+                                }
+                                max_args = None;
+                            } else {
+                                let cur_idx = max_args.unwrap_or(min_args);
+                                if let Some(param_ty) =
+                                    sig.params.get(cur_idx).or(sig.rest_param.as_deref())
+                                {
+                                    type_checks.push((*span, el.ty, param_ty.clone()));
+                                }
+                                if !el.optional {
+                                    min_args += 1;
+                                }
+                                if let Some(m) = &mut max_args {
+                                    *m += 1;
+                                }
+                            }
+                        }
+                    }
+                    TsType::Array(elem_ty) => {
+                        for p_ty in sig.params.iter().skip(min_args) {
+                            type_checks.push((*span, (*elem_ty).clone(), p_ty.clone()));
+                        }
+                        if let Some(rest_ty) = sig.rest_param.as_deref() {
+                            type_checks.push((*span, *elem_ty, rest_ty.clone()));
+                        }
+                        max_args = None;
+                    }
+                    TsType::Any => {
+                        min_args = min_args.max(sig.min_params);
+                        max_args = None;
+                    }
+                    other => {
+                        saw_invalid_spread = true;
+                        self.error(
+                            *span,
+                            format!(
+                                "Spread argument must have an array or tuple type, got '{}'.",
+                                other.display_name()
+                            ),
+                        );
+                    }
+                },
+            }
+        }
+
+        if saw_invalid_spread {
             return;
         }
-        for ((arg_span, arg_ty), param_ty) in args.iter().zip(sig.params.iter()) {
-            if !self.is_assignable(arg_ty, param_ty) {
+        if min_args < sig.min_params {
+            self.report_arity_error(call_span, sig, min_args);
+            return;
+        }
+        if !sig.has_rest() {
+            match max_args {
+                Some(m) if m > max_params => {
+                    self.report_arity_error(call_span, sig, m);
+                    return;
+                }
+                None => {
+                    self.error(
+                        call_span,
+                        format!(
+                            "A spread argument must either have a tuple type or be passed to a rest parameter (expected {max_params} argument(s))."
+                        ),
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        for (arg_span, arg_ty, param_ty) in type_checks {
+            if !self.is_assignable(&arg_ty, &param_ty) {
                 self.error(
-                    *arg_span,
+                    arg_span,
                     format!(
                         "Argument of type '{}' is not assignable to parameter of type '{}'.",
                         arg_ty.display_name(),
@@ -3014,6 +4406,198 @@ impl<'s> TypeChecker<'s> {
     }
 }
 
+enum CallArg {
+    Single(u32, TsType),
+    Spread(u32, TsType),
+}
+
+fn simplify_union(parts: Vec<TsType>) -> TsType {
+    let mut flat = Vec::new();
+    for p in parts {
+        match p {
+            TsType::Union(inner) => {
+                for item in inner {
+                    if !flat.contains(&item) {
+                        flat.push(item);
+                    }
+                }
+            }
+            TsType::Never => {}
+            other => {
+                if !flat.contains(&other) {
+                    flat.push(other);
+                }
+            }
+        }
+    }
+    if flat.contains(&TsType::Any) {
+        return TsType::Any;
+    }
+    // Collapse literal subtypes when the wider primitive is already present.
+    let has_num = flat.contains(&TsType::Number);
+    let has_str = flat.contains(&TsType::String);
+    let has_bool = flat.contains(&TsType::Boolean);
+    flat.retain(|t| match t {
+        TsType::LiteralNumber(_) => !has_num,
+        TsType::LiteralString(_) => !has_str,
+        TsType::LiteralBoolean(_) => !has_bool,
+        _ => true,
+    });
+    if flat.contains(&TsType::LiteralBoolean(true)) && flat.contains(&TsType::LiteralBoolean(false))
+    {
+        flat.retain(|t| !matches!(t, TsType::LiteralBoolean(_)));
+        if !flat.contains(&TsType::Boolean) {
+            flat.push(TsType::Boolean);
+        }
+    }
+    match flat.len() {
+        0 => TsType::Never,
+        1 => flat.into_iter().next().unwrap(),
+        _ => TsType::Union(flat),
+    }
+}
+
+fn collect_and_outcomes(ty: &TsType, outcomes: &mut Vec<TsType>, can_be_truthy: &mut bool) {
+    match ty {
+        TsType::Union(parts) => {
+            for p in parts {
+                collect_and_outcomes(p, outcomes, can_be_truthy);
+            }
+        }
+        TsType::Boolean => {
+            outcomes.push(TsType::LiteralBoolean(false));
+            *can_be_truthy = true;
+        }
+        TsType::LiteralBoolean(false) => outcomes.push(TsType::LiteralBoolean(false)),
+        TsType::LiteralBoolean(true) => *can_be_truthy = true,
+        TsType::Number => {
+            outcomes.push(TsType::LiteralNumber("0".into()));
+            *can_be_truthy = true;
+        }
+        TsType::LiteralNumber(n) => {
+            if n == "0" || n == "-0" {
+                outcomes.push(TsType::LiteralNumber(n.clone()));
+            } else {
+                *can_be_truthy = true;
+            }
+        }
+        TsType::String => {
+            outcomes.push(TsType::LiteralString(String::new()));
+            *can_be_truthy = true;
+        }
+        TsType::LiteralString(s) => {
+            if s.is_empty() {
+                outcomes.push(TsType::LiteralString(String::new()));
+            } else {
+                *can_be_truthy = true;
+            }
+        }
+        TsType::Null => outcomes.push(TsType::Null),
+        TsType::Undefined | TsType::Void => outcomes.push(TsType::Undefined),
+        TsType::Never => {}
+        TsType::Unknown | TsType::TypeParam(_) => {
+            outcomes.push(ty.clone());
+            *can_be_truthy = true;
+        }
+        TsType::Any => {
+            outcomes.push(TsType::Any);
+            *can_be_truthy = true;
+        }
+        // Objects, arrays, tuples, functions, and class instances are always truthy in JS.
+        TsType::Object(_)
+        | TsType::Array(_)
+        | TsType::Tuple(_)
+        | TsType::Function(_)
+        | TsType::Named(_, _)
+        | TsType::Intersection(_) => {
+            *can_be_truthy = true;
+        }
+    }
+}
+
+fn collect_or_outcomes(
+    resolved: &TsType,
+    original: &TsType,
+    outcomes: &mut Vec<TsType>,
+    can_be_falsy: &mut bool,
+) {
+    match resolved {
+        TsType::Union(parts) => {
+            for p in parts {
+                collect_or_outcomes(p, p, outcomes, can_be_falsy);
+            }
+        }
+        TsType::Boolean => {
+            outcomes.push(TsType::LiteralBoolean(true));
+            *can_be_falsy = true;
+        }
+        TsType::LiteralBoolean(false) => *can_be_falsy = true,
+        TsType::LiteralBoolean(true) => outcomes.push(TsType::LiteralBoolean(true)),
+        TsType::Number => {
+            outcomes.push(TsType::Number);
+            *can_be_falsy = true;
+        }
+        TsType::LiteralNumber(n) => {
+            if n == "0" || n == "-0" {
+                *can_be_falsy = true;
+            } else {
+                outcomes.push(TsType::LiteralNumber(n.clone()));
+            }
+        }
+        TsType::String => {
+            outcomes.push(TsType::String);
+            *can_be_falsy = true;
+        }
+        TsType::LiteralString(s) => {
+            if s.is_empty() {
+                *can_be_falsy = true;
+            } else {
+                outcomes.push(TsType::LiteralString(s.clone()));
+            }
+        }
+        TsType::Null | TsType::Undefined | TsType::Void => *can_be_falsy = true,
+        TsType::Never => {}
+        TsType::Unknown | TsType::TypeParam(_) => {
+            outcomes.push(original.clone());
+            *can_be_falsy = true;
+        }
+        TsType::Any => {
+            outcomes.push(TsType::Any);
+            *can_be_falsy = true;
+        }
+        TsType::Object(_)
+        | TsType::Array(_)
+        | TsType::Tuple(_)
+        | TsType::Function(_)
+        | TsType::Named(_, _)
+        | TsType::Intersection(_) => {
+            outcomes.push(original.clone());
+        }
+    }
+}
+
+fn collect_non_nullish(
+    resolved: &TsType,
+    original: &TsType,
+    outcomes: &mut Vec<TsType>,
+    can_be_nullish: &mut bool,
+) {
+    match resolved {
+        TsType::Union(parts) => {
+            for p in parts {
+                collect_non_nullish(p, p, outcomes, can_be_nullish);
+            }
+        }
+        TsType::Null | TsType::Undefined | TsType::Void => *can_be_nullish = true,
+        TsType::Unknown | TsType::TypeParam(_) | TsType::Any => {
+            outcomes.push(original.clone());
+            *can_be_nullish = true;
+        }
+        TsType::Never => {}
+        _ => outcomes.push(original.clone()),
+    }
+}
+
 fn unify_type_param(param: &TsType, actual: &TsType, inferred: &mut BTreeMap<String, TsType>) {
     match (param, actual) {
         (TsType::TypeParam(name), ty) => {
@@ -3022,6 +4606,11 @@ fn unify_type_param(param: &TsType, actual: &TsType, inferred: &mut BTreeMap<Str
             }
         }
         (TsType::Array(pe), TsType::Array(ae)) => unify_type_param(pe, ae, inferred),
+        (TsType::Tuple(pt), TsType::Tuple(at)) => {
+            for (pe, ae) in pt.iter().zip(at.iter()) {
+                unify_type_param(&pe.ty, &ae.ty, inferred);
+            }
+        }
         (TsType::Named(pn, pa), TsType::Named(an, aa)) if pn == an => {
             for (p, a) in pa.iter().zip(aa.iter()) {
                 unify_type_param(p, a, inferred);
@@ -3031,27 +4620,29 @@ fn unify_type_param(param: &TsType, actual: &TsType, inferred: &mut BTreeMap<Str
             for (p, a) in ps.params.iter().zip(asig.params.iter()) {
                 unify_type_param(p, a, inferred);
             }
+            if let (Some(pr), Some(ar)) = (ps.rest_param.as_deref(), asig.rest_param.as_deref()) {
+                unify_type_param(pr, ar, inferred);
+            }
             unify_type_param(&ps.return_type, &asig.return_type, inferred);
         }
         _ => {}
     }
 }
 
-fn infer_generic_args(sig: &TsFunctionSig, args: &[(u32, TsType)]) -> Vec<TsType> {
-    let mut inferred = BTreeMap::new();
-    for (param_ty, (_, arg_ty)) in sig.params.iter().zip(args.iter()) {
-        unify_type_param(param_ty, arg_ty, &mut inferred);
-    }
-    sig.type_params
-        .iter()
-        .map(|tp| inferred.remove(tp).unwrap_or(TsType::Any))
-        .collect()
-}
-
 fn body_always_throws(stmts: &[Statement<'_>]) -> bool {
     stmts
         .iter()
         .any(|s| matches!(s, Statement::ThrowStatement(_)))
+}
+
+fn expr_to_type_name(expr: &Expression<'_>) -> Option<String> {
+    match expr {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::StaticMemberExpression(mem) => {
+            expr_to_type_name(&mem.object).map(|left| format!("{left}.{}", mem.property.name))
+        }
+        _ => None,
+    }
 }
 
 fn ts_type_name_to_string(name: &TSTypeName<'_>) -> String {
@@ -3107,6 +4698,24 @@ pub fn check_typescript_program(
                 .generic_type_params
                 .entry(t_name.clone())
                 .or_insert_with(|| tp.clone());
+        }
+        for (c_name, parent) in &exp.class_parents {
+            checker
+                .class_parents
+                .entry(c_name.clone())
+                .or_insert_with(|| parent.clone());
+        }
+        for (c_name, ifaces) in &exp.class_interfaces {
+            checker
+                .class_interfaces
+                .entry(c_name.clone())
+                .or_insert_with(|| ifaces.clone());
+        }
+        for (i_name, exts) in &exp.interface_extends {
+            checker
+                .interface_extends
+                .entry(i_name.clone())
+                .or_insert_with(|| exts.clone());
         }
     }
 

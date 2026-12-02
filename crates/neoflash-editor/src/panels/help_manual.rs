@@ -14,7 +14,7 @@ use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use neoflash_ui::{
     Icon, TextStyle,
     components::{
-        self as c, Badge, BadgeType, Button, DialogHeader, Search, Surface,
+        self as c, Badge, BadgeType, Button, DialogHeader, Surface,
         brushes::{BrushStroke, brush_stroke_sample},
         canvas::{
             AnchorState, GuideState, MotionHandleState, MotionKeyState, Orientation, SelectionKind,
@@ -1275,7 +1275,12 @@ impl crate::app::Editor {
                     reference && rest - badge_w - more_w - 2.0 * gap >= metrics::field_m();
                 let search_w = (rest - more_w - gap - if show_badge { badge_w + gap } else { 0.0 })
                     .max(metrics::field_num());
-                let search = bar.add(Search::new(&mut state.query, &placeholder).width(search_w));
+                let search = super::dialog_helpers::show_search_field(
+                    &mut bar,
+                    &mut state.query,
+                    &placeholder,
+                    Some(search_w),
+                );
                 let search_edit = search.id.with("edit");
                 if std::mem::take(&mut state.focus_search) {
                     bar.memory_mut(|m| m.request_focus(search_edit));

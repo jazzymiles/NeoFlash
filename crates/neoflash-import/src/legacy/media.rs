@@ -598,17 +598,23 @@ fn wrap_pcm_wav_with_limit(
     Ok(wav)
 }
 
-fn decode_flash_adpcm(
-    primary: &[u8],
-    channels: u16,
-    sample_rate_hz: u32,
-    scale_44: u64,
-    sample_count: u32,
-    short_read: bool,
+fn adpcm_bits_needed(frames: usize, adpcm_bits: usize, ch_count: usize) -> usize {
+    if frames == 0 {
+        return 0;
+    }
+    let subblocks = (frames - 1) / 4096 + 1;
+    let delta_frames = frames - subblocks;
+    2 + subblocks * 22 * ch_count + delta_frames * adpcm_bits * ch_count
+}
+
+fn decode_flash_adpcm_block_into_pcm(
+    block: &[u8],
+    ch_count: usize,
+    target_frames: Option<usize>,
     max_output_bytes: usize,
-) -> Result<DecodedBinarySound> {
-    let ch_count = usize::from(channels);
-    let mut bits = MsbBitReader::new(primary);
+    pcm: &mut Vec<u8>,
+) -> Result<(usize, bool)> {
+    let mut bits = MsbBitReader::new(block);
     if bits.remaining_bits() < 2 + 22 * ch_count {
         return Err(error(
             "fla_sound_truncated",
@@ -627,17 +633,6 @@ fn decode_flash_adpcm(
     let sign_mask = 1usize << (adpcm_bits - 1);
     let mag_mask = sign_mask - 1;
     let frame_pcm_bytes = ch_count * 2;
-    let max_pcm_bytes = max_output_bytes.saturating_sub(44);
-    let bounded_hint = primary.len().saturating_mul(10).min(max_pcm_bytes);
-    let reserve = if sample_count > 0 {
-        (sample_count as usize)
-            .saturating_mul(frame_pcm_bytes)
-            .min(bounded_hint)
-    } else {
-        bounded_hint
-    };
-    let mut pcm = Vec::with_capacity(reserve);
-    let target_frames = (sample_count > 0).then_some(sample_count as usize);
     let mut decoded_frames = 0usize;
     let mut truncated_bitstream = false;
 
@@ -674,7 +669,10 @@ fn decode_flash_adpcm(
                 break 'blocks;
             }
             if bits.remaining_bits() < adpcm_bits * ch_count {
-                if target_frames.is_some() || bits.remaining_bits() >= 8 {
+                if target_frames.is_some()
+                    || bits.remaining_bits() >= 8
+                    || (ch_count == 2 && bits.remaining_bits() >= adpcm_bits)
+                {
                     truncated_bitstream = true;
                 }
                 break 'blocks;
@@ -708,6 +706,39 @@ fn decode_flash_adpcm(
         }
     }
 
+    Ok((decoded_frames, truncated_bitstream))
+}
+
+fn decode_flash_adpcm(
+    primary: &[u8],
+    channels: u16,
+    sample_rate_hz: u32,
+    scale_44: u64,
+    sample_count: u32,
+    short_read: bool,
+    max_output_bytes: usize,
+) -> Result<DecodedBinarySound> {
+    let ch_count = usize::from(channels);
+    let frame_pcm_bytes = ch_count * 2;
+    let max_pcm_bytes = max_output_bytes.saturating_sub(44);
+    let bounded_hint = primary.len().saturating_mul(10).min(max_pcm_bytes);
+    let reserve = if sample_count > 0 {
+        (sample_count as usize)
+            .saturating_mul(frame_pcm_bytes)
+            .min(bounded_hint)
+    } else {
+        bounded_hint
+    };
+    let mut pcm = Vec::with_capacity(reserve);
+    let target_frames = (sample_count > 0).then_some(sample_count as usize);
+    let (decoded_frames, truncated_bitstream) = decode_flash_adpcm_block_into_pcm(
+        primary,
+        ch_count,
+        target_frames,
+        max_output_bytes,
+        &mut pcm,
+    )?;
+
     let wav = wrap_pcm_wav_with_limit(&pcm, channels, sample_rate_hz, 16, max_output_bytes)?;
     let duration_44 = (decoded_frames as u64)
         .saturating_mul(scale_44)
@@ -718,6 +749,72 @@ fn decode_flash_adpcm(
         bytes: wav,
         duration_44,
         short_read: short_read || truncated_bitstream,
+    })
+}
+
+pub(crate) fn decode_swf_adpcm_stream_blocks(
+    blocks: &[Vec<u8>],
+    channels: u16,
+    sample_rate_hz: u32,
+    scale_44: u64,
+    avg_sample_count: u16,
+    budget_truncated: bool,
+    max_output_bytes: usize,
+) -> Result<DecodedBinarySound> {
+    let ch_count = usize::from(channels);
+    let total_raw: usize = blocks.iter().map(Vec::len).sum();
+    let max_pcm_bytes = max_output_bytes.saturating_sub(44);
+    let mut pcm = Vec::with_capacity(total_raw.saturating_mul(8).min(max_pcm_bytes));
+    let mut total_frames = 0usize;
+    let mut any_truncated = budget_truncated;
+
+    for block in blocks {
+        if block.is_empty() {
+            continue;
+        }
+        let target_frames = if avg_sample_count > 0 && block.len() >= 3 {
+            let adpcm_bits = usize::from(block[0] >> 6) + 2;
+            let avg = usize::from(avg_sample_count);
+            (adpcm_bits_needed(avg, adpcm_bits, ch_count).div_ceil(8) == block.len()).then_some(avg)
+        } else {
+            None
+        };
+        match decode_flash_adpcm_block_into_pcm(
+            block,
+            ch_count,
+            target_frames,
+            max_output_bytes,
+            &mut pcm,
+        ) {
+            Ok((frames, trunc)) => {
+                total_frames += frames;
+                any_truncated |= trunc;
+            }
+            Err(err) if err.code == "fla_sound_truncated" => {
+                any_truncated = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if pcm.is_empty() || total_frames == 0 {
+        return Err(error(
+            "fla_sound_truncated",
+            0,
+            "ADPCM SoundStreamBlock stream ends before decoding any complete audio frame.",
+        ));
+    }
+
+    let wav = wrap_pcm_wav_with_limit(&pcm, channels, sample_rate_hz, 16, max_output_bytes)?;
+    let duration_44 = (total_frames as u64)
+        .saturating_mul(scale_44)
+        .min(u64::from(u32::MAX)) as u32;
+    Ok(DecodedBinarySound {
+        media_type: "audio/wav",
+        extension: "wav",
+        bytes: wav,
+        duration_44,
+        short_read: any_truncated,
     })
 }
 

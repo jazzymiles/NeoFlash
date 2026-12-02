@@ -23,14 +23,96 @@ impl Editor {
         }
     }
 
+    /// Fast `O(N)` Stage color match query backed by `ProjectColorCache` (`ED-38`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn find_editable_targets_with_color(&self, color: Color) -> Vec<SelectionTarget> {
+        if color[3] == 0 {
+            return Vec::new();
+        }
+        let Some(sym) = self.project.symbol(self.symbol_id()) else {
+            return Vec::new();
+        };
+        let editable = self.editable_targets();
+        if editable.is_empty() {
+            return Vec::new();
+        }
+        let mut editable_by_pair: HashMap<(&str, &str), &SelectionTarget> =
+            HashMap::with_capacity(editable.len());
+        for t in &editable {
+            editable_by_pair.insert((t.layer.as_str(), t.element.as_str()), t);
+        }
+        let mut cache = neoflash_core::ProjectColorCache::new(&self.project);
+        let mut matched = Vec::new();
+        for layer in &sym.timeline.layers {
+            let Some(key) = layer.key_at(self.frame) else {
+                continue;
+            };
+            let side_index = neoflash_core::KeyframeColorSideIndex::new(key);
+            for el in &key.elements {
+                let Some(&target) = editable_by_pair.get(&(layer.id.as_str(), el.id.as_str()))
+                else {
+                    continue;
+                };
+                if cache.indexed_element_uses_color(&side_index, el, color) {
+                    matched.push(target.clone());
+                }
+            }
+        }
+        matched
+    }
+
+    /// Collect all visible colors across the current Stage selection in one cached pass (`ED-38`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn collect_selected_element_colors(&self) -> HashSet<Color> {
+        let Some(sym) = self.project.symbol(self.symbol_id()) else {
+            return HashSet::new();
+        };
+        if self.selection.is_empty() || self.selection.symbol != self.symbol_id() {
+            return HashSet::new();
+        }
+        let selected_pairs: HashSet<(&str, &str)> = self
+            .selection
+            .targets
+            .iter()
+            .map(|t| (t.layer.as_str(), t.element.as_str()))
+            .collect();
+        let mut cache = neoflash_core::ProjectColorCache::new(&self.project);
+        let mut out = HashSet::new();
+        for layer in &sym.timeline.layers {
+            let Some(key) = layer.key_at(self.frame) else {
+                continue;
+            };
+            for el in &key.elements {
+                if selected_pairs.contains(&(layer.id.as_str(), el.id.as_str())) {
+                    out.extend(neoflash_core::collect_element_colors_with_cache(
+                        key, el, &mut cache,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn bitmap_fill_section_ui(&mut self, ui: &mut egui::Ui) {
         let nf = neoflash_ui::palette(ui.ctx());
         let mut selected_tile = self.authoring_modify.drawing_bitmap_fill.unwrap_or(0);
-        let lock_id = egui::Id::new("nf2-color-bitmap-lock-fill");
-        let mut lock_fill = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(lock_id))
-            .unwrap_or(false);
+        let custom_res_name: Option<String> = self
+            .authoring_modify
+            .drawing_bitmap_resource_id
+            .as_deref()
+            .and_then(|rid| {
+                let res = self
+                    .project
+                    .resources
+                    .iter()
+                    .find(|r| r.id == rid && r.is_image())?;
+                let file_name = std::path::Path::new(&res.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())?;
+                let expected_tile = format!("tile_{}.png", selected_tile + 1);
+                (!file_name.eq_ignore_ascii_case(&expected_tile)).then(|| file_name.to_owned())
+            });
+        let mut lock_fill = self.authoring_modify.bitmap_lock_fill;
         let tile = |h: f32, s: f32| -> (egui::Color32, egui::Color32) {
             (hsv(h, s, 0.85, 1.0).into(), hsv(h, s, 0.35, 1.0).into())
         };
@@ -57,7 +139,7 @@ impl Editor {
                             radial: false,
                         },
                     );
-                    let selected = selected_tile == idx;
+                    let selected = custom_res_name.is_none() && selected_tile == idx;
                     let (w, color) = if selected {
                         (2.0_f32, nf.accent_default)
                     } else {
@@ -80,15 +162,15 @@ impl Editor {
         }
         ui.horizontal(|ui| {
             if ui.add(Button::new("Import…").icon(i16::PLUS)).clicked() {
-                self.authoring_modify.drawing_bitmap_fill = Some(selected_tile);
-                let _ = self.apply_bitmap_swatch_tile(selected_tile);
+                self.import_bitmap_fill_dialog();
             }
             if ui
                 .add(IconButton::new(i16::LOCK_FILL, "Lock fill").selected(lock_fill))
                 .clicked()
             {
                 lock_fill = !lock_fill;
-                ui.ctx().data_mut(|d| d.insert_temp(lock_id, lock_fill));
+                self.authoring_modify.bitmap_lock_fill = lock_fill;
+                self.authoring_tools.brush_lock_fill = lock_fill;
             }
             caption_label(ui, "Lock fill");
         });
@@ -98,13 +180,11 @@ impl Editor {
             .iter()
             .filter(|r| r.is_image())
             .count();
+        let default_tile_name = format!("tile_{}.png", selected_tile + 1);
+        let active_name = custom_res_name.as_deref().unwrap_or(&default_tile_name);
         caption_label(
             ui,
-            &format!(
-                "tile_{}.png · {} bitmap resource(s) · tiles across selection",
-                selected_tile + 1,
-                img_count
-            ),
+            &format!("{active_name} · {img_count} bitmap resource(s) · tiles across selection"),
         );
     }
 
@@ -227,6 +307,7 @@ impl Editor {
                 }
                 Some(WellAction::DefaultBlackWhite) => {
                     self.authoring_modify.drawing_bitmap_fill = None;
+                    self.authoring_modify.drawing_bitmap_resource_id = None;
                     self.reset_default_paints();
                     return;
                 }
@@ -242,7 +323,9 @@ impl Editor {
             } else {
                 self.authoring_modify.drawing_fill_gradient.clone()
             };
-            let has_bitmap = !stroke_active && self.authoring_modify.drawing_bitmap_fill.is_some();
+            let has_bitmap = !stroke_active
+                && (self.authoring_modify.drawing_bitmap_fill.is_some()
+                    || self.authoring_modify.drawing_bitmap_resource_id.is_some());
             let current_mode = classify_fill_type(active_color, active_grad.as_ref(), has_bitmap);
             if let Some(new_mode) = fill_type_select(ui, current_mode, stroke_active) {
                 self.set_drawing_fill_type(stroke_active, new_mode);
@@ -313,11 +396,11 @@ impl Editor {
 
         let (fill, fill_grad, stroke, stroke_grad, width) = self.contextual_paints();
         let supports_stroke = values.iter().any(|value| value.supports_stroke);
-        let mixed_fill = values
+        let _mixed_fill = values
             .iter()
             .filter(|v| v.has_fill)
             .any(|v| v.fill != fill || v.fill_gradient != fill_grad);
-        let mixed_stroke = values
+        let _mixed_stroke = values
             .iter()
             .filter(|v| v.has_stroke)
             .any(|v| v.stroke != stroke || v.stroke_gradient != stroke_grad);
@@ -352,6 +435,7 @@ impl Editor {
                 }
                 Some(WellAction::DefaultBlackWhite) => {
                     self.authoring_modify.drawing_bitmap_fill = None;
+                    self.authoring_modify.drawing_bitmap_resource_id = None;
                     self.reset_default_paints();
                     return;
                 }
@@ -366,6 +450,7 @@ impl Editor {
             };
             let has_bitmap = !stroke_active
                 && (self.authoring_modify.drawing_bitmap_fill.is_some()
+                    || self.authoring_modify.drawing_bitmap_resource_id.is_some()
                     || targets.iter().any(|(t, _)| self.target_has_bitmap_fill(t)));
             let current_mode = classify_fill_type(active_color, active_grad.as_ref(), has_bitmap);
             if let Some(new_mode) = fill_type_select(ui, current_mode, stroke_active) {
@@ -481,27 +566,84 @@ impl Editor {
                                 return None;
                             }
                             let previous = paints(&element.kind)?;
-                            let old_fill = if !stroke_active && (mixed_fill || previous.0 != fill) {
-                                [
-                                    new_fill[0].wrapping_add(1),
-                                    new_fill[1],
-                                    new_fill[2],
-                                    new_fill[3].wrapping_add(1),
-                                ]
-                            } else {
-                                fill
-                            };
-                            let old_stroke =
-                                if stroke_active && (mixed_stroke || previous.1 != stroke) {
-                                    [
-                                        new_stroke[0].wrapping_add(1),
-                                        new_stroke[1],
-                                        new_stroke[2],
-                                        new_stroke[3].wrapping_add(1),
-                                    ]
+                            let before_kind = element.kind.clone();
+                            let fill_rgb_changed = !stroke_active && fill[..3] != new_fill[..3];
+                            let fill_alpha_changed = !stroke_active && fill[3] != new_fill[3];
+                            let stroke_rgb_changed =
+                                stroke_active && stroke[..3] != new_stroke[..3];
+                            let stroke_alpha_changed = stroke_active && stroke[3] != new_stroke[3];
+                            let eff_new_fill = [
+                                if fill_rgb_changed {
+                                    new_fill[0]
                                 } else {
-                                    stroke
-                                };
+                                    previous.0[0]
+                                },
+                                if fill_rgb_changed {
+                                    new_fill[1]
+                                } else {
+                                    previous.0[1]
+                                },
+                                if fill_rgb_changed {
+                                    new_fill[2]
+                                } else {
+                                    previous.0[2]
+                                },
+                                if fill_alpha_changed {
+                                    new_fill[3]
+                                } else {
+                                    previous.0[3]
+                                },
+                            ];
+                            let old_fill = [
+                                if fill_rgb_changed {
+                                    eff_new_fill[0].wrapping_add(1)
+                                } else {
+                                    previous.0[0]
+                                },
+                                eff_new_fill[1],
+                                eff_new_fill[2],
+                                if fill_alpha_changed {
+                                    eff_new_fill[3].wrapping_add(1)
+                                } else {
+                                    previous.0[3]
+                                },
+                            ];
+                            let eff_new_stroke = [
+                                if stroke_rgb_changed {
+                                    new_stroke[0]
+                                } else {
+                                    previous.1[0]
+                                },
+                                if stroke_rgb_changed {
+                                    new_stroke[1]
+                                } else {
+                                    previous.1[1]
+                                },
+                                if stroke_rgb_changed {
+                                    new_stroke[2]
+                                } else {
+                                    previous.1[2]
+                                },
+                                if stroke_alpha_changed {
+                                    new_stroke[3]
+                                } else {
+                                    previous.1[3]
+                                },
+                            ];
+                            let old_stroke = [
+                                if stroke_rgb_changed {
+                                    eff_new_stroke[0].wrapping_add(1)
+                                } else {
+                                    previous.1[0]
+                                },
+                                eff_new_stroke[1],
+                                eff_new_stroke[2],
+                                if stroke_alpha_changed {
+                                    eff_new_stroke[3].wrapping_add(1)
+                                } else {
+                                    previous.1[3]
+                                },
+                            ];
                             let changed = edit_paints(
                                 &mut element.kind,
                                 (
@@ -514,16 +656,20 @@ impl Editor {
                                     previous.2,
                                 ),
                                 (
-                                    if !stroke_active { new_fill } else { previous.0 },
+                                    if !stroke_active {
+                                        eff_new_fill
+                                    } else {
+                                        previous.0
+                                    },
                                     if stroke_active {
-                                        new_stroke
+                                        eff_new_stroke
                                     } else {
                                         previous.1
                                     },
                                     previous.2,
                                 ),
                             );
-                            changed.then_some((target, element))
+                            (changed && element.kind != before_kind).then_some((target, element))
                         })
                         .collect();
                     self.apply_modified(changes, Some(control));
@@ -875,9 +1021,12 @@ pub(super) fn color_mixer_ui(
                 ui.data_mut(|d| d.insert_temp(color_picker_toggle(), true));
             }
             let w = ui.available_width();
-            let cf = ColorField::new(&mut field_c32, field_label)
-                .width(w)
-                .show(ui);
+            let cf = crate::paint_controls::show_safe_color_field(
+                ui,
+                &mut field_c32,
+                field_label,
+                Some(w),
+            );
             if cf.swatch_clicked {
                 ui.data_mut(|d| d.insert_temp(color_picker_toggle(), true));
             }
@@ -936,9 +1085,8 @@ pub(super) fn color_mixer_ui(
             ui.data_mut(|d| d.insert_temp(color_picker_toggle(), true));
         }
         let w = ui.available_width();
-        let cf = ColorField::new(&mut field_c32, field_label)
-            .width(w)
-            .show(ui);
+        let cf =
+            crate::paint_controls::show_safe_color_field(ui, &mut field_c32, field_label, Some(w));
         if cf.response.changed() {
             let prev = *color;
             *color = field_c32.to_srgba_unmultiplied();

@@ -269,44 +269,31 @@ impl Emitter<'_> {
         if name == "arguments" {
             return "__nfArgumentsValue".into();
         }
+        let resolved = self.analysis.resolve(self.scope, name);
+        let unshadowed = resolved.is_none();
         if self.as3
             && matches!(name, "Number" | "int" | "uint" | "Boolean")
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && self.analysis.context.core_type(name)
         {
             return format!("__nfNumericClass({name:?})");
         }
-        if self.as3
-            && name == "Class"
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
+        if self.as3 && name == "Class" && unshadowed && self.analysis.context.core_type(name) {
             return "__nfClassMetaclass".into();
         }
-        if self.as3
-            && name == "Function"
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
+        if self.as3 && name == "Function" && unshadowed && self.analysis.context.core_type(name) {
             return "__nfFunctionClass".into();
         }
-        if self.as3
-            && is_error_type(name)
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
+        if self.as3 && is_error_type(name) && unshadowed && self.analysis.context.core_type(name) {
             return format!("__nfErrorClass({name:?}, true)");
         }
         if self.as3
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && let Some(uri) = self.analysis.context.namespaces.get(name)
         {
             return format!("__nfXML.namespace(undefined, {uri:?})");
         }
-        if name == "Math"
-            && self.analysis.resolve(self.scope, name).is_none()
-            && !self.analysis.context.types.contains_key(name)
-        {
+        if name == "Math" && unshadowed && !self.analysis.context.types.contains_key(name) {
             return format!("__nfMath({})", self.as3);
         }
         if !self.as3
@@ -314,40 +301,35 @@ impl Emitter<'_> {
                 name,
                 "setInterval" | "setTimeout" | "clearInterval" | "clearTimeout"
             )
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && !self.analysis.context.functions.contains_key(name)
         {
             return format!("__nfLegacy.{name}");
         }
         if !self.as3
             && is_as2_frame_global(name)
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && !self.analysis.context.types.contains_key(name)
         {
             return format!("__nfLegacy.{name}.bind({})", self.legacy_receiver());
         }
-        if self.analysis.resolve(self.scope, name).is_none() && (!self.as3 && name == "getTimer") {
+        if unshadowed && (!self.as3 && name == "getTimer") {
             return "__nfProgram.type(\"flash.utils.getTimer\")".into();
         }
-        if self.analysis.resolve(self.scope, name).is_none()
-            && let Some(path) = self.analysis.context.functions.get(name)
-        {
+        if unshadowed && let Some(path) = self.analysis.context.functions.get(name) {
             return format!("__nfProgram.type({path:?})");
         }
         if !self.as3
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && let Some(level) = parse_as2_level(name)
         {
             return format!("__nfLegacy.level({level})");
         }
-        if !self.as3
-            && self.analysis.resolve(self.scope, name).is_none()
-            && is_as2_global_prop(name)
-        {
+        if !self.as3 && unshadowed && is_as2_global_prop(name) {
             return format!("__nfLegacy.globalPropRef({name:?}).get()");
         }
         if !self.as3
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && (matches!(
                 name,
                 "Key"
@@ -403,31 +385,21 @@ impl Emitter<'_> {
         }
         if self.as3
             && !self.analysis.context.project
-            && self.analysis.resolve(self.scope, name).is_none()
+            && unshadowed
             && (is_as3_wave7_type(name) || name == "flash")
         {
             return format!("__nfWave7Class({name:?})");
         }
-        if self
-            .analysis
-            .resolve(self.scope, name)
+        if resolved
             .is_some_and(|(id, binding)| id == 0 && binding.kind == scope::BindingKind::Field)
             && let Some(owner) = self.analysis.context.static_members.get(name)
         {
             return format!("__nfProgram.type({owner:?}).{name}");
         }
-        if !self.as3
-            && name == "Boolean"
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
+        if !self.as3 && name == "Boolean" && unshadowed && self.analysis.context.core_type(name) {
             return "__nfBoolean2".into();
         }
-        if !self.as3
-            && name == "Number"
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
+        if !self.as3 && name == "Number" && unshadowed && self.analysis.context.core_type(name) {
             return if self.legacy_case() {
                 "__nfNumber1"
             } else {
@@ -435,9 +407,7 @@ impl Emitter<'_> {
             }
             .into();
         }
-        if self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.utility_function(name, self.as3)
-        {
+        if unshadowed && self.analysis.context.utility_function(name, self.as3) {
             return if self.as3 {
                 format!("__nfUriFunctions.{name}")
             } else {
@@ -451,18 +421,13 @@ impl Emitter<'_> {
                 .into()
             };
         }
-        if name == "Object"
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
+        if name == "Object" && unshadowed && self.analysis.context.core_type(name) {
             return format!("__nfObjectClass({})", self.as3);
         }
-        if self.analysis.resolve(self.scope, name).is_none() && matches!(name, "Array" | "String") {
+        if unshadowed && matches!(name, "Array" | "String") {
             return format!("__nf{name}Class({})", self.as3);
         }
-        if self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.intrinsic_type(name, self.as3)
-        {
+        if unshadowed && self.analysis.context.intrinsic_type(name, self.as3) {
             return if matches!(name, "XML" | "XMLList" | "XMLNode" | "Namespace" | "QName") {
                 format!("__nfXMLClass({name:?}, {})", self.as3)
             } else if name == "JSON" {
@@ -479,21 +444,13 @@ impl Emitter<'_> {
         {
             return format!("__nfProgram.superView({class:?}, __nfFrame)");
         }
-        if self.analysis.resolve(self.scope, name).is_none()
-            && let Some(qname) = self.analysis.context.types.get(name)
-        {
+        if unshadowed && let Some(qname) = self.analysis.context.types.get(name) {
             if !self.as3 && qname == "flash.external.ExternalInterface" {
                 return "__nfLegacy.ExternalInterface".into();
             }
             return format!("__nfProgram.type({qname:?})");
         }
-        if self.as3
-            && self.analysis.resolve(self.scope, name).is_none()
-            && let Some(uri) = self.analysis.context.namespaces.get(name)
-        {
-            return format!("(__nfXML?.namespace?.({name:?}, {uri:?}) ?? {uri:?})");
-        }
-        if name == "parseInt" && self.analysis.resolve(self.scope, name).is_none() {
+        if name == "parseInt" && unshadowed {
             return if self.as3 {
                 "__nfParseInt3"
             } else {
@@ -501,21 +458,10 @@ impl Emitter<'_> {
             }
             .into();
         }
-        if let Some((id, binding)) = self.analysis.resolve(self.scope, name)
+        if let Some((id, binding)) = resolved
             && id != 0
         {
             return binding.canonical.clone();
-        }
-        if self.as3
-            && self.analysis.resolve(self.scope, name).is_none()
-            && self.analysis.context.core_type(name)
-        {
-            if name == "Function" {
-                return "__nfFunctionClass".into();
-            }
-            if name == "Class" {
-                return "__nfClassMetaclass".into();
-            }
         }
         if name == "this" || (is_global(name) && !is_timeline_method(name) && name != "trace") {
             name.into()
@@ -928,11 +874,8 @@ impl Emitter<'_> {
                     .as_ref()
                     .map_or_else(|| "undefined".into(), |ns| self.expression(ns));
                 let local_expr = self.expression(local);
-                let selector = format!(
-                    "((__nfNamespace,__nfLocal)=>__nfXML.selector(__nfLocal,__nfNamespace,{attribute},{descendant}))({ns_expr}, {local_expr})"
-                );
                 Some(format!(
-                    "__nfXmlOrProxySelectRef({}, ()=>{selector}, {ns_expr}, {local_expr}, {attribute}, {descendant}, {})",
+                    "__nfXmlOrProxySelectRef({}, {ns_expr}, {local_expr}, {attribute}, {descendant}, {})",
                     self.expression(base),
                     self.as3
                 ))
@@ -947,9 +890,6 @@ impl Emitter<'_> {
                     .as_ref()
                     .map_or_else(|| "undefined".into(), |ns| self.expression(ns));
                 let local_expr = self.expression(local);
-                let selector = format!(
-                    "((__nfNamespace,__nfLocal)=>__nfXML.selector(__nfLocal,__nfNamespace,{attribute},{descendant}))({ns_expr}, {local_expr})"
-                );
                 let targets = self
                     .with_targets
                     .iter()
@@ -958,7 +898,7 @@ impl Emitter<'_> {
                     .collect::<Vec<_>>()
                     .join(",");
                 Some(format!(
-                    "__nfWithXmlAttr([{targets}], this, {selector}, {ns_expr}, {local_expr}, {attribute}, {descendant}{})",
+                    "__nfWithXmlAttr([{targets}], this, {ns_expr}, {local_expr}, {attribute}, {descendant}{})",
                     self.caller_argument()
                 ))
             }

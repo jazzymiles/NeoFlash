@@ -1,43 +1,521 @@
 {
   "assets": {
     "linux-x64": {
+      "bytes": 153175100,
       "ffmpeg": "ffmpeg",
       "ffmpeg_sha256": "384742b75419584d065bbf372613f9f7e8ccf22525b421c16a2ee679a78ee748",
       "ffprobe": "ffprobe",
       "ffprobe_sha256": "ae9051af68f52e7ad5706b442577689c74c02da618ca1590caf1ac7199f2931c",
       "name": "ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-gpl-9.0.tar.xz",
-      "bytes": 153175100,
       "sha256": "73e29a56974ae5a651133a04584c7483b21afe941e17dc91d79814a758b608d3"
     },
     "windows-x64": {
+      "bytes": 195110184,
       "ffmpeg": "ffmpeg.exe",
       "ffmpeg_sha256": "c930b63cb1ee8b7e2eaf9c15161160edd5c9acad34f0303b5855c8eb142a7e8d",
       "ffprobe": "ffprobe.exe",
       "ffprobe_sha256": "075848c1bbb8b4e2e0b0ecba06e8ad06c889a8902ed219d6a9f5758c417ca108",
       "name": "ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-9.0.zip",
-      "bytes": 195110184,
       "sha256": "693f3e224bc184b40524a62ca47526cfebaf2504414021b92fe75f677ad868b9"
     }
   },
   "btbn_build_repository": {
-    "archive_sha256": "3d82bbb1dd436116034bb4d945245e5550dff0d89db0094e9af90382527c2c17",
     "archive_bytes": 116910,
+    "archive_sha256": "3d82bbb1dd436116034bb4d945245e5550dff0d89db0094e9af90382527c2c17",
     "commit": "5031c6f1082414e53688d39e521849905071070d",
     "license_sha256": "c1b3cc7eec42bd9c4f6247169bb887b4a9bc904abfd2a7f7f9231ed357844993",
     "release_tag": "autobuild-2026-10-31-12-59"
   },
   "build_variant": "gpl-9.0-static",
-  "generated_dockerfiles": {
-    "linux64-gpl-9.0.Dockerfile": "5004aacebeca6cc370d53cb23227a62850190583f0198acd6697234dc90ade46",
-    "win64-gpl-9.0.Dockerfile": "18a3fa97b9c2b0476428c85be215b3fd8482bc8413881ba0d046fbba3521646d"
+  "dependency_sources": {
+    "10-glib_e8fabe008acef0d582fa2f400f8d038bfdefdb020a5305be521640905d286c93.tar.xz": {
+      "bytes": 15870488,
+      "sha256": "17d70894c2eab9e91ee5584fb4c7551f1b2b43332fdc5ac78509064d89358ad7"
+    },
+    "10-mingw-std-threads_f6fe5dc5a067e90cd8b37a748b33962ac2eb09f3b486b287265803070dbf02d2.tar.xz": {
+      "bytes": 86124,
+      "sha256": "454c47be105bca68e07336c9672b014dc54ddf3cdfb0fef8d8632ec6ccbe28e4"
+    },
+    "10-mingw_24cbc680568383841bd222adc2837abac54dbaae10a48d693b1db6b5dfbf1a66.tar.xz": {
+      "bytes": 71422332,
+      "sha256": "c91ed9153c34171791f95c9d67edd17075f98b64503bfa28e12f1288587b385f"
+    },
+    "10-xcbproto_aecb3156bc10c1a8bae6c1bb11f21b8d7f768876cddde7302804c9e8ffba7484.tar.xz": {
+      "bytes": 322436,
+      "sha256": "924ef40013e671501fe58ac45aa8191db05ab96fb8b2ad336fef9c75de3b2cb1"
+    },
+    "10-xorg-macros_4cc4d5b80fc71eb608dd47d9a2e05d5d724e1d7f93cb06a56141d73e90108378.tar.xz": {
+      "bytes": 67528,
+      "sha256": "b9670c362bcebf77e22eab8a37b722c26eaa8daf1dbd5e12ac56997410f7e5e7"
+    },
+    "10-xproto_1aeee7bbb0cf339d20d6f7dfc16ea02f54348663e781781e624ebec374c85e41.tar.xz": {
+      "bytes": 1831888,
+      "sha256": "174024a58b0779e37df0c055b74debe5e046a9a80ddcc1a9cd2e2116a49d4614"
+    },
+    "10-xtrans_b41af1c6913f15c4007f45375796b3cfe701cce8003bc6a1682f8f6952fea4c2.tar.xz": {
+      "bytes": 130980,
+      "sha256": "0f67790354d1a4ade0b3dec4e3a2a584d1587ac9723c32b494852a134494dbcf"
+    },
+    "20-cairo_b460be039dc49e1a252ad8a1ed08863785f51cdb1156ceb585ca590d4f98beea.tar.xz": {
+      "bytes": 77267348,
+      "sha256": "4c62f680a783479060bd473a4702dc8da95409871f462aeb1ad177c3762726b3"
+    },
+    "20-libiconv_5cfdda273e0d90c8ebbd56ec488ed825d5a08629242946e5c803e904ec4799e9.tar.xz": {
+      "bytes": 15660932,
+      "sha256": "4da738825810bba2f295df0550028008b852071af436bc3ecee1e8ba7e5d8449"
+    },
+    "20-libxau_8144e82dbddb1c5a8ac1ef670f5a78a7474aaf2dd418aebb50e572e40dbc5244.tar.xz": {
+      "bytes": 57900,
+      "sha256": "d54ae74aae1531eb34c84a4ce37938610b18233ac0977f3aca247c3b51272ebf"
+    },
+    "20-zlib_3920a76da49c086b9f37354e0bb0a6a510044659df4998517794e604d2902f09.tar.xz": {
+      "bytes": 2855724,
+      "sha256": "7549c110a4b66153476169092d4fcdd9b9b2db0be7a0a483d902e1ed18f08a74"
+    },
+    "25-fftw3_1581349d67a82ca37f45cb6245c51643a2a241f600236a7b0d4708d86e5268df.tar.xz": {
+      "bytes": 1154904,
+      "sha256": "553ed9c25275970bdb85205a111ef50b36500c40966b627f6a6ed6d8e1b9fa14"
+    },
+    "25-freetype_5a16600613e9e439bee5dc9b264bc7bf21441e14826bf85b2d5e6741b0e34a63.tar.xz": {
+      "bytes": 4649016,
+      "sha256": "841a829537f56507e712e34b9f1876223f7060f02b96b303303541d481ccd4a0"
+    },
+    "25-fribidi_e258538a3d99f7f5a112e5382876cae8e91ea462d6e64d9473b0e1b977b60dd3.tar.xz": {
+      "bytes": 2693960,
+      "sha256": "82c162c040e8201db0ec6ff6e07a5a169260165c808689b48af41962ee94b3b0"
+    },
+    "25-gmp_58d2f27cc7551d6c55d8c20a0a6564124ec31c9a1d7994140e784d6e6b010e6d.tar.xz": {
+      "bytes": 5581628,
+      "sha256": "5a13816c21979cb75c327d9a1eb11034f45247839a88c7166d3b22f2d5c8b256"
+    },
+    "25-libogg_bdea5ee518d129340be457dcc11c2cef63053ac3c827e71311caff1dd3c43339.tar.xz": {
+      "bytes": 501220,
+      "sha256": "223e886dbc20a55fc5af732c13ff20baec47a780040820403117a27051eba4fb"
+    },
+    "25-libpng_9229c4b3cd9d77ac3410e77a349c41b3ce2754474d4f80e3dfce30fa209b6c59.tar.xz": {
+      "bytes": 2089548,
+      "sha256": "bd68f01540f44c45ddbc3660ab1b5d9dc6ae7116c0acfe22e1520f7cb28126be"
+    },
+    "25-libxml2_57dbeec36fae049656e42f3007be0e79ba29833d7ce414357967b6c443bf01f2.tar.xz": {
+      "bytes": 4804244,
+      "sha256": "a7c03aba3aad3c000f7cf79e492aae95e106aebe0c6c21db208126355412411f"
+    },
+    "25-openssl_8c4985fba3e65ef5a4af4c0669169d8efe76f316f31578ac3c55e270e722d2c1.tar.xz": {
+      "bytes": 440547284,
+      "sha256": "2746a8e69fa937a8b805d81676ab2b152109113a316b14f04e5cc7d258f76c14"
+    },
+    "25-xz_a01bf7bd3df3bddf8aa5b83716d96d1c7b26cd444fd44c44a84297e13803e712.tar.xz": {
+      "bytes": 2602060,
+      "sha256": "6a5429494d2379c853991f29431b685dd3d33a8072995abf09df86da47c96050"
+    },
+    "30-libdvdcss_8e6c469595eeef1d2ca7962b68faabe5531518009472d449f700665a616bc66c.tar.xz": {
+      "bytes": 234128,
+      "sha256": "ba675946893c61026bb0114fa2ff8bc56ac4f08e49b53c43c74e0d1b543c07cb"
+    },
+    "30-libpciaccess_7e6e74a7ea243214bf8b5e16e9bdfe5b22f577c4daba8ee93b59b3e5dfa8c1ad.tar.xz": {
+      "bytes": 201556,
+      "sha256": "b61d088885c8540909f591fa9ea3c301431c5372d83464c7682b005d377d032b"
+    },
+    "30-libxcb_e78cc0b6487fa3ecc322f0597baffacca986ff88601f35dce32807d12d845013.tar.xz": {
+      "bytes": 338580,
+      "sha256": "dc17c9ec00d00a841bcd56086578806a49f6a15b45bac2c6d58d20a6a0a5ab2c"
+    },
+    "30-pango_0e38f603f51c8bd47e78e2c9a7b6e3d2ccaefae3f859cdcd1f745b256b6c4dde.tar.xz": {
+      "bytes": 4620540,
+      "sha256": "a2342bbec66dd7b21300bc3d0f982feb635e2380418173f585012725f3526738"
+    },
+    "35-fontconfig_7457daafc87c14bca377a8e6d45dfc39c72808aa06d2fe580e40b48023d4d1e1.tar.xz": {
+      "bytes": 1346796,
+      "sha256": "46c0500cefd0a08762a911282fd460787799e3e4b62072953d0d5cd1838e3454"
+    },
+    "40-libdrm_8704cddf087daeac8ce3e20f4802cf55e5a3484345df1107c0d3a8c92495176e.tar.xz": {
+      "bytes": 1121436,
+      "sha256": "879697d89dcb2857bde13e3d4afbe90f0bdd567ffff1ecee186d1f05a75d7456"
+    },
+    "40-libdvdread_05480a48c37dea2502d831aa7dd0b71c28c6d32cfabf95e0cbb16512fe45d8f0.tar.xz": {
+      "bytes": 295012,
+      "sha256": "ac05f6bf4e8783d7cda7d5b70cd1c16ea1b3fad2eee6641863627b992dffb6da"
+    },
+    "40-libx11_b505e74d9601ae59f1f15a8b305b11f51757460e2418d0a70922c48f99b001c1.tar.xz": {
+      "bytes": 4178024,
+      "sha256": "2a146ee2ccb5a5bbca3bab131dd58079cfb8f3dd1d3ced5003c083ac13c2f097"
+    },
+    "40-mbedtls_8dd146455b388b9a7236d83bb2904ff89bba41fa28da9af8a310fc01f4ff1b53.tar.xz": {
+      "bytes": 16278060,
+      "sha256": "b71e81a96e149a90e6af14ec222e088c5d2ee1328b998620a10522561c678a2d"
+    },
+    "40-vulkan-headers_ddc81d38d56ba4bdf4cec0219b9dde05a50af605e8990123796161c660bd920b.tar.xz": {
+      "bytes": 5460272,
+      "sha256": "4c27b2261cd497dcca133eb19c67dae4a65961d9e4030b605aa148f00246d3c4"
+    },
+    "45-brotli_da008dd34ecc38730c8326e365080f6e8df7d5e3318f9baa11640013a3c2a3c3.tar.xz": {
+      "bytes": 56071088,
+      "sha256": "25f02e5e094d0a5c65242554add6558c8c86fb696965efb2b16e8ce745009ac2"
+    },
+    "45-harfbuzz_bda4eaadc94e47205060109ae13e139ce86865c80d7166a6a99a65fceb75607d.tar.xz": {
+      "bytes": 49912328,
+      "sha256": "1d6b9bf1bd35b6d9ab13694c111bf9986e601eb1ab9e76ee6b4a4867d87f4848"
+    },
+    "45-lcms2_27eacdf84d36c11c81718d5dd6d380178c11eaff50511b1b8526eb3aa4924635.tar.xz": {
+      "bytes": 8153552,
+      "sha256": "fb740450270a295b4364c8cdcffbaf1eccb4ae7283dd44254f00cf9779ca6249"
+    },
+    "45-libffi_4926a5ddb533e7af1ceb6847462394f09f68adb6ad0e7ec5408d79e5ab3fe73a.tar.xz": {
+      "bytes": 1382136,
+      "sha256": "8b16492b88185047103c6de2719b92d7c642fe937acdf66e436bfc936b917ad6"
+    },
+    "45-libsamplerate_0810498d6a2fa7146ea7d224b33501c0e4ea37740e12902f1ffa9ab432f4213c.tar.xz": {
+      "bytes": 7067620,
+      "sha256": "c1fee711f1fe4c2fd8863b58f26fe6f9ed217bcfb0a91e7e2cd0657c031c3798"
+    },
+    "45-libudfread_fd3762aa44b177492e9294237da9af64f7c2a22b97658e6e2a5395d1ae3a13c0.tar.xz": {
+      "bytes": 267036,
+      "sha256": "83fcb7ca7fc76b66755b520fe2b46e31878a4269ae76f759c239b0838ba20b95"
+    },
+    "45-libunibreak_0f3522905b8edfa966bc7d7eec5ed92793b7962f5f40ff31d885a8cb515688d7.tar.xz": {
+      "bytes": 678724,
+      "sha256": "2282634e19249194c1d29b466f6f32a4b5d3e879e4466422a889dbfc575827ce"
+    },
+    "45-libvorbis_0ab43e5711b2585b0c19dd71023f5852d755c633bda0215caad53dc63c62a644.tar.xz": {
+      "bytes": 2313316,
+      "sha256": "0babb605f4f73a6dc36108d294563e55faaaa61bbeb425ede2d3b5216d9923aa"
+    },
+    "45-opencl_2d69f824d43ae4eefcd36e1d9acfc34c521c761d6a3354893f4ab04265b257ff.tar.xz": {
+      "bytes": 440368,
+      "sha256": "c53c745a48b4921445e8e1cfd162036bc131a7674428bfdab798e69ac03dc418"
+    },
+    "45-pcre2_ef588edc992e8e97993b1c2e1761d0b951dc5aec4d0c2fece1d4f1fd1efeeb55.tar.xz": {
+      "bytes": 8337332,
+      "sha256": "6b3f41629268848ca31be14e17676efea3cf7fd7178322e989569191d94e7304"
+    },
+    "45-pixman_011ae6c7826bf26de4d16616ff8d675e32921c2fed22a82b7d9d0819af80d62e.tar.xz": {
+      "bytes": 1327164,
+      "sha256": "2bdb9fc3c3f57409e297c62be2dfb642a0f13959d905f659fde82406e66905b5"
+    },
+    "45-pulseaudio_75fc5468c2f6f4d4b273e1e1ee3e15bfeca5d31f131e21e4724c56b5484089c9.tar.xz": {
+      "bytes": 10687204,
+      "sha256": "cc93adaaca0cd2aa7122f5483ad319fc7dd911c2e910e7ef8f521d6b57f2abb9"
+    },
+    "45-vmaf_1c44f97a1bcafb8dbc51f7d96a30afcda407e079ba7375fa0dc9cf63f26117ae.tar.xz": {
+      "bytes": 32935604,
+      "sha256": "454941667a8a9a36ecef8facb9b3120813a495c264be8a23bddada6306d98e1f"
+    },
+    "45-vulkan-loader_56e5e75c96fa35dcef2f78ab98d16220825d237aac6b9b79c26a6ea58278a6ec.tar.xz": {
+      "bytes": 5478468,
+      "sha256": "3f62b62d38fd503b753a90145c5a749df376cce2da16ffcba7a9e7f5510ba311"
+    },
+    "45-xxhash_12b7c72fb58040129c224e71cea6c025839691752bc2e3389cd00dfafea74549.tar.xz": {
+      "bytes": 1907664,
+      "sha256": "dd681042d871ee53a88a03f56d9c25a54ecbf381ada85408bf0df458c08e03bd"
+    },
+    "50-amf_0a3d21afc1753f7c9484a2ede293000bc3129fbdd3dcd942ebe98ff7c59c9fed.tar.xz": {
+      "bytes": 4185244,
+      "sha256": "8d710c73c45719ada1b2f32a9078a0bb9117c53dfa7d934bb464fd53744d8ac7"
+    },
+    "50-aom_e96855aca62dfb199d85f4f6d6436f2379001ade93153a16ed1ec9828f163436.tar.xz": {
+      "bytes": 12056304,
+      "sha256": "976687df4c7235bf1b042725697f9b4f80dee84f129ad0428e084b358cf69a12"
+    },
+    "50-avisynth_1f4a5aef725b195786f21b2f600141272aa5e84dcb9941dae4a255ba3d0edae8.tar.xz": {
+      "bytes": 21026848,
+      "sha256": "5664ef17529f13ade6aae63647b593ffed096b8cd5722ba06a386f5445bf0f90"
+    },
+    "50-chromaprint_79d7c7c976ae5fe8caf2f98804282f4517c7e7366a05287d4a46893593abe42e.tar.xz": {
+      "bytes": 2998604,
+      "sha256": "481c0c018f8565ec99f8ecd1b3e688a51ea9afc84409e8d760a9ef4dfc343af4"
+    },
+    "50-dav1d_2533f9856042f3f39dc8cda2e58311c24d27c3421fdd6e11af9860c4b9b301ae.tar.xz": {
+      "bytes": 2979312,
+      "sha256": "968ab1fadbae3349ed91e8075fc2ba7073c2b817b9d8ff3d3a41c6c5d48ae428"
+    },
+    "50-davs2_a2d3a5d05dbd810e7a33f41ca77f70f1775ab8318ffe3e1b365105e8ad813d7e.tar.xz": {
+      "bytes": 2185836,
+      "sha256": "19beb01d0ccd47f13886f5f5ef47a5c5461e758c5b53bf6ff4d5cf1b0a5fda50"
+    },
+    "50-ffnvcodec_cb0ed43b23374c3bfc7beedfb32a54f07d7c9e226849ff5b3fe68525c052dbb1.tar.xz": {
+      "bytes": 385732,
+      "sha256": "19a91e668b22426c21b5ea05bf9c6ff41c942432c4b065b3b393588ac037cc3b"
+    },
+    "50-freetype_5a16600613e9e439bee5dc9b264bc7bf21441e14826bf85b2d5e6741b0e34a63.tar.xz": {
+      "bytes": 4649528,
+      "sha256": "82567bfb748d581d2bdfe7065ec7e3095159de18dcc58f15dcea21a4eb3acd65"
+    },
+    "50-frei0r_4e5d48859e5046fe3d6eae5276456bffa385e66641ad8bbb32f46a8babe3db02.tar.xz": {
+      "bytes": 7686168,
+      "sha256": "0e67b4d18fa6d9d4129cba73bdceb0e7191c8d93dfbadf8e1d27eba8626060a6"
+    },
+    "50-gme_a777e130690856e910357309c2a2ece4423a149328c5a5780012b7d4ad3641ff.tar.xz": {
+      "bytes": 664604,
+      "sha256": "9fedfcb02f49872927ed98a6fcf29491ca93d610501e1eaf7b3705b7f69a8d84"
+    },
+    "50-kvazaar_46c0cdef9594b8c304dbff6ad4a7a1226dc9764e056489ef17cbf0475bb07d8d.tar.xz": {
+      "bytes": 1211688,
+      "sha256": "df74a286a9cb9d4f8341b0ac8b0383c95ddd71f1a59229de05ce8992c9543d5a"
+    },
+    "50-lcevcdec_f5d80ac2702c700db08d56adc3cced6d3eca48acc3fef9ad56e76bd562db3a8d.tar.xz": {
+      "bytes": 4778484,
+      "sha256": "140e18140995162d7eadd63bb8713fff14c6e5a35e4efbe0a6be76259b144714"
+    },
+    "50-libaribb24_3dd74ffb861f7ef9133dab074b9845408d84ebc49db9aee5d91829efba6d52ce.tar.xz": {
+      "bytes": 108780,
+      "sha256": "1ac505ded06bae4a283708504e4bae514c48dc1c9d2d2247f3768d54f37955d7"
+    },
+    "50-libaribcaption_c339ab3c771c8ab4d6cd1b47e60e40d6ed627ea3dcfd99c0470fcc32e96121ad.tar.xz": {
+      "bytes": 544516,
+      "sha256": "f09d88c2d74b0545623d4c423fb22117929b1efede5378721b0131e24cda01cf"
+    },
+    "50-libass_8d32f6ca9b508226966e8a676c7e47ed5a6ad66bd2caab05a6738c80d45feaab.tar.xz": {
+      "bytes": 702360,
+      "sha256": "7f8130ffd6da9cb7068203d5e749555f761d88fd024c002126d59d68941ff222"
+    },
+    "50-libbluray_edca5ac1903759355a7f260560ca11c21a5a92043cc4e8226d71a9e5ca997dfe.tar.xz": {
+      "bytes": 1383524,
+      "sha256": "9ea1615fcd3bfd89be177c0957284270d05c0061062dc663df08f580ba28ca8a"
+    },
+    "50-libdvdnav_20088474345356fbabc64ef14250d1f5ed698d04d2facb7d73dddfc9ace7b684.tar.xz": {
+      "bytes": 249352,
+      "sha256": "e99dcca5c770e027d3d8b540ce744765ebf0a6a72c9af7ce4b4c8bed731adb68"
+    },
+    "50-libjxl_7c56642fa32eaa425d25a962f3a67e917ce2ba5eeadf689754e94c71b716a19d.tar.xz": {
+      "bytes": 23472316,
+      "sha256": "049762e3ed8c93161953e4c1ef24c70179e120d4fc6c21e14c6dc7072dab1412"
+    },
+    "50-libmp3lame_414ea17768b396fc4638b6867888ca5f013f3a92a1bce2c003dbe6986a94118c.tar.xz": {
+      "bytes": 2300888,
+      "sha256": "b1ff5880856b4170181749b2c0fe1d1151b6a8cb9defc03a2b4f554fe11cce6f"
+    },
+    "50-libopus_5e1564aea58d4cd56d8e4c0df78118a05343c637bbd1b0da95faa04b4f0edb2b.tar.xz": {
+      "bytes": 268246344,
+      "sha256": "d003313031eb2c2b064f76450864c4effabb171a69f5de996d1d89c2764cbd32"
+    },
+    "50-libplacebo_aa3eb0352b4bd00dc4bc648525a49c86927164dae57126696bf798b2f6f29d0b.tar.xz": {
+      "bytes": 17221948,
+      "sha256": "565d53a29e9d75f06f23731cc42dba09a6889cc54d01077b16e53775d3ebe387"
+    },
+    "50-librist_14396bbf9b7e8ab45e7e6a56d2cb299f382d405f7ff63f95c6cfe252c0abf321.tar.xz": {
+      "bytes": 6341592,
+      "sha256": "7467394db0036d6aef5fd3f0aeeb8f9d1e20a37c850e0172c9704f240144f8e1"
+    },
+    "50-libssh_42574f0c3419e24b6661ec8965fffdce0de52640816a32d8a031f2969d8082b0.tar.xz": {
+      "bytes": 2300720,
+      "sha256": "89c0f6711a0067eba41d925d3304427537bcd7065776e927a16dc222c6725a2e"
+    },
+    "50-libtheora_c5b1505081f2493a61c94a64ef8eef6de9b851447fab834bd5f9b6e35ee1d008.tar.xz": {
+      "bytes": 1806488,
+      "sha256": "a9be712ee2b7f1fb829b623060698319313db39863296ba44d64c6e3b7d7434b"
+    },
+    "50-libva_12e3a5b0a3669406b4688f3654f98f2f2973e69b901b6d9e933d6a616f59f300.tar.xz": {
+      "bytes": 611668,
+      "sha256": "0e1b35c144efa8f044c819738f34fd8d5f4b97d018fedb35e94a29b802f9b33b"
+    },
+    "50-libvpx_c47989190526d404154d9be2855d1ee7ebc0a144957c1dbe7df36b85d9b8c450.tar.xz": {
+      "bytes": 10707624,
+      "sha256": "d2d56045f442fbada1ec1eaff7df63d5ea8f72cdc6385ca3c909d0449781fa06"
+    },
+    "50-libwebp_fddc711fb703733c0d17a383eefe593d6ad9ce367832f1770e4ee5ca942bc8c0.tar.xz": {
+      "bytes": 3731740,
+      "sha256": "8a6c49034da31de0d3dc87c5ec55ed1bd02fe4520a1015e9061b6c562bef85fe"
+    },
+    "50-libxext_63e9942f10f8639169486c0c50997c583892b495d6aa9608c99f22bec8f9cbb6.tar.xz": {
+      "bytes": 273800,
+      "sha256": "5965adc588e71352840d35c4e0b6f2588eba7116fd18b89bab83bb5df34bbc92"
+    },
+    "50-libxfixes_b0399b879cf10da97be556a7d224dc7e04f3caad8b63a46fcc683e8507fb1495.tar.xz": {
+      "bytes": 54228,
+      "sha256": "700e012fffdc9362baa715e9a33c3f7a7344857ba02858dc4635bcfa39630ccf"
+    },
+    "50-libxi_8c237b64d4df28813193f8d9f49bd551d6ef4ad38d65a2bf2e63a1ffab70f7a5.tar.xz": {
+      "bytes": 303248,
+      "sha256": "4e51a4140817a23203cc0fd06646e11e2e97f547f33270527446290497b75f42"
+    },
+    "50-libxinerama_ba0cdf4b001e4bcb597ff1724ca04a818f15665b64bf9241c52047031c063f79.tar.xz": {
+      "bytes": 39944,
+      "sha256": "1653c1627d00e351e0db1ab8f1b6f2ce9ecd6cf7d776c28f0b6c4c63b1c33b89"
+    },
+    "50-libxrender_6daa5951899da7b943fa38de6d89b8a445f9e66f8cb03fd24da11c48449ad04b.tar.xz": {
+      "bytes": 160596,
+      "sha256": "f75489d0cfb7fe326a20953d4ee79ed297f121dcd12654dbf52136041a1addcd"
+    },
+    "50-libxscrnsaver_5c9dcd646e93ff51cbd135d4e0985d88853f250ce626ab0889723b8bee770e3d.tar.xz": {
+      "bytes": 48852,
+      "sha256": "1e5f4a7c00a6427f4ee5d0258fcb7d0a95eaf09730d5ae4f8d3abdd11050e76d"
+    },
+    "50-libxxf86vm_03e86e2ea8e466bee1b235888c6ce6a6239689b2dd3d8f1f2a8c2f1ce5abdadc.tar.xz": {
+      "bytes": 49352,
+      "sha256": "83277527bf2e6f5efc7dce85f7ec274134c0eea83f10c7252f14c029401c0f9b"
+    },
+    "50-libzmq_e68f6ea67cc2e84e0b320f3a4b5538dc90d97142264dc310dd8bbcb5f989d9e2.tar.xz": {
+      "bytes": 1687628,
+      "sha256": "8da2a2682dd66ae1214502ed97a970bed458b7e250834a5e17f1dcf83a2f5236"
+    },
+    "50-onevpl_c67accd07bdf24795034753f097eec4331f1a1174ce643cf5bcf94cb26ddd5e4.tar.xz": {
+      "bytes": 17347172,
+      "sha256": "744c025af4b6c2a1ea4afd30d0e04d2cf304717a4690009ae7a648c52579bdf4"
+    },
+    "50-openal_75621c86ba55c9432100695ec76dc2b90eaa72f49cc6d5542930d03390d13cde.tar.xz": {
+      "bytes": 3058084,
+      "sha256": "def179db73b95b0a9180708021f6777e59558e509916ef9892a52f14389644b6"
+    },
+    "50-openapv_88de83e9d056a62b91a068ecb025fb15111482ffa583943495f4a55ba4926a43.tar.xz": {
+      "bytes": 329772768,
+      "sha256": "97d367eec639a67e3ea0762006cbf8678c9bee77b3187773455cc22a40057a75"
+    },
+    "50-opencore-amr_5d7ec3b8ffdd0f32309a659256916e3286724f08acf0f625a4b4f1f9c17ebf7c.tar.xz": {
+      "bytes": 1063048,
+      "sha256": "22a1f7f90c15ea126e51808b9a55bab5ad96a87e72b5f5e730c2a69da8d82000"
+    },
+    "50-openh264_a190744ec7bc191b9c0665346cb53732657397a33da8e7f6399d135ad681dc9d.tar.xz": {
+      "bytes": 119092100,
+      "sha256": "9663873763b43cbc9ca9a6d48ae3bfb5ccef7488f0848987c776520a20795928"
+    },
+    "50-openjpeg_b35ab3ef10d52ce49eb8146e05af61e7560bf3b18aa2dd750cb5b083079caac4.tar.xz": {
+      "bytes": 3859060,
+      "sha256": "6de57bae085a64b2e9ce4abee0937e052b208bd416cde793af70f7b64070ffad"
+    },
+    "50-openmpt_afcc3bca4fd32a596b1caa9087dc6ce2d3ab7391690a1bdf959935bae3b33bf4.tar.xz": {
+      "bytes": 50823472,
+      "sha256": "16a484b0113084469a1ec837f2ce36415e859c60d890f0942550d1f4b851d44d"
+    },
+    "50-rav1e_b2d3a4caec12576416c156eb16b4f83433caf3dc3a8270ed0bfe4fb74098dd54.tar.xz": {
+      "bytes": 5545632,
+      "sha256": "c59926e646dfd072de8f112fa21a0a5c357ed6f0e988a8ca69dbb0a087b12f09"
+    },
+    "50-rubberband_5d3ca7b4a1f4c07ead3f23ba9c7a3736384a9394a34e41bf70a78075e0ed9593.tar.xz": {
+      "bytes": 585488,
+      "sha256": "bddbb121a836f1d22ee75cba0d826b7e7bff1bd442cf9789dd59dd5baabb2293"
+    },
+    "50-sdl_e9ff25aac373919ff283eb8f4017c116008ac8c210c77a99a78d22713792cd0a.tar.xz": {
+      "bytes": 13694872,
+      "sha256": "536154395c814c3e04a7837f85972894fc5dd06dc7bca882382511dc1a376745"
+    },
+    "50-shaderc_9fb6f90fcb980db57cbd05768906a6f0a9bee84abfaf01d6dfc33df488260939.tar.xz": {
+      "bytes": 172654680,
+      "sha256": "413d3aae7df4898d409824485ed6967a499804d137452431c0a1c67bd797a8cc"
+    },
+    "50-snappy_321fc33fe352fb12cdc2e61068884fd17af73bdbdf1592ca3f509a9fbe7dc318.tar.xz": {
+      "bytes": 2126632,
+      "sha256": "6cdd42709894d9699cf7183927cb46aaec3cbd6af1f7b277a07acff1db165002"
+    },
+    "50-soxr_d24c000584012b62b406f09325af85575932219b972b87ab3e2b1037bdc97c6a.tar.xz": {
+      "bytes": 308444,
+      "sha256": "6b4b4f6243c5ccdda3e4a64edb9084492b68addfafd631c1ca57ed0a6beaa6b1"
+    },
+    "50-srt_f64348f866a4d03ceeb59882c4d76f42ca632dc4ffc6b4f4d2d643a24d6e124a.tar.xz": {
+      "bytes": 3450220,
+      "sha256": "ba42787f2823e9a73e77039d0b0566258f89b41325418ab33b95073c0a759658"
+    },
+    "50-svtav1_8686a5e100427295d0b35944defa4595e2a8afafeb27c1e49ad073ff4cad403f.tar.xz": {
+      "bytes": 89202156,
+      "sha256": "ae59f5708f70eb863d9b9baf04272871b7c782b7550f43d090dd231bb0002a1f"
+    },
+    "50-twolame_b034b56f3c8caa730922980b6e8aca15c6f3b46e3fa98d3229c337aeb7858f71.tar.xz": {
+      "bytes": 827400,
+      "sha256": "8c14535cc02e9ecd0e7651a0cffba940d3cdcfba6f894b9a7058bc6116beb2a9"
+    },
+    "50-uavs3d_f5c1983f0fc2360d5846298e08a8f89f2f345caa3beb83100ca9b48eff5ded6b.tar.xz": {
+      "bytes": 1443328,
+      "sha256": "c72d7f0df9314bc1ec71600e65898f8f6f002c8b6c9868a75da7a764b5a7a480"
+    },
+    "50-vapoursynth_a86486f12498c8da7869e3dc656d5b8b516a40f3bf81fd78f1829ab6241619f0.tar.xz": {
+      "bytes": 2113252,
+      "sha256": "f10176a87783b0d0b2f358387488ca952def37eae77e23d0f4d1c9d371e00c14"
+    },
+    "50-vidstab_4775a069821691e584b2eb878047d58081f140d98fc8d3c759766f099723179e.tar.xz": {
+      "bytes": 644508,
+      "sha256": "513130868f9be8533bea7a9d066f7016c246a620864375bbb0f276c3ff82aeda"
+    },
+    "50-vvenc_fe9ba1507b97792ce10f332e8bbfa31a02b4eca31e28739dd0ded31f750d6dd9.tar.xz": {
+      "bytes": 4521868,
+      "sha256": "38583fcd1c0608f8e154aad0b3cbeea9b677a861246132d7a1996d031ede3703"
+    },
+    "50-x264_7aee4cf46b7c0eff1a5ad3d23ae43a29562065ef2866a4a883d7ad2db0fb755d.tar.xz": {
+      "bytes": 1916644,
+      "sha256": "180668fa2cd7028e9d27b5e4aee7c144afd25e10c04d125b5636e225fe67787a"
+    },
+    "50-x265_4f62c3a4d4f92a0b7156f9dadf00f2d69d48b2e5672894def14919159bbda398.tar.xz": {
+      "bytes": 17374096,
+      "sha256": "225b9d4de4a38a3f2ff1c08a6819de93d6038da9a10deb65f2f697ebe41a30f5"
+    },
+    "50-xavs2_983aacbab6d33318bf9c4742b41a1ed9d42afc12a0493ba97d07404a99734009.tar.xz": {
+      "bytes": 2047600,
+      "sha256": "345a192d14ac2a28e356da413becb2bf7fe726f2aad743646f4fd4880443269c"
+    },
+    "50-xvid_03619a39e7e15a372b56fc954435c35668ed47258d7e7d3f2e47ba521e3b884f.tar.xz": {
+      "bytes": 600916,
+      "sha256": "662e6180c8b216b5ca76196764d3dbd03a4631dd080cb501898c225dd12e8f12"
+    },
+    "50-zimg_7ac9b5905a13db62bae8b61a2a7b3806f25a5f3e173cc0c6c79edf9f38d8b437.tar.xz": {
+      "bytes": 4081860,
+      "sha256": "d3a480df224301e6db83a84710ed704c07748e12ef43fc8f8092acc24bbd8334"
+    },
+    "50-zvbi_b774b157c947fa3919367a434944b1908990616353e31f7ffd2949bc5fb3d7ab.tar.xz": {
+      "bytes": 1757812,
+      "sha256": "29d2cbb8e4b9bf113fda086bdbec0ee928517fb39cd241cf6d756b5ca1dd86a6"
+    },
+    "55-spirv-cross_8d2467aa644979698d20d36671060a6c0f6eac3782721527906bea5975e26af7.tar.xz": {
+      "bytes": 3507616,
+      "sha256": "d4d8c7a2f70737a018dcb2ed9a8c89a199a24ce3e941a47d1015e63462f19f33"
+    },
+    "60-libglvnd_b5decd6ef0d35071d5ef435a736000a7c2dfe94707206653267c61e11630c960.tar.xz": {
+      "bytes": 1412944,
+      "sha256": "49f24ca6a0ed9607adefbf36b486d60c763f67c95130e57e418e47c7269df139"
+    },
+    "60-libxcursor_899caf3541ff1f0fdf3a60cbc483877819b6bc6b8fc6d56ae9863dd95d5b4a45.tar.xz": {
+      "bytes": 105980,
+      "sha256": "0f96abf3260da9ee58d11efe34d0a26aff01e01260a815b960cfd1b6b1f0f433"
+    },
+    "60-libxrandr_76ce7ef426d59979a255619444de369567889d5bfe2af130ef77700c096230fc.tar.xz": {
+      "bytes": 92904,
+      "sha256": "579b61d895fa2eb895965ddfbf7976b3f9f7df237438bea914a3cd327b4c0961"
+    },
+    "60-libxv_cda840dfd0f852c6535789148438618900c0a214b03a010c02ff1364a5499e02.tar.xz": {
+      "bytes": 85772,
+      "sha256": "9b66a576e1cc4493d42e95bb2576e788f5d1301b0527800e9e24cc709918bd5b"
+    },
+    "60-spirv-headers_54cdecdd2165d64c7e2d86331e8fb9ae3d9623b6592f28fd7b5c764a96afd1b2.tar.xz": {
+      "bytes": 693212,
+      "sha256": "718956cef9455dae6c1434e68fa6bffde9f715ba1fef1406b235eb04cefc5027"
+    },
+    "96-lv2_1833e554a5a1760aa41062569225bbb9856f09f3c23d37301074d82a17b0624e.tar.xz": {
+      "bytes": 536336,
+      "sha256": "393e786cebe55653959e4e7f33523f9f8a7cf9cdee7c73bc82b214e56c1dd60e"
+    },
+    "96-serd_85b62adf2841ea334e53cfaa67c987132eccf786c439583d021b39de09bb3f70.tar.xz": {
+      "bytes": 514160,
+      "sha256": "40c819133eeafecb94e8a2f327e59ae73a79ee51077055a5e447754155f756de"
+    },
+    "96-zix_21e780c9ab8c0f8067c36bb53b76fcabc2dd828153b3f1ab082ed44281f62d13.tar.xz": {
+      "bytes": 230636,
+      "sha256": "177746dc7360866da6945b9713337e97b46c74a7db4f24f873d4796783482fc1"
+    },
+    "97-sord_6ef433b3c59e64a645002e31f929dfec02cbd979f0d70b5373173e1ca217125d.tar.xz": {
+      "bytes": 269756,
+      "sha256": "f4494552547e9e6e9b10e65923536d230dc27e8ebcdfbca53a7f6754ce3abc2d"
+    },
+    "98-sratom_a7e01a157b247bfecbce4a5c63016fa503ddd5703ffc208af3f81805a7d30535.tar.xz": {
+      "bytes": 72316,
+      "sha256": "8bc61cd94a476e8c06ffc4db27dd8d4a601e0dc064ccaf34d14f357be4d9a824"
+    },
+    "99-librsvg_13350adcab840c02279f23f917e44cd2cd91dce9f2ddfe0d84370925c37c1eb3.tar.xz": {
+      "bytes": 37903128,
+      "sha256": "7673c94ad245ffadf4ce92f01d415a3dc01ceb058958c499655908600b3c4adc"
+    },
+    "99-lilv_0543a3c15e7971c2371260e51aad5ead6ffbc7a539de39540a906ebf944d829d.tar.xz": {
+      "bytes": 325744,
+      "sha256": "6ecc3e73b1e84be6c879995bc9e7143aec51890dd1b5248bc88ae8710aff2f2d"
+    }
   },
   "ffmpeg": {
-    "archive_sha256": "4babda050dcfccb1194dd2a9e75b5e5ec1aa33b3e99d4f6a7106b6337b6b4a0c",
     "archive_bytes": 17331463,
+    "archive_sha256": "4babda050dcfccb1194dd2a9e75b5e5ec1aa33b3e99d4f6a7106b6337b6b4a0c",
     "commit": "7adfbe40dcde598f93a6963d2f7b22cd75202ccc",
     "license_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
     "short_commit": "7adfbe40dc",
     "version": "n9.0.2-39-g7adfbe40dc"
+  },
+  "generated_dockerfiles": {
+    "linux64-gpl-9.0.Dockerfile": "5004aacebeca6cc370d53cb23227a62850190583f0198acd6697234dc90ade46",
+    "win64-gpl-9.0.Dockerfile": "18a3fa97b9c2b0476428c85be215b3fd8482bc8413881ba0d046fbba3521646d"
   },
   "schema_version": 1
 }

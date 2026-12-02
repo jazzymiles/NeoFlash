@@ -29,14 +29,34 @@ function __nfToStringValue(value, as3, isAs1 = false) {
     if (value === undefined) return (!as3 && isAs1) ? '' : 'undefined';
     if (value === null) return 'null';
     if (typeof value === 'string') return value;
-    if (__nfArrayIsArray(value) && value.toString === __nfArrayMethods.toString) {
-        return __nfArrayJoin(value, ',', as3, isAs1);
-    }
     if (typeof value === 'object' || typeof value === 'function') {
-        const program = typeof __nfProgram !== 'undefined' ? __nfProgram : null;
+        if (typeof Symbol === 'function' && Symbol.toPrimitive) {
+            const exoticToPrim = value[Symbol.toPrimitive];
+            if (exoticToPrim !== undefined && exoticToPrim !== null) {
+                return __nfStringNative(value);
+            }
+        }
         const resolved = value.toString;
+        if (__nfArrayIsArray(value) && resolved === __nfArrayMethods.toString) {
+            return __nfArrayJoin(value, ',', as3, isAs1);
+        }
+        const program = typeof __nfProgram !== 'undefined' ? __nfProgram : null;
         const defaultMethod = program?.defaultObjectMethod?.(value, 'toString', resolved);
         if (defaultMethod) return __nfStringNative(__nfStringApply(defaultMethod, value, []));
+        if (typeof resolved === 'function') {
+            const prim = __nfStringApply(resolved, value, []);
+            if (prim === null || (typeof prim !== 'object' && typeof prim !== 'function')) {
+                return __nfStringNative(prim);
+            }
+        }
+        const valueOfFn = value.valueOf;
+        if (typeof valueOfFn === 'function') {
+            const prim = __nfStringApply(valueOfFn, value, []);
+            if (prim === null || (typeof prim !== 'object' && typeof prim !== 'function')) {
+                return __nfStringNative(prim);
+            }
+        }
+        throw new __nfTypeError('Cannot convert object to primitive value.');
     }
     return __nfStringNative(value);
 }

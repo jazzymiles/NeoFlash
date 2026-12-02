@@ -637,12 +637,14 @@ mod xfl_package;
 
 pub use self::preflight_project::{preflight_fla_export, preflight_fla_export_with_options};
 pub use self::prepare_export::{
-    export_fla_bytes_with_profile, export_fla_with_profile, prepare_project_for_fla_profile,
+    export_fla_bytes_with_profile, export_fla_with_profile, preflight_xfl_output_dir,
+    prepare_project_for_fla_profile,
 };
 #[allow(unused_imports)]
 pub(crate) use self::xfl_dom_shapes::{
     sanitize_source_rel_path, script_starts_with_event_wrapper, skip_leading_ws_and_comments,
 };
+pub use self::xfl_package::XFL_EXPORT_MANIFEST_FILENAME;
 
 #[allow(unused_imports)]
 use self::{

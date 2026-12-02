@@ -43,6 +43,7 @@ pub(super) enum PunctRole {
     LabelColon,
     TypeColon,
     TrailingColonAsSemi,
+    ControlHeaderClose,
 }
 
 #[derive(Clone, Debug)]
@@ -136,16 +137,131 @@ pub(super) const MULTI_PUNCTS: &[&str] = &[
     "?", ":", ",", ";", ".", "(", ")", "[", "]", "{", "}",
 ];
 
-pub(super) fn can_precede_regex_or_unary(prev: Option<(&FmtKind, &str)>) -> bool {
-    let Some((kind, text)) = prev else {
+pub(super) fn can_precede_regex_or_unary(prev: Option<(&FmtKind, &str, PunctRole)>) -> bool {
+    let Some((kind, text, role)) = prev else {
         return true;
     };
     match kind {
         FmtKind::Ident => EXPR_PRECEDING_KEYWORDS.contains(&text),
-        FmtKind::Punct(p) => !matches!(*p, ")" | "]" | "++" | "--"),
+        FmtKind::Punct(")") => role == PunctRole::ControlHeaderClose,
+        FmtKind::Punct(p) => !matches!(*p, "]" | "++" | "--"),
         FmtKind::Directive => true,
         _ => false,
     }
+}
+
+fn scan_template_literal(src: &str, start: usize) -> usize {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = start + 1;
+    while i < n {
+        match b[i] {
+            b'\\' => {
+                if b.get(i + 1..i + 3) == Some(b"\r\n") {
+                    i += 3;
+                } else {
+                    i = (i + 2).min(n);
+                }
+            }
+            b'`' => return i + 1,
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                i += 2;
+                let mut brace_depth = 1usize;
+                let mut prev_allows_regex = true;
+                while i < n && brace_depth > 0 {
+                    let ch = b[i];
+                    if ch.is_ascii_whitespace() {
+                        i += 1;
+                        continue;
+                    }
+                    if ch == b'/' && b.get(i + 1) == Some(&b'/') {
+                        i += 2;
+                        while i < n && !matches!(b[i], b'\n' | b'\r') {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if ch == b'/' && b.get(i + 1) == Some(&b'*') {
+                        i += 2;
+                        while i < n && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                            i += 1;
+                        }
+                        i = (i + 2).min(n);
+                        continue;
+                    }
+                    if ch == b'"' || ch == b'\'' {
+                        let q = ch;
+                        i += 1;
+                        while i < n && b[i] != q && b[i] != b'\n' {
+                            if b[i] == b'\\' {
+                                i = (i + 2).min(n);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if i < n && b[i] == q {
+                            i += 1;
+                        }
+                        prev_allows_regex = false;
+                        continue;
+                    }
+                    if ch == b'`' {
+                        i = scan_template_literal(src, i);
+                        prev_allows_regex = false;
+                        continue;
+                    }
+                    if ch == b'/'
+                        && prev_allows_regex
+                        && let Some(end) = try_scan_regex(src, i)
+                    {
+                        i = end;
+                        prev_allows_regex = false;
+                        continue;
+                    }
+                    if ch == b'{' {
+                        brace_depth += 1;
+                        i += 1;
+                        prev_allows_regex = true;
+                        continue;
+                    }
+                    if ch == b'}' {
+                        brace_depth -= 1;
+                        i += 1;
+                        prev_allows_regex = false;
+                        continue;
+                    }
+                    if fmt_ident_start(ch) {
+                        let id_start = i;
+                        i += 1;
+                        while i < n && fmt_ident_char(b[i]) {
+                            i += 1;
+                        }
+                        let word = &src[id_start..i];
+                        prev_allows_regex = EXPR_PRECEDING_KEYWORDS.contains(&word);
+                        continue;
+                    }
+                    if ch.is_ascii_digit() {
+                        i += 1;
+                        while i < n && (fmt_ident_char(b[i]) || b[i] == b'.') {
+                            i += 1;
+                        }
+                        prev_allows_regex = false;
+                        continue;
+                    }
+                    if let Some(&punct) = MULTI_PUNCTS.iter().find(|&&p| src[i..].starts_with(p)) {
+                        i += punct.len();
+                        prev_allows_regex = !matches!(punct, ")" | "]" | "++" | "--");
+                        continue;
+                    }
+                    let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                    prev_allows_regex = false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
 }
 
 pub(super) fn try_scan_regex(src: &str, start: usize) -> Option<usize> {
@@ -325,7 +441,9 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
     let mut out: Vec<FmtTok> = Vec::new();
     let mut i = 0usize;
     let mut at_line_start = true;
+    let mut prev_code_idx: Option<usize> = None;
     let mut last_code_idx: Option<usize> = None;
+    let mut paren_stack: Vec<bool> = Vec::new();
 
     while i < n {
         let c = b[i];
@@ -364,6 +482,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                     kind: FmtKind::Directive,
                     role: PunctRole::Normal,
                 });
+                prev_code_idx = last_code_idx;
                 last_code_idx = Some(idx);
                 at_line_start = false;
                 continue;
@@ -397,7 +516,20 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
             });
             continue;
         }
-        if matches!(c, b'"' | b'\'' | b'`') {
+        if c == b'`' {
+            let start = i;
+            i = scan_template_literal(src, start);
+            let idx = out.len();
+            out.push(FmtTok {
+                range: start..i,
+                kind: FmtKind::String,
+                role: PunctRole::Normal,
+            });
+            prev_code_idx = last_code_idx;
+            last_code_idx = Some(idx);
+            continue;
+        }
+        if matches!(c, b'"' | b'\'') {
             let start = i;
             let quote = c;
             i += 1;
@@ -406,7 +538,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                     i += 3;
                 } else if b[i] == b'\\' {
                     i = (i + 2).min(n);
-                } else if b[i] == b'\n' && quote != b'`' {
+                } else if b[i] == b'\n' {
                     break;
                 } else {
                     i += 1;
@@ -421,11 +553,13 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                 kind: FmtKind::String,
                 role: PunctRole::Normal,
             });
+            prev_code_idx = last_code_idx;
             last_code_idx = Some(idx);
             continue;
         }
 
-        let prev_info = last_code_idx.map(|idx| (&out[idx].kind, &src[out[idx].range.clone()]));
+        let prev_info =
+            last_code_idx.map(|idx| (&out[idx].kind, &src[out[idx].range.clone()], out[idx].role));
         if c == b'/'
             && can_precede_regex_or_unary(prev_info)
             && let Some(end) = try_scan_regex(src, i)
@@ -436,6 +570,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                 kind: FmtKind::Regex,
                 role: PunctRole::Normal,
             });
+            prev_code_idx = last_code_idx;
             last_code_idx = Some(idx);
             i = end;
             continue;
@@ -444,9 +579,10 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
         if c == b'<' {
             let can_start_xml = match prev_info {
                 None => true,
-                Some((FmtKind::Ident, w)) => EXPR_PRECEDING_KEYWORDS.contains(&w),
-                Some((FmtKind::Punct(p), _)) => {
-                    !matches!(*p, ")" | "]" | "." | "?." | "::" | "++" | "--" | ":")
+                Some((FmtKind::Ident, w, _)) => EXPR_PRECEDING_KEYWORDS.contains(&w),
+                Some((FmtKind::Punct(")"), _, role)) => role == PunctRole::ControlHeaderClose,
+                Some((FmtKind::Punct(p), _, _)) => {
+                    !matches!(*p, "]" | "." | "?." | "::" | "++" | "--" | ":")
                 }
                 _ => false,
             };
@@ -457,6 +593,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                     kind: FmtKind::Xml,
                     role: PunctRole::Normal,
                 });
+                prev_code_idx = last_code_idx;
                 last_code_idx = Some(idx);
                 i = end;
                 continue;
@@ -502,6 +639,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                 kind: FmtKind::Number,
                 role: PunctRole::Normal,
             });
+            prev_code_idx = last_code_idx;
             last_code_idx = Some(idx);
             continue;
         }
@@ -518,6 +656,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
                 kind: FmtKind::Ident,
                 role: PunctRole::Normal,
             });
+            prev_code_idx = last_code_idx;
             last_code_idx = Some(idx);
             continue;
         }
@@ -525,12 +664,47 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
         if let Some(&punct) = MULTI_PUNCTS.iter().find(|&&p| src[i..].starts_with(p)) {
             let start = i;
             i += punct.len();
+            let mut role = PunctRole::Normal;
+            if punct == "(" {
+                let is_ctrl_header = last_code_idx.is_some_and(|li| {
+                    if out[li].kind != FmtKind::Ident {
+                        return false;
+                    }
+                    let kw = &src[out[li].range.clone()];
+                    let prev_prev =
+                        prev_code_idx.map(|pi| (&out[pi].kind, &src[out[pi].range.clone()]));
+                    let not_member_or_decl = !matches!(
+                        prev_prev,
+                        Some((FmtKind::Punct("." | "?." | "::"), _))
+                            | Some((
+                                FmtKind::Ident,
+                                "function"
+                                    | "public"
+                                    | "private"
+                                    | "protected"
+                                    | "internal"
+                                    | "static"
+                                    | "override"
+                                    | "async"
+                                    | "get"
+                                    | "set"
+                            ))
+                    );
+                    not_member_or_decl
+                        && (matches!(kw, "if" | "while" | "for" | "with" | "catch")
+                            || (kw == "each" && matches!(prev_prev, Some((FmtKind::Ident, "for")))))
+                });
+                paren_stack.push(is_ctrl_header);
+            } else if punct == ")" && paren_stack.pop().unwrap_or(false) {
+                role = PunctRole::ControlHeaderClose;
+            }
             let idx = out.len();
             out.push(FmtTok {
                 range: start..i,
                 kind: FmtKind::Punct(punct),
-                role: PunctRole::Normal,
+                role,
             });
+            prev_code_idx = last_code_idx;
             last_code_idx = Some(idx);
             continue;
         }
@@ -542,6 +716,7 @@ pub(super) fn lex_fmt_tokens(src: &str) -> Vec<FmtTok> {
             kind: FmtKind::Other,
             role: PunctRole::Normal,
         });
+        prev_code_idx = last_code_idx;
         last_code_idx = Some(idx);
         i += ch_len;
     }

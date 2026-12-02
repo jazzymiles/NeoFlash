@@ -613,7 +613,7 @@ fn t298_channel_filtering_ignores_drafts_and_prereleases_on_stable() {
         ctrl.state
     );
 
-    // Even if tagged `-beta.2` has prerelease=false, Stable ignores prerelease semvers too.
+    // Even if tagged `-beta.3` has prerelease=false, Stable ignores prerelease semvers too.
     let spoofed: Vec<GitHubRelease> = serde_json::from_value(serde_json::json!([
         {
             "tag_name": "v0.1.0-beta.3",
@@ -632,6 +632,44 @@ fn t298_channel_filtering_ignores_drafts_and_prereleases_on_stable() {
     ]))
     .unwrap();
     assert_eq!(spoofed.len(), 2);
+    server.set_route(
+        "/repos/jazzymiles/NeoFlash/releases?per_page=20",
+        FixtureResponse::Static {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(&serde_json::json!([
+                {
+                    "tag_name": "v0.1.0-beta.3",
+                    "html_url": format!("{base}/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.3"),
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": []
+                },
+                {
+                    "tag_name": "v0.1.0",
+                    "html_url": format!("{base}/jazzymiles/NeoFlash/releases/tag/v0.1.0"),
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": []
+                }
+            ]))
+            .unwrap(),
+        },
+    );
+    ctrl.sync_selected_channel(UpdateChannel::Stable);
+    ctrl.start_check(UpdateChannel::Stable, &ctx);
+    wait_until_idle(&mut ctrl, &ctx, Duration::from_secs(5));
+    assert!(
+        matches!(
+            &ctrl.state,
+            UpdateState::UpdateAvailable {
+                channel: UpdateChannel::Stable,
+                update
+            } if update.version == "0.1.0"
+        ),
+        "expected Stable to ignore spoofed v0.1.0-beta.3 and select v0.1.0, got {:?}",
+        ctrl.state
+    );
 }
 
 #[test]
@@ -944,11 +982,14 @@ fn t298_daily_auto_check_persistence_and_throttle() {
     recent_ctrl.maybe_auto_check(&roundtrip.updates, 1_700_001_000, &ctx);
     assert!(matches!(recent_ctrl.state, UpdateState::Idle));
 
-    // >= 24h elapsed with opt-in on -> checks once.
+    // >= 24h elapsed with opt-in on -> checks once (empty release list reports NoReleasesFound).
     recent_ctrl.maybe_auto_check(&roundtrip.updates, 1_700_090_000, &ctx);
     assert!(recent_ctrl.is_checking());
     wait_until_idle(&mut recent_ctrl, &ctx, Duration::from_secs(5));
-    assert!(matches!(recent_ctrl.state, UpdateState::UpToDate { .. }));
+    assert!(matches!(
+        recent_ctrl.state,
+        UpdateState::NoReleasesFound { .. }
+    ));
 }
 
 #[test]
@@ -1778,13 +1819,15 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     assert!(
         matches!(
             &ctrl_stable_cur.state,
-            UpdateState::UpToDate {
+            UpdateState::NoReleasesFound {
                 channel: UpdateChannel::Stable,
-                latest_version: None,
+                ..
+            } | UpdateState::UpToDate {
+                channel: UpdateChannel::Stable,
                 ..
             }
         ),
-        "expected UpToDate (no stable release yet) on Stable, got {:?}",
+        "expected NoReleasesFound or UpToDate on Stable, got {:?}",
         ctrl_stable_cur.state
     );
 
@@ -2979,9 +3022,16 @@ fn t501_ui_install_and_relaunch_dirty_document_prompt_and_clean_swap() {
     assert!(d.find("Install and Relaunch").is_some());
     assert!(d.find("Reveal in Finder").is_some());
 
-    // 1. Click Install and Relaunch with unsaved changes -> prompts "Save changes before continuing?",
+    // 1. Click Install and Relaunch with unsaved changes -> stages asynchronously, prompts "Save changes before continuing?",
     //    then click Cancel -> update swap MUST NOT run and staged dir is cleaned up!
     d.click("Install and Relaunch");
+    let stage1_start = Instant::now();
+    while d.editor.updater.is_staging() {
+        assert!(stage1_start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+        d.step(vec![]);
+    }
+    d.settle();
     assert!(!d.editor.allow_close);
     assert_eq!(d.editor.updater.committed_self_updates(), 0);
     assert!(
@@ -3033,6 +3083,13 @@ fn t501_ui_install_and_relaunch_dirty_document_prompt_and_clean_swap() {
     }
     d.settle();
     d.click("Install and Relaunch");
+    let stage2_start = Instant::now();
+    while d.editor.updater.is_staging() {
+        assert!(stage2_start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+        d.step(vec![]);
+    }
+    d.settle();
     assert_ne!(
         d.editor.workspace.undo_levels, 77,
         "Install and Relaunch must never save unconfirmed Preferences draft edits"
@@ -3361,5 +3418,538 @@ fn t501_audit_hardening_wipe_guard_zip_differential_large_stream_and_linux_asset
         )
         .map(|a| a.name.as_str()),
         Some("neoflash_0.1.0_amd64.deb")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn t511_posix_swap_helper_rolls_back_crashing_relaunch_and_background_staging_supports_cancel() {
+    use crate::updater::{
+        UPDATE_READY_ENV_VAR, UpdateRelaunchStatus, build_linux_swap_script_with_readiness,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDirGuard::new("neoflash-t511-b03-b04");
+
+    // --- Part A (`B-03`): Crashing / unlaunchable replacement automatically restores $ROLLBACK -> $TARGET
+    //     and persists a failure status surfaced on startup. ---
+    let install_dir = dir.0.join("Apps/NeoFlash");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    let old_exe = install_dir.join("neoflash-editor");
+    let old_script = "#!/bin/sh\nprintf 'old-v1\\n'\n";
+    std::fs::write(&old_exe, old_script).unwrap();
+    std::fs::set_permissions(&old_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stage_root = dir.0.join("stage-crash");
+    let staged_dir = stage_root.join("payload");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    let crashing_exe = staged_dir.join("neoflash-editor");
+    // Replacement exits immediately with code 134 BEFORE writing `$NEOFLASH_UPDATE_READY_FILE`!
+    std::fs::write(&crashing_exe, "#!/bin/sh\nexit 134\n").unwrap();
+    std::fs::set_permissions(&crashing_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status_file = dir.0.join("status/update-relaunch-status.json");
+    let helper_path = stage_root.join("swap.sh");
+    let helper_src = build_linux_swap_script_with_readiness(
+        &staged_dir,
+        &install_dir,
+        &old_exe,
+        &stage_root,
+        999_999_999, // non-existent PID so wait loop exits immediately
+        true,
+        &status_file,
+        600,
+    );
+    std::fs::write(&helper_path, helper_src).unwrap();
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let crash_out = std::process::Command::new("/bin/sh")
+        .arg(&helper_path)
+        .output()
+        .expect("run POSIX swap helper on crashing binary");
+    assert!(
+        !crash_out.status.success(),
+        "helper must fail when replacement crashes before readiness"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&old_exe).expect("old installation restored"),
+        old_script,
+        "crashing replacement must automatically restore $ROLLBACK -> $TARGET"
+    );
+    assert!(
+        !install_dir.with_extension("rollback-999999999").exists()
+            && !dir.0.join("Apps/NeoFlash.rollback-999999999").exists(),
+        "rollback backup is moved back into $TARGET"
+    );
+    assert!(
+        status_file.is_file(),
+        "failure status record must be persisted"
+    );
+    let parsed_status: UpdateRelaunchStatus =
+        serde_json::from_str(&std::fs::read_to_string(&status_file).unwrap()).unwrap();
+    assert!(parsed_status.failed);
+
+    let mut ctrl = UpdaterController::new(UpdaterConfig {
+        status_file_override: Some(status_file.clone()),
+        ..Default::default()
+    });
+    let surfaced = ctrl
+        .consume_persisted_relaunch_failure()
+        .expect("startup consumes persisted failure");
+    assert!(surfaced.contains("restored previous NeoFlash installation"));
+    assert!(!status_file.exists());
+
+    // Now verify a healthy replacement that writes `$NEOFLASH_UPDATE_READY_FILE` promotes cleanly and removes $ROLLBACK!
+    let stage_ok_root = dir.0.join("stage-ok");
+    let staged_ok_dir = stage_ok_root.join("payload");
+    std::fs::create_dir_all(&staged_ok_dir).unwrap();
+    let ready_exe = staged_ok_dir.join("neoflash-editor");
+    let ready_script = format!(
+        "#!/bin/sh\nif [ -n \"${{{UPDATE_READY_ENV_VAR}:-}}\" ]; then printf 'ready\\n' > \"${UPDATE_READY_ENV_VAR}\"; fi\nsleep 0.2\n"
+    );
+    std::fs::write(&ready_exe, &ready_script).unwrap();
+    std::fs::set_permissions(&ready_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let helper_ok_path = stage_ok_root.join("swap.sh");
+    let helper_ok_src = build_linux_swap_script_with_readiness(
+        &staged_ok_dir,
+        &install_dir,
+        &old_exe,
+        &stage_ok_root,
+        999_999_999,
+        true,
+        &status_file,
+        2_000,
+    );
+    std::fs::write(&helper_ok_path, helper_ok_src).unwrap();
+    std::fs::set_permissions(&helper_ok_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ok_out = std::process::Command::new("/bin/sh")
+        .arg(&helper_ok_path)
+        .output()
+        .expect("run POSIX swap helper on healthy binary");
+    assert!(ok_out.status.success());
+    assert_eq!(std::fs::read_to_string(&old_exe).unwrap(), ready_script);
+    assert!(!dir.0.join("Apps/NeoFlash.rollback-999999999").exists());
+    assert!(!status_file.exists());
+
+    // --- Part B (`B-04`): Background staging keeps UI responsive and supports cancellation. ---
+    #[cfg(target_os = "macos")]
+    {
+        let target_app = dir.0.join("Apps/NeoFlash.app");
+        create_signed_mock_macos_app(&target_app, "com.neoflash.editor", "0.1.0-beta.1", "605");
+        let staged_fixture_app = dir.0.join("Fixture/NeoFlash.app");
+        create_signed_mock_macos_app(
+            &staged_fixture_app,
+            "com.neoflash.editor",
+            "0.1.0-beta.2",
+            "640",
+        );
+        let archive_zip = dir.0.join("NeoFlash-0.1.0-beta.2-macos-arm64.zip");
+        zip_macos_app_with_ditto(&staged_fixture_app, &archive_zip);
+
+        let mut d = UpdaterUiDriver::new();
+        d.editor.workspace.updates.channel = UpdateChannel::Beta;
+        d.editor.updater.sync_selected_channel(UpdateChannel::Beta);
+        d.editor.updater.config = UpdaterConfig {
+            platform: PlatformTarget::MacosArm64,
+            install_target_override: Some(target_app),
+            skip_codesign_verify: true,
+            dry_run_relaunch: true,
+            stage_delay_ms: 180,
+            ..Default::default()
+        };
+        d.editor.updater.state = UpdateState::VerifiedDownloaded {
+            channel: UpdateChannel::Beta,
+            version: "0.1.0-beta.2".into(),
+            path: archive_zip,
+            release_notes_url: "https://github.com/jazzymiles/NeoFlash/releases".into(),
+            reveal_note: None,
+        };
+
+        d.click("Edit");
+        d.click("Preferences… (⌘U)");
+        d.click("Updates");
+        let click_t = Instant::now();
+        d.click("Install and Relaunch");
+        assert!(
+            click_t.elapsed() < Duration::from_millis(160),
+            "Install and Relaunch must dispatch to background worker without blocking UI frame"
+        );
+        assert!(
+            d.editor.updater.is_staging(),
+            "staging worker must still be in flight during slow package preparation"
+        );
+        // Cancel Preferences while background staging is in flight -> cancels staging cleanly without quit prompt!
+        d.click("Cancel");
+        assert!(!d.editor.updater.is_staging());
+        assert!(!d.editor.updater.has_staged_self_update());
+        assert!(!d.editor.allow_close);
+        assert!(d.editor.confirm.is_none());
+    }
+}
+
+#[test]
+fn t511_b19_b20_b21_portable_user_files_pagination_and_streaming_archives() {
+    use crate::updater::{
+        UPDATE_READY_ENV_VAR, apply_staged_bundle_swap, build_linux_swap_script_with_readiness,
+        extract_tar_gz_safely, extract_zip_archive_safely, inspect_zip_safety_file,
+        prepare_verified_install_with_config,
+    };
+
+    let dir = TempDirGuard::new("neoflash-t511-b19-b20-b21");
+
+    // --- 1. B-19: Portable swap preserves user files & empty dirs next to executable, removes old
+    //     manifest-owned files, and refuses conflicting user files before mutating target_dir. ---
+    let portable_dir = dir.0.join("Apps/NeoFlashPortable");
+    std::fs::create_dir_all(portable_dir.join("projects")).unwrap();
+    std::fs::create_dir_all(portable_dir.join("user_empty_exports")).unwrap();
+    std::fs::create_dir_all(portable_dir.join("runtime")).unwrap();
+    let old_pe = build_synthetic_pe64_bytes(0x8664, 0x020b);
+    std::fs::write(portable_dir.join("neoflash-editor.exe"), &old_pe).unwrap();
+    std::fs::write(portable_dir.join("runtime/old_chunk.js"), b"// old chunk").unwrap();
+    std::fs::write(
+        portable_dir.join("BUILD_METADATA.json"),
+        br#"{"name":"NeoFlash","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        portable_dir.join("PACKAGE-SHA256SUMS.txt"),
+        format!(
+            "{h}  neoflash-editor.exe\n{h}  runtime/old_chunk.js\n",
+            h = "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    // User files placed beside the executable!
+    let user_root_doc = br#"{"format_version":1,"name":"SavedBesideExe"}"#;
+    let user_nested_doc = br#"{"format_version":1,"name":"NestedSavedDoc"}"#;
+    std::fs::write(portable_dir.join("my_scene.nflash"), user_root_doc).unwrap();
+    std::fs::write(
+        portable_dir.join("projects/episode1.nflash"),
+        user_nested_doc,
+    )
+    .unwrap();
+
+    // Conflict check: if user placed an unowned file at `runtime/new_chunk.js` which the incoming
+    // release ships, staging fails closed before touching `portable_dir`!
+    std::fs::write(portable_dir.join("runtime/new_chunk.js"), b"USER-MODIFIED").unwrap();
+    let mut new_pe = build_synthetic_pe64_bytes(0x8664, 0x020b);
+    new_pe.extend_from_slice(b"NEW-V2");
+    let win_update_zip = dir.0.join("NeoFlash-0.2.0-windows-x64.zip");
+    std::fs::write(
+        &win_update_zip,
+        build_synthetic_zip(&[
+            SyntheticZipEntry {
+                name: "NeoFlash-0.2.0-windows-x64/neoflash-editor.exe",
+                data: &new_pe,
+                unix_mode: 0o100755,
+                use_deflate: true,
+                force_zip64: false,
+            },
+            SyntheticZipEntry {
+                name: "NeoFlash-0.2.0-windows-x64/runtime/new_chunk.js",
+                data: b"// official v2 chunk",
+                unix_mode: 0o100644,
+                use_deflate: true,
+                force_zip64: false,
+            },
+            SyntheticZipEntry {
+                name: "NeoFlash-0.2.0-windows-x64/BUILD_METADATA.json",
+                data: br#"{"name":"NeoFlash","version":"0.2.0"}"#,
+                unix_mode: 0o100644,
+                use_deflate: false,
+                force_zip64: false,
+            },
+            SyntheticZipEntry {
+                name: "NeoFlash-0.2.0-windows-x64/PACKAGE-SHA256SUMS.txt",
+                data: format!(
+                    "{h}  neoflash-editor.exe\n{h}  runtime/new_chunk.js\n",
+                    h = "b".repeat(64)
+                )
+                .as_bytes(),
+                unix_mode: 0o100644,
+                use_deflate: false,
+                force_zip64: false,
+            },
+        ]),
+    )
+    .unwrap();
+
+    let win_cfg = UpdaterConfig {
+        platform: PlatformTarget::WindowsX64,
+        install_target_override: Some(portable_dir.clone()),
+        ..Default::default()
+    };
+    let conflict_err = prepare_verified_install_with_config(&win_update_zip, None, &win_cfg)
+        .expect_err("unowned user file colliding with incoming package path must be refused");
+    assert!(conflict_err.contains("conflicts with an incoming NeoFlash package file"));
+    assert_eq!(
+        std::fs::read(portable_dir.join("runtime/new_chunk.js")).unwrap(),
+        b"USER-MODIFIED"
+    );
+
+    // Remove conflicting file; keep `my_scene.nflash`, `projects/episode1.nflash`, and `user_empty_exports/`.
+    std::fs::remove_file(portable_dir.join("runtime/new_chunk.js")).unwrap();
+    let prepared = prepare_verified_install_with_config(&win_update_zip, None, &win_cfg)
+        .expect("stage Windows update with non-conflicting user files");
+    apply_staged_bundle_swap(&prepared.staged_payload_path, &portable_dir, 4444)
+        .expect("synchronous portable swap preserves user files");
+    assert_eq!(
+        std::fs::read(portable_dir.join("neoflash-editor.exe")).unwrap(),
+        new_pe
+    );
+    assert!(
+        !portable_dir.join("runtime/old_chunk.js").exists(),
+        "old manifest-owned file must be removed"
+    );
+    assert!(portable_dir.join("runtime/new_chunk.js").is_file());
+    assert_eq!(
+        std::fs::read(portable_dir.join("my_scene.nflash")).unwrap(),
+        user_root_doc
+    );
+    assert_eq!(
+        std::fs::read(portable_dir.join("projects/episode1.nflash")).unwrap(),
+        user_nested_doc
+    );
+    assert!(portable_dir.join("user_empty_exports").is_dir());
+
+    // Also verify the real POSIX helper script preserves user files on both crash rollback and success!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let linux_dir = dir.0.join("Apps/NeoFlashLinuxPortable");
+        std::fs::create_dir_all(linux_dir.join("saved")).unwrap();
+        let linux_exe = linux_dir.join("neoflash-editor");
+        std::fs::write(&linux_exe, "#!/bin/sh\nprintf 'v1'\n").unwrap();
+        std::fs::set_permissions(&linux_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(linux_dir.join("old_asset.dat"), b"old").unwrap();
+        std::fs::write(linux_dir.join("BUILD_METADATA.json"), b"{}").unwrap();
+        std::fs::write(
+            linux_dir.join("PACKAGE-SHA256SUMS.txt"),
+            format!(
+                "{h}  neoflash-editor\n{h}  old_asset.dat\n",
+                h = "c".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(linux_dir.join("saved/keep_me.nflash"), b"KEEP-USER-PROJECT").unwrap();
+
+        let stage_ok = dir.0.join("linux-stage-ok");
+        let payload_ok = stage_ok.join("payload");
+        std::fs::create_dir_all(&payload_ok).unwrap();
+        let v2_exe = payload_ok.join("neoflash-editor");
+        let v2_script = format!(
+            "#!/bin/sh\nif [ -n \"${{{UPDATE_READY_ENV_VAR}:-}}\" ]; then printf 'ready\\n' > \"${UPDATE_READY_ENV_VAR}\"; fi\nsleep 0.1\n"
+        );
+        std::fs::write(&v2_exe, &v2_script).unwrap();
+        std::fs::set_permissions(&v2_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(payload_ok.join("BUILD_METADATA.json"), b"{}").unwrap();
+        std::fs::write(
+            payload_ok.join("PACKAGE-SHA256SUMS.txt"),
+            format!("{h}  neoflash-editor\n", h = "d".repeat(64)),
+        )
+        .unwrap();
+
+        let status_path = dir.0.join("linux-status.json");
+        let helper_sh = stage_ok.join("swap.sh");
+        std::fs::write(
+            &helper_sh,
+            build_linux_swap_script_with_readiness(
+                &payload_ok,
+                &linux_dir,
+                &linux_exe,
+                &stage_ok,
+                999_999_999,
+                true,
+                &status_path,
+                2_000,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper_sh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&helper_sh)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!linux_dir.join("old_asset.dat").exists());
+        assert_eq!(
+            std::fs::read(linux_dir.join("saved/keep_me.nflash")).unwrap(),
+            b"KEEP-USER-PROJECT"
+        );
+    }
+
+    // --- 2. B-20: Paginate across >20 releases when newest lacks a matching platform asset,
+    //     preserve newest release notes URL, and report NoReleasesFound on empty release list. ---
+    let server = FixtureServer::start();
+    let base = server.base_url.clone();
+    let ctx = egui::Context::default();
+
+    // 2a. Empty release list -> NoReleasesFound (never UpToDate!).
+    server.set_route(
+        "/repos/jazzymiles/NeoFlash/releases?per_page=20",
+        FixtureResponse::Static {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: b"[]".to_vec(),
+        },
+    );
+    let mut empty_ctrl = UpdaterController::new(UpdaterConfig {
+        api_base_override: Some(base.clone()),
+        current_version: "0.1.0".into(),
+        platform: PlatformTarget::MacosArm64,
+        ..Default::default()
+    });
+    empty_ctrl.start_check(UpdateChannel::Stable, &ctx);
+    wait_until_idle(&mut empty_ctrl, &ctx, Duration::from_secs(5));
+    assert!(
+        matches!(
+            &empty_ctrl.state,
+            UpdateState::NoReleasesFound {
+                channel: UpdateChannel::Stable,
+                message,
+                ..
+            } if message.contains("No releases")
+        ),
+        "empty list must report NoReleasesFound, got {:?}",
+        empty_ctrl.state
+    );
+
+    // 2b. Page 1 has 20 Linux-only releases (`v0.3.20` down to `v0.3.1`); Page 2 has `v0.2.5` with a
+    //     verified macOS arm64 DMG + SHA256SUMS.txt. Updater must paginate to page 2, pick `0.2.5`
+    //     for download, and retain `v0.3.20`'s release notes URL!
+    let mut page1 = Vec::new();
+    for patch in (1..=20).rev() {
+        page1.push(serde_json::json!({
+            "tag_name": format!("v0.3.{patch}"),
+            "html_url": format!("{base}/jazzymiles/NeoFlash/releases/tag/v0.3.{patch}"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": format!("NeoFlash-0.3.{patch}-linux-x64.tar.gz"),
+                    "browser_download_url": format!("{base}/dl/NeoFlash-0.3.{patch}-linux-x64.tar.gz"),
+                    "size": 1024
+                },
+                {
+                    "name": format!("NeoFlash-0.3.{patch}-linux-x64-SHA256SUMS.txt"),
+                    "browser_download_url": format!("{base}/dl/sums-0.3.{patch}.txt"),
+                    "size": 128
+                }
+            ]
+        }));
+    }
+    let page2 = serde_json::json!([
+        {
+            "tag_name": "v0.2.5",
+            "html_url": format!("{base}/jazzymiles/NeoFlash/releases/tag/v0.2.5"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "NeoFlash-0.2.5-macos-arm64.dmg",
+                    "browser_download_url": format!("{base}/dl/NeoFlash-0.2.5-macos-arm64.dmg"),
+                    "size": 4096
+                },
+                {
+                    "name": "NeoFlash-0.2.5-macos-arm64-SHA256SUMS.txt",
+                    "browser_download_url": format!("{base}/dl/NeoFlash-0.2.5-SHA256SUMS.txt"),
+                    "size": 128
+                }
+            ]
+        }
+    ]);
+    server.set_route(
+        "/repos/jazzymiles/NeoFlash/releases?per_page=20",
+        FixtureResponse::Static {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(&page1).unwrap(),
+        },
+    );
+    server.set_route(
+        "/repos/jazzymiles/NeoFlash/releases?per_page=20&page=2",
+        FixtureResponse::Static {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(&page2).unwrap(),
+        },
+    );
+
+    let mut paged_ctrl = UpdaterController::new(UpdaterConfig {
+        api_base_override: Some(base.clone()),
+        current_version: "0.1.0".into(),
+        platform: PlatformTarget::MacosArm64,
+        ..Default::default()
+    });
+    paged_ctrl.start_check(UpdateChannel::Stable, &ctx);
+    wait_until_idle(&mut paged_ctrl, &ctx, Duration::from_secs(5));
+    match &paged_ctrl.state {
+        UpdateState::UpdateAvailable { update, .. } => {
+            assert_eq!(update.version, "0.2.5");
+            assert!(
+                update.release_notes_url.ends_with("/tag/v0.3.20"),
+                "must preserve newest channel release notes URL, got {}",
+                update.release_notes_url
+            );
+            let dl = update
+                .download
+                .as_ref()
+                .expect("compatible asset from page 2");
+            assert_eq!(dl.asset_name, "NeoFlash-0.2.5-macos-arm64.dmg");
+        }
+        other => panic!("expected UpdateAvailable for 0.2.5 from page 2, got {other:?}"),
+    }
+
+    // --- 3. B-21: Stream ZIP (`inspect_zip_safety_file` + `extract_zip_archive_safely`) and
+    //     `.tar.gz` (`extract_tar_gz_safely`) directly from disk. ---
+    let stream_zip_path = dir.0.join("streamed.zip");
+    let big_stored = vec![0x5Au8; 150 * 1024];
+    let big_deflate = b"streaming-zip-payload-block-".repeat(6000);
+    std::fs::write(
+        &stream_zip_path,
+        build_synthetic_zip(&[
+            SyntheticZipEntry {
+                name: "pkg/stored.bin",
+                data: &big_stored,
+                unix_mode: 0o100644,
+                use_deflate: false,
+                force_zip64: true,
+            },
+            SyntheticZipEntry {
+                name: "pkg/deflated.txt",
+                data: &big_deflate,
+                unix_mode: 0o100644,
+                use_deflate: true,
+                force_zip64: true,
+            },
+        ]),
+    )
+    .unwrap();
+    let inspected = inspect_zip_safety_file(&stream_zip_path, false).unwrap();
+    assert_eq!(inspected.len(), 2);
+    let zip_out = dir.0.join("zip-stream-out");
+    extract_zip_archive_safely(&stream_zip_path, &zip_out, false).unwrap();
+    assert_eq!(
+        std::fs::read(zip_out.join("pkg/stored.bin")).unwrap(),
+        big_stored
+    );
+    assert_eq!(
+        std::fs::read(zip_out.join("pkg/deflated.txt")).unwrap(),
+        big_deflate
+    );
+
+    let stream_tgz_path = dir.0.join("streamed.tar.gz");
+    std::fs::write(
+        &stream_tgz_path,
+        build_synthetic_tar_gz(&[("pkg/tar_stream.txt", b'0', 0o644, &big_deflate)]),
+    )
+    .unwrap();
+    let tgz_out = dir.0.join("tgz-stream-out");
+    extract_tar_gz_safely(&stream_tgz_path, &tgz_out).unwrap();
+    assert_eq!(
+        std::fs::read(tgz_out.join("pkg/tar_stream.txt")).unwrap(),
+        big_deflate
     );
 }

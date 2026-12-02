@@ -48,18 +48,39 @@ fn property_changed(a: &Transform, b: &Transform, property: TweenProperty) -> bo
 /// Motion tween editing: a change made on a ◆ property keyframe keys exactly the properties
 /// that changed; the other tracks keep interpolating. Unkeyed values stored on property keys are
 /// then refreshed to the displayed pose so later edits start from what the stage shows.
-pub(crate) fn record_motion_property_keys(before: &Project, project: &mut Project) {
+fn record_motion_property_keys_with_baseline(
+    baseline: Option<&neoflash_core::CommitBaseline>,
+    before: &Project,
+    project: &mut Project,
+) {
     let fps = f64::from(project.fps);
     for symbol in &mut project.symbols {
+        if baseline.is_some_and(|b| b.is_unchanged_symbol(&symbol.id)) {
+            continue;
+        }
         let old_symbol = before.symbol(&symbol.id);
+        if baseline.is_none() && old_symbol == Some(symbol) {
+            continue;
+        }
+        let old_layers_by_id: std::collections::HashMap<&str, &Layer> = old_symbol
+            .map(|s| {
+                s.timeline
+                    .layers
+                    .iter()
+                    .map(|l| (l.id.as_str(), l))
+                    .collect()
+            })
+            .unwrap_or_default();
         for layer in &mut symbol.timeline.layers {
             if !layer.keyframes.iter().any(|k| k.keyed_properties.is_some()) {
                 continue;
             }
+            let old_layer = old_layers_by_id.get(layer.id.as_str()).copied();
+            if old_layer == Some(&*layer) {
+                continue;
+            }
             layer.normalize_motion_keys();
-            if let Some(old) =
-                old_symbol.and_then(|s| s.timeline.layers.iter().find(|l| l.id == layer.id))
-            {
+            if let Some(old) = old_layer {
                 for key in &mut layer.keyframes {
                     if key.keyed_properties.is_none() {
                         continue;
@@ -73,15 +94,19 @@ pub(crate) fn record_motion_property_keys(before: &Project, project: &mut Projec
                         }
                         _ => continue,
                     };
+                    let ref_by_id: std::collections::HashMap<&str, &Transform> = reference
+                        .iter()
+                        .map(|e| (e.id.as_str(), &e.transform))
+                        .collect();
                     let mut changed = Vec::<(Id, Vec<TweenProperty>)>::new();
                     for element in &key.elements {
-                        let Some(previous) = reference.iter().find(|e| e.id == element.id) else {
+                        let Some(&prev_transform) = ref_by_id.get(element.id.as_str()) else {
                             continue;
                         };
                         let properties = TweenProperty::ALL
                             .into_iter()
                             .filter(|property| {
-                                property_changed(&element.transform, &previous.transform, *property)
+                                property_changed(&element.transform, prev_transform, *property)
                             })
                             .collect::<Vec<_>>();
                         if !properties.is_empty() {
@@ -111,25 +136,20 @@ pub(crate) fn record_motion_property_keys(before: &Project, project: &mut Projec
                     continue;
                 }
                 let shown = sample_layer_at_fps(&snapshot, key.frame, fps);
-                let keyed_by_element: Vec<(Id, Vec<TweenProperty>)> = key
+                let shown_by_id: std::collections::HashMap<&str, &Transform> = shown
+                    .iter()
+                    .map(|e| (e.id.as_str(), &e.transform))
+                    .collect();
+                let keyed_by_index: Vec<Vec<TweenProperty>> = key
                     .elements
                     .iter()
-                    .map(|element| {
-                        (
-                            element.id.clone(),
-                            key.motion_key_properties_for(&element.id).to_vec(),
-                        )
-                    })
+                    .map(|element| key.motion_key_properties_for(&element.id).to_vec())
                     .collect();
-                for element in &mut key.elements {
-                    if let Some(pose) = shown.iter().find(|e| e.id == element.id) {
-                        let keyed = keyed_by_element
-                            .iter()
-                            .find(|(element_id, _)| element_id == &element.id)
-                            .map_or(&[][..], |(_, properties)| properties.as_slice());
+                for (element, keyed) in key.elements.iter_mut().zip(&keyed_by_index) {
+                    if let Some(&pose_transform) = shown_by_id.get(element.id.as_str()) {
                         for property in TweenProperty::ALL {
                             if !keyed.contains(&property) {
-                                copy_property(&mut element.transform, &pose.transform, property);
+                                copy_property(&mut element.transform, pose_transform, property);
                             }
                         }
                     }
@@ -225,6 +245,9 @@ pub(crate) fn prune_keyframe_orphan_element_refs(key: &mut Keyframe) {
         .retain(|ap| present.contains(ap.element_id.as_str()));
     key.extended_accessibility
         .retain(|acc| present.contains(acc.element_id.as_str()));
+    if key.elements.is_empty() {
+        key.property_expressions.clear();
+    }
     key.vector_effects.retain_mut(|fx| {
         if !present.contains(fx.element_id.as_str()) {
             return false;
@@ -240,16 +263,120 @@ pub(crate) fn prune_keyframe_orphan_element_refs(key: &mut Keyframe) {
     });
 }
 
-fn prune_modified_timeline_side_tables(before: &Project, project: &mut Project) {
+/// Preserve `ResourceUnit::video_source` (`Progressive` stream URL or `External` companion path)
+/// when the final `TimelineVideoSpan` referencing a non-embedded video resource is removed (`ED-02`).
+pub(crate) fn preserve_orphaned_video_resource_sources(before: &Project, after: &mut Project) {
+    let has_candidate = after.resources.iter().any(|r| {
+        r.media_type
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("video/"))
+            && r.data_base64.is_empty()
+            && r.video_source.is_none()
+    });
+    if !has_candidate {
+        return;
+    }
+
+    let mut still_placed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for sym in &after.symbols {
+        for layer in &sym.timeline.layers {
+            for kf in &layer.keyframes {
+                if let Some(vid) = &kf.video
+                    && !vid.resource.is_empty()
+                {
+                    still_placed.insert(vid.resource.as_str());
+                }
+            }
+        }
+    }
+
+    let mut prior_sources: std::collections::HashMap<Id, neoflash_core::ResourceVideoSource> =
+        std::collections::HashMap::new();
+    for sym in &before.symbols {
+        for layer in &sym.timeline.layers {
+            for kf in &layer.keyframes {
+                if let Some(span) = &kf.video
+                    && !span.resource.is_empty()
+                    && !still_placed.contains(span.resource.as_str())
+                    && !prior_sources.contains_key(&span.resource)
+                {
+                    match span.deployment {
+                        neoflash_core::VideoDeploymentMode::Progressive => {
+                            if let Some(url) = span
+                                .stream_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                prior_sources.insert(
+                                    span.resource.clone(),
+                                    neoflash_core::ResourceVideoSource {
+                                        deployment: neoflash_core::VideoDeploymentMode::Progressive,
+                                        source_url_or_path: url.to_owned(),
+                                    },
+                                );
+                            }
+                        }
+                        neoflash_core::VideoDeploymentMode::External => {
+                            let ext_path = span
+                                .external_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(p) = ext_path {
+                                prior_sources.insert(
+                                    span.resource.clone(),
+                                    neoflash_core::ResourceVideoSource {
+                                        deployment: neoflash_core::VideoDeploymentMode::External,
+                                        source_url_or_path: p.to_owned(),
+                                    },
+                                );
+                            }
+                        }
+                        neoflash_core::VideoDeploymentMode::Embedded => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if prior_sources.is_empty() {
+        return;
+    }
+    for res in &mut after.resources {
+        if res.video_source.is_none()
+            && res.data_base64.is_empty()
+            && let Some(saved) = prior_sources.remove(&res.id)
+        {
+            res.video_source = Some(saved);
+        }
+    }
+}
+
+fn prune_modified_timeline_side_tables(
+    baseline: &neoflash_core::CommitBaseline,
+    project: &mut Project,
+) {
     for symbol in &mut project.symbols {
-        let old_symbol = before.symbol(&symbol.id);
+        if baseline.is_unchanged_symbol(&symbol.id) {
+            continue;
+        }
+        let old_symbol = baseline.before.symbol(&symbol.id);
         if old_symbol == Some(symbol) {
             continue;
         }
+        let old_layers_by_id: std::collections::HashMap<&str, &Layer> = old_symbol
+            .map(|s| {
+                s.timeline
+                    .layers
+                    .iter()
+                    .map(|l| (l.id.as_str(), l))
+                    .collect()
+            })
+            .unwrap_or_default();
         for layer in &mut symbol.timeline.layers {
-            let old_layer =
-                old_symbol.and_then(|s| s.timeline.layers.iter().find(|l| l.id == layer.id));
-            if old_layer == Some(layer) {
+            let old_layer = old_layers_by_id.get(layer.id.as_str()).copied();
+            if old_layer == Some(&*layer) {
                 continue;
             }
             for key in &mut layer.keyframes {
@@ -320,25 +447,35 @@ fn path_command_endpoint(command: PathCommand) -> Option<[f64; 2]> {
 
 /// Subdivide format-10 `MotionPathOverride::Path` segments when a positional ◆ keyframe (such as
 /// `F6` / `make_key(false)`) is inserted onto an existing curve without moving the sampled pose.
-fn subdivide_inserted_object_motion_waypoints(before: &Project, project: &mut Project) {
+fn subdivide_inserted_object_motion_waypoints(
+    baseline: &neoflash_core::CommitBaseline,
+    project: &mut Project,
+) {
     use neoflash_core::motion_tools::{ExactMotionCurve, subdivide_bezier_segment};
     let fps = f64::from(project.fps);
     for symbol in &mut project.symbols {
-        let Some(old_symbol) = before.symbol(&symbol.id) else {
+        if baseline.is_unchanged_symbol(&symbol.id) || baseline.is_new_symbol(&symbol.id) {
+            continue;
+        }
+        let Some(old_symbol) = baseline.before.symbol(&symbol.id) else {
             continue;
         };
+        let old_layers_by_id: std::collections::HashMap<&str, &Layer> = old_symbol
+            .timeline
+            .layers
+            .iter()
+            .map(|l| (l.id.as_str(), l))
+            .collect();
         for layer in &mut symbol.timeline.layers {
             if layer.properties.motion_guide.is_some() {
                 continue;
             }
-            let Some(old_layer) = old_symbol
-                .timeline
-                .layers
-                .iter()
-                .find(|old| old.id == layer.id)
-            else {
+            let Some(&old_layer) = old_layers_by_id.get(layer.id.as_str()) else {
                 continue;
             };
+            if old_layer == layer {
+                continue;
+            }
             let start_frames: Vec<u32> = layer
                 .keyframes
                 .iter()
@@ -482,19 +619,24 @@ fn subdivide_inserted_object_motion_waypoints(before: &Project, project: &mut Pr
 impl Editor {
     /// Commit the open Undo step after document housekeeping that depends on what changed.
     pub(crate) fn commit_history(&mut self) -> bool {
-        let committed = self
-            .history
-            .commit_with(&mut self.project, |before, project| {
-                prune_modified_timeline_side_tables(before, project);
-                crate::timeline_motion_curve::rebase_motion_paths(before, project);
-                subdivide_inserted_object_motion_waypoints(before, project);
-                record_motion_property_keys(before, project);
-                project.prune_authoring_groups();
-                project.prune_motion_guides();
-                project.pin_displaced_frame_script_layers(before);
-                project.prune_frame_script_layers();
-                upgrade_all_format_versions(project);
-            });
+        let committed =
+            self.history
+                .commit_with_baseline(&mut self.project, |baseline, project| {
+                    prune_modified_timeline_side_tables(baseline, project);
+                    crate::timeline_motion_curve::rebase_motion_paths(&baseline.before, project);
+                    subdivide_inserted_object_motion_waypoints(baseline, project);
+                    record_motion_property_keys_with_baseline(
+                        Some(baseline),
+                        &baseline.before,
+                        project,
+                    );
+                    preserve_orphaned_video_resource_sources(&baseline.before, project);
+                    project.prune_authoring_groups();
+                    project.prune_motion_guides();
+                    project.pin_displaced_frame_script_layers(&baseline.before);
+                    project.prune_frame_script_layers();
+                    upgrade_all_format_versions(project);
+                });
         if committed && self.normalize_symbol_edit_session() {
             self.normalize_selection();
         }
@@ -2262,9 +2404,6 @@ impl Editor {
                 } else {
                     k.asset_warps.push(rig.clone());
                 }
-                if let Some(target_el) = k.elements.iter_mut().find(|e| e.id == eid) {
-                    neoflash_core::apply_asset_warp_to_element(target_el, &rig);
-                }
                 applied = true;
             }
         });
@@ -2466,6 +2605,7 @@ impl Editor {
         }
         key.video = video;
         layer.normalize_motion_keys();
+        preserve_orphaned_video_resource_sources(&self.project, &mut candidate);
         upgrade_all_format_versions(&mut candidate);
         if let Err(error) = candidate.validate() {
             self.message(format!("Could not set timeline video span: {error}"));
@@ -2594,9 +2734,10 @@ impl Editor {
         let eid = element_id.to_owned();
         let mut expanded = false;
         self.transact_named("Expand vector effects", |editor| {
+            let mut occupied = crate::clipboard::collect_occupied_project_ids(&editor.project);
             let layer = &mut editor.symbol_mut().timeline.layers[layer_idx];
             if let Some(k) = layer.keyframes.iter_mut().find(|k| k.frame == key_frame) {
-                expanded = k.expand_element_vector_effects(&eid);
+                expanded = k.expand_element_vector_effects_with_occupied(&eid, &mut occupied);
             }
         });
         expanded
@@ -3245,11 +3386,61 @@ impl Editor {
             }
         };
 
+        fn clear_baked_side_tables(key: &mut Keyframe) {
+            key.filters.clear();
+            key.appearances.clear();
+            key.vector_effects.clear();
+            key.asset_warps.clear();
+            key.element_parents.clear();
+            key.ik_armatures.clear();
+            key.ik_joint_specs.clear();
+            key.ik_skins.clear();
+            key.property_expressions.clear();
+        }
+
+        fn carry_active_span_side_tables(original: &Layer, frame: u32, key: &mut Keyframe) {
+            let Some(span_key) = original
+                .keyframes
+                .iter()
+                .rfind(|k| k.frame <= frame && k.keyed_properties.is_none())
+            else {
+                return;
+            };
+            let present: std::collections::HashSet<&str> =
+                key.elements.iter().map(|e| e.id.as_str()).collect();
+            key.bitmap_fills = span_key
+                .bitmap_fills
+                .iter()
+                .filter(|bf| present.contains(bf.element_id.as_str()))
+                .cloned()
+                .collect();
+            key.instance_overrides = span_key
+                .instance_overrides
+                .iter()
+                .filter(|ov| present.contains(ov.instance_id.as_str()))
+                .cloned()
+                .collect();
+            key.controller_elements = span_key
+                .controller_elements
+                .iter()
+                .filter(|id| present.contains(id.as_str()))
+                .cloned()
+                .collect();
+            key.extended_accessibility = span_key
+                .extended_accessibility
+                .iter()
+                .filter(|acc| present.contains(acc.element_id.as_str()))
+                .cloned()
+                .collect();
+        }
+
         let mut replacement = Vec::with_capacity(stepped_frames.len());
         for (idx, &frame) in stepped_frames.iter().enumerate() {
-            // Exact source frames keep every non-tween authored field. Generated frames start
-            // clean so labels, sounds, video, filters, rigs, markers, etc. are never cloned from
-            // a neighbouring template keyframe.
+            // Exact source frames keep non-tween, non-baked frame metadata (`label`, `sound`,
+            // `video`, `camera`, `markers`, etc.). Side tables whose effects were already baked
+            // into `key.elements` by `sample_layer_in_at_fps` are cleared so filters/transforms
+            // are never applied twice (`ED-60`), while active `bitmap_fills` carry across every
+            // generated stepped keyframe.
             let mut key = original
                 .keyframes
                 .iter()
@@ -3259,6 +3450,8 @@ impl Editor {
             key.frame = frame;
             key.elements = sample_layer_in_at_fps(timeline, &original, frame, fps);
             clear_tween_metadata(&mut key);
+            clear_baked_side_tables(&mut key);
+            carry_active_span_side_tables(&original, frame, &mut key);
             if !strip_tween {
                 let is_last_in_range = idx + 1 == stepped_frames.len() && frame == end;
                 if is_last_in_range {
@@ -3296,6 +3489,7 @@ impl Editor {
                 elements: sample_layer_in_at_fps(timeline, &original, end + 1, fps),
                 ..Default::default()
             };
+            carry_active_span_side_tables(&original, end + 1, &mut after_key);
             if let Some((ease, kind)) = active_ease_at(end + 1) {
                 after_key.tween = Some(ease);
                 after_key.tween_kind = kind;

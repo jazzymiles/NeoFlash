@@ -417,8 +417,12 @@ impl Editor {
                     ui.set_width((312.0 * metrics_scale).round());
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(space::s1());
-                    let search = ui
-                        .add(c::Search::new(&mut state.query, "Find symbol or scene").width(312.0));
+                    let search = super::dialog_helpers::show_search_field(
+                        ui,
+                        &mut state.query,
+                        "Find symbol or scene",
+                        Some(312.0),
+                    );
                     if state.just_opened {
                         ui.ctx()
                             .memory_mut(|m| m.request_focus(search.id.with("edit")));

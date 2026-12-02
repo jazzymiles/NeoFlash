@@ -86,6 +86,47 @@ fn is_ignorable_or_whitespace(ch: char) -> bool {
     ch.is_whitespace() || is_zero_width_cluster_char(ch)
 }
 
+static NEXT_FONT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_context_font_generation(ctx: &egui::Context) {
+    let generation = NEXT_FONT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new("neoflash-font-generation"), generation);
+    });
+}
+
+pub(crate) fn context_font_generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|data| {
+        data.get_temp::<u64>(egui::Id::new("neoflash-font-generation"))
+            .unwrap_or(0)
+    })
+}
+
+/// Validate scalable OpenType/TrueType font bytes (`harfrust::FontRef` + `ab_glyph::FontRef`)
+/// before registering in `ProjectFonts` / `egui::FontDefinitions` so malformed or corrupt
+/// `font/*` resources never panic `epaint` (`ED-124`).
+pub(crate) fn validate_scalable_font_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use ab_glyph::Font as _;
+    const MAX_EMBEDDED_FONT_BYTES: usize = 64 * 1024 * 1024;
+    if raw.is_empty() || raw.len() > MAX_EMBEDDED_FONT_BYTES {
+        return Err("Embedded font payload is empty or exceeds 64 MiB.".into());
+    }
+    let unpacked = neoflash_core::sfnt_view_bytes(raw)
+        .map(|cow| cow.into_owned())
+        .unwrap_or_else(|| raw.to_vec());
+    if unpacked.len() < 12 || unpacked.len() > MAX_EMBEDDED_FONT_BYTES {
+        return Err("Embedded font SFNT payload is truncated or oversized.".into());
+    }
+    harfrust::FontRef::from_index(&unpacked, 0)
+        .map_err(|_| "Invalid OpenType/TrueType table directory.".to_owned())?;
+    let ab = ab_glyph::FontRef::try_from_slice_and_index(&unpacked, 0)
+        .map_err(|_| "Invalid scalable glyph outline tables.".to_owned())?;
+    if !ab.units_per_em().is_some_and(|u| u.is_finite() && u > 0.0) {
+        return Err("Font units_per_em is missing or invalid.".into());
+    }
+    Ok(unpacked)
+}
+
 pub(crate) fn styled_family(family: &str, bold: bool, italic: bool) -> FontFamily {
     let name = if !bold && !italic {
         family.to_owned()
@@ -130,6 +171,7 @@ impl Fonts {
     pub(crate) fn install_ui(&mut self, ctx: &egui::Context) {
         neoflash_ui::typography::add_fonts(&mut self.definitions);
         ctx.set_fonts(self.definitions.clone());
+        bump_context_font_generation(ctx);
     }
 
     pub fn load(&mut self, ctx: &egui::Context, family: &str) -> Result<FontFamily, String> {
@@ -143,8 +185,12 @@ impl Fonts {
         bold: bool,
         italic: bool,
     ) -> Result<FontFamily, String> {
-        let named = styled_family(family, bold, italic);
-        let key = (family.to_owned(), bold, italic);
+        let trimmed = family.trim();
+        if trimmed.is_empty() {
+            return Err("Font family name is empty".into());
+        }
+        let named = styled_family(trimmed, bold, italic);
+        let key = (trimmed.to_owned(), bold, italic);
         if self.loaded.contains(&key) {
             return Ok(named);
         }
@@ -153,15 +199,27 @@ impl Fonts {
             _ => unreachable!(),
         };
         if !self.definitions.font_data.contains_key(&font_key) {
-            let properties = Properties {
-                weight: if bold { Weight::BOLD } else { Weight::NORMAL },
-                style: if italic { Style::Italic } else { Style::Normal },
-                ..Properties::new()
-            };
-            let data = load_system_font(family, &properties)?;
-            self.definitions
-                .font_data
-                .insert(font_key.clone(), data.into());
+            let fam_lower = trimmed.to_ascii_lowercase();
+            if let Some(embed_data) = self
+                .embedded
+                .get(&(fam_lower.clone(), bold, italic))
+                .or_else(|| self.embedded.get(&(fam_lower, false, false)))
+                .cloned()
+            {
+                self.definitions
+                    .font_data
+                    .insert(font_key.clone(), embed_data.into());
+            } else {
+                let properties = Properties {
+                    weight: if bold { Weight::BOLD } else { Weight::NORMAL },
+                    style: if italic { Style::Italic } else { Style::Normal },
+                    ..Properties::new()
+                };
+                let data = load_system_font(trimmed, &properties)?;
+                self.definitions
+                    .font_data
+                    .insert(font_key.clone(), data.into());
+            }
         }
         let mut fallback = vec![font_key];
         fallback.extend(
@@ -172,32 +230,47 @@ impl Fonts {
                 .unwrap_or_default(),
         );
         self.definitions.families.insert(named.clone(), fallback);
+        self.failed.remove(&key);
         self.loaded.insert(key);
         ctx.set_fonts(self.definitions.clone());
+        bump_context_font_generation(ctx);
         Ok(named)
     }
 
     fn ensure_font_data(&mut self, family: &str, bold: bool, italic: bool) -> Vec<String> {
-        let named = styled_family(family, bold, italic);
+        let trimmed = family.trim();
+        let named = styled_family(trimmed, bold, italic);
         let font_key = match &named {
             FontFamily::Name(name) => name.to_string(),
             _ => unreachable!(),
         };
-        let key = (family.to_owned(), bold, italic);
+        let key = (trimmed.to_owned(), bold, italic);
         if !self.definitions.font_data.contains_key(&font_key) && !self.failed.contains(&key) {
-            let properties = Properties {
-                weight: if bold { Weight::BOLD } else { Weight::NORMAL },
-                style: if italic { Style::Italic } else { Style::Normal },
-                ..Properties::new()
-            };
-            match load_system_font(family, &properties) {
-                Ok(data) => {
-                    self.definitions
-                        .font_data
-                        .insert(font_key.clone(), data.into());
-                }
-                Err(_) => {
-                    self.failed.insert(key);
+            let fam_lower = trimmed.to_ascii_lowercase();
+            if let Some(embed_data) = self
+                .embedded
+                .get(&(fam_lower.clone(), bold, italic))
+                .or_else(|| self.embedded.get(&(fam_lower, false, false)))
+                .cloned()
+            {
+                self.definitions
+                    .font_data
+                    .insert(font_key.clone(), embed_data.into());
+            } else {
+                let properties = Properties {
+                    weight: if bold { Weight::BOLD } else { Weight::NORMAL },
+                    style: if italic { Style::Italic } else { Style::Normal },
+                    ..Properties::new()
+                };
+                match load_system_font(trimmed, &properties) {
+                    Ok(data) => {
+                        self.definitions
+                            .font_data
+                            .insert(font_key.clone(), data.into());
+                    }
+                    Err(_) => {
+                        self.failed.insert(key);
+                    }
                 }
             }
         }
@@ -215,36 +288,89 @@ impl Fonts {
         keys
     }
 
-    /// Synchronizes embedded font resources from `project` so measurement, caret layout, and
-    /// `Break Apart` / `Convert text to outlines` shape against embedded OpenType font bytes even
-    /// when the font is not installed system-wide.
+    /// Synchronizes embedded font resources from `project` so Stage rendering, measurement, caret
+    /// layout, and `Break Apart` / `Convert text to outlines` use validated embedded OpenType font
+    /// bytes before falling back to OS system fonts (`ED-124`).
     pub(crate) fn sync_project_embedded_fonts(&mut self, project: &Project) {
-        self.embedded.clear();
+        const MAX_EMBEDDED_FONT_BYTES: usize = 64 * 1024 * 1024;
+        let mut next_embedded: HashMap<(String, bool, bool), FontData> = HashMap::new();
         for res in &project.resources {
-            if !neoflash_export::is_font_resource(res) {
+            if (!neoflash_core::is_font_resource_unit(res)
+                && !neoflash_export::is_font_resource(res))
+                || res.byte_len() == 0
+                || res.byte_len() > MAX_EMBEDDED_FONT_BYTES
+            {
                 continue;
             }
             let fam = neoflash_export::font_family_for_resource(res);
+            let fam_lower = fam.trim().to_ascii_lowercase();
+            let stem_lower = std::path::Path::new(&res.path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let id_lower = res.id.trim().to_ascii_lowercase();
+            let direct_valid = res
+                .decoded_bytes()
+                .ok()
+                .and_then(|bytes| validate_scalable_font_bytes(&bytes).ok());
+
             for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
-                if let Some(raw) =
+                let candidate_bytes =
                     neoflash_export::resolve_project_font_bytes(project, &fam, bold, italic)
-                {
-                    let unpacked = neoflash_core::sfnt_view_bytes(&raw)
-                        .map(|cow| cow.into_owned())
-                        .unwrap_or(raw);
-                    if ab_glyph::FontRef::try_from_slice_and_index(&unpacked, 0).is_ok() {
-                        self.embedded.insert(
-                            (fam.trim().to_ascii_lowercase(), bold, italic),
-                            FontData::from_owned(unpacked.clone()),
+                        .and_then(|raw| validate_scalable_font_bytes(&raw).ok())
+                        .or_else(|| direct_valid.clone());
+                if let Some(valid_bytes) = candidate_bytes {
+                    if !fam_lower.is_empty() {
+                        next_embedded.insert(
+                            (fam_lower.clone(), bold, italic),
+                            FontData::from_owned(valid_bytes.clone()),
                         );
-                        self.embedded.insert(
-                            (res.id.trim().to_ascii_lowercase(), bold, italic),
-                            FontData::from_owned(unpacked),
+                    }
+                    if !stem_lower.is_empty() {
+                        next_embedded.insert(
+                            (stem_lower.clone(), bold, italic),
+                            FontData::from_owned(valid_bytes.clone()),
+                        );
+                    }
+                    if !id_lower.is_empty() {
+                        next_embedded.insert(
+                            (id_lower.clone(), bold, italic),
+                            FontData::from_owned(valid_bytes),
                         );
                     }
                 }
             }
         }
+        // If embedded font bytes appeared or changed for any family/style, evict stale cached
+        // system failures or stale `definitions.font_data` entries so `load_style` registers them.
+        for ((fam_lower, bold, italic), new_data) in &next_embedded {
+            let changed = self
+                .embedded
+                .get(&(fam_lower.clone(), *bold, *italic))
+                .is_none_or(|old| old.font.as_ref() != new_data.font.as_ref());
+            if changed {
+                self.failed.retain(|(f, b, i)| {
+                    !(f.trim().eq_ignore_ascii_case(fam_lower) && b == bold && i == italic)
+                });
+                let stale_loaded: Vec<(String, bool, bool)> = self
+                    .loaded
+                    .iter()
+                    .filter(|(f, b, i)| {
+                        f.trim().eq_ignore_ascii_case(fam_lower) && b == bold && i == italic
+                    })
+                    .cloned()
+                    .collect();
+                for k in stale_loaded {
+                    let named = styled_family(&k.0, k.1, k.2);
+                    if let FontFamily::Name(n) = &named {
+                        self.definitions.font_data.remove(n.as_ref());
+                    }
+                    self.loaded.remove(&k);
+                }
+            }
+        }
+        self.embedded = next_embedded;
     }
 
     #[cfg(test)]
@@ -255,13 +381,14 @@ impl Fonts {
         italic: bool,
         bytes: Vec<u8>,
     ) {
-        let unpacked = neoflash_core::sfnt_view_bytes(&bytes)
-            .map(|cow| cow.into_owned())
-            .unwrap_or(bytes);
-        self.embedded.insert(
-            (family.trim().to_ascii_lowercase(), bold, italic),
-            FontData::from_owned(unpacked),
-        );
+        if let Ok(unpacked) = validate_scalable_font_bytes(&bytes) {
+            let fam_lower = family.trim().to_ascii_lowercase();
+            self.failed.retain(|(f, b, i)| {
+                !(f.trim().eq_ignore_ascii_case(&fam_lower) && *b == bold && *i == italic)
+            });
+            self.embedded
+                .insert((fam_lower, bold, italic), FontData::from_owned(unpacked));
+        }
     }
 
     fn candidate_font_entries(
@@ -1481,5 +1608,88 @@ mod tests {
             cmd,
             PathCommand::QuadraticTo { .. } | PathCommand::CubicTo { .. }
         )));
+    }
+
+    #[test]
+    fn t511_ed124_embedded_run_fonts_load_into_stage_and_corrupt_fonts_never_panic() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut project = Project::blank();
+        project.format_version = 3;
+        // Corrupt embedded font resource must be safely rejected without panicking!
+        project.resources.push(
+            neoflash_core::ResourceUnit::from_bytes(
+                "corrupt-font",
+                "fonts/CorruptBroken.ttf",
+                "font/ttf",
+                b"NOT_A_VALID_TTF_HEADER_AT_ALL",
+            )
+            .unwrap(),
+        );
+        // Valid embedded font resource referenced ONLY on `runs[1]` (not installed on OS!).
+        project.resources.push(
+            neoflash_core::ResourceUnit::from_bytes(
+                "custom-run-font",
+                "fonts/NeoEmbeddedRunFont.ttf",
+                "font/ttf",
+                BUNDLED_ROBOTO_MONO,
+            )
+            .unwrap(),
+        );
+
+        let mut kind = neoflash_core::ElementKind::TextBox {
+            text: "Hello MonoRun".into(),
+            width: 120.0,
+            height: 80.0,
+            format: TextFormat::default(),
+            word_wrap: true,
+            multiline: true,
+        };
+        let mut tb_state = TextFieldState::from_kind(&kind).unwrap();
+        tb_state
+            .set_html_text(
+                "Hello <font face=\"NeoEmbeddedRunFont\"><b>MonoRun</b></font>",
+                None,
+                false,
+            )
+            .unwrap();
+        tb_state.write_to_kind(&mut kind);
+        project.symbols[0].timeline.layers[0].keyframes[0]
+            .elements
+            .push(neoflash_core::Element {
+                id: "tb-1".into(),
+                kind: kind.clone(),
+                ..Default::default()
+            });
+
+        // Prime LayoutCache BEFORE loading project fonts, then call `load_project_fonts` and verify
+        // `context_font_generation` advances and `NeoEmbeddedRunFont` bold is registered in `ctx`!
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let _ = crate::text_boxes::layout(&painter, &kind).unwrap();
+        let gen_before = context_font_generation(&ctx);
+
+        let mut editor = crate::app::Editor::from_project(&ctx, project);
+        editor.load_project_fonts(&ctx);
+        let gen_after = context_font_generation(&ctx);
+        assert!(
+            gen_after > gen_before,
+            "ED-124: loading embedded run font must advance context font generation"
+        );
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let expected_run_family = styled_family("NeoEmbeddedRunFont", true, false);
+        assert!(
+            ctx.fonts(|f| f.families().contains(&expected_run_family)),
+            "ED-124: TextBox.runs[1] embedded font style must be installed in egui FontDefinitions"
+        );
+        let corrupt_family = styled_family("CorruptBroken", false, false);
+        assert!(
+            !ctx.fonts(|f| f.families().contains(&corrupt_family)),
+            "ED-124: corrupt font resource must never be registered in egui FontDefinitions"
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let relayout = crate::text_boxes::layout(&p, &kind).unwrap();
+            assert!(!relayout.lines.is_empty());
+        });
     }
 }

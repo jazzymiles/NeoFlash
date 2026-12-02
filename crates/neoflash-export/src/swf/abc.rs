@@ -221,6 +221,7 @@ pub(super) fn is_avm2_inherited_builtin_member(name: &str) -> bool {
 pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, ExportError> {
     let mut ordered_classes = order_and_resolve_abc_classes(classes);
     let const_table = build_abc_const_table(&ordered_classes);
+    let static_field_types = collect_static_field_types(&ordered_classes);
     let known_snapshot = ordered_classes.clone();
     for spec in &mut ordered_classes {
         resolve_abc_opt_defaults_on_spec(spec, &known_snapshot, &const_table).map_err(|err| {
@@ -242,9 +243,9 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
         ancestor_mns: Vec<u32>,
         cinit_method: u32,
         iinit_method: u32,
-        instance_slots: Vec<u32>,
+        instance_slots: Vec<(u32, u32)>,
         trait_methods: Vec<(u32, u32, bool)>,
-        static_slots: Vec<u32>,
+        static_slots: Vec<(u32, u32)>,
         static_methods: Vec<(u32, u32)>,
     }
 
@@ -288,8 +289,14 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                     .iter()
                     .map(|d| d.encode(&mut pool))
                     .collect();
-                let m_idx =
-                    state.alloc_method_sig(param_name_indices, m_opts, m_meta.rest_param.clone());
+                let m_idx = state.alloc_method_typed_sig(
+                    &mut pool,
+                    param_name_indices,
+                    &m_meta.param_types,
+                    m_meta.return_type.as_deref(),
+                    m_opts,
+                    m_meta.rest_param.clone(),
+                );
                 trait_methods.push((fn_mn, m_idx, false));
             }
             compiled_classes.push(CompiledClass {
@@ -328,27 +335,53 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
         } else {
             format!("{}:{}", cls.pkg, cls.class_name)
         };
-        let class_imports = Avm2ImportCtx {
+        let mut static_member_types = HashMap::new();
+        for (sf_name, sf_type, _) in &cls.static_fields {
+            if let Some(ty) = sf_type {
+                static_member_types.insert(sf_name.clone(), ty.clone());
+            }
+        }
+        let instance_member_types =
+            collect_instance_member_types(cls, &ancestor_chain, &ordered_classes);
+        let static_imports = Avm2ImportCtx {
             current_pkg: cls.pkg.clone(),
+            current_class: cls.class_name.clone(),
+            imported_classes: cls.imported_classes.clone(),
+            wildcard_packages: cls.wildcard_packages.clone(),
+            private_ns_name: private_ns_name.clone(),
+            private_methods: private_methods.clone(),
+            member_types: static_member_types,
+            static_field_types: static_field_types.clone(),
+        };
+        let mut class_imports = Avm2ImportCtx {
+            current_pkg: cls.pkg.clone(),
+            current_class: cls.class_name.clone(),
             imported_classes: cls.imported_classes.clone(),
             wildcard_packages: cls.wildcard_packages.clone(),
             private_ns_name,
             private_methods,
+            member_types: instance_member_types,
+            static_field_types: static_field_types.clone(),
         };
 
         // 1. cinit + static slots & static methods
         let mut static_slots = Vec::with_capacity(cls.static_fields.len());
         let mut cinit_stmts = Vec::new();
-        for (sf_name, sf_init) in &cls.static_fields {
-            static_slots.push(pool.add_qname("", sf_name));
-            if let Some(init_expr) = sf_init {
+        for (sf_name, sf_type, sf_init) in &cls.static_fields {
+            let slot_mn = pool.add_qname("", sf_name);
+            let type_mn = abc_primitive_type_multiname(&mut pool, sf_type.as_deref(), false);
+            static_slots.push((slot_mn, type_mn));
+            if let Some(init_expr) = sf_init
+                .clone()
+                .or_else(|| default_expr_for_as3_type(sf_type.as_deref()))
+            {
                 cinit_stmts.push(SwfStmt::Assign {
                     target: SwfLValue::Member(
                         Box::new(SwfExpr::Ident("this".to_owned())),
                         sf_name.clone(),
                     ),
                     op: SwfAssignOp::Assign,
-                    value: init_expr.clone(),
+                    value: init_expr,
                 });
             }
         }
@@ -362,7 +395,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             &empty_outer,
             cinit_scope_depth,
             false,
-            &class_imports,
+            &static_imports,
             None,
             |_, _| Ok(()),
         )
@@ -388,7 +421,14 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 .iter()
                 .map(|d| d.encode(&mut pool))
                 .collect();
-            let sm_idx = state.alloc_method_sig(param_name_indices, sm_opts, sm_meta.rest_param);
+            let sm_idx = state.alloc_method_typed_sig(
+                &mut pool,
+                param_name_indices,
+                &sm_meta.param_types,
+                sm_meta.return_type.as_deref(),
+                sm_opts,
+                sm_meta.rest_param,
+            );
             compile_avm2_scoped_unit(
                 &mut pool,
                 &mut state,
@@ -398,7 +438,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 &empty_outer,
                 method_scope_depth,
                 true,
-                &class_imports,
+                &static_imports,
                 None,
                 |_, _| Ok(()),
             )
@@ -421,9 +461,9 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
         let mut reserved_instance_names: HashSet<String> = cls
             .instance_fields
             .iter()
-            .map(|(n, _)| n.clone())
+            .map(|(n, _, _)| n.clone())
             .chain(cls.extra_methods.iter().map(|(n, _, _)| n.clone()))
-            .chain(cls.static_fields.iter().map(|(n, _)| n.clone()))
+            .chain(cls.static_fields.iter().map(|(n, _, _)| n.clone()))
             .chain(cls.static_methods.iter().map(|(n, _, _)| n.clone()))
             .chain(
                 cls.frame_scripts
@@ -436,7 +476,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 .iter()
                 .find(|c| !c.is_interface && &c.pkg == apkg && &c.class_name == aname)
             {
-                for (n, _) in &anc.instance_fields {
+                for (n, _, _) in &anc.instance_fields {
                     reserved_instance_names.insert(n.clone());
                 }
                 for (n, _, _) in &anc.extra_methods {
@@ -452,7 +492,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 }
             }
         }
-        let mut hoisted_frame_slots = Vec::new();
+        let mut hoisted_frame_slots: Vec<(String, Option<String>)> = Vec::new();
         for (frame_idx, script_src) in &cls.frame_scripts {
             let mut stmts = parse_swf_statements_strict(script_src, true).map_err(|err| {
                 ExportError::Options(format!(
@@ -484,23 +524,39 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             let mut fs_vars = Vec::new();
             let mut fs_funcs = Vec::new();
             collect_direct_decls_in_stmts(&stmts, &mut fs_vars, &mut fs_funcs);
+            let mut fs_var_types = HashMap::new();
+            collect_direct_var_types_in_stmts(&stmts, &mut fs_var_types);
             for decl_name in fs_funcs.into_iter().chain(fs_vars) {
                 if !is_avm2_inherited_builtin_member(&decl_name)
                     && reserved_instance_names.insert(decl_name.clone())
                 {
-                    hoisted_frame_slots.push(decl_name);
+                    let slot_ty = fs_var_types.get(&decl_name).cloned();
+                    if let Some(ref ty) = slot_ty {
+                        class_imports
+                            .member_types
+                            .insert(decl_name.clone(), ty.clone());
+                    }
+                    hoisted_frame_slots.push((decl_name, slot_ty));
                 }
             }
             parsed_frame_scripts.push((*frame_idx, script_src.as_str(), stmts));
         }
 
-        let mut instance_slots: Vec<u32> = cls
+        let mut instance_slots: Vec<(u32, u32)> = cls
             .instance_fields
             .iter()
-            .map(|(fname, _)| pool.add_qname("", fname))
+            .map(|(fname, ftype, _)| {
+                (
+                    pool.add_qname("", fname),
+                    abc_primitive_type_multiname(&mut pool, ftype.as_deref(), false),
+                )
+            })
             .collect();
-        for slot_name in &hoisted_frame_slots {
-            instance_slots.push(pool.add_qname("", slot_name));
+        for (slot_name, slot_ty) in &hoisted_frame_slots {
+            instance_slots.push((
+                pool.add_qname("", slot_name),
+                abc_primitive_type_multiname(&mut pool, slot_ty.as_deref(), false),
+            ));
         }
         let mut trait_methods = Vec::new();
         let mut frame_bindings: Vec<(u32, u32)> = Vec::new();
@@ -563,7 +619,14 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 .iter()
                 .map(|d| d.encode(&mut pool))
                 .collect();
-            let m_idx = state.alloc_method_sig(param_name_indices, m_opts, meta.rest_param);
+            let m_idx = state.alloc_method_typed_sig(
+                &mut pool,
+                param_name_indices,
+                &meta.param_types,
+                meta.return_type.as_deref(),
+                m_opts,
+                meta.rest_param,
+            );
 
             compile_avm2_scoped_unit(
                 &mut pool,
@@ -597,8 +660,14 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             .iter()
             .map(|d| d.encode(&mut pool))
             .collect();
-        let iinit_method =
-            state.alloc_method_sig(ctor_param_indices, ctor_opts, cls.ctor_rest_param.clone());
+        let iinit_method = state.alloc_method_typed_sig(
+            &mut pool,
+            ctor_param_indices,
+            &cls.ctor_param_types,
+            None,
+            ctor_opts,
+            cls.ctor_rest_param.clone(),
+        );
         let effective_ctor_stmts = build_effective_ctor_stmts(cls);
         let has_explicit_super = cls.has_explicit_super;
         let post_super = has_explicit_super.then(|| Avm2PostSuperInit {
@@ -783,9 +852,9 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
     for m in &state.methods {
         let p_count = m.param_names.len() as u32;
         w.u32_v(p_count);
-        w.u32_v(0); // return_type = *
-        for _ in 0..p_count {
-            w.u32_v(0); // param_type = *
+        w.u32_v(m.return_type);
+        for idx in 0..(p_count as usize) {
+            w.u32_v(m.param_types.get(idx).copied().unwrap_or(0));
         }
         w.u32_v(0); // name = ""
         let mut flags = 0u8;
@@ -834,11 +903,11 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
         }
         w.u32_v(cls.iinit_method);
         w.u32_v((cls.instance_slots.len() + cls.trait_methods.len()) as u32);
-        for &slot_mn in &cls.instance_slots {
+        for &(slot_mn, type_mn) in &cls.instance_slots {
             w.u32_v(slot_mn);
             w.u8(0x00); // Trait_Slot
             w.u32_v(0); // auto slot_id = 0
-            w.u32_v(0); // type_name = *
+            w.u32_v(type_mn);
             w.u32_v(0); // vindex = 0
         }
         for &(m_mn, m_idx, is_override) in &cls.trait_methods {
@@ -853,11 +922,11 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
     for cls in &compiled_classes {
         w.u32_v(cls.cinit_method);
         w.u32_v((cls.static_slots.len() + cls.static_methods.len()) as u32);
-        for &slot_mn in &cls.static_slots {
+        for &(slot_mn, type_mn) in &cls.static_slots {
             w.u32_v(slot_mn);
             w.u8(0x00); // Trait_Slot
             w.u32_v(0); // auto slot_id = 0
-            w.u32_v(0); // type_name = *
+            w.u32_v(type_mn);
             w.u32_v(0); // vindex = 0
         }
         for &(m_mn, m_idx) in &cls.static_methods {
@@ -898,11 +967,11 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             w.u32_v(exc.var_name);
         }
         w.u32_v(body.activation_traits.len() as u32);
-        for (qname_mn, slot_id) in body.activation_traits {
+        for (qname_mn, slot_id, type_mn) in body.activation_traits {
             w.u32_v(qname_mn);
             w.u8(0x00); // Trait_Slot
             w.u32_v(slot_id);
-            w.u32_v(0); // type_name = *
+            w.u32_v(type_mn);
             w.u32_v(0); // vindex = 0
         }
     }
@@ -1173,6 +1242,7 @@ pub(super) fn encode_swf_blend_mode(blend: BlendMode) -> u8 {
 
 #[derive(Clone, Debug)]
 pub(super) struct SlotPlacement {
+    pub(super) element_id: String,
     pub(super) character_id: u16,
     pub(super) matrix: [f64; 6],
     pub(super) color_transform: ColorTransform,
@@ -1189,7 +1259,8 @@ pub(super) struct SlotPlacement {
 
 impl SlotPlacement {
     pub(super) fn same_state(&self, other: &Self) -> bool {
-        self.character_id == other.character_id
+        self.element_id == other.element_id
+            && self.character_id == other.character_id
             && self.matrix == other.matrix
             && self.color_transform == other.color_transform
             && (self.alpha - other.alpha).abs() <= 1e-6

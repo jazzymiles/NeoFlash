@@ -47,6 +47,7 @@ impl AirRuntime {
                 vfs_path: None,
                 read_only,
                 encryption_key,
+                loaded_generation: 0,
                 db: SqlDatabase::default(),
             });
         };
@@ -75,7 +76,7 @@ impl AirRuntime {
                 .fs
                 .read_bytes(&vfs_path)
                 .map_err(|e| AirSqlError::new(operation, e.to_string(), 3125))?;
-            let db = if bytes.is_empty() {
+            let decoded_db = if bytes.is_empty() {
                 let empty_db = SqlDatabase::default();
                 if !read_only {
                     let payload =
@@ -123,10 +124,30 @@ impl AirRuntime {
                     3138,
                 ));
             };
+            let (db, loaded_generation) =
+                if let Some(shared) = self.shared_sql_files.get_mut(&vfs_path) {
+                    if shared.writer_conn.is_none() {
+                        shared.db = decoded_db.clone();
+                        (decoded_db, shared.generation)
+                    } else {
+                        (shared.db.clone(), shared.generation)
+                    }
+                } else {
+                    self.shared_sql_files.insert(
+                        vfs_path.clone(),
+                        SharedSqlFileState {
+                            generation: 1,
+                            writer_conn: None,
+                            db: decoded_db.clone(),
+                        },
+                    );
+                    (decoded_db, 1)
+                };
             Ok(AttachedDb {
                 vfs_path: Some(vfs_path),
                 read_only,
                 encryption_key,
+                loaded_generation,
                 db,
             })
         } else {
@@ -142,12 +163,55 @@ impl AirRuntime {
             self.fs
                 .write_bytes(&vfs_path, &payload, now_ms)
                 .map_err(|e| AirSqlError::new(operation, e.to_string(), 3125))?;
+            let generation = if let Some(shared) = self.shared_sql_files.get_mut(&vfs_path) {
+                shared.generation = shared.generation.saturating_add(1);
+                shared.writer_conn = None;
+                shared.db = db.clone();
+                shared.generation
+            } else {
+                self.shared_sql_files.insert(
+                    vfs_path.clone(),
+                    SharedSqlFileState {
+                        generation: 1,
+                        writer_conn: None,
+                        db: db.clone(),
+                    },
+                );
+                1
+            };
             Ok(AttachedDb {
                 vfs_path: Some(vfs_path),
                 read_only: false,
                 encryption_key,
+                loaded_generation: generation,
                 db,
             })
+        }
+    }
+
+    fn refresh_clean_conn(&mut self, conn_id: u32) {
+        let Some(conn) = self.conns.get_mut(&conn_id) else {
+            return;
+        };
+        if conn.in_transaction {
+            return;
+        }
+        for att in conn.attached.values_mut() {
+            if let Some(path) = &att.vfs_path
+                && let Some(shared) = self.shared_sql_files.get(path)
+                && att.loaded_generation != shared.generation
+            {
+                att.db = shared.db.clone();
+                att.loaded_generation = shared.generation;
+            }
+        }
+    }
+
+    fn release_conn_write_locks(&mut self, conn_id: u32) {
+        for shared in self.shared_sql_files.values_mut() {
+            if shared.writer_conn == Some(conn_id) {
+                shared.writer_conn = None;
+            }
         }
     }
 
@@ -163,23 +227,60 @@ impl AirRuntime {
         if conn.in_transaction {
             return Ok(());
         }
-        let targets: Vec<(String, SqlDatabase, Option<[u8; 16]>)> = conn
+        let targets: Vec<(String, String, SqlDatabase, Option<[u8; 16]>)> = conn
             .attached
-            .values()
-            .filter_map(|att| {
+            .iter()
+            .filter_map(|(alias, att)| {
                 if att.read_only {
                     return None;
                 }
                 let path = att.vfs_path.as_ref()?.clone();
-                Some((path, att.db.clone(), att.encryption_key))
+                Some((alias.clone(), path, att.db.clone(), att.encryption_key))
             })
             .collect();
-        for (path, db, key) in targets {
-            let payload = self.encode_db_payload(&db, key.as_ref(), operation)?;
-            self.fs
-                .write_bytes(&path, &payload, now_ms)
-                .map_err(|e| AirSqlError::new(operation, e.to_string(), 3125))?;
+        for (_, path, _, _) in &targets {
+            if let Some(shared) = self.shared_sql_files.get(path)
+                && shared.writer_conn.is_some_and(|w| w != conn_id)
+            {
+                return Err(AirSqlError::new(operation, "Database is locked.", 3119));
+            }
         }
+        let fs_snap = self.fs.clone();
+        let mut encoded = Vec::with_capacity(targets.len());
+        for (alias, path, db, key) in targets {
+            let payload = self.encode_db_payload(&db, key.as_ref(), operation)?;
+            encoded.push((alias, path, db, payload));
+        }
+        for (_, path, _, payload) in &encoded {
+            if let Err(e) = self.fs.write_bytes(path, payload, now_ms) {
+                self.fs = fs_snap;
+                return Err(AirSqlError::new(operation, e.to_string(), 3125));
+            }
+        }
+        for (alias, path, db, _) in encoded {
+            let new_gen = if let Some(shared) = self.shared_sql_files.get_mut(&path) {
+                shared.generation = shared.generation.saturating_add(1);
+                shared.writer_conn = None;
+                shared.db = db;
+                shared.generation
+            } else {
+                self.shared_sql_files.insert(
+                    path,
+                    SharedSqlFileState {
+                        generation: 1,
+                        writer_conn: None,
+                        db,
+                    },
+                );
+                1
+            };
+            if let Some(conn_mut) = self.conns.get_mut(&conn_id)
+                && let Some(att) = conn_mut.attached.get_mut(&alias)
+            {
+                att.loaded_generation = new_gen;
+            }
+        }
+        self.release_conn_write_locks(conn_id);
         Ok(())
     }
 
@@ -315,6 +416,7 @@ impl AirRuntime {
         conn.tx_base = None;
         conn.savepoints.clear();
         self.conns.remove(&conn_id);
+        self.release_conn_write_locks(conn_id);
         Ok(())
     }
 
@@ -386,11 +488,11 @@ impl AirRuntime {
     }
 
     pub fn sql_begin(&mut self, conn_id: u32, option: Option<&str>) -> Result<(), AirSqlError> {
-        if let Some(opt) = option.filter(|s| !s.is_empty())
-            && !matches!(
-                opt.to_ascii_lowercase().as_str(),
-                "deferred" | "immediate" | "exclusive"
-            )
+        let mode_lc = option
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref opt) = mode_lc
+            && !matches!(opt.as_str(), "deferred" | "immediate" | "exclusive")
         {
             return Err(AirSqlError::new(
                 "begin",
@@ -398,14 +500,40 @@ impl AirRuntime {
                 3115,
             ));
         }
-        let conn = self.conn_mut(conn_id, "begin")?;
-        if conn.in_transaction {
-            return Err(AirSqlError::new(
-                "begin",
-                "Cannot start a transaction within an active transaction.",
-                3106,
-            ));
+        {
+            let conn = self.conn(conn_id, "begin")?;
+            if conn.in_transaction {
+                return Err(AirSqlError::new(
+                    "begin",
+                    "Cannot start a transaction within an active transaction.",
+                    3106,
+                ));
+            }
         }
+        self.refresh_clean_conn(conn_id);
+        let eager_write_lock = matches!(mode_lc.as_deref(), Some("immediate" | "exclusive"));
+        if eager_write_lock {
+            let paths: Vec<String> = self
+                .conn(conn_id, "begin")?
+                .attached
+                .values()
+                .filter(|att| !att.read_only)
+                .filter_map(|att| att.vfs_path.clone())
+                .collect();
+            for path in &paths {
+                if let Some(shared) = self.shared_sql_files.get(path)
+                    && shared.writer_conn.is_some_and(|w| w != conn_id)
+                {
+                    return Err(AirSqlError::new("begin", "Database is locked.", 3119));
+                }
+            }
+            for path in paths {
+                if let Some(shared) = self.shared_sql_files.get_mut(&path) {
+                    shared.writer_conn = Some(conn_id);
+                }
+            }
+        }
+        let conn = self.conn_mut(conn_id, "begin")?;
         let snap: BTreeMap<String, SqlDatabase> = conn
             .attached
             .iter()
@@ -418,7 +546,7 @@ impl AirRuntime {
     }
 
     pub fn sql_commit(&mut self, conn_id: u32, now_ms: f64) -> Result<(), AirSqlError> {
-        {
+        let prev_base = {
             let conn = self.conn_mut(conn_id, "commit")?;
             if !conn.in_transaction {
                 return Err(AirSqlError::new(
@@ -428,30 +556,47 @@ impl AirRuntime {
                 ));
             }
             conn.in_transaction = false;
-            conn.tx_base = None;
-            conn.savepoints.clear();
+            conn.tx_base.take()
+        };
+        match self.persist_conn(conn_id, "commit", now_ms) {
+            Ok(()) => {
+                if let Some(conn) = self.conns.get_mut(&conn_id) {
+                    conn.savepoints.clear();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(conn) = self.conns.get_mut(&conn_id) {
+                    conn.in_transaction = true;
+                    conn.tx_base = prev_base;
+                }
+                Err(e)
+            }
         }
-        self.persist_conn(conn_id, "commit", now_ms)
     }
 
     pub fn sql_rollback(&mut self, conn_id: u32) -> Result<(), AirSqlError> {
-        let conn = self.conn_mut(conn_id, "rollback")?;
-        if !conn.in_transaction {
-            return Err(AirSqlError::new(
-                "rollback",
-                "Cannot roll back when no transaction is active.",
-                3107,
-            ));
-        }
-        if let Some(base) = conn.tx_base.take() {
-            for (k, db) in base {
-                if let Some(att) = conn.attached.get_mut(&k) {
-                    att.db = db;
+        {
+            let conn = self.conn_mut(conn_id, "rollback")?;
+            if !conn.in_transaction {
+                return Err(AirSqlError::new(
+                    "rollback",
+                    "Cannot roll back when no transaction is active.",
+                    3107,
+                ));
+            }
+            if let Some(base) = conn.tx_base.take() {
+                for (k, db) in base {
+                    if let Some(att) = conn.attached.get_mut(&k) {
+                        att.db = db;
+                    }
                 }
             }
+            conn.in_transaction = false;
+            conn.savepoints.clear();
         }
-        conn.in_transaction = false;
-        conn.savepoints.clear();
+        self.release_conn_write_locks(conn_id);
+        self.refresh_clean_conn(conn_id);
         Ok(())
     }
 
@@ -460,6 +605,8 @@ impl AirRuntime {
         conn_id: u32,
         name: Option<&str>,
     ) -> Result<String, AirSqlError> {
+        let _ = self.conn(conn_id, "setSavepoint")?;
+        self.refresh_clean_conn(conn_id);
         let conn = self.conn_mut(conn_id, "setSavepoint")?;
         let sp_name = match name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => s.to_owned(),
@@ -630,6 +777,15 @@ impl AirRuntime {
                 3115,
             )
         })?;
+        let active_db = if !conn.in_transaction
+            && let Some(path) = &att.vfs_path
+            && let Some(shared) = self.shared_sql_files.get(path)
+            && att.loaded_generation != shared.generation
+        {
+            &shared.db
+        } else {
+            &att.db
+        };
         let want_tables =
             schema_type.is_none_or(|t| matches!(t, "table" | "SQLTableSchema" | "all"));
         let want_views = schema_type.is_none_or(|t| matches!(t, "view" | "SQLViewSchema" | "all"));
@@ -641,7 +797,7 @@ impl AirRuntime {
 
         let mut tables = Vec::new();
         if want_tables {
-            for tbl in att.db.tables.values() {
+            for tbl in active_db.tables.values() {
                 if name_filter.is_some_and(|f| !tbl.name.eq_ignore_ascii_case(f)) {
                     continue;
                 }
@@ -672,7 +828,7 @@ impl AirRuntime {
         }
         let mut views = Vec::new();
         if want_views {
-            for v in att.db.views.values() {
+            for v in active_db.views.values() {
                 if name_filter.is_some_and(|f| !v.name.eq_ignore_ascii_case(f)) {
                     continue;
                 }
@@ -685,7 +841,7 @@ impl AirRuntime {
         }
         let mut indices = Vec::new();
         if want_indices {
-            for idx in att.db.indices.values() {
+            for idx in active_db.indices.values() {
                 if name_filter.is_some_and(|f| !idx.name.eq_ignore_ascii_case(f)) {
                     continue;
                 }
@@ -699,7 +855,7 @@ impl AirRuntime {
         }
         let mut triggers = Vec::new();
         if want_triggers {
-            for tr in att.db.triggers.values() {
+            for tr in active_db.triggers.values() {
                 if name_filter.is_some_and(|f| !tr.name.eq_ignore_ascii_case(f)) {
                     continue;
                 }
@@ -733,6 +889,51 @@ impl AirRuntime {
     }
 
     pub fn sql_execute_json(
+        &mut self,
+        conn_id: u32,
+        sql_text: &str,
+        params_json: &str,
+        now_ms: f64,
+    ) -> Result<String, AirSqlError> {
+        let _ = self.conn(conn_id, "execute")?;
+        self.refresh_clean_conn(conn_id);
+        let pre_snap = self.conns.get(&conn_id).map(|c| {
+            (
+                c.attached.clone(),
+                c.last_insert_rowid,
+                c.total_changes,
+                c.in_transaction,
+            )
+        });
+        let pre_writers: BTreeMap<String, Option<u32>> = self
+            .shared_sql_files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.writer_conn))
+            .collect();
+
+        let outcome = self.sql_execute_json_inner(conn_id, sql_text, params_json, now_ms);
+        if outcome.is_err() {
+            if let Some((attached, last_rowid, total_changes, in_tx)) = pre_snap
+                && let Some(conn) = self.conns.get_mut(&conn_id)
+                && conn.in_transaction == in_tx
+            {
+                conn.attached = attached;
+                conn.last_insert_rowid = last_rowid;
+                conn.total_changes = total_changes;
+            }
+            for (path, prev_writer) in pre_writers {
+                if let Some(shared) = self.shared_sql_files.get_mut(&path)
+                    && shared.writer_conn == Some(conn_id)
+                    && prev_writer != Some(conn_id)
+                {
+                    shared.writer_conn = prev_writer;
+                }
+            }
+        }
+        outcome
+    }
+
+    fn sql_execute_json_inner(
         &mut self,
         conn_id: u32,
         sql_text: &str,
@@ -1509,7 +1710,7 @@ impl AirRuntime {
                         })
                         .collect();
                     let mut kept = Vec::with_capacity(tbl.rows.len());
-                    for row in tbl.rows.drain(..) {
+                    for row in &tbl.rows {
                         let erow = EvalRow {
                             rowid: Some(row.rowid),
                             values: row.values.clone(),
@@ -1529,7 +1730,7 @@ impl AirRuntime {
                                 row_id: row.rowid,
                             });
                         } else {
-                            kept.push(row);
+                            kept.push(row.clone());
                         }
                     }
                     tbl.rows = kept;
@@ -1584,21 +1785,45 @@ impl AirRuntime {
         db_opt: Option<&str>,
         write: bool,
     ) -> Result<&mut AttachedDb, AirSqlError> {
-        let conn = self.conn_mut(conn_id, "execute")?;
         let key = db_opt
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "main".to_owned());
-        let att = conn.attached.get_mut(&key).ok_or_else(|| {
-            AirSqlError::new("execute", format!("No such database '{key}'."), 3115)
-        })?;
-        if write && att.read_only {
+        let (in_tx, read_only, vfs_path, loaded_gen) = {
+            let conn = self.conn(conn_id, "execute")?;
+            let att = conn.attached.get(&key).ok_or_else(|| {
+                AirSqlError::new("execute", format!("No such database '{key}'."), 3115)
+            })?;
+            (
+                conn.in_transaction,
+                att.read_only,
+                att.vfs_path.clone(),
+                att.loaded_generation,
+            )
+        };
+        if write && read_only {
             return Err(AirSqlError::new(
                 "execute",
                 "Attempt to write a readonly database.",
                 3132,
             ));
         }
-        Ok(att)
+        if write
+            && let Some(path) = vfs_path
+            && let Some(shared) = self.shared_sql_files.get_mut(&path)
+        {
+            if shared.writer_conn.is_some_and(|w| w != conn_id)
+                || (in_tx && loaded_gen != shared.generation)
+            {
+                return Err(AirSqlError::new("execute", "Database is locked.", 3119));
+            }
+            if in_tx {
+                shared.writer_conn = Some(conn_id);
+            }
+        }
+        let conn = self.conn_mut(conn_id, "execute")?;
+        conn.attached
+            .get_mut(&key)
+            .ok_or_else(|| AirSqlError::new("execute", format!("No such database '{key}'."), 3115))
     }
 
     fn load_table_or_view(

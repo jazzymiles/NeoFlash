@@ -269,23 +269,54 @@ pub(crate) fn append_script_assist_to_source(source: &mut String, snippet: &str)
     source.push_str(snippet);
 }
 
-/// Compute deterministic brace/block folding regions (`{ ... }`) for `source`, ignoring braces
-/// inside comments and string literals.
-pub fn compute_fold_regions(source: &str) -> Vec<FoldRegion> {
-    let lines: Vec<&str> = source.split('\n').collect();
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut regions: Vec<FoldRegion> = Vec::new();
-    let mut in_block_comment = false;
+const FOLD_PLACEHOLDER: &str = "{ … }";
+const FOLD_PLACEHOLDER_CHARS: usize = 5;
 
-    for (idx, raw_line) in lines.iter().enumerate() {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FoldSpanRegion {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub open_byte: usize,
+    pub close_byte_exclusive: usize,
+    pub open_char: usize,
+    pub close_char_exclusive: usize,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FoldEntry {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub src_bytes: std::ops::Range<usize>,
+    pub src_chars: std::ops::Range<usize>,
+    pub disp_bytes: std::ops::Range<usize>,
+    pub disp_chars: std::ops::Range<usize>,
+}
+
+/// Bidirectional projection between unfolded `source` and folded `display_text` (`ED-103`).
+#[derive(Clone, Debug)]
+pub(super) struct FoldProjection {
+    pub display_text: String,
+    pub folds: Vec<FoldEntry>,
+    pub display_line_to_source_line: Vec<usize>,
+}
+
+fn compute_fold_span_regions(source: &str) -> Vec<FoldSpanRegion> {
+    let mut stack: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut regions: Vec<FoldSpanRegion> = Vec::new();
+    let mut in_block_comment = false;
+    let mut line_start_byte = 0usize;
+    let mut line_start_char = 0usize;
+
+    for (idx, raw_line) in source.split('\n').enumerate() {
         let line_no = idx + 1;
-        let chars: Vec<char> = raw_line.chars().collect();
+        let indexed: Vec<(usize, char)> = raw_line.char_indices().collect();
         let mut i = 0;
         let mut in_string: Option<char> = None;
 
-        while i < chars.len() {
-            let c = chars[i];
-            let next = chars.get(i + 1).copied();
+        while i < indexed.len() {
+            let (byte_in_line, c) = indexed[i];
+            let next = indexed.get(i + 1).map(|(_, ch)| *ch);
 
             if in_block_comment {
                 if c == '*' && next == Some('/') {
@@ -327,27 +358,430 @@ pub fn compute_fold_regions(source: &str) -> Vec<FoldRegion> {
                 let header = raw_line.trim();
                 let prefix = header.strip_suffix('{').unwrap_or(header).trim();
                 let label = if prefix.is_empty() {
-                    "{ … }".to_owned()
+                    FOLD_PLACEHOLDER.to_owned()
                 } else {
-                    format!("{prefix} {{ … }}")
+                    format!("{prefix} {FOLD_PLACEHOLDER}")
                 };
-                stack.push((line_no, label));
+                stack.push((
+                    line_no,
+                    line_start_byte + byte_in_line,
+                    line_start_char + i,
+                    label,
+                ));
             } else if c == '}'
-                && let Some((start_line, label)) = stack.pop()
+                && let Some((start_line, open_byte, open_char, label)) = stack.pop()
                 && line_no > start_line
             {
-                regions.push(FoldRegion {
+                regions.push(FoldSpanRegion {
                     start_line,
                     end_line: line_no,
+                    open_byte,
+                    close_byte_exclusive: line_start_byte + byte_in_line + 1,
+                    open_char,
+                    close_char_exclusive: line_start_char + i + 1,
                     label,
                 });
             }
             i += 1;
         }
+
+        line_start_byte += raw_line.len() + 1;
+        line_start_char += indexed.len() + 1;
     }
 
     regions.sort_by_key(|r| (r.start_line, r.end_line));
     regions
+}
+
+/// Auto-expand any active folded region whose hidden interior strictly contains `src_char`.
+pub(super) fn unfold_regions_containing_source_char(
+    source: &str,
+    src_char: usize,
+    folded_lines: &mut std::collections::BTreeSet<usize>,
+) {
+    if folded_lines.is_empty() {
+        return;
+    }
+    for region in compute_fold_span_regions(source) {
+        if src_char > region.open_char && src_char < region.close_char_exclusive {
+            folded_lines.remove(&region.start_line);
+        }
+    }
+}
+
+impl FoldProjection {
+    pub(super) fn new(
+        source: &str,
+        folded_lines: &std::collections::BTreeSet<usize>,
+    ) -> Option<Self> {
+        if folded_lines.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<FoldSpanRegion> = compute_fold_span_regions(source)
+            .into_iter()
+            .filter(|r| folded_lines.contains(&r.start_line))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|r| (r.start_line, std::cmp::Reverse(r.end_line), r.open_byte));
+
+        let mut selected: Vec<FoldSpanRegion> = Vec::new();
+        for cand in candidates {
+            if selected.last().is_none_or(|prev| {
+                cand.open_byte >= prev.close_byte_exclusive && cand.start_line > prev.end_line
+            }) {
+                selected.push(cand);
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+
+        let mut display_text = String::with_capacity(source.len());
+        let mut folds = Vec::with_capacity(selected.len());
+        let mut display_line_to_source_line = vec![1usize];
+        let mut cur_src_line = 1usize;
+        let mut last_src_byte = 0usize;
+        let mut last_src_char = 0usize;
+        let mut disp_char_len = 0usize;
+
+        for r in selected {
+            let unchanged = &source[last_src_byte..r.open_byte];
+            for b in unchanged.bytes() {
+                if b == b'\n' {
+                    cur_src_line += 1;
+                    display_line_to_source_line.push(cur_src_line);
+                }
+            }
+            display_text.push_str(unchanged);
+            let unchanged_chars = r.open_char - last_src_char;
+            disp_char_len += unchanged_chars;
+
+            let disp_byte_start = display_text.len();
+            let disp_char_start = disp_char_len;
+            display_text.push_str(FOLD_PLACEHOLDER);
+            let disp_byte_end = display_text.len();
+            let disp_char_end = disp_char_start + FOLD_PLACEHOLDER_CHARS;
+            disp_char_len = disp_char_end;
+
+            cur_src_line = r.end_line;
+            folds.push(FoldEntry {
+                start_line: r.start_line,
+                end_line: r.end_line,
+                src_bytes: r.open_byte..r.close_byte_exclusive,
+                src_chars: r.open_char..r.close_char_exclusive,
+                disp_bytes: disp_byte_start..disp_byte_end,
+                disp_chars: disp_char_start..disp_char_end,
+            });
+            last_src_byte = r.close_byte_exclusive;
+            last_src_char = r.close_char_exclusive;
+        }
+
+        let tail = &source[last_src_byte..];
+        for b in tail.bytes() {
+            if b == b'\n' {
+                cur_src_line += 1;
+                display_line_to_source_line.push(cur_src_line);
+            }
+        }
+        display_text.push_str(tail);
+
+        Some(Self {
+            display_text,
+            folds,
+            display_line_to_source_line,
+        })
+    }
+
+    pub(super) fn source_line_for_display_line(&self, disp_line_idx: usize) -> usize {
+        self.display_line_to_source_line
+            .get(disp_line_idx)
+            .copied()
+            .or_else(|| self.display_line_to_source_line.last().copied())
+            .unwrap_or(1)
+    }
+
+    pub(super) fn fold_at_start_line(&self, src_line: usize) -> Option<&FoldEntry> {
+        self.folds.iter().find(|f| f.start_line == src_line)
+    }
+
+    pub(super) fn source_char_to_display_char(&self, src_char: usize) -> usize {
+        let mut delta: isize = 0;
+        for f in &self.folds {
+            if src_char <= f.src_chars.start {
+                return (src_char as isize + delta).max(0) as usize;
+            }
+            if src_char < f.src_chars.end {
+                return f.disp_chars.start;
+            }
+            delta += (f.disp_chars.len() as isize) - (f.src_chars.len() as isize);
+        }
+        (src_char as isize + delta).max(0) as usize
+    }
+
+    pub(super) fn display_char_to_source_char(&self, disp_char: usize) -> usize {
+        let mut delta: isize = 0;
+        for f in &self.folds {
+            if disp_char <= f.disp_chars.start {
+                return (disp_char as isize + delta).max(0) as usize;
+            }
+            if disp_char < f.disp_chars.end {
+                return f.src_chars.start;
+            }
+            delta += (f.src_chars.len() as isize) - (f.disp_chars.len() as isize);
+        }
+        (disp_char as isize + delta).max(0) as usize
+    }
+
+    fn source_byte_to_display_byte(&self, src_byte: usize) -> usize {
+        let mut delta: isize = 0;
+        for f in &self.folds {
+            if src_byte <= f.src_bytes.start {
+                return (src_byte as isize + delta).max(0) as usize;
+            }
+            if src_byte < f.src_bytes.end {
+                return f.disp_bytes.start;
+            }
+            delta += (f.disp_bytes.len() as isize) - (f.src_bytes.len() as isize);
+        }
+        (src_byte as isize + delta).max(0) as usize
+    }
+
+    fn display_byte_to_source_byte(&self, disp_byte: usize, prefer_end: bool) -> usize {
+        let mut delta: isize = 0;
+        for f in &self.folds {
+            if disp_byte < f.disp_bytes.start || (!prefer_end && disp_byte == f.disp_bytes.start) {
+                return (disp_byte as isize + delta).max(0) as usize;
+            }
+            if disp_byte == f.disp_bytes.start {
+                return f.src_bytes.start;
+            }
+            if disp_byte < f.disp_bytes.end {
+                return if prefer_end {
+                    f.src_bytes.end
+                } else {
+                    f.src_bytes.start
+                };
+            }
+            if disp_byte == f.disp_bytes.end {
+                return f.src_bytes.end;
+            }
+            delta += f.src_chars_or_bytes_delta();
+        }
+        (disp_byte as isize + delta).max(0) as usize
+    }
+
+    pub(super) fn project_diagnostics(&self, diagnostics: &[Diagnostic]) -> Vec<Diagnostic> {
+        diagnostics
+            .iter()
+            .map(|d| {
+                let mut cloned = d.clone();
+                let (s, e) = d.span;
+                let mapped = if let Some(f) = self
+                    .folds
+                    .iter()
+                    .find(|f| s >= f.src_bytes.start && e <= f.src_bytes.end)
+                {
+                    (f.disp_bytes.start, f.disp_bytes.end)
+                } else {
+                    (
+                        self.source_byte_to_display_byte(s),
+                        self.source_byte_to_display_byte(e),
+                    )
+                };
+                cloned.details.span = mapped;
+                cloned
+            })
+            .collect()
+    }
+
+    /// Reconcile a user edit made to `display_text` back into `source`, preserving untouched
+    /// folded blocks verbatim and adjusting `folded_lines` line numbers (`ED-103`).
+    /// Returns `true` when `source` was modified.
+    pub(super) fn apply_display_edit(
+        &self,
+        source: &mut String,
+        edited_display: &str,
+        folded_lines: &mut std::collections::BTreeSet<usize>,
+    ) -> bool {
+        if edited_display == self.display_text {
+            return false;
+        }
+        let before = self.display_text.as_bytes();
+        let after = edited_display.as_bytes();
+
+        let max_p = before.len().min(after.len());
+        let mut p = 0usize;
+        while p < max_p && before[p] == after[p] {
+            p += 1;
+        }
+        while p > 0
+            && (!self.display_text.is_char_boundary(p) || !edited_display.is_char_boundary(p))
+        {
+            p -= 1;
+        }
+
+        let common_suffix_from = |prefix_len: usize| -> usize {
+            let max_s = (before.len() - prefix_len).min(after.len() - prefix_len);
+            let mut s = 0usize;
+            while s < max_s && before[before.len() - 1 - s] == after[after.len() - 1 - s] {
+                s += 1;
+            }
+            while s > 0
+                && (!self.display_text.is_char_boundary(before.len() - s)
+                    || !edited_display.is_char_boundary(after.len() - s))
+            {
+                s -= 1;
+            }
+            s
+        };
+
+        // Prevent greedy prefix matching from splitting `{ … }` when typing `{` right before it.
+        if let Some(f) = self
+            .folds
+            .iter()
+            .find(|f| p > f.disp_bytes.start && p < f.disp_bytes.end)
+        {
+            let clamped_p = f.disp_bytes.start;
+            let clamped_s = common_suffix_from(clamped_p);
+            if before.len() - clamped_s <= f.disp_bytes.start {
+                p = clamped_p;
+            }
+        }
+
+        let s = common_suffix_from(p);
+        let disp_edit_start = p;
+        let disp_edit_end = before.len() - s;
+        let replacement = &edited_display[p..after.len() - s];
+
+        // If the edit partially mutates inside `{ … }` without replacing the whole placeholder,
+        // expand those folds safely without destroying their hidden lines.
+        let mut unfolded_partial = false;
+        for f in &self.folds {
+            let starts_inside =
+                disp_edit_start > f.disp_bytes.start && disp_edit_start < f.disp_bytes.end;
+            let ends_inside =
+                disp_edit_end > f.disp_bytes.start && disp_edit_end < f.disp_bytes.end;
+            if starts_inside || ends_inside {
+                folded_lines.remove(&f.start_line);
+                unfolded_partial = true;
+            }
+        }
+        if unfolded_partial {
+            return false;
+        }
+
+        let src_edit_start = self.display_byte_to_source_byte(disp_edit_start, false);
+        let src_edit_end = self.display_byte_to_source_byte(disp_edit_end, true);
+        let enclosed_folds: Vec<&FoldEntry> = self
+            .folds
+            .iter()
+            .filter(|f| disp_edit_start <= f.disp_bytes.start && f.disp_bytes.end <= disp_edit_end)
+            .collect();
+
+        // If an edit spans across enclosed `{ … }` placeholders while keeping all of them intact
+        // (e.g. multi-line indent/comment or simultaneous edits above and below a fold), re-hydrate
+        // each placeholder from its untouched hidden `source` slice so hidden lines are never lost!
+        let preserve_enclosed = !enclosed_folds.is_empty()
+            && replacement.matches(FOLD_PLACEHOLDER).count() == enclosed_folds.len();
+
+        let effective_replacement: std::borrow::Cow<'_, str> = if preserve_enclosed {
+            let mut hydrated = String::with_capacity(
+                replacement.len()
+                    + enclosed_folds
+                        .iter()
+                        .map(|f| f.src_bytes.len())
+                        .sum::<usize>(),
+            );
+            let mut rem = replacement;
+            for f in &enclosed_folds {
+                let pos = rem.find(FOLD_PLACEHOLDER).unwrap();
+                hydrated.push_str(&rem[..pos]);
+                hydrated.push_str(&source[f.src_bytes.clone()]);
+                rem = &rem[pos + FOLD_PLACEHOLDER.len()..];
+            }
+            hydrated.push_str(rem);
+            std::borrow::Cow::Owned(hydrated)
+        } else {
+            std::borrow::Cow::Borrowed(replacement)
+        };
+
+        let old_newlines = source[src_edit_start..src_edit_end]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count() as isize;
+        let new_newlines = effective_replacement
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count() as isize;
+        let line_delta = new_newlines - old_newlines;
+        let edit_start_line_before = 1 + source[..src_edit_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let edit_end_line_before = 1 + source[..src_edit_end]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+
+        let mut enclosed_new_starts = Vec::new();
+        if preserve_enclosed {
+            let mut rem = replacement;
+            let mut cur_line = edit_start_line_before;
+            for f in &enclosed_folds {
+                let pos = rem.find(FOLD_PLACEHOLDER).unwrap();
+                cur_line += rem[..pos].bytes().filter(|&b| b == b'\n').count();
+                enclosed_new_starts.push((f.start_line, cur_line));
+                cur_line += f.end_line - f.start_line;
+                rem = &rem[pos + FOLD_PLACEHOLDER.len()..];
+            }
+        }
+
+        source.replace_range(src_edit_start..src_edit_end, &effective_replacement);
+
+        let enclosed_old_starts: std::collections::BTreeSet<usize> =
+            enclosed_folds.iter().map(|f| f.start_line).collect();
+
+        if !enclosed_old_starts.is_empty() || line_delta != 0 {
+            let mut updated = std::collections::BTreeSet::new();
+            for &ln in folded_lines.iter() {
+                if enclosed_old_starts.contains(&ln) {
+                    if let Some(&(_, new_ln)) = enclosed_new_starts
+                        .iter()
+                        .find(|&&(old_ln, _)| old_ln == ln)
+                    {
+                        updated.insert(new_ln.max(1));
+                    }
+                } else if ln > edit_end_line_before {
+                    updated.insert((ln as isize + line_delta).max(1) as usize);
+                } else {
+                    updated.insert(ln);
+                }
+            }
+            *folded_lines = updated;
+        }
+        true
+    }
+}
+
+impl FoldEntry {
+    fn src_chars_or_bytes_delta(&self) -> isize {
+        (self.src_bytes.len() as isize) - (self.disp_bytes.len() as isize)
+    }
+}
+
+/// Compute deterministic brace/block folding regions (`{ ... }`) for `source`, ignoring braces
+/// inside comments and string literals.
+pub fn compute_fold_regions(source: &str) -> Vec<FoldRegion> {
+    compute_fold_span_regions(source)
+        .into_iter()
+        .map(|r| FoldRegion {
+            start_line: r.start_line,
+            end_line: r.end_line,
+            label: r.label,
+        })
+        .collect()
 }
 
 impl Editor {
@@ -380,13 +814,31 @@ impl Editor {
 
     pub fn folded_lines(&self) -> std::collections::BTreeSet<usize> {
         let key = self.active_fold_tab_key();
+        self.folded_lines_for(&key)
+    }
+
+    pub(super) fn folded_lines_for(&self, tab_key: &str) -> std::collections::BTreeSet<usize> {
         self.with_authoring_state(|state| {
             state
                 .folded_lines_by_tab
-                .get(&key)
+                .get(tab_key)
                 .cloned()
                 .unwrap_or_default()
         })
+    }
+
+    pub(super) fn set_folded_lines_for(
+        &mut self,
+        tab_key: &str,
+        lines: std::collections::BTreeSet<usize>,
+    ) {
+        self.with_authoring_state_mut(|state| {
+            if lines.is_empty() {
+                state.folded_lines_by_tab.remove(tab_key);
+            } else {
+                state.folded_lines_by_tab.insert(tab_key.to_owned(), lines);
+            }
+        });
     }
 
     pub(crate) fn toggle_fold_line_for(&mut self, tab_key: &str, line: usize) -> bool {
@@ -564,9 +1016,9 @@ impl Editor {
             }
             Some(ScriptLocation::Object {
                 symbol,
+                frame,
                 element,
                 event,
-                ..
             }) => {
                 let editing_pinned = self.actions_ui.active_pinned.is_some();
                 if !editing_pinned && !self.selected_editable() {
@@ -581,8 +1033,16 @@ impl Editor {
                             .layers
                             .iter()
                             .flat_map(|l| &l.keyframes)
-                            .flat_map(|k| &k.elements)
-                            .find(|e| e.id == element)
+                            .find(|k| k.frame == frame)
+                            .and_then(|k| k.elements.iter().find(|e| e.id == element))
+                            .or_else(|| {
+                                sym.timeline
+                                    .layers
+                                    .iter()
+                                    .flat_map(|l| &l.keyframes)
+                                    .flat_map(|k| &k.elements)
+                                    .find(|e| e.id == element)
+                            })
                     })
                     .map(|e| {
                         e.scripts
@@ -597,6 +1057,31 @@ impl Editor {
                 self.transact_named("Script assist", |editor| {
                     if editing_pinned {
                         if let Some(sym_mut) = editor.project.symbol_mut(&symbol) {
+                            for l in &mut sym_mut.timeline.layers {
+                                if let Some(k) = l.keyframes.iter_mut().find(|k| k.frame == frame)
+                                    && let Some(el) =
+                                        k.elements.iter_mut().find(|e| e.id == element)
+                                {
+                                    if let Some(existing) =
+                                        el.scripts.iter_mut().find(|s| s.event == event)
+                                    {
+                                        existing.script.language = language;
+                                        append_script_assist_to_source(
+                                            &mut existing.script.source,
+                                            &snippet,
+                                        );
+                                    } else {
+                                        el.scripts.push(neoflash_core::ObjectScript {
+                                            event,
+                                            script: Script {
+                                                language,
+                                                source: snippet.clone(),
+                                            },
+                                        });
+                                    }
+                                    return;
+                                }
+                            }
                             for l in &mut sym_mut.timeline.layers {
                                 for k in &mut l.keyframes {
                                     if let Some(el) =

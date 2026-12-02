@@ -369,12 +369,13 @@ def stage_bundle(dest_dir: Path, src_ffmpeg: Path, src_ffprobe: Path) -> None:
         corresponding_source_note, encoding="utf-8"
     )
 
-    # Generate SHA256SUMS.txt and media-sbom.json.
-    sha_lines: list[str] = []
-    for rel_path in sorted(all_staged_binaries, key=lambda p: p.relative_to(dest_dir).as_posix()):
+    # Generate SHA256SUMS.txt and media-sbom.json in canonical (relative_path, sha256) order.
+    sha_rows: list[tuple[str, str]] = []
+    for rel_path in all_staged_binaries:
         rel_str = rel_path.relative_to(dest_dir).as_posix()
         digest = sha256_file(rel_path)
-        sha_lines.append(f"{digest}  {rel_str}")
+        sha_rows.append((rel_str, digest))
+    sha_lines = [f"{digest}  {rel_str}" for rel_str, digest in sorted(sha_rows)]
     (prov_dir / "SHA256SUMS.txt").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
 
     libraries_sbom = []

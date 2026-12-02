@@ -664,6 +664,7 @@ pub fn resolve_and_decode_project_video(
 fn collect_reachable_video_spans(
     project: &Project,
     root_symbol_id: &str,
+    root_frame_range: Option<(u32, u32)>,
 ) -> Vec<(String, VideoSourceSpec)> {
     let mut visited_symbols = HashSet::new();
     let mut stack = vec![root_symbol_id.to_owned()];
@@ -677,13 +678,30 @@ fn collect_reachable_video_spans(
         let Some(symbol) = project.symbol(&sym_id) else {
             continue;
         };
+        let is_root = sym_id == root_symbol_id;
+        let total_frames = symbol.timeline.frame_count.max(1);
         for layer in &symbol.timeline.layers {
             if !layer_effectively_visible(&symbol.timeline, layer)
                 || matches!(layer.properties.role, LayerRole::Guide | LayerRole::Folder)
             {
                 continue;
             }
-            for key in &layer.keyframes {
+            let layer_end = layer
+                .properties
+                .end_frame
+                .unwrap_or(total_frames)
+                .min(total_frames);
+            for (kf_idx, key) in layer.keyframes.iter().enumerate() {
+                if is_root && let Some((start_f, end_f)) = root_frame_range {
+                    let kf_end = layer
+                        .keyframes
+                        .get(kf_idx + 1)
+                        .map(|next| next.frame)
+                        .unwrap_or(layer_end);
+                    if key.frame > end_f || kf_end <= start_f {
+                        continue;
+                    }
+                }
                 for el in &key.elements {
                     if let ElementKind::Instance { symbol_id, .. } = &el.kind {
                         stack.push(symbol_id.clone());
@@ -858,13 +876,14 @@ pub(super) fn insert_decoded_video_stream(
     insert_decoded_video_stream_with_limit(cache, key, stream, MAX_DECODED_VIDEO_BATCH_BYTES)
 }
 
-pub(super) fn preflight_and_decode_timeline_videos(
+pub(super) fn preflight_and_decode_timeline_videos_in_range(
     project: &Project,
     root_symbol_id: &str,
+    root_frame_range: Option<(u32, u32)>,
     base_dir: Option<&Path>,
 ) -> Result<HashMap<String, Option<Arc<DecodedVideoStream>>>, ExportError> {
     let mut cache = HashMap::new();
-    for (res_id, spec) in collect_reachable_video_spans(project, root_symbol_id) {
+    for (res_id, spec) in collect_reachable_video_spans(project, root_symbol_id, root_frame_range) {
         let stream = resolve_and_decode_project_video(project, &res_id, Some(&spec), base_dir)
             .map_err(ExportError::Options)?;
         insert_decoded_video_stream(&mut cache, video_cache_key(&res_id, Some(&spec)), stream)

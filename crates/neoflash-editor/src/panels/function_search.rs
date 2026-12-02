@@ -254,9 +254,11 @@ impl Editor {
                             input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                         });
                     }
-                    let search = ui.add(
-                        c::Search::new(&mut state.query, "Search menu items and functions")
-                            .width(width),
+                    let search = super::dialog_helpers::show_command_palette_search_field(
+                        ui,
+                        &mut state.query,
+                        "Search menu items and functions",
+                        Some(width),
                     );
                     search_edit_id = Some(edit_id);
                     tab_stops.push(edit_id);
@@ -690,6 +692,11 @@ mod tests {
         let builder = dir.join("demo_scene.jsx");
 
         assert!(editor.export_aep_dialog(None, Some(builder.clone())));
+        assert!(
+            !editor.export_aep_dialog(None, Some(builder.clone())) || editor.aep_exports.is_empty(),
+            "duplicate concurrent export to the same destination must be guarded while active"
+        );
+        editor.wait_for_aep_exports();
         assert!(builder.exists());
         assert!(!builder.with_extension("aep").exists());
         assert_eq!(

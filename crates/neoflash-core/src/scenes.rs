@@ -291,6 +291,17 @@ pub fn flatten_scenes_cow(project: &Project) -> (std::borrow::Cow<'_, Project>, 
             }
             for key in &mut layer.keyframes {
                 key.frame = key.frame.saturating_add(offset);
+                if offset > 0 {
+                    for expr in &mut key.property_expressions {
+                        if !expr.expression.trim().is_empty() {
+                            expr.expression =
+                                crate::motion_tools::wrap_property_expression_scene_offset(
+                                    &expr.expression,
+                                    offset,
+                                );
+                        }
+                    }
+                }
             }
             layers.push(layer);
         }

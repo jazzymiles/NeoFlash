@@ -328,8 +328,18 @@ pub(crate) struct ProjectStageIndex {
     pub(crate) linkages: BTreeMap<String, LinkageSymbolInfo>,
     /// Known project class short names -> qualified class names.
     pub(crate) project_classes: BTreeMap<String, String>,
+    /// All known project qualified class/interface names (`pkg.Name` or `Name`).
+    pub(crate) qualified_classes: BTreeSet<String>,
+    /// Short class name -> all matching qualified class names in deterministic order.
+    pub(crate) classes_by_short: BTreeMap<String, Vec<String>>,
+    /// Package name -> all qualified class names declared in that package.
+    pub(crate) package_classes: BTreeMap<String, Vec<String>>,
+    /// Per-qualified-class -> explicit `import` list from its source unit.
+    pub(crate) class_imports: BTreeMap<String, Vec<String>>,
     /// Per-qualified-class -> set of instance method names.
     pub(crate) class_instance_methods: BTreeMap<String, BTreeSet<String>>,
+    /// Per-qualified-class -> set of static method names.
+    pub(crate) class_static_methods: BTreeMap<String, BTreeSet<String>>,
     /// Per-qualified-class -> instance field types.
     pub(crate) class_fields: BTreeMap<String, BTreeMap<String, HirType>>,
     /// Base class map (qualified child -> qualified or short base).
@@ -423,23 +433,39 @@ impl ProjectStageIndex {
             }
             if let Ok(parsed) = parse_class_unit(unit, &includes) {
                 let short = short_type_name(&parsed.qualified_name).to_owned();
+                let qname = parsed.qualified_name.clone();
+                index.project_classes.insert(short.clone(), qname.clone());
+                index.qualified_classes.insert(qname.clone());
+                let short_list = index.classes_by_short.entry(short).or_default();
+                if !short_list.contains(&qname) {
+                    short_list.push(qname.clone());
+                }
+                let pkg_list = index
+                    .package_classes
+                    .entry(parsed.package.clone())
+                    .or_default();
+                if !pkg_list.contains(&qname) {
+                    pkg_list.push(qname.clone());
+                }
                 index
-                    .project_classes
-                    .insert(short, parsed.qualified_name.clone());
+                    .class_imports
+                    .insert(qname.clone(), parsed.imports.clone());
                 if let Some(base) = &parsed.base_class {
-                    index
-                        .class_bases
-                        .insert(parsed.qualified_name.clone(), base.clone());
+                    index.class_bases.insert(qname.clone(), base.clone());
                 }
                 let mut methods = BTreeSet::new();
+                let mut static_methods = BTreeSet::new();
                 let mut fields = BTreeMap::new();
                 for m in &parsed.methods {
-                    if !m.is_static
-                        && m.accessor.is_none()
+                    if m.accessor.is_none()
                         && let Some(name) = &m.function.name
                         && name != &parsed.short_name
                     {
-                        methods.insert(name.clone());
+                        if m.is_static {
+                            static_methods.insert(name.clone());
+                        } else {
+                            methods.insert(name.clone());
+                        }
                     }
                 }
                 for f in &parsed.fields {
@@ -450,10 +476,11 @@ impl ProjectStageIndex {
                         fields.insert(f.name.clone(), ty);
                     }
                 }
+                index.class_instance_methods.insert(qname.clone(), methods);
                 index
-                    .class_instance_methods
-                    .insert(parsed.qualified_name.clone(), methods);
-                index.class_fields.insert(parsed.qualified_name, fields);
+                    .class_static_methods
+                    .insert(qname.clone(), static_methods);
+                index.class_fields.insert(qname, fields);
             }
         }
 
@@ -462,6 +489,198 @@ impl ProjectStageIndex {
 
     pub(crate) fn child_type(&self, symbol_id: &str, name: &str) -> Option<&StageChildInfo> {
         self.symbol_children.get(symbol_id)?.get(name)
+    }
+
+    /// Resolve a possibly-short or qualified class name in the context of `current_pkg` and `imports`.
+    pub(crate) fn resolve_type_qname(
+        &self,
+        raw: &str,
+        current_pkg: &str,
+        imports: &[String],
+    ) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains('.') {
+            if self.qualified_classes.contains(trimmed) {
+                return Some(trimmed.to_owned());
+            }
+            return None;
+        }
+        let short = short_type_name(trimmed);
+        // 1. Explicit single-type import (`import pkg.Name;`) takes highest priority over wildcards/unambiguous fallback.
+        for imp in imports {
+            let imp = imp.trim();
+            if !imp.ends_with(".*")
+                && short_type_name(imp) == short
+                && self.qualified_classes.contains(imp)
+            {
+                return Some(imp.to_owned());
+            }
+        }
+        // 2. Same-package class.
+        let same_pkg = if current_pkg.is_empty() {
+            short.to_owned()
+        } else {
+            format!("{current_pkg}.{short}")
+        };
+        if self.qualified_classes.contains(&same_pkg) {
+            return Some(same_pkg);
+        }
+        // 3. Wildcard package import (`import pkg.*;`).
+        for imp in imports {
+            if let Some(pkg) = imp.trim().strip_suffix(".*") {
+                let candidate = if pkg.is_empty() {
+                    short.to_owned()
+                } else {
+                    format!("{pkg}.{short}")
+                };
+                if self.qualified_classes.contains(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        // 4. Default (top-level) package class.
+        if self.qualified_classes.contains(short) {
+            return Some(short.to_owned());
+        }
+        // 5. Unambiguous single project class with this short name.
+        if let Some(candidates) = self.classes_by_short.get(short)
+            && candidates.len() == 1
+        {
+            return Some(candidates[0].clone());
+        }
+        None
+    }
+
+    fn split_package(qname: &str) -> &str {
+        qname.rsplit_once('.').map_or("", |(pkg, _)| pkg)
+    }
+
+    /// True if `raw_cls` or any of its project ancestor classes defines an instance or static method `method`.
+    pub(crate) fn class_defines_method(
+        &self,
+        raw_cls: &str,
+        current_pkg: &str,
+        imports: &[String],
+        method: &str,
+    ) -> bool {
+        let mut cur_qname = self
+            .resolve_type_qname(raw_cls, current_pkg, imports)
+            .unwrap_or_else(|| raw_cls.trim().to_owned());
+        let mut visited = BTreeSet::new();
+        while visited.insert(cur_qname.clone()) {
+            if self
+                .class_instance_methods
+                .get(&cur_qname)
+                .is_some_and(|m| m.contains(method))
+                || self
+                    .class_static_methods
+                    .get(&cur_qname)
+                    .is_some_and(|m| m.contains(method))
+            {
+                return true;
+            }
+            let Some(base_raw) = self.class_bases.get(&cur_qname) else {
+                break;
+            };
+            let pkg = Self::split_package(&cur_qname);
+            let cls_imps = self
+                .class_imports
+                .get(&cur_qname)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            cur_qname = self
+                .resolve_type_qname(base_raw, pkg, cls_imps)
+                .unwrap_or_else(|| base_raw.clone());
+        }
+        false
+    }
+
+    /// True if `raw_cls` is `MovieClip` / `Sprite` or a project subclass extending `MovieClip` / `Sprite`.
+    pub(crate) fn class_extends_display_container(
+        &self,
+        raw_cls: &str,
+        current_pkg: &str,
+        imports: &[String],
+    ) -> bool {
+        let trimmed = raw_cls.trim();
+        if matches!(short_type_name(trimmed), "MovieClip" | "Sprite")
+            && (trimmed == "MovieClip"
+                || trimmed == "Sprite"
+                || trimmed.starts_with("flash.display."))
+        {
+            return true;
+        }
+        let mut cur_qname = self
+            .resolve_type_qname(trimmed, current_pkg, imports)
+            .unwrap_or_else(|| trimmed.to_owned());
+        let mut visited = BTreeSet::new();
+        while visited.insert(cur_qname.clone()) {
+            let short = short_type_name(&cur_qname);
+            if matches!(short, "MovieClip" | "Sprite")
+                && !self.qualified_classes.contains(&cur_qname)
+            {
+                return true;
+            }
+            let Some(base_raw) = self.class_bases.get(&cur_qname) else {
+                break;
+            };
+            let base_short = short_type_name(base_raw);
+            let pkg = Self::split_package(&cur_qname);
+            let cls_imps = self
+                .class_imports
+                .get(&cur_qname)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(resolved_base) = self.resolve_type_qname(base_raw, pkg, cls_imps) {
+                cur_qname = resolved_base;
+            } else {
+                return matches!(base_short, "MovieClip" | "Sprite");
+            }
+        }
+        false
+    }
+
+    /// True when `base` in `base.<drawingMethod>(...)` is a confirmed AS1/AS2 display container
+    /// (`MovieClip` / `Sprite` / `_root` / `_parent` / display `this`) that does NOT define its own `method`.
+    pub(crate) fn is_as2_drawing_receiver(
+        &self,
+        base: &Expr,
+        env: &TypeEnv,
+        current_pkg: &str,
+        imports: &[String],
+        method: &str,
+    ) -> bool {
+        if matches!(base, Expr::Member(_, g) if g == "graphics")
+            || matches!(base, Expr::Name(n) if n == "graphics")
+        {
+            return false;
+        }
+        if let Expr::Name(n) = base {
+            if matches!(n.as_str(), "_root" | "_level0" | "_parent") && env.lookup(n).is_none() {
+                return true;
+            }
+            if n == "this" {
+                if let Some(cls_qname) = &env.class_name {
+                    return self.class_extends_display_container(cls_qname, current_pkg, imports)
+                        && !self.class_defines_method(cls_qname, current_pkg, imports, method);
+                }
+                return !env.functions.contains_key(method) && env.lookup(method).is_none();
+            }
+        }
+        if matches!(base, Expr::Member(_, p) if p == "_parent") {
+            return true;
+        }
+        match env.infer_expr(base, self) {
+            HirType::MovieClip | HirType::Sprite => true,
+            HirType::Class(cls) => {
+                self.class_extends_display_container(&cls, current_pkg, imports)
+                    && !self.class_defines_method(&cls, current_pkg, imports, method)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1503,6 +1722,10 @@ impl TypeEnv {
                     "Number" | "parseFloat" => HirType::Float,
                     "String" => HirType::String,
                     "Boolean" | "isNaN" | "isFinite" => HirType::Bool,
+                    "createEmptyMovieClip" | "attachMovie" | "duplicateMovieClip" => {
+                        HirType::MovieClip
+                    }
+                    "createTextField" => HirType::TextField,
                     other => self
                         .functions
                         .get(other)
@@ -1514,6 +1737,7 @@ impl TypeEnv {
                     (Expr::Name(n), "isDown") if n == "Key" => HirType::Bool,
                     (Expr::Name(n), _) if n == "Math" => HirType::Float,
                     (_, "createEmptyMovieClip") => HirType::Sprite,
+                    (_, "attachMovie" | "duplicateMovieClip") => HirType::MovieClip,
                     (_, "createTextField") => HirType::TextField,
                     _ => HirType::Unknown,
                 },
@@ -2240,6 +2464,7 @@ pub(crate) struct LiftedObjectHandler {
     pub(crate) instance_name: Option<String>,
     /// True when `this` inside `body` refers to the parent timeline (e.g. Button `on(release)` / `Click`).
     pub(crate) parent_is_this: bool,
+    pub(crate) is_as1: bool,
     pub(crate) trigger: LiftedTriggerKind,
     pub(crate) body: Vec<Stmt>,
 }
@@ -2307,5 +2532,592 @@ impl LiftedTriggerKind {
                 _ => Some(Self::NeedsBinding(trig.event)),
             }
         }
+    }
+}
+
+// =========================================================================
+// Shared Converter Recognition Helpers (Refactoring #7)
+// =========================================================================
+
+pub(crate) fn match_clip_factory(callee: &Expr, method_name: &str) -> Option<Expr> {
+    match callee {
+        Expr::Member(base, m) if m == method_name => Some((**base).clone()),
+        Expr::Name(m) if m == method_name => Some(Expr::Name("this".into())),
+        _ => None,
+    }
+}
+
+pub(crate) fn listener_target_key(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(n) => Some(n.clone()),
+        Expr::Member(b, p) if matches!(b.as_ref(), Expr::Name(n) if n == "this") => {
+            Some(format!("this.{p}"))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_as2_callback_target(lhs: &Expr) -> Option<(Expr, &str)> {
+    match lhs {
+        Expr::Member(base, prop) => Some(((**base).clone(), prop.as_str())),
+        Expr::Name(prop)
+            if matches!(
+                prop.as_str(),
+                "onEnterFrame"
+                    | "onKeyDown"
+                    | "onKeyUp"
+                    | "onResize"
+                    | "onRelease"
+                    | "onPress"
+                    | "onReleaseOutside"
+                    | "onRollOver"
+                    | "onRollOut"
+            ) =>
+        {
+            Some((Expr::Name("this".into()), prop.as_str()))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_as2_drawing_method(name: &str) -> bool {
+    matches!(
+        name,
+        "clear"
+            | "beginFill"
+            | "beginGradientFill"
+            | "beginBitmapFill"
+            | "lineStyle"
+            | "moveTo"
+            | "lineTo"
+            | "curveTo"
+            | "endFill"
+    )
+}
+
+// =========================================================================
+// AS1 Case-Insensitive Lexical Identifier Canonicalization (`RT-59`)
+// =========================================================================
+
+fn is_as1_reserved_or_builtin_ident(lower: &str) -> bool {
+    matches!(
+        lower,
+        "this"
+            | "super"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "nan"
+            | "infinity"
+            | "arguments"
+            | "_root"
+            | "_level0"
+            | "_global"
+            | "_parent"
+            | "_x"
+            | "_y"
+            | "_xscale"
+            | "_yscale"
+            | "_alpha"
+            | "_visible"
+            | "_rotation"
+            | "_width"
+            | "_height"
+            | "_name"
+            | "_currentframe"
+            | "_totalframes"
+            | "_xmouse"
+            | "_ymouse"
+            | "trace"
+            | "stop"
+            | "play"
+            | "nextframe"
+            | "prevframe"
+            | "gotoandplay"
+            | "gotoandstop"
+            | "gettimer"
+            | "geturl"
+            | "random"
+            | "eval"
+            | "int"
+            | "number"
+            | "string"
+            | "boolean"
+            | "array"
+            | "object"
+            | "math"
+            | "key"
+            | "mouse"
+            | "stage"
+            | "color"
+            | "sound"
+            | "xml"
+            | "loadvars"
+            | "date"
+            | "isnan"
+            | "isfinite"
+            | "parseint"
+            | "parsefloat"
+    )
+}
+
+fn canonical_as1_builtin_ident(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "_root" => Some("_root"),
+        "_level0" => Some("_level0"),
+        "_global" => Some("_global"),
+        "_parent" => Some("_parent"),
+        "_x" => Some("_x"),
+        "_y" => Some("_y"),
+        "_xscale" => Some("_xscale"),
+        "_yscale" => Some("_yscale"),
+        "_alpha" => Some("_alpha"),
+        "_visible" => Some("_visible"),
+        "_rotation" => Some("_rotation"),
+        "_width" => Some("_width"),
+        "_height" => Some("_height"),
+        "_name" => Some("_name"),
+        "_currentframe" => Some("_currentframe"),
+        "_totalframes" => Some("_totalframes"),
+        "_xmouse" => Some("_xmouse"),
+        "_ymouse" => Some("_ymouse"),
+        "trace" => Some("trace"),
+        "stop" => Some("stop"),
+        "play" => Some("play"),
+        "nextframe" => Some("nextFrame"),
+        "prevframe" => Some("prevFrame"),
+        "gotoandplay" => Some("gotoAndPlay"),
+        "gotoandstop" => Some("gotoAndStop"),
+        "gettimer" => Some("getTimer"),
+        "geturl" => Some("getURL"),
+        "random" => Some("random"),
+        _ => None,
+    }
+}
+
+struct As1Canonicalizer {
+    scopes: Vec<BTreeMap<String, String>>,
+    explicit_root_vars: BTreeSet<String>,
+    implicit_root_vars: Vec<String>,
+    implicit_root_seen: BTreeSet<String>,
+}
+
+impl As1Canonicalizer {
+    fn new(stage_children: Option<&BTreeMap<String, StageChildInfo>>) -> Self {
+        let mut root = BTreeMap::new();
+        let mut explicit_root_vars = BTreeSet::new();
+        if let Some(children) = stage_children {
+            for child_name in children.keys() {
+                let lower = child_name.to_ascii_lowercase();
+                root.entry(lower).or_insert_with(|| child_name.clone());
+                explicit_root_vars.insert(child_name.to_ascii_lowercase());
+            }
+        }
+        Self {
+            scopes: vec![root],
+            explicit_root_vars,
+            implicit_root_vars: Vec::new(),
+            implicit_root_seen: BTreeSet::new(),
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<String> {
+        let lower = name.to_ascii_lowercase();
+        for scope in self.scopes.iter().rev() {
+            if let Some(canon) = scope.get(&lower) {
+                return Some(canon.clone());
+            }
+        }
+        None
+    }
+
+    fn bind_in_top(&mut self, name: &str) -> String {
+        let lower = name.to_ascii_lowercase();
+        let scope = self.scopes.last_mut().expect("non-empty scope stack");
+        scope
+            .entry(lower)
+            .or_insert_with(|| name.to_owned())
+            .clone()
+    }
+
+    fn bind_implicit_root(&mut self, name: &str) -> String {
+        let lower = name.to_ascii_lowercase();
+        if let Some(existing) = self.lookup(name) {
+            return existing;
+        }
+        if is_as1_reserved_or_builtin_ident(&lower) {
+            return canonical_as1_builtin_ident(name)
+                .map(str::to_owned)
+                .unwrap_or_else(|| name.to_owned());
+        }
+        let canon = self.scopes[0]
+            .entry(lower.clone())
+            .or_insert_with(|| name.to_owned())
+            .clone();
+        if !self.explicit_root_vars.contains(&lower) && self.implicit_root_seen.insert(lower) {
+            self.implicit_root_vars.push(canon.clone());
+        }
+        canon
+    }
+
+    fn precollect_scope_decls(&mut self, stmts: &[Stmt], is_root: bool) {
+        for stmt in stmts {
+            self.precollect_stmt_decls(stmt, is_root);
+        }
+    }
+
+    fn precollect_stmt_decls(&mut self, stmt: &Stmt, is_root: bool) {
+        match stmt.unlocated() {
+            Stmt::Function(f) => {
+                if let Some(fname) = &f.name {
+                    let lower = fname.to_ascii_lowercase();
+                    self.bind_in_top(fname);
+                    if is_root {
+                        self.explicit_root_vars.insert(lower);
+                    }
+                }
+            }
+            Stmt::Var(vars) => {
+                for (vname, _, _) in vars {
+                    let lower = vname.to_ascii_lowercase();
+                    self.bind_in_top(vname);
+                    if is_root {
+                        self.explicit_root_vars.insert(lower);
+                    }
+                }
+            }
+            Stmt::LegacyEvent(_, _) => {}
+            other => {
+                for child in crate::actionscript::scope::statements(other) {
+                    self.precollect_stmt_decls(child, is_root);
+                }
+            }
+        }
+    }
+
+    fn precollect_root_bare_assigns(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            self.scan_stmt_bare_assigns(stmt);
+        }
+    }
+
+    fn scan_stmt_bare_assigns(&mut self, stmt: &Stmt) {
+        match stmt.unlocated() {
+            Stmt::Function(_) => {}
+            Stmt::LegacyEvent(_, f) => self.precollect_root_bare_assigns(&f.body),
+            Stmt::ForIn(init, coll, _, body) => {
+                if let Stmt::Expr(Expr::Name(n)) = init.unlocated() {
+                    let _ = self.bind_implicit_root(n);
+                }
+                self.scan_expr_bare_assigns(coll);
+                self.scan_stmt_bare_assigns(body);
+            }
+            other => {
+                for expr in crate::actionscript::scope::expressions(other) {
+                    self.scan_expr_bare_assigns(expr);
+                }
+                for child in crate::actionscript::scope::statements(other) {
+                    self.scan_stmt_bare_assigns(child);
+                }
+            }
+        }
+    }
+
+    fn scan_expr_bare_assigns(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Function(_) => return,
+            Expr::Assign(_, lhs, rhs) => {
+                if let Expr::Name(n) = lhs.as_ref() {
+                    let _ = self.bind_implicit_root(n);
+                } else {
+                    self.scan_expr_bare_assigns(lhs);
+                }
+                self.scan_expr_bare_assigns(rhs);
+                return;
+            }
+            Expr::Update(_, target, _) => {
+                if let Expr::Name(n) = target.as_ref() {
+                    let _ = self.bind_implicit_root(n);
+                } else {
+                    self.scan_expr_bare_assigns(target);
+                }
+                return;
+            }
+            _ => {}
+        }
+        for child in crate::actionscript::scope::children(expr) {
+            self.scan_expr_bare_assigns(child);
+        }
+    }
+
+    fn rewrite_stmts(&mut self, stmts: &mut [Stmt]) {
+        for stmt in stmts {
+            self.rewrite_stmt(stmt);
+        }
+    }
+
+    fn rewrite_function(&mut self, f: &mut Function) {
+        if let Some(fname) = &mut f.name
+            && let Some(canon) = self.lookup(fname)
+        {
+            *fname = canon;
+        }
+        self.scopes.push(BTreeMap::new());
+        for (pname, _) in &mut f.params {
+            *pname = self.bind_in_top(pname);
+        }
+        if let Some(rest) = &mut f.rest {
+            *rest = self.bind_in_top(rest);
+        }
+        for def in f.defaults.iter_mut().flatten() {
+            self.rewrite_expr(def);
+        }
+        self.precollect_scope_decls(&f.body, false);
+        self.rewrite_stmts(&mut f.body);
+        self.scopes.pop();
+    }
+
+    fn rewrite_stmt(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Located(_, inner) => self.rewrite_stmt(inner),
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Expr(e) | Stmt::DefaultXmlNamespace(e) | Stmt::Throw(e) => self.rewrite_expr(e),
+            Stmt::Return(val, _) => {
+                if let Some(e) = val {
+                    self.rewrite_expr(e);
+                }
+            }
+            Stmt::Var(vars) => {
+                for (vname, _, val_opt) in vars {
+                    *vname = self.bind_in_top(vname);
+                    if let Some(val) = val_opt {
+                        self.rewrite_expr(val);
+                    }
+                }
+            }
+            Stmt::Block(body) | Stmt::InitClip(_, body, _) => self.rewrite_stmts(body),
+            Stmt::If(c, yes, no) => {
+                self.rewrite_expr(c);
+                self.rewrite_stmt(yes);
+                if let Some(alt) = no {
+                    self.rewrite_stmt(alt);
+                }
+            }
+            Stmt::While(c, body) => {
+                self.rewrite_expr(c);
+                self.rewrite_stmt(body);
+            }
+            Stmt::DoWhile(body, c) => {
+                self.rewrite_stmt(body);
+                self.rewrite_expr(c);
+            }
+            Stmt::With(t, body, _) | Stmt::TellTarget(t, body, _) => {
+                self.rewrite_expr(t);
+                self.rewrite_stmt(body);
+            }
+            Stmt::IfFrameLoaded(args, body) => {
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+                self.rewrite_stmt(body);
+            }
+            Stmt::For(init, cond, upd, body) => {
+                self.rewrite_stmt(init);
+                if let Some(c) = cond {
+                    self.rewrite_expr(c);
+                }
+                if let Some(u) = upd {
+                    self.rewrite_expr(u);
+                }
+                self.rewrite_stmt(body);
+            }
+            Stmt::ForIn(init, coll, _, body) => {
+                self.rewrite_stmt(init);
+                self.rewrite_expr(coll);
+                self.rewrite_stmt(body);
+            }
+            Stmt::Switch(disc, cases) => {
+                self.rewrite_expr(disc);
+                for cs in cases {
+                    if let Some(t) = &mut cs.test {
+                        self.rewrite_expr(t);
+                    }
+                    self.rewrite_stmts(&mut cs.body);
+                }
+            }
+            Stmt::Label(_, body) => self.rewrite_stmt(body),
+            Stmt::Try(body, catches, fin) => {
+                self.rewrite_stmts(body);
+                for cl in catches {
+                    self.scopes.push(BTreeMap::new());
+                    cl.name = self.bind_in_top(&cl.name);
+                    self.precollect_scope_decls(&cl.body, false);
+                    self.rewrite_stmts(&mut cl.body);
+                    self.scopes.pop();
+                }
+                if let Some(fin_stmts) = fin {
+                    self.rewrite_stmts(fin_stmts);
+                }
+            }
+            Stmt::Function(f) => self.rewrite_function(f),
+            Stmt::LegacyEvent(_, f) => self.rewrite_stmts(&mut f.body),
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Literal(_)
+            | Expr::RegExpLiteral(_, _)
+            | Expr::XmlLiteral(_, _)
+            | Expr::TypeValue(_, _) => {}
+            Expr::Name(name) => {
+                if let Some(canon) = self.lookup(name) {
+                    *name = canon;
+                } else if let Some(builtin) = canonical_as1_builtin_ident(name) {
+                    *name = builtin.to_owned();
+                }
+            }
+            Expr::Member(base, prop) => {
+                self.rewrite_expr(base);
+                let is_this = matches!(base.as_ref(), Expr::Name(n) if n == "this");
+                if let Some(builtin) = canonical_as1_builtin_ident(prop)
+                    && prop.starts_with('_')
+                {
+                    *prop = builtin.to_owned();
+                } else if is_this
+                    && let Some(canon) = self.scopes[0].get(&prop.to_ascii_lowercase())
+                {
+                    *prop = canon.clone();
+                }
+            }
+            Expr::Index(base, idx) => {
+                self.rewrite_expr(base);
+                self.rewrite_expr(idx);
+            }
+            Expr::Array(items) => {
+                for item in items.iter_mut().flatten() {
+                    self.rewrite_expr(item);
+                }
+            }
+            Expr::Object(props) => {
+                for (_, val) in props {
+                    self.rewrite_expr(val);
+                }
+            }
+            Expr::Unary(_, inner) | Expr::Delete(inner, _) => self.rewrite_expr(inner),
+            Expr::Update(_, target, _) => {
+                if let Expr::Name(name) = target.as_mut() {
+                    if let Some(canon) = self.lookup(name) {
+                        *name = canon;
+                    } else {
+                        *name = self.bind_implicit_root(name);
+                    }
+                } else {
+                    self.rewrite_expr(target);
+                }
+            }
+            Expr::Binary(_, lhs, rhs)
+            | Expr::InstanceOf(lhs, rhs)
+            | Expr::XmlFilter(lhs, rhs, _) => {
+                self.rewrite_expr(lhs);
+                self.rewrite_expr(rhs);
+            }
+            Expr::Conditional(c, y, n) => {
+                self.rewrite_expr(c);
+                self.rewrite_expr(y);
+                self.rewrite_expr(n);
+            }
+            Expr::Assign(_, lhs, rhs) => {
+                if let Expr::Name(name) = lhs.as_mut() {
+                    if let Some(canon) = self.lookup(name) {
+                        *name = canon;
+                    } else {
+                        *name = self.bind_implicit_root(name);
+                    }
+                } else {
+                    self.rewrite_expr(lhs);
+                }
+                self.rewrite_expr(rhs);
+            }
+            Expr::Call(callee, args, _) => {
+                self.rewrite_expr(callee);
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+            }
+            Expr::NewBuiltin(_, args, _)
+            | Expr::NewClass(_, args, _)
+            | Expr::NewValue(_, args, _)
+            | Expr::NewError(_, args, _)
+            | Expr::NewVector(_, args, _) => {
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+            }
+            Expr::TypeTest(_, inner, _, _) => self.rewrite_expr(inner),
+            Expr::Function(f) => self.rewrite_function(f),
+            Expr::XmlSelect {
+                base,
+                namespace,
+                local,
+                ..
+            } => {
+                self.rewrite_expr(base);
+                if let Some(ns) = namespace {
+                    self.rewrite_expr(ns);
+                }
+                self.rewrite_expr(local);
+            }
+            Expr::XmlWithAttr {
+                namespace, local, ..
+            } => {
+                if let Some(ns) = namespace {
+                    self.rewrite_expr(ns);
+                }
+                self.rewrite_expr(local);
+            }
+        }
+    }
+}
+
+/// Canonicalize case-insensitive AS1 (`ScriptLanguage::ActionScript1`) lexical variables,
+/// parameters, functions, and stage-child references per scope, and synthesize hoisted `var`
+/// declarations for undeclared bare-assigned timeline variables so strict AS3/JS targets bind them.
+pub(crate) fn canonicalize_as1_script(
+    parsed: &mut ParsedScript,
+    lifted: &mut [LiftedObjectHandler],
+    stage_children: Option<&BTreeMap<String, StageChildInfo>>,
+    force_as1: bool,
+) {
+    let is_as1 = force_as1
+        || parsed.language == ScriptLanguage::ActionScript1
+        || lifted.iter().any(|h| h.is_as1);
+    if !is_as1 {
+        return;
+    }
+
+    let mut canon = As1Canonicalizer::new(stage_children);
+    canon.precollect_scope_decls(&parsed.statements, true);
+    for h in lifted.iter() {
+        canon.precollect_scope_decls(&h.body, true);
+    }
+    canon.precollect_root_bare_assigns(&parsed.statements);
+    for h in lifted.iter() {
+        canon.precollect_root_bare_assigns(&h.body);
+    }
+
+    canon.rewrite_stmts(&mut parsed.statements);
+    for h in lifted.iter_mut() {
+        canon.rewrite_stmts(&mut h.body);
+    }
+
+    if !canon.implicit_root_vars.is_empty() {
+        let decls: Vec<(String, Option<String>, Option<Expr>)> = canon
+            .implicit_root_vars
+            .into_iter()
+            .map(|name| (name, None, None))
+            .collect();
+        parsed.statements.insert(0, Stmt::Var(decls));
     }
 }

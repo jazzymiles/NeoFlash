@@ -20,7 +20,10 @@ pub const MAX_STAGE3D_DIM: u32 = 4096;
 pub const MAX_STAGE3D_BUFFERS: usize = 1024;
 pub const MAX_STAGE3D_VERTICES: usize = 65_536;
 pub const MAX_STAGE3D_INDICES: usize = 196_608;
+pub const MAX_STAGE3D_SHADED_FRAGMENTS: usize = 16 * 1024 * 1024;
 pub const MAX_SHADER_PIXELS: usize = 4 * 1024 * 1024;
+pub const MAX_SHADER_INPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SHADER_TOTAL_OPS: usize = 64_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Fte3dError {

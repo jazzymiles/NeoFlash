@@ -805,6 +805,7 @@ impl Player {
             );
         }
         if let Some(address) = self.graph.source_address(reference) {
+            self.sync_promoted_authored_state();
             let result = self
                 .graph
                 .namespaces

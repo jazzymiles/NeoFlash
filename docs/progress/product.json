@@ -2010,7 +2010,7 @@
         },
         {
           "id": "playable-as2-as3-games",
-          "title": "Playable AS2 and AS3 Snake, Arkanoid and Tetris .nflash example games verified through script compilation, HTML5 export and WASM execution",
+          "title": "Play editable AS2 and AS3 Snake, Arkanoid and Tetris examples with coordinated arcade artwork, dimensional pieces and readable score panels",
           "status": "working"
         },
         {

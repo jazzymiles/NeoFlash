@@ -1,8 +1,22 @@
 //! Project source units and a deliberately bounded AS2/AS3 class linker.
 //! No filesystem/network access: every dependency comes from the Project snapshot.
 use super::*;
-use neoflash_core::Project;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) struct AsSymbolInput<'a> {
+    pub name: &'a str,
+    pub kind: neoflash_core::SymbolKind,
+    pub linkage_id: Option<&'a str>,
+    pub class_name: Option<&'a str>,
+    pub scripts: Vec<&'a neoflash_core::FrameScript>,
+}
+
+pub(crate) struct AsProjectInput<'a> {
+    pub sources: &'a [&'a neoflash_core::SourceUnit],
+    pub resources: &'a [neoflash_core::ResourceUnit],
+    pub document_class: Option<&'a str>,
+    pub symbols: Vec<AsSymbolInput<'a>>,
+}
 
 #[path = "project_builtins.rs"]
 mod project_builtins;
@@ -147,8 +161,10 @@ struct Class {
     methods: Vec<Method>,
 }
 
-pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnostic>> {
-    let includes = neoflash_core::AuthoredPlayback::build_project_include_map(project);
+pub(crate) fn compile_project(
+    input: &AsProjectInput<'_>,
+) -> Result<ProjectProgram, Vec<Diagnostic>> {
+    let includes = super::includes::build_as_include_map(input.sources, input.resources);
     let mut headers = vec![];
     let mut errors = vec![];
     let mut names: BTreeSet<String> = BUILTINS
@@ -156,7 +172,7 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
         .chain(BUILTIN_FUNCTIONS)
         .map(|s| (*s).into())
         .collect();
-    for source in &project.sources {
+    for &source in input.sources {
         match header(source, &includes) {
             Ok(h) => {
                 if !names.insert(h.name.clone()) {
@@ -1077,10 +1093,10 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
             Err(e) => errors.push(prefix(c.header.map_diag(e), &c.header.path)),
         }
     }
-    for linked in project
+    for linked in input
         .document_class
-        .iter()
-        .chain(project.symbols.iter().filter_map(|s| s.class_name.as_ref()))
+        .into_iter()
+        .chain(input.symbols.iter().filter_map(|s| s.class_name))
     {
         if !classes
             .get(linked)
@@ -1094,7 +1110,7 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
             ));
         }
     }
-    for symbol in project
+    for symbol in input
         .symbols
         .iter()
         .filter(|symbol| symbol.linkage_id.is_some())
@@ -1104,18 +1120,18 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
         } else {
             "flash.display.MovieClip"
         };
-        if let Some(class) = &symbol.class_name
+        if let Some(class) = symbol.class_name
             && native_bases.get(class).map(String::as_str) != Some(required_base)
         {
             errors.push(Diagnostic::new(classes.get(class).map_or(ScriptLanguage::ActionScript3, |class| class.header.script.language), 1, 1, format!("Exported symbol '{}' requires class '{class}' to ultimately extend {required_base}.",symbol.name)));
         }
     }
     let mut init_clips = Vec::new();
-    for (symbol_idx, symbol) in project.symbols.iter().enumerate() {
+    for (symbol_idx, symbol) in input.symbols.iter().enumerate() {
         if symbol.kind != neoflash_core::SymbolKind::MovieClip {
             continue;
         }
-        for (script_idx, entry) in symbol.timeline.scripts.iter().enumerate() {
+        for (script_idx, &entry) in symbol.scripts.iter().enumerate() {
             if entry.frame != 0
                 || !matches!(
                     entry.script.language,
@@ -1324,18 +1340,7 @@ pub fn compile_project(project: &Project) -> Result<ProjectProgram, Vec<Diagnost
 }
 
 fn has_include_directive(script: &Script) -> bool {
-    match script.language {
-        ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
-            script.source.contains("#include")
-        }
-        ScriptLanguage::ActionScript3 => {
-            script.source.contains("include ")
-                || script.source.contains("include\"")
-                || script.source.contains("include'")
-                || script.source.contains("#include")
-        }
-        _ => false,
-    }
+    super::includes::has_directive(script.language, &script.source)
 }
 
 pub fn compile_with_program(

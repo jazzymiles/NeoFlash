@@ -330,6 +330,18 @@ pub(super) fn downscale_one_project_bitmap_resource(
     Some(old_b64_len.saturating_sub(new_b64_len))
 }
 
+fn parse_legacy_bitmap_res_key(id: &str) -> Option<(u8, usize, u32)> {
+    if let Some(suffix) = id.strip_prefix("legacy-bitmap-") {
+        let media_id = suffix.parse::<u16>().ok()?;
+        return Some((0, 0, u32::from(media_id)));
+    }
+    if let Some(suffix) = id.strip_prefix("legacy-inline-bitmap-") {
+        let (s_idx, obj_id) = suffix.split_once('-')?;
+        return Some((1, s_idx.parse::<usize>().ok()?, obj_id.parse::<u32>().ok()?));
+    }
+    None
+}
+
 pub(super) fn downscale_bitmap_resources_for_json(
     project: &mut Project,
     report: &mut ImportReport,
@@ -337,12 +349,11 @@ pub(super) fn downscale_bitmap_resources_for_json(
 ) -> bool {
     let mut saved = 0usize;
     for _ in 0..512 {
-        let mut candidates: Vec<(usize, u16, String)> = project
+        let mut candidates: Vec<(usize, (u8, usize, u32), String)> = project
             .resources
             .iter()
             .filter_map(|r| {
-                let suffix = r.id.strip_prefix("legacy-bitmap-")?;
-                let media_id = suffix.parse::<u16>().ok()?;
+                let sort_key = parse_legacy_bitmap_res_key(&r.id)?;
                 if r.data_base64.len() <= 16 * 1024 {
                     return None;
                 }
@@ -355,7 +366,7 @@ pub(super) fn downscale_bitmap_resources_for_json(
                 if w.max(h) <= 64 {
                     return None;
                 }
-                Some((r.data_base64.len(), media_id, r.id.clone()))
+                Some((r.data_base64.len(), sort_key, r.id.clone()))
             })
             .collect();
         if candidates.is_empty() {
@@ -406,13 +417,12 @@ pub(super) fn shed_bitmap_resources(
             *placement_counts.entry(bf.resource_id.clone()).or_default() += 1;
         }
     }
-    let mut candidates: Vec<(usize, u16, String)> = project
+    let mut candidates: Vec<(usize, (u8, usize, u32), String)> = project
         .resources
         .iter()
         .filter_map(|r| {
-            let suffix = r.id.strip_prefix("legacy-bitmap-")?;
-            let media_id = suffix.parse::<u16>().ok()?;
-            Some((r.data_base64.len(), media_id, r.id.clone()))
+            let sort_key = parse_legacy_bitmap_res_key(&r.id)?;
+            Some((r.data_base64.len(), sort_key, r.id.clone()))
         })
         .collect();
     if candidates.is_empty() {
@@ -421,10 +431,10 @@ pub(super) fn shed_bitmap_resources(
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut shed = Vec::new();
     let mut saved = 0usize;
-    for (b64_len, media_id, res_id) in candidates {
+    for (b64_len, sort_key, res_id) in candidates {
         let uses = placement_counts.get(&res_id).copied().unwrap_or(0);
         let net = b64_len.saturating_sub(600usize.saturating_add(uses.saturating_mul(40)));
-        shed.push((res_id, media_id));
+        shed.push((res_id, sort_key));
         saved = saved.saturating_add(net.max(1));
         if saved >= excess {
             break;
@@ -436,19 +446,31 @@ pub(super) fn shed_bitmap_resources(
         .resources
         .retain(|r| !shed_ids.contains(r.id.as_str()));
     let allowed_leaf = symbols_allowing_leaf_instance(&project.symbols);
-    for (res_id, media_id) in &shed {
+    for (res_id, (kind, stream_idx, obj_or_media)) in &shed {
+        let (loc, missing_id, title_suffix) = if *kind == 0 {
+            (
+                format!("media {obj_or_media}"),
+                format!("fla-missing-bitmap-{obj_or_media}"),
+                format!("#{obj_or_media}"),
+            )
+        } else {
+            (
+                format!("stream {stream_idx} object {obj_or_media}"),
+                format!("fla-missing-inline-bitmap-{stream_idx}-{obj_or_media}"),
+                format!("inline #{stream_idx}:{obj_or_media}"),
+            )
+        };
         report.warning(
             "fla_bitmap_skipped",
-            format!("media {media_id}"),
+            loc,
             "Decoded bitmap exceeds the project's 128 MiB encoded JSON budget alongside converted timelines; this bitmap becomes an unresolved placeholder.",
         );
-        let missing_id = format!("fla-missing-bitmap-{media_id}");
         let placeholder_symbol = if project.symbols.iter().any(|s| s.id == missing_id) {
             Some(missing_id)
         } else if project.symbols.len() < 10_000 {
             project.symbols.push(group_symbol(
                 &missing_id,
-                format!("Unresolved bitmap #{media_id}"),
+                format!("Unresolved bitmap {title_suffix}"),
                 vec![],
             ));
             Some(missing_id)
@@ -467,7 +489,7 @@ pub(super) fn shed_bitmap_resources(
                             &element.kind,
                             ElementKind::Bitmap { resource_id, .. } if resource_id == res_id
                         ) {
-                            element.name = format!("Unresolved source bitmap #{media_id}");
+                            element.name = format!("Unresolved source bitmap {title_suffix}");
                             element.kind = match (&placeholder_symbol, can_nest) {
                                 (Some(sid), true) => ElementKind::Instance {
                                     symbol_id: sid.clone(),

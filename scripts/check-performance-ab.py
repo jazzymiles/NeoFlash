@@ -53,6 +53,22 @@ EXPECTED_SUITES = frozenset(
         "tetris-as3",
     }
 )
+GAME_FIXTURES = (
+    "examples/games/arkanoid-as2.nflash",
+    "examples/games/arkanoid-as3.nflash",
+    "examples/games/snake-as2.nflash",
+    "examples/games/snake-as3.nflash",
+    "examples/games/tetris-as2.nflash",
+    "examples/games/tetris-as3.nflash",
+)
+PROVENANCE_KEYS = (
+    "current_revision",
+    "worktree_dirty",
+    "harness_sha256",
+    "current_wasm_sha256",
+    "baseline_wasm_sha256",
+    "fixtures_sha256",
+)
 PAIR_SEQUENCE = (
     ("current", 0),
     ("baseline", 0),
@@ -113,6 +129,79 @@ def _tool(name: str) -> str:
     return found
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_fixture_path(base: Path, rel_path: str) -> Path:
+    candidate = base / rel_path
+    if candidate.is_file():
+        return candidate
+    legacy = base / "examples" / Path(rel_path).name
+    if legacy.is_file():
+        return legacy
+    raise PerformanceGateError(f"missing performance fixture {rel_path} under {base}")
+
+
+def _capture_pre_run_inputs(
+    root: Path, *, git: str, env: dict[str, str]
+) -> dict[str, Any]:
+    try:
+        current_revision = subprocess.check_output(
+            [git, "rev-parse", "--verify", "HEAD"],
+            cwd=root,
+            env=env,
+            text=True,
+            timeout=30,
+        ).strip()
+        porcelain = subprocess.check_output(
+            [git, "status", "--porcelain", "--untracked-files=no"],
+            cwd=root,
+            env=env,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PerformanceGateError(
+            f"could not inspect Git HEAD and worktree state before A/B run: {error}"
+        ) from error
+    if not current_revision:
+        raise PerformanceGateError("git rev-parse HEAD returned an empty revision")
+    worktree_dirty = bool(porcelain.strip())
+
+    harness = root / "crates" / "neoflash-export" / "tests" / "games_script_export.rs"
+    if not harness.is_file():
+        raise PerformanceGateError(f"missing performance harness: {harness}")
+    harness_bytes = harness.read_bytes()
+    harness_sha256 = _sha256_bytes(harness_bytes)
+
+    fixture_payloads: dict[str, bytes] = {}
+    fixtures_sha256: dict[str, str] = {}
+    for rel_path in sorted(GAME_FIXTURES):
+        resolved = _resolve_fixture_path(root, rel_path)
+        raw = resolved.read_bytes()
+        fixture_payloads[rel_path] = raw
+        fixtures_sha256[rel_path] = _sha256_bytes(raw)
+
+    return {
+        "current_revision": current_revision,
+        "worktree_dirty": worktree_dirty,
+        "harness_path": harness,
+        "harness_bytes": harness_bytes,
+        "harness_sha256": harness_sha256,
+        "fixture_payloads": fixture_payloads,
+        "fixtures_sha256": fixtures_sha256,
+    }
+
+
 def _load_report(
     path: Path, *, expected_suites: frozenset[str] = EXPECTED_SUITES
 ) -> dict[str, Any]:
@@ -155,8 +244,28 @@ def _load_report(
     return report
 
 
+def _extract_report_provenance(report: dict[str, Any]) -> dict[str, Any] | None:
+    present = [key for key in PROVENANCE_KEYS if key in report]
+    if not present:
+        return None
+    if len(present) != len(PROVENANCE_KEYS):
+        missing = [key for key in PROVENANCE_KEYS if key not in report]
+        raise PerformanceGateError(
+            f"incomplete provenance metadata in report; missing={missing}"
+        )
+    extracted = {key: report[key] for key in PROVENANCE_KEYS}
+    for extra in ("current_web_js_sha256", "baseline_web_js_sha256"):
+        if extra in report:
+            extracted[extra] = report[extra]
+    return extracted
+
+
 def _write_assembled_pair_report(
-    path: Path, *, label: str, suite_reports: list[dict[str, Any]]
+    path: Path,
+    *,
+    label: str,
+    suite_reports: list[dict[str, Any]],
+    provenance: dict[str, Any] | None = None,
 ) -> None:
     if not suite_reports:
         raise PerformanceGateError(f"{path}: no per-suite reports collected for {label}")
@@ -168,18 +277,25 @@ def _write_assembled_pair_report(
             raise PerformanceGateError(f"{path}: host identity changed during {label}")
         results.extend(suite_report["results"])
     results.sort(key=lambda row: row["suite"])
-    payload = {
+    payload: dict[str, Any] = {
         "schema": 1,
         "mode": "report",
         "label": label,
+        "baseline_revision": BASELINE_REVISION,
         "node": first["node"],
         "platform": first["platform"],
         "arch": first["arch"],
         "sample_count": EXPECTED_SAMPLE_COUNT,
         "frames_per_sample": EXPECTED_FRAMES,
         "warmup_frames": EXPECTED_WARMUP_FRAMES,
-        "results": results,
     }
+    if provenance is not None:
+        for key in PROVENANCE_KEYS:
+            payload[key] = provenance[key]
+        for extra in ("current_web_js_sha256", "baseline_web_js_sha256"):
+            if extra in provenance:
+                payload[extra] = provenance[extra]
+    payload["results"] = results
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
@@ -239,7 +355,10 @@ def _is_inconclusive_dispersion(geometric_stddev: float, spread: float) -> bool:
 
 
 def compare_reports(
-    current_paths: list[Path], baseline_paths: list[Path]
+    current_paths: list[Path],
+    baseline_paths: list[Path],
+    *,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if len(current_paths) != PAIR_COUNT or len(baseline_paths) != PAIR_COUNT:
         raise PerformanceGateError(
@@ -252,9 +371,37 @@ def compare_reports(
         current_reports[0].get("platform"),
         current_reports[0].get("arch"),
     )
-    for report, path in zip(current_reports + baseline_reports, current_paths + baseline_paths):
+    all_reports = list(
+        zip(current_reports + baseline_reports, current_paths + baseline_paths)
+    )
+    resolved_provenance: dict[str, Any] | None = (
+        dict(provenance) if provenance is not None else None
+    )
+    seen_report_provenance = False
+    for report, path in all_reports:
         if (report.get("platform"), report.get("arch")) != host:
             raise PerformanceGateError(f"host identity changed within A/B run: {path}")
+        report_prov = _extract_report_provenance(report)
+        if report_prov is not None:
+            seen_report_provenance = True
+            if resolved_provenance is None:
+                resolved_provenance = report_prov
+            else:
+                for key in PROVENANCE_KEYS:
+                    if report_prov.get(key) != resolved_provenance.get(key):
+                        raise PerformanceGateError(
+                            f"provenance identity ({key}) changed within A/B run: {path}"
+                        )
+        elif seen_report_provenance:
+            raise PerformanceGateError(
+                f"inconsistent provenance metadata across A/B pair reports: {path}"
+            )
+    if seen_report_provenance:
+        for report, path in all_reports:
+            if _extract_report_provenance(report) is None:
+                raise PerformanceGateError(
+                    f"inconsistent provenance metadata across A/B pair reports: {path}"
+                )
 
     current_suites = [
         _suite_map(report, path) for report, path in zip(current_reports, current_paths)
@@ -318,19 +465,29 @@ def compare_reports(
                 f"(ratios={','.join(f'{ratio:.3f}' for ratio in ratios)})"
             )
 
-    summary = {
+    summary: dict[str, Any] = {
         "schema": 1,
         "baseline_revision": BASELINE_REVISION,
-        "node": EXPECTED_NODE,
-        "platform": host[0],
-        "arch": host[1],
-        "pair_count": PAIR_COUNT,
-        "ratio_limit": RATIO_LIMIT,
-        "geometric_stddev_limit": GEOMETRIC_STDDEV_LIMIT,
-        "ratio_spread_limit": RATIO_SPREAD_LIMIT,
-        "suites": rows,
-        "failures": failures,
     }
+    if resolved_provenance is not None:
+        for key in PROVENANCE_KEYS:
+            summary[key] = resolved_provenance[key]
+        for extra in ("current_web_js_sha256", "baseline_web_js_sha256"):
+            if extra in resolved_provenance:
+                summary[extra] = resolved_provenance[extra]
+    summary.update(
+        {
+            "node": EXPECTED_NODE,
+            "platform": host[0],
+            "arch": host[1],
+            "pair_count": PAIR_COUNT,
+            "ratio_limit": RATIO_LIMIT,
+            "geometric_stddev_limit": GEOMETRIC_STDDEV_LIMIT,
+            "ratio_spread_limit": RATIO_SPREAD_LIMIT,
+            "suites": rows,
+            "failures": failures,
+        }
+    )
     if failures:
         raise PerformanceGateError("performance A/B gate failed:\n" + "\n".join(failures))
     return summary
@@ -347,10 +504,15 @@ def _pair_first_labels() -> tuple[str, ...]:
 
 
 def _write_paired_runner(
-    path: Path, *, current_runner: Path, baseline_runner: Path
+    path: Path,
+    *,
+    current_runner: Path,
+    baseline_runner: Path,
+    provenance: dict[str, Any] | None = None,
 ) -> Path:
     current_url = current_runner.resolve().as_uri()
     baseline_url = baseline_runner.resolve().as_uri()
+    provenance_json = json.dumps(provenance or {})
     source = f"""import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
@@ -363,6 +525,7 @@ const currentReportPath = process.env.NEOFLASH_PERF_CURRENT_REPORT;
 const baselineReportPath = process.env.NEOFLASH_PERF_BASELINE_REPORT;
 const currentLabel = process.env.NEOFLASH_PERF_CURRENT_LABEL || 'current';
 const baselineLabel = process.env.NEOFLASH_PERF_BASELINE_LABEL || 'baseline';
+const provenanceMeta = {provenance_json};
 
 assert.ok(slug, 'NEOFLASH_PERF_SUITE is required');
 assert.ok(firstLabel === 'current' || firstLabel === 'baseline', 'invalid NEOFLASH_PERF_FIRST_LABEL');
@@ -462,6 +625,7 @@ function writeReport(label, session, reportPath, reportLabel) {{
     schema: 1,
     mode: 'report',
     label: reportLabel,
+    ...provenanceMeta,
     node: process.version,
     platform: process.platform,
     arch: process.arch,
@@ -521,13 +685,14 @@ def _prepare_runner(
     return runner
 
 
-def _build_baseline_web_runtime(
-    baseline_root: Path,
-    baseline_target: Path,
+def _build_web_runtime(
+    source_root: Path,
+    target_dir: Path,
     *,
     env: dict[str, str],
     artifact_dir: Path,
-) -> None:
+    label: str,
+) -> dict[str, str]:
     _run(
         [
             _tool("cargo"),
@@ -537,15 +702,21 @@ def _build_baseline_web_runtime(
             "-p",
             "neoflash-web",
             "--target",
-            "wasm32-unknown-unknown",
+             "wasm32-unknown-unknown",
         ],
-        cwd=baseline_root,
+        cwd=source_root,
         env=env,
-        log_path=artifact_dir / "build-baseline-web.log",
+        log_path=artifact_dir / f"build-{label}-web.log",
     )
-    wasm = baseline_target / "wasm32-unknown-unknown" / "release" / "neoflash_web.wasm"
-    out_dir = baseline_root / "target" / "web-runtime"
+    wasm = target_dir / "wasm32-unknown-unknown" / "release" / "neoflash_web.wasm"
+    if not wasm.is_file():
+        raise PerformanceGateError(f"{label} did not produce {wasm}")
+    out_dir = source_root / "target" / "web-runtime"
     out_dir.mkdir(parents=True, exist_ok=True)
+    js_out = out_dir / "neoflash_web.js"
+    bg_wasm_out = out_dir / "neoflash_web_bg.wasm"
+    js_out.unlink(missing_ok=True)
+    bg_wasm_out.unlink(missing_ok=True)
     _run(
         [
             _tool("wasm-bindgen"),
@@ -559,9 +730,36 @@ def _build_baseline_web_runtime(
             str(out_dir),
             str(wasm),
         ],
-        cwd=baseline_root,
+        cwd=source_root,
         env=env,
-        log_path=artifact_dir / "bindgen-baseline-web.log",
+        log_path=artifact_dir / f"bindgen-{label}-web.log",
+    )
+    intrinsics_src = source_root / "web" / "as-intrinsics.js"
+    if intrinsics_src.is_file():
+        shutil.copy2(intrinsics_src, out_dir / "as-intrinsics.js")
+    if not js_out.is_file() or not bg_wasm_out.is_file():
+        raise PerformanceGateError(
+            f"{label} web-runtime outputs are missing under {out_dir}"
+        )
+    return {
+        "wasm_sha256": _sha256_file(bg_wasm_out),
+        "js_sha256": _sha256_file(js_out),
+    }
+
+
+def _build_baseline_web_runtime(
+    baseline_root: Path,
+    baseline_target: Path,
+    *,
+    env: dict[str, str],
+    artifact_dir: Path,
+) -> dict[str, str]:
+    return _build_web_runtime(
+        baseline_root,
+        baseline_target,
+        env=env,
+        artifact_dir=artifact_dir,
+        label="baseline",
     )
 
 
@@ -578,6 +776,7 @@ def run_gate(root: Path) -> dict[str, Any]:
     baseline_root = work_root / "baseline-source"
     baseline_target = work_root / "baseline-target"
     prepared_root = work_root / "prepared"
+    measured_fixture_root = work_root / "measured-fixtures"
     artifact_dir = root / "target" / "artifacts" / "perf-ab"
     if work_root.exists():
         raise PerformanceGateError(
@@ -594,6 +793,12 @@ def run_gate(root: Path) -> dict[str, Any]:
     )
     baseline_env = current_env.copy()
     baseline_env["CARGO_TARGET_DIR"] = str(baseline_target)
+
+    # Capture HEAD, worktree dirty status, harness SHA-256, and fixture SHA-256s BEFORE
+    # preparing worktrees, building runtimes, or running measurements.
+    preflight = _capture_pre_run_inputs(root, git=git, env=current_env)
+    harness = preflight["harness_path"]
+
     _run(
         [git, "cat-file", "-e", f"{BASELINE_REVISION}^{{commit}}"],
         cwd=root,
@@ -608,20 +813,47 @@ def run_gate(root: Path) -> dict[str, Any]:
     )
 
     try:
-        harness = root / "crates" / "neoflash-export" / "tests" / "games_script_export.rs"
+        for rel_path, raw_bytes in preflight["fixture_payloads"].items():
+            staged_fixture = measured_fixture_root / rel_path
+            staged_fixture.parent.mkdir(parents=True, exist_ok=True)
+            staged_fixture.write_bytes(raw_bytes)
+
         baseline_harness = (
             baseline_root / "crates" / "neoflash-export" / "tests" / "games_script_export.rs"
         )
-        shutil.copy2(harness, baseline_harness)
-        _build_baseline_web_runtime(
+        baseline_harness.write_bytes(preflight["harness_bytes"])
+        if _sha256_file(harness) != preflight["harness_sha256"]:
+            raise PerformanceGateError(
+                "games_script_export.rs changed during A/B preparation"
+            )
+
+        current_runtime = _build_web_runtime(
+            root,
+            root / "target",
+            env=current_env,
+            artifact_dir=artifact_dir,
+            label="current",
+        )
+        baseline_runtime = _build_baseline_web_runtime(
             baseline_root,
             baseline_target,
             env=baseline_env,
             artifact_dir=artifact_dir,
         )
+        provenance = {
+            "current_revision": preflight["current_revision"],
+            "worktree_dirty": preflight["worktree_dirty"],
+            "harness_sha256": preflight["harness_sha256"],
+            "current_wasm_sha256": current_runtime["wasm_sha256"],
+            "baseline_wasm_sha256": baseline_runtime["wasm_sha256"],
+            "current_web_js_sha256": current_runtime["js_sha256"],
+            "baseline_web_js_sha256": baseline_runtime["js_sha256"],
+            "fixtures_sha256": preflight["fixtures_sha256"],
+        }
+
         current_runner = _prepare_runner(
             root,
-            root,
+            measured_fixture_root,
             prepared_root / "current",
             env=current_env,
             artifact_dir=artifact_dir,
@@ -629,7 +861,7 @@ def run_gate(root: Path) -> dict[str, Any]:
         )
         baseline_runner = _prepare_runner(
             baseline_root,
-            root,
+            measured_fixture_root,
             prepared_root / "baseline",
             env=baseline_env,
             artifact_dir=artifact_dir,
@@ -667,6 +899,7 @@ def run_gate(root: Path) -> dict[str, Any]:
             prepared_root / "run-paired-suite.mjs",
             current_runner=current_runner,
             baseline_runner=baseline_runner,
+            provenance=provenance,
         )
         pair_first_labels = _pair_first_labels()
 
@@ -738,6 +971,18 @@ def run_gate(root: Path) -> dict[str, Any]:
             for (label, pair_index), suite_report in accepted_pairs.items():
                 assembled[(label, pair_index)].append(suite_report)
 
+        if (
+            _sha256_file(root / "target" / "web-runtime" / "neoflash_web_bg.wasm")
+            != provenance["current_wasm_sha256"]
+            or _sha256_file(
+                baseline_root / "target" / "web-runtime" / "neoflash_web_bg.wasm"
+            )
+            != provenance["baseline_wasm_sha256"]
+        ):
+            raise PerformanceGateError(
+                "measured web-runtime WASM binary changed while A/B suites were running"
+            )
+
         for pair_index in range(PAIR_COUNT):
             for offset, label in enumerate(("current", "baseline")):
                 sequence_index = pair_index * 2 + offset
@@ -748,19 +993,15 @@ def run_gate(root: Path) -> dict[str, Any]:
                     report_path,
                     label=f"{label}-pair-{pair_index + 1}",
                     suite_reports=assembled[(label, pair_index)],
+                    provenance=provenance,
                 )
                 report_paths[label].append(report_path)
 
-        summary = compare_reports(report_paths["current"], report_paths["baseline"])
-        current_revision = subprocess.check_output(
-            [git, "rev-parse", "HEAD"],
-            cwd=root,
-            env=current_env,
-            text=True,
-            timeout=30,
-        ).strip()
-        summary["current_revision"] = current_revision
-        summary["harness_sha256"] = hashlib.sha256(harness.read_bytes()).hexdigest()
+        summary = compare_reports(
+            report_paths["current"],
+            report_paths["baseline"],
+            provenance=provenance,
+        )
         (artifact_dir / "summary.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
@@ -779,6 +1020,8 @@ def run_gate(root: Path) -> dict[str, Any]:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        if measured_fixture_root.exists():
+            shutil.rmtree(measured_fixture_root)
         if prepared_root.exists():
             shutil.rmtree(prepared_root)
         if baseline_target.exists():

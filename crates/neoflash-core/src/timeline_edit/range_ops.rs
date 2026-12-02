@@ -63,8 +63,13 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                     })
                 {
                     if layer.keyframes[pos].tween.is_some() {
-                        let sampled = sample_layer_in_at_fps(timeline, &layer, end, fps);
+                        let (sampled, key_filters, warps) =
+                            crate::evaluate::sample_layer_for_conversion_parts_in_at_fps(
+                                timeline, &layer, end, fps,
+                            );
                         layer.keyframes[pos].elements = sampled;
+                        layer.keyframes[pos].filters = key_filters;
+                        layer.keyframes[pos].asset_warps = warps;
                     }
                     layer.keyframes[pos].frame = end;
                 }
@@ -203,6 +208,8 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
         }
         TimelineEdit::Reverse { range } => {
             let end = range_end(timeline, &range)?;
+            let before_reverse_tl = timeline.clone();
+            let mut reversed_layer_windows: HashMap<Id, (u32, u32)> = HashMap::new();
             for index in layer_indices(timeline, &range.layers)? {
                 let mut layer = timeline.layers[index].clone();
                 let layer_exposure = exposure(&layer, old_count);
@@ -211,6 +218,7 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                     continue;
                 }
                 let (first, final_frame) = (range.start, last - 1);
+                reversed_layer_windows.insert(layer.id.clone(), (first, final_frame));
                 isolate_range(timeline, &mut layer, first, first, &mut budget, fps)?;
                 isolate_range(timeline, &mut layer, last, last, &mut budget, fps)?;
 
@@ -375,6 +383,32 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                 layer.keyframes.sort_by_key(|key| key.frame);
                 timeline.layers[index] = layer;
             }
+            if !reversed_layer_windows.is_empty() {
+                for script in &mut timeline.scripts {
+                    if let Some(explicit_lid) = &script.layer {
+                        if let Some(&(first, final_frame)) =
+                            reversed_layer_windows.get(explicit_lid)
+                            && (first..=final_frame).contains(&script.frame)
+                        {
+                            script.frame = first + final_frame - script.frame;
+                        }
+                    } else if let Some(owner_idx) =
+                        before_reverse_tl.action_layer_for_script(script)
+                        && let Some(owner_layer) = before_reverse_tl.layers.get(owner_idx)
+                    {
+                        if let Some(&(first, final_frame)) =
+                            reversed_layer_windows.get(&owner_layer.id)
+                            && (first..=final_frame).contains(&script.frame)
+                        {
+                            script.layer = Some(owner_layer.id.clone());
+                            script.frame = first + final_frame - script.frame;
+                        }
+                    } else if (range.start..=range.end).contains(&script.frame) {
+                        script.frame = range.start + range.end - script.frame;
+                    }
+                }
+                timeline.scripts.sort_by_key(|s| s.frame);
+            }
         }
         TimelineEdit::ConvertToKeyframes {
             range,
@@ -395,6 +429,10 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                 let (left_split, _) = video_cut_on_layer(&original, new_end, range.start, fps)?;
                 let (_, tail_video) =
                     video_cut_on_layer(&original, new_end, end.min(new_end), fps)?;
+                let (left_sound_split, _) =
+                    stream_sound_cut_on_layer(&original, new_end, range.start, fps);
+                let (_, tail_sound) =
+                    stream_sound_cut_on_layer(&original, new_end, end.min(new_end), fps);
                 let last = end.min(new_end);
                 if last <= range.start {
                     layer.properties.end_frame = Some(new_end);
@@ -403,10 +441,16 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                     continue;
                 }
                 let mut per_frame_videos: HashMap<u32, TimelineVideoSpan> = HashMap::new();
+                let mut per_frame_sounds: HashMap<u32, FrameSound> = HashMap::new();
                 if !to_blank {
                     for frame in range.start..last {
                         if let (_, Some(v)) = video_cut_on_layer(&original, new_end, frame, fps)? {
                             per_frame_videos.insert(frame, v);
+                        }
+                        if let Some(s) =
+                            converted_frame_sound_on_layer(&original, new_end, frame, fps)
+                        {
+                            per_frame_sounds.insert(frame, s);
                         }
                     }
                 }
@@ -440,6 +484,22 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                 {
                     right_key.video = Some(right_video);
                 }
+                if let Some((left_frame, left_sound)) = left_sound_split
+                    && let Some(left_key) = layer
+                        .keyframes
+                        .iter_mut()
+                        .find(|k| k.frame == left_frame && k.keyed_properties.is_none())
+                {
+                    left_key.sound = Some(left_sound);
+                }
+                if let Some(right_sound) = tail_sound
+                    && let Some(right_key) = layer
+                        .keyframes
+                        .iter_mut()
+                        .find(|k| k.frame == last && k.keyed_properties.is_none())
+                {
+                    right_key.sound = Some(right_sound);
+                }
                 layer
                     .keyframes
                     .retain(|key| key.frame < range.start || key.frame >= last);
@@ -456,6 +516,7 @@ pub fn edit_frames(project: &mut Project, symbol: &str, edit: TimelineEdit) -> R
                         if let Some(v) = per_frame_videos.remove(&frame) {
                             key.video = Some(v);
                         }
+                        key.sound = per_frame_sounds.remove(&frame);
                         key
                     }
                 }));

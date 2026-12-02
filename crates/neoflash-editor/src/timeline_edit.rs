@@ -391,7 +391,7 @@ impl Editor {
         let include_scripts = self.timeline_edit.include_scripts;
         match copy_frames(&self.project, self.symbol_id(), &range, include_scripts) {
             Ok(clip) => {
-                let shared = build_shared_frame_clipboard(
+                let mut shared = build_shared_frame_clipboard(
                     &self.project,
                     self.symbol_id(),
                     &clip,
@@ -406,6 +406,12 @@ impl Editor {
                         },
                     )
                 {
+                    let marker = format!(
+                        "NeoFlash Timeline frames: {}:{}",
+                        self.clipboard.session,
+                        neoflash_core::new_id("frames")
+                    );
+                    shared.marker = Some(marker.clone());
                     self.message(format!(
                         "{} {} frames on {} layers",
                         if cut { "Cut" } else { "Copied" },
@@ -413,7 +419,7 @@ impl Editor {
                         clip.layers.len()
                     ));
                     self.timeline_edit.clipboard = Some(clip);
-                    self.timeline_edit.clipboard_marker = None;
+                    self.timeline_edit.clipboard_marker = Some(marker);
                     self.shared_frame_clipboard = Some(shared);
                     true
                 } else {
@@ -428,18 +434,11 @@ impl Editor {
     }
 
     pub(crate) fn copy_frames_to_system_clipboard(&mut self, ctx: &egui::Context, cut: bool) {
-        if self.copy_frame_range(cut) {
+        if self.copy_frame_range(cut)
+            && let Some(marker) = self.timeline_edit.clipboard_marker.clone()
+        {
             // Native Paste emits a payload only when the system clipboard has
             // text. SharedFrameClipboard keeps the frame data live across open tabs.
-            let marker = format!(
-                "NeoFlash Timeline frames: {}:{}",
-                self.clipboard.session,
-                neoflash_core::new_id("frames")
-            );
-            self.timeline_edit.clipboard_marker = Some(marker.clone());
-            if let Some(shared) = &mut self.shared_frame_clipboard {
-                shared.marker = Some(marker.clone());
-            }
             ctx.copy_text(marker);
         }
     }
@@ -477,6 +476,11 @@ impl Editor {
             self.message("The clipboard no longer contains Timeline frames. Copy frames in the Timeline again.");
             return;
         }
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if self.timeline_edit.clipboard_marker.as_deref() != Some(trimmed) {
+            self.timeline_edit.clipboard = None;
+            self.timeline_edit.clipboard_marker = None;
+        }
         self.paste_frame_range();
     }
 
@@ -484,12 +488,18 @@ impl Editor {
         if !self.has_document() {
             return;
         }
+        if let Some(shared) = &self.shared_frame_clipboard
+            && self.timeline_edit.clipboard_marker != shared.marker
+        {
+            self.timeline_edit.clipboard = None;
+            self.timeline_edit.clipboard_marker = None;
+        }
         let (mut clip, shared_opt) = if let Some(local_clip) = self.timeline_edit.clipboard.clone()
         {
-            let matching_shared = self
-                .shared_frame_clipboard
-                .clone()
-                .filter(|s| s.source_session == self.clipboard.session);
+            let matching_shared = self.shared_frame_clipboard.clone().filter(|s| {
+                s.source_session == self.clipboard.session
+                    && s.marker == self.timeline_edit.clipboard_marker
+            });
             (local_clip, matching_shared)
         } else if let Some(shared) = self.shared_frame_clipboard.clone() {
             (shared.clip.clone(), Some(shared))
@@ -1309,7 +1319,9 @@ impl Editor {
     pub(crate) fn frame_command_enabled(&self, command: FrameCommand) -> bool {
         command == FrameCommand::SelectAll
             || (self.frame_range().is_some()
-                && (command != FrameCommand::Paste || self.timeline_edit.clipboard.is_some()))
+                && (command != FrameCommand::Paste
+                    || self.timeline_edit.clipboard.is_some()
+                    || self.shared_frame_clipboard.is_some()))
     }
 
     pub(crate) fn run_frame_command(&mut self, ctx: &egui::Context, command: FrameCommand) {
@@ -2242,5 +2254,83 @@ mod tests {
         assert!(!tl_paste_leftover);
         assert!(!tl_key_leftover);
         assert!(editor.history.can_undo(), "Timeline frame paste committed");
+    }
+
+    #[test]
+    fn t511_ed59_cross_tab_frame_copy_overrides_stale_local_clipboard_and_enables_paste() {
+        let ctx = egui::Context::default();
+        let mut proj_a = neoflash_core::Project::blank();
+        proj_a.symbols[0].timeline.layers[0].keyframes[0]
+            .elements
+            .push(neoflash_core::Element {
+                id: "stale-a".into(),
+                name: "FromA".into(),
+                kind: neoflash_core::ElementKind::Rectangle {
+                    width: 20.0,
+                    height: 20.0,
+                    fill: [200, 10, 10, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                ..Default::default()
+            });
+        let mut editor = Editor::from_project(&ctx, proj_a);
+        let lid_a = editor.symbol().timeline.layers[0].id.clone();
+        editor.select_frame_range(FrameRange {
+            layers: vec![lid_a.clone()],
+            start: 0,
+            end: 0,
+        });
+        assert!(editor.copy_frame_range(false));
+
+        // Open Tab B, check Paste is enabled via shared_frame_clipboard even before Tab B copies locally!
+        let mut proj_b = neoflash_core::Project::blank();
+        proj_b.symbols[0].timeline.layers[0].keyframes[0]
+            .elements
+            .push(neoflash_core::Element {
+                id: "fresh-b".into(),
+                name: "FromB".into(),
+                kind: neoflash_core::ElementKind::Rectangle {
+                    width: 50.0,
+                    height: 50.0,
+                    fill: [10, 200, 10, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                ..Default::default()
+            });
+        editor.open_new_session_tab(&ctx, proj_b, None);
+        let lid_b = editor.symbol().timeline.layers[0].id.clone();
+        editor.select_frame_range(FrameRange {
+            layers: vec![lid_b],
+            start: 0,
+            end: 0,
+        });
+        assert!(editor.timeline_edit.clipboard.is_none());
+        assert!(
+            editor.frame_command_enabled(FrameCommand::Paste),
+            "ED-59: FrameCommand::Paste must be enabled when shared_frame_clipboard has frames"
+        );
+
+        // Now Copy in Tab B, switch back to Tab A (which still had `stale-a` in its local clipboard), and Paste!
+        assert!(editor.copy_frame_range(false));
+        editor.switch_session_tab(&ctx, 0);
+        editor.select_frame_range(FrameRange {
+            layers: vec![lid_a],
+            start: 0,
+            end: 0,
+        });
+        editor.paste_frame_range();
+        let pasted_names: Vec<&str> = editor.symbol().timeline.layers[0].keyframes[0]
+            .elements
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            pasted_names,
+            vec!["FromB"],
+            "ED-59: pasting in Tab A after copying in Tab B must paste Tab B's clip, not Tab A's stale clip"
+        );
+        editor.project.validate().unwrap();
     }
 }

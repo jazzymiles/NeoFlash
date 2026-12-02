@@ -1470,126 +1470,106 @@ pub(super) fn decode_mesh_shading_stream(
                 }
             }
         }
-        6 => {
-            let mut prev: Option<([[f64; 2]; 12], [Color; 4])> = None;
-            while reader.remaining_bits() >= bpf as usize
-                && paint.patches.len() < MAX_VECTOR_MESH_PATCHES
+        6 | 7 => {
+            #[allow(clippy::too_many_arguments)]
+            fn read_patch_records<const N: usize, FXY, FCOL>(
+                reader: &mut PdfBitReader<'_>,
+                bpf: u32,
+                bpc_coord: u32,
+                bpc_comp: u32,
+                n_comp: usize,
+                read_xy: &FXY,
+                read_color: &FCOL,
+                patches: &mut Vec<VectorMeshPatch>,
+                build_patch: fn([[f64; 2]; N], [Color; 4]) -> VectorMeshPatch,
+            ) -> Option<()>
+            where
+                FXY: Fn(&mut PdfBitReader<'_>) -> Option<[f64; 2]>,
+                FCOL: Fn(&mut PdfBitReader<'_>) -> Option<Color>,
             {
-                let start_bits = reader.remaining_bits();
-                let Some(raw_flag) = reader.read_bits(bpf) else {
-                    break;
-                };
-                let flag = raw_flag & 0b11;
-                let need_coords = if flag == 0 { 12usize } else { 8usize };
-                let need_cols = if flag == 0 { 4usize } else { 2usize };
-                let need_bits = need_coords * 2 * (bpc_coord as usize)
-                    + need_cols * n_comp * (bpc_comp as usize);
-                if reader.remaining_bits() < need_bits {
-                    let _ = start_bits;
-                    break;
-                }
-                let mut pts = [[0.0; 2]; 12];
-                let mut cols = [[0u8; 4]; 4];
-                if flag == 0 {
-                    for slot in &mut pts {
-                        *slot = read_xy(&mut reader)?;
-                    }
-                    for slot in &mut cols {
-                        *slot = read_color(&mut reader)?;
-                    }
-                } else {
-                    let Some((pp, pc)) = prev else {
+                let mut prev: Option<([[f64; 2]; N], [Color; 4])> = None;
+                while reader.remaining_bits() >= bpf as usize
+                    && patches.len() < MAX_VECTOR_MESH_PATCHES
+                {
+                    let Some(raw_flag) = reader.read_bits(bpf) else {
                         break;
                     };
-                    match flag {
-                        1 => {
-                            pts[0..4].copy_from_slice(&pp[3..7]);
-                            cols[0..2].copy_from_slice(&pc[1..3]);
-                        }
-                        2 => {
-                            pts[0..4].copy_from_slice(&pp[6..10]);
-                            cols[0..2].copy_from_slice(&pc[2..4]);
-                        }
-                        3 => {
-                            pts[0..3].copy_from_slice(&pp[9..12]);
-                            pts[3] = pp[0];
-                            cols[0] = pc[3];
-                            cols[1] = pc[0];
-                        }
-                        _ => break,
+                    let flag = raw_flag & 0b11;
+                    let need_coords = if flag == 0 { N } else { N - 4 };
+                    let need_cols = if flag == 0 { 4usize } else { 2usize };
+                    let need_bits = need_coords * 2 * (bpc_coord as usize)
+                        + need_cols * n_comp * (bpc_comp as usize);
+                    if reader.remaining_bits() < need_bits {
+                        break;
                     }
-                    for slot in &mut pts[4..12] {
-                        *slot = read_xy(&mut reader)?;
+                    let mut pts = [[0.0; 2]; N];
+                    let mut cols = [[0u8; 4]; 4];
+                    if flag == 0 {
+                        for slot in &mut pts {
+                            *slot = read_xy(reader)?;
+                        }
+                        for slot in &mut cols {
+                            *slot = read_color(reader)?;
+                        }
+                    } else {
+                        let Some((pp, pc)) = prev else {
+                            break;
+                        };
+                        match flag {
+                            1 => {
+                                pts[0..4].copy_from_slice(&pp[3..7]);
+                                cols[0..2].copy_from_slice(&pc[1..3]);
+                            }
+                            2 => {
+                                pts[0..4].copy_from_slice(&pp[6..10]);
+                                cols[0..2].copy_from_slice(&pc[2..4]);
+                            }
+                            3 => {
+                                pts[0..3].copy_from_slice(&pp[9..12]);
+                                pts[3] = pp[0];
+                                cols[0] = pc[3];
+                                cols[1] = pc[0];
+                            }
+                            _ => break,
+                        }
+                        for slot in &mut pts[4..N] {
+                            *slot = read_xy(reader)?;
+                        }
+                        for slot in &mut cols[2..4] {
+                            *slot = read_color(reader)?;
+                        }
                     }
-                    for slot in &mut cols[2..4] {
-                        *slot = read_color(&mut reader)?;
-                    }
+                    reader.align_to_byte();
+                    patches.push(build_patch(pts, cols));
+                    prev = Some((pts, cols));
                 }
-                reader.align_to_byte();
-                paint
-                    .patches
-                    .push(VectorMeshPatch::from_pdf_coons_12(pts, cols));
-                prev = Some((pts, cols));
+                Some(())
             }
-        }
-        7 => {
-            let mut prev: Option<([[f64; 2]; 16], [Color; 4])> = None;
-            while reader.remaining_bits() >= bpf as usize
-                && paint.patches.len() < MAX_VECTOR_MESH_PATCHES
-            {
-                let Some(raw_flag) = reader.read_bits(bpf) else {
-                    break;
-                };
-                let flag = raw_flag & 0b11;
-                let need_coords = if flag == 0 { 16usize } else { 12usize };
-                let need_cols = if flag == 0 { 4usize } else { 2usize };
-                let need_bits = need_coords * 2 * (bpc_coord as usize)
-                    + need_cols * n_comp * (bpc_comp as usize);
-                if reader.remaining_bits() < need_bits {
-                    break;
-                }
-                let mut pts = [[0.0; 2]; 16];
-                let mut cols = [[0u8; 4]; 4];
-                if flag == 0 {
-                    for slot in &mut pts {
-                        *slot = read_xy(&mut reader)?;
-                    }
-                    for slot in &mut cols {
-                        *slot = read_color(&mut reader)?;
-                    }
-                } else {
-                    let Some((pp, pc)) = prev else {
-                        break;
-                    };
-                    match flag {
-                        1 => {
-                            pts[0..4].copy_from_slice(&pp[3..7]);
-                            cols[0..2].copy_from_slice(&pc[1..3]);
-                        }
-                        2 => {
-                            pts[0..4].copy_from_slice(&pp[6..10]);
-                            cols[0..2].copy_from_slice(&pc[2..4]);
-                        }
-                        3 => {
-                            pts[0..3].copy_from_slice(&pp[9..12]);
-                            pts[3] = pp[0];
-                            cols[0] = pc[3];
-                            cols[1] = pc[0];
-                        }
-                        _ => break,
-                    }
-                    for slot in &mut pts[4..16] {
-                        *slot = read_xy(&mut reader)?;
-                    }
-                    for slot in &mut cols[2..4] {
-                        *slot = read_color(&mut reader)?;
-                    }
-                }
-                reader.align_to_byte();
-                paint
-                    .patches
-                    .push(VectorMeshPatch::from_pdf_tensor_16(pts, cols));
-                prev = Some((pts, cols));
+
+            if shading_type == 6 {
+                read_patch_records::<12, _, _>(
+                    &mut reader,
+                    bpf,
+                    bpc_coord,
+                    bpc_comp,
+                    n_comp,
+                    &read_xy,
+                    &read_color,
+                    &mut paint.patches,
+                    VectorMeshPatch::from_pdf_coons_12,
+                )?;
+            } else {
+                read_patch_records::<16, _, _>(
+                    &mut reader,
+                    bpf,
+                    bpc_coord,
+                    bpc_comp,
+                    n_comp,
+                    &read_xy,
+                    &read_color,
+                    &mut paint.patches,
+                    VectorMeshPatch::from_pdf_tensor_16,
+                )?;
             }
         }
         _ => return None,

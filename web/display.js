@@ -60,7 +60,7 @@
   const unsupportedText=new Set(['htmlText','styleSheet']);
   const textValue=value=>value.replace(/\r\n?|\n/g,'\r');
 
-  function create({player,geometry,getGeom3D=()=>null,proxyFor,proxyForRef,referenceOf,getStage=()=>null,getStageHost=()=>null,measureText,pathBounds,onMutation=()=>{},onRedrawRegionsChange=null,getLegacyCaller=null,isLegacyCase=null,onObserveUnload=()=>{},onSuperConstruct=null,isRetiring=()=>false,isRetiringReference=()=>false,onTabChange=()=>{},onTextLink=null,project,prepareLinked=()=>{},getBitmap=()=>null,getText=()=>null,getLoader=()=>null,getVideo=()=>null,getFilters=()=>null,getNet=()=>null,getNetSys=()=>null,getAudio=()=>null,getAS2Text=()=>null,getFte3D=()=>null,shapeContains=null,clipsContain=null,as2=null,beforeFilters=()=>{},beforeRaster=()=>{}}) {
+  function create({player,geometry,getGeom3D=()=>null,proxyFor,proxyForRef,referenceOf,getStage=()=>null,getStageHost=()=>null,measureText,pathBounds,onMutation=()=>{},onDiscardProvisional=null,onRedrawRegionsChange=null,getLegacyCaller=null,isLegacyCase=null,onObserveUnload=()=>{},onSuperConstruct=null,isRetiring=()=>false,isRetiringReference=()=>false,onTabChange=()=>{},onTextLink=null,project,prepareLinked=()=>{},getBitmap=()=>null,getText=()=>null,getLoader=()=>null,getVideo=()=>null,getFilters=()=>null,getNet=()=>null,getNetSys=()=>null,getAudio=()=>null,getAS2Text=()=>null,getFte3D=()=>null,shapeContains=null,clipsContain=null,as2=null,beforeFilters=()=>{},beforeRaster=()=>{}}) {
     if(!geometry)throw new Error('The Rust geometry family is missing. Re-export this project.');
     const {Point,Rectangle,Matrix,ColorTransform}=geometry;
     const legacy = new Map();
@@ -2701,14 +2701,27 @@
         return createDynamic(allocation);
       }
       function NativeDisplay(...args){if(name==='Bitmap'){bitmapArguments(args);const receiver=allocate();initializeBitmap(receiver,args);return receiver;}if(name==='SimpleButton'){simpleButtonArguments(args);const receiver=allocate();initializeSimpleButton(receiver,args);return receiver;}if(name==='StaticText')return allocate();if(args.length)throw new TypeError(`${name} construction requires no arguments.`);return allocate();}
-      if((allocation||name==='SimpleButton')&&graph)NativeDisplay.__nfAllocate=({className}={})=>{
-        const symbol=project?.symbols.find(symbol=>symbol.linkage_id&&symbol.class_name===className);
-        if(!symbol)return allocate();
-        const linkedRef=JSON.parse(player.create_linked(symbol.linkage_id));
-        snapshotCache=null;nodesCache=null;childMapCache=null;player.__nfRawSnapshot=null;
-        const receiver=proxyForRef(linkedRef);
-        prepareLinked(receiver,true);return receiver;
-      };
+      if((allocation||name==='SimpleButton')&&graph){
+        NativeDisplay.__nfAllocate=({className}={})=>{
+          const symbol=project?.symbols.find(symbol=>symbol.linkage_id&&symbol.class_name===className);
+          if(!symbol)return allocate();
+          const linkedRef=JSON.parse(player.create_linked(symbol.linkage_id));
+          snapshotCache=null;nodesCache=null;childMapCache=null;player.__nfRawSnapshot=null;
+          const receiver=proxyForRef(linkedRef);
+          prepareLinked(receiver,true);return receiver;
+        };
+        NativeDisplay.__nfDiscardProvisional=receiver=>{
+          if(!receiver||typeof player.discard_provisional_display!=='function')return false;
+          const ref=referenceOf(receiver);
+          if(!ref?.key)return false;
+          const discarded=Boolean(player.discard_provisional_display(ref.key));
+          if(discarded){
+            snapshotCache=null;nodesCache=null;childMapCache=null;player.__nfRawSnapshot=null;
+            onDiscardProvisional?.(receiver,ref);
+          }
+          return discarded;
+        };
+      }
       NativeDisplay.__nfIs=value=>{
         if(value&&value===getStage())return ['DisplayObject','InteractiveObject','DisplayObjectContainer'].includes(name);
         try{

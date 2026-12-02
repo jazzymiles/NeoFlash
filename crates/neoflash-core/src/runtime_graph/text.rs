@@ -6,10 +6,25 @@ impl RuntimeGraph {
         reference: &ObjectRef,
         kind: Option<&ElementKind>,
     ) -> Option<TextFieldState> {
-        self.text_states
-            .get(reference)
-            .cloned()
-            .or_else(|| kind.and_then(TextFieldState::from_kind))
+        if let Some(k) = kind {
+            if !matches!(k, ElementKind::Text { .. } | ElementKind::TextBox { .. }) {
+                return None;
+            }
+            return self
+                .text_states
+                .get(reference)
+                .cloned()
+                .or_else(|| TextFieldState::from_kind(k));
+        }
+        if (self.paths.contains_key(reference) || self.linked_paths.contains_key(reference))
+            && !matches!(
+                self.authored_leaf_kinds.get(reference),
+                Some(AuthoredLeafKind::PointText | AuthoredLeafKind::TextBox)
+            )
+        {
+            return None;
+        }
+        self.text_states.get(reference).cloned()
     }
     pub(crate) fn store_text(
         &mut self,

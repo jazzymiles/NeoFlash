@@ -157,9 +157,11 @@ impl WebPlayer {
         };
         let (normalized_raw, norm_runs) =
             neoflash_core::normalize_text_and_runs(&req.text, &req.runs);
+        let canonical_runs = neoflash_core::canonicalize_format_runs(&norm_runs);
         let mut filtered_text = String::new();
         let mut filtered_runs = Vec::<neoflash_core::TextFormatRun>::new();
         let mut out_u16 = 0u32;
+        let mut run_idx = 0usize;
         for (c_start, c_end, cluster) in neoflash_core::grapheme_clusters_utf16(&normalized_raw) {
             if cluster == "\n" && !state.multiline {
                 continue;
@@ -169,26 +171,35 @@ impl WebPlayer {
                 break;
             }
             filtered_text.push_str(cluster);
-            if !norm_runs.is_empty() {
-                for r in &norm_runs {
-                    let s = r.start.max(c_start);
-                    let e = r.end.min(c_end);
-                    if s < e {
-                        let mapped_s = out_u16 + (s - c_start);
-                        let mapped_e = out_u16 + (e - c_start);
-                        if let Some(last) = filtered_runs.last_mut()
-                            && last.end == mapped_s
-                            && last.format == r.format
-                        {
-                            last.end = mapped_e;
-                        } else {
-                            filtered_runs.push(neoflash_core::TextFormatRun {
-                                start: mapped_s,
-                                end: mapped_e,
-                                format: r.format.clone(),
-                            });
-                        }
+            while run_idx < canonical_runs.len() && canonical_runs[run_idx].end <= c_start {
+                run_idx += 1;
+            }
+            let mut scan_idx = run_idx;
+            while scan_idx < canonical_runs.len() && canonical_runs[scan_idx].start < c_end {
+                let r = &canonical_runs[scan_idx];
+                let s = r.start.max(c_start);
+                let e = r.end.min(c_end);
+                if s < e {
+                    let mapped_s = out_u16 + (s - c_start);
+                    let mapped_e = out_u16 + (e - c_start);
+                    if let Some(last) = filtered_runs.last_mut()
+                        && last.end == mapped_s
+                        && last.format == r.format
+                    {
+                        last.end = mapped_e;
+                    } else {
+                        filtered_runs.push(neoflash_core::TextFormatRun {
+                            start: mapped_s,
+                            end: mapped_e,
+                            format: r.format.clone(),
+                        });
                     }
+                }
+                if r.end <= c_end {
+                    scan_idx += 1;
+                    run_idx = scan_idx;
+                } else {
+                    break;
                 }
             }
             out_u16 += c_units;

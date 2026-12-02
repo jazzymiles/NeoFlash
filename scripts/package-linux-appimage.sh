@@ -80,9 +80,39 @@ PY
 )"
 
 tmp=""
+staged_checksum=""
+checksum_final=""
+final_appimage=""
+backup_appimage=""
+backup_checksum=""
+had_backup_appimage=0
+had_backup_checksum=0
+commit_started=0
+commit_complete=0
+mv_bin="${NEOFLASH_APPIMAGE_MV_BIN:-/bin/mv}"
+forward_mv() { command "$mv_bin" "$@"; }
+
 cleanup() {
+  set +e
+  if [ "$commit_started" -eq 1 ] && [ "$commit_complete" -eq 0 ]; then
+    if [ -n "$final_appimage" ]; then
+      /bin/rm -f "$final_appimage"
+      if [ "$had_backup_appimage" -eq 1 ] && [ -e "$backup_appimage" ]; then
+        /bin/mv -f "$backup_appimage" "$final_appimage"
+      fi
+    fi
+    if [ -n "$checksum_final" ]; then
+      /bin/rm -f "$checksum_final"
+      if [ "$had_backup_checksum" -eq 1 ] && [ -e "$backup_checksum" ]; then
+        /bin/mv -f "$backup_checksum" "$checksum_final"
+      fi
+    fi
+  fi
+  if [ -n "$staged_checksum" ] && [ -e "$staged_checksum" ]; then
+    /bin/rm -f "$staged_checksum"
+  fi
   if [ -n "$tmp" ] && [ -d "$tmp" ]; then
-    rm -rf "$tmp"
+    /bin/rm -rf "$tmp"
   fi
 }
 trap cleanup EXIT
@@ -176,27 +206,64 @@ final_appimage="$output/$appimage_name"
 ARCH=x86_64 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}" \
   "$appimagetool_bin" --no-appstream "$appdir" "$staged_appimage" >&2
 chmod 0755 "$staged_appimage"
-mv -f "$staged_appimage" "$final_appimage"
 
 if [ -n "$checksum_file" ]; then
-  python3 - "$final_appimage" "$checksum_file" <<'PY'
+  checksum_parent="$(dirname -- "$checksum_file")"
+  if [ ! -d "$checksum_parent" ]; then
+    printf 'Missing checksum parent directory: %s\n' "$checksum_parent" >&2
+    exit 1
+  fi
+  checksum_dir="$(CDPATH='' cd -- "$checksum_parent" && pwd)"
+  checksum_final="$checksum_dir/$(basename -- "$checksum_file")"
+  if [ -d "$checksum_final" ]; then
+    printf 'Checksum target is a directory: %s\n' "$checksum_final" >&2
+    exit 1
+  fi
+  staged_checksum="$(mktemp "$checksum_dir/.neoflash-appimage-sums.XXXXXXXX")"
+  python3 - "$staged_appimage" "$appimage_name" "$checksum_final" "$staged_checksum" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
 
-artifact = Path(sys.argv[1])
-checksum_path = Path(sys.argv[2])
-digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-entry = f"{digest}  {artifact.name}"
+staged_artifact = Path(sys.argv[1])
+artifact_name = sys.argv[2]
+existing_checksum_path = Path(sys.argv[3])
+staged_checksum_path = Path(sys.argv[4])
+
+digest = hashlib.sha256(staged_artifact.read_bytes()).hexdigest()
+entry = f"{digest}  {artifact_name}"
 existing = (
-    [line for line in checksum_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if checksum_path.is_file()
+    [line for line in existing_checksum_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if existing_checksum_path.is_file()
     else []
 )
-filtered = [line for line in existing if not line.endswith(f"  {artifact.name}")]
+filtered = [line for line in existing if not line.endswith(f"  {artifact_name}")]
 filtered.append(entry)
-checksum_path.write_text("\n".join(filtered) + "\n", encoding="utf-8", newline="\n")
+staged_checksum_path.write_text("\n".join(filtered) + "\n", encoding="utf-8", newline="\n")
 PY
+  chmod 0644 "$staged_checksum"
 fi
+
+backup_appimage="$tmp/backup.appimage"
+backup_checksum="$tmp/backup.checksum"
+commit_started=1
+if [ -e "$final_appimage" ] || [ -L "$final_appimage" ]; then
+  if [ -d "$final_appimage" ] && [ ! -L "$final_appimage" ]; then
+    printf 'Refusing to overwrite directory at AppImage path: %s\n' "$final_appimage" >&2
+    exit 1
+  fi
+  forward_mv -f "$final_appimage" "$backup_appimage"
+  had_backup_appimage=1
+fi
+if [ -n "$checksum_final" ] && { [ -e "$checksum_final" ] || [ -L "$checksum_final" ]; }; then
+  forward_mv -f "$checksum_final" "$backup_checksum"
+  had_backup_checksum=1
+fi
+forward_mv -f "$staged_appimage" "$final_appimage"
+if [ -n "$checksum_final" ]; then
+  forward_mv -f "$staged_checksum" "$checksum_final"
+  staged_checksum=""
+fi
+commit_complete=1
 
 printf '%s\n' "$final_appimage"

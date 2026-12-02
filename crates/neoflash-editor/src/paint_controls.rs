@@ -670,8 +670,7 @@ pub(crate) fn rgba_color_popover(
 ) -> (bool, bool) {
     use crate::authoring_modify::PaintFillType;
     use neoflash_ui::components::{
-        self as c, ColorField, ColorPicker, Field, GradientBar, MenuItem, Segmented, Select,
-        SwatchesPopover,
+        self as c, ColorPicker, Field, MenuItem, Segmented, Select, SwatchesPopover,
         color_picker::{Hsb, hsv},
     };
 
@@ -740,7 +739,7 @@ pub(crate) fn rgba_color_popover(
     ui.data_mut(|d| d.insert_temp(mode_id, mode));
 
     let mut c32 = egui::Color32::from_rgba_unmultiplied(value[0], value[1], value[2], value[3]);
-    let cf = ColorField::new(&mut c32, label).width(width).show(ui);
+    let cf = show_safe_color_field(ui, &mut c32, label, Some(width));
     if cf.response.changed() {
         let next = c32.to_srgba_unmultiplied();
         if mode == PaintFillType::None && next != *value {
@@ -898,13 +897,7 @@ pub(crate) fn rgba_color_popover(
             selected = stops.len().saturating_sub(1);
         }
         let bar_w = ui.available_width().max(120.0);
-        if ui
-            .add(GradientBar {
-                stops: &mut stops,
-                selected: &mut selected,
-                width: bar_w,
-            })
-            .changed()
+        if show_stable_gradient_bar(ui, &mut stops, &mut selected, bar_w, Some(15)).changed()
             && let Some((_, stop_col)) = stops.get(selected)
         {
             *value = stop_col.to_srgba_unmultiplied();
@@ -924,14 +917,16 @@ pub(crate) fn rgba_color_popover(
             let mut swatch_c32 =
                 egui::Color32::from_rgba_unmultiplied(value[0], value[1], value[2], value[3]);
             let before = swatch_c32;
-            let out = SwatchesPopover {
-                color: &mut swatch_c32,
-                recent: &[],
-                document: &[before],
-                palette: &palette,
-                gradients: &[],
-            }
-            .show(ui);
+            let out = show_safe_swatches_popover(
+                ui,
+                SwatchesPopover {
+                    color: &mut swatch_c32,
+                    recent: &[],
+                    document: &[before],
+                    palette: &palette,
+                    gradients: &[],
+                },
+            );
             if out.no_colour {
                 *value = [0, 0, 0, 0];
                 mode = PaintFillType::None;
@@ -982,7 +977,7 @@ fn hex_field(
     let mut applied = false;
     if response.lost_focus() {
         if !ui.input(|i| i.key_pressed(egui::Key::Escape))
-            && let Some(rgb) = neoflash_ui::components::field::parse_hex(&text)
+            && let Some(rgb) = parse_ascii_hex_rgb(&text)
             && rgb[..] != value[..3]
         {
             value[..3].copy_from_slice(&rgb);
@@ -1001,6 +996,223 @@ fn hex_field(
         &format!("Stored RGB: {current}; alpha changes preserve this color"),
         None,
     )
+}
+
+const TRACKED_HEX_TEMP_IDS: &str = "nf2-tracked-hex-temp-ids";
+
+/// ASCII-safe `#RRGGBB` / `#RGB` parser (`ED-11`).
+///
+/// Rejects any non-ASCII input up front instead of slicing by byte offsets after checking
+/// `h.len() == 6` (which panics on 6-byte multibyte UTF-8 strings such as `"a€bc"`).
+pub(crate) fn parse_ascii_hex_rgb(text: &str) -> Option<[u8; 3]> {
+    let h = text.trim().trim_start_matches('#');
+    if !h.is_ascii() {
+        return None;
+    }
+    let h = match h.len() {
+        3 => {
+            let bytes = h.as_bytes();
+            let mut out = String::with_capacity(6);
+            for &b in bytes {
+                out.push(char::from(b));
+                out.push(char::from(b));
+            }
+            out
+        }
+        6 => h.to_owned(),
+        _ => return None,
+    };
+    let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some([b(0)?, b(2)?, b(4)?])
+}
+
+pub(crate) fn sanitize_ascii_hex_input(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    text.chars()
+        .map(|ch| if ch.is_ascii() { ch } else { '?' })
+        .collect()
+}
+
+fn sanitize_hex_temp_slot(ctx: &egui::Context, hex_temp_id: egui::Id) {
+    ctx.data_mut(|d| {
+        if let Some(existing) = d.get_temp::<String>(hex_temp_id)
+            && !existing.is_ascii()
+        {
+            d.insert_temp(hex_temp_id, sanitize_ascii_hex_input(&existing));
+        }
+        let key = egui::Id::new(TRACKED_HEX_TEMP_IDS);
+        let mut tracked = d.get_temp::<Vec<egui::Id>>(key).unwrap_or_default();
+        if !tracked.contains(&hex_temp_id) {
+            if tracked.len() >= 128 {
+                tracked.remove(0);
+            }
+            tracked.push(hex_temp_id);
+            d.insert_temp(key, tracked);
+        }
+    });
+}
+
+fn sanitize_all_tracked_hex_temp_slots(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        let key = egui::Id::new(TRACKED_HEX_TEMP_IDS);
+        if let Some(tracked) = d.get_temp::<Vec<egui::Id>>(key) {
+            for id in tracked {
+                if let Some(existing) = d.get_temp::<String>(id)
+                    && !existing.is_ascii()
+                {
+                    d.insert_temp(id, sanitize_ascii_hex_input(&existing));
+                }
+            }
+        }
+    });
+}
+
+/// Runs `f` with non-ASCII characters in `Event::Text` and `Event::Paste` temporarily replaced
+/// with `'?'` (`ED-11`) so locked `neoflash_ui` hex fields can never accumulate multibyte UTF-8
+/// strings, restoring any unconsumed original text events immediately afterward.
+pub(crate) fn with_ascii_safe_hex_events<R>(ctx: &egui::Context, f: impl FnOnce() -> R) -> R {
+    sanitize_all_tracked_hex_temp_slots(ctx);
+    let mut originals: Vec<(bool, String, String)> = Vec::new();
+    ctx.input_mut(|input| {
+        for event in &mut input.events {
+            match event {
+                egui::Event::Text(text) if !text.is_ascii() => {
+                    let sanitized = sanitize_ascii_hex_input(text);
+                    originals.push((false, std::mem::replace(text, sanitized.clone()), sanitized));
+                }
+                egui::Event::Paste(text) if !text.is_ascii() => {
+                    let sanitized = sanitize_ascii_hex_input(text);
+                    originals.push((true, std::mem::replace(text, sanitized.clone()), sanitized));
+                }
+                _ => {}
+            }
+        }
+    });
+    let out = f();
+    if !originals.is_empty() {
+        ctx.input_mut(|input| {
+            for (is_paste, orig, sanitized) in originals {
+                for event in &mut input.events {
+                    match (is_paste, event) {
+                        (false, egui::Event::Text(text)) if *text == sanitized => {
+                            *text = orig;
+                            break;
+                        }
+                        (true, egui::Event::Paste(text)) if *text == sanitized => {
+                            *text = orig;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+    sanitize_all_tracked_hex_temp_slots(ctx);
+    out
+}
+
+/// Safe caller-side wrapper around [`neoflash_ui::components::ColorField::show`] (`ED-11`).
+pub(crate) fn show_safe_color_field(
+    ui: &mut egui::Ui,
+    color: &mut egui::Color32,
+    label: &str,
+    width: Option<f32>,
+) -> neoflash_ui::components::field::ColorFieldResponse {
+    let ctx = ui.ctx().clone();
+    let predicted_hex_id = ui.next_auto_id().with("hex");
+    sanitize_hex_temp_slot(&ctx, predicted_hex_id);
+    let resp = with_ascii_safe_hex_events(&ctx, || {
+        let mut field = neoflash_ui::components::ColorField::new(color, label);
+        if let Some(w) = width {
+            field = field.width(w);
+        }
+        field.show(ui)
+    });
+    sanitize_hex_temp_slot(&ctx, resp.response.id.with("hex"));
+    resp
+}
+
+/// Safe caller-side wrapper around [`neoflash_ui::components::SwatchesPopover::show`] (`ED-11`).
+pub(crate) fn show_safe_swatches_popover(
+    ui: &mut egui::Ui,
+    popover: neoflash_ui::components::SwatchesPopover<'_>,
+) -> neoflash_ui::components::SwatchesResponse {
+    let ctx = ui.ctx().clone();
+    with_ascii_safe_hex_events(&ctx, || popover.show(ui))
+}
+
+/// Safe caller-side wrapper around [`neoflash_ui::components::ViewSettings::popover`] (`ED-11`).
+pub(crate) fn show_safe_view_settings_popover(
+    ctx: &egui::Context,
+    view_settings: neoflash_ui::components::ViewSettings<'_>,
+    id: egui::Id,
+    button: egui::Rect,
+    bounds: egui::Rect,
+) -> neoflash_ui::components::ViewSettingsResponse {
+    with_ascii_safe_hex_events(ctx, || view_settings.popover(ctx, id, button, bounds))
+}
+
+/// Stable caller-side wrapper around [`neoflash_ui::components::GradientBar`] (`ED-13`, `ED-14`).
+///
+/// - `ED-14`: Rejects bar click insertions once `prev_stops.len() >= max_stops`, preserving the
+///   existing stops (including the `1.0` endpoint) and selection instead of truncating the tail.
+/// - `ED-13`: Tracks the active dragged stop across sort-order crossovers and updates egui's
+///   `dragged_id` to `resp.id.with(("stop", new_idx))` so a single pointer drag never switches to
+///   its neighbor mid-gesture.
+pub(crate) fn show_stable_gradient_bar(
+    ui: &mut egui::Ui,
+    stops: &mut Vec<(f32, egui::Color32)>,
+    selected: &mut usize,
+    width: f32,
+    max_stops: Option<usize>,
+) -> Response {
+    let prev_stops = stops.clone();
+    let prev_selected = *selected;
+    let predicted_id = ui.next_auto_id();
+    let dragged_before =
+        (0..prev_stops.len()).find(|&i| ui.ctx().is_being_dragged(predicted_id.with(("stop", i))));
+    let mut resp = ui.add(neoflash_ui::components::GradientBar {
+        stops,
+        selected,
+        width,
+    });
+    if let Some(limit) = max_stops
+        && prev_stops.len() >= limit
+        && stops.len() > prev_stops.len()
+    {
+        *stops = prev_stops;
+        *selected = prev_selected.min(stops.len().saturating_sub(1));
+        resp.flags.remove(egui::response::Flags::CHANGED);
+        return resp;
+    }
+    let dragged_after =
+        (0..prev_stops.len()).find(|&i| ui.ctx().is_being_dragged(resp.id.with(("stop", i))));
+    if stops.len() == prev_stops.len()
+        && let Some(old_idx) = dragged_after.or(dragged_before)
+        && ui.ctx().dragged_id() == Some(resp.id.with(("stop", old_idx)))
+    {
+        let mut matched = vec![false; stops.len()];
+        for (j, &(t, col)) in prev_stops.iter().enumerate() {
+            if j == old_idx {
+                continue;
+            }
+            if let Some(pos) = stops.iter().enumerate().position(|(k, &(st, scol))| {
+                !matched[k] && st.to_bits() == t.to_bits() && scol == col
+            }) {
+                matched[pos] = true;
+            }
+        }
+        if let Some(new_idx) = matched.iter().position(|&m| !m) {
+            *selected = new_idx;
+            if new_idx != old_idx {
+                ui.ctx().set_dragged_id(resp.id.with(("stop", new_idx)));
+            }
+        }
+    }
+    resp
 }
 
 impl Editor {

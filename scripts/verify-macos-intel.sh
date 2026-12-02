@@ -435,23 +435,100 @@ case "$bundle_file_desc" in
     ;;
 esac
 
-macho_audit_json="$("$python3_bin" - "$bundle_bin" "$otool_bin" <<'PY'
+macho_audit_json="$("$python3_bin" - "$bundle_bin" "$otool_bin" "$deployment_target" "$app_dir" <<'PY'
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 binary = Path(sys.argv[1])
 otool_bin = sys.argv[2]
+deployment_target = sys.argv[3]
+app_dir = Path(sys.argv[4])
 
-otool_l = subprocess.run(
-    [otool_bin, "-l", str(binary)],
-    check=True,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-).stdout
+
+def parse_macos_version(raw: str, label: str) -> tuple[int, ...]:
+    cleaned = raw.strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)*", cleaned):
+        sys.stderr.write(f"Error: invalid macOS version {raw!r} for {label}\n")
+        raise SystemExit(1)
+    parts = [int(part) for part in cleaned.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+target_version = parse_macos_version(deployment_target, "deployment_target")
+
+
+def inspect_macho_minimum(target_bin: Path) -> tuple[str, list[str]]:
+    otool_l_out = subprocess.run(
+        [otool_bin, "-l", str(target_bin)],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ).stdout
+    found_rpaths: list[str] = []
+    build_minos: str | None = None
+    legacy_minos: str | None = None
+    in_rpath = False
+    in_build_ver = False
+    in_legacy_min = False
+    for raw in otool_l_out.splitlines():
+        line = raw.strip()
+        if line.startswith("Load command "):
+            in_rpath = False
+            in_build_ver = False
+            in_legacy_min = False
+            continue
+        if line.startswith("cmd "):
+            in_rpath = line == "cmd LC_RPATH"
+            in_build_ver = line == "cmd LC_BUILD_VERSION"
+            in_legacy_min = line == "cmd LC_VERSION_MIN_MACOSX"
+            continue
+        if in_rpath and line.startswith("path "):
+            val = line[len("path ") :].strip()
+            if " (offset " in val and val.endswith(")"):
+                val = val.rsplit(" (offset ", 1)[0]
+            found_rpaths.append(val)
+            in_rpath = False
+        elif in_build_ver and line.startswith("minos "):
+            build_minos = line[len("minos ") :].strip()
+        elif in_legacy_min and line.startswith("version "):
+            legacy_minos = line[len("version ") :].strip()
+
+    reported_minos = build_minos if build_minos is not None else legacy_minos
+    if not reported_minos:
+        sys.stderr.write(
+            f"Error: Mach-O binary {target_bin} is missing LC_BUILD_VERSION minos / LC_VERSION_MIN_MACOSX version.\n"
+        )
+        raise SystemExit(1)
+    for candidate_label, candidate_val in (
+        ("LC_BUILD_VERSION minos", build_minos),
+        ("LC_VERSION_MIN_MACOSX version", legacy_minos),
+    ):
+        if candidate_val is not None:
+            parsed = parse_macos_version(candidate_val, f"{target_bin} {candidate_label}")
+            if parsed > target_version:
+                sys.stderr.write(
+                    f"Error: Mach-O {candidate_label} {candidate_val} in {target_bin} exceeds requested deployment target {deployment_target}.\n"
+                )
+                raise SystemExit(1)
+    return reported_minos, found_rpaths
+
+
+minos, rpaths = inspect_macho_minimum(binary)
+
+media_bin_dir = app_dir / "Contents" / "Resources" / "media" / "bin"
+if media_bin_dir.is_dir():
+    for helper_name in ("ffmpeg", "ffprobe"):
+        helper_path = media_bin_dir / helper_name
+        if helper_path.is_file():
+            inspect_macho_minimum(helper_path)
+
 otool_deps_raw = subprocess.run(
     [otool_bin, "-L", str(binary)],
     check=True,
@@ -459,29 +536,6 @@ otool_deps_raw = subprocess.run(
     stderr=subprocess.PIPE,
     text=True,
 ).stdout
-
-rpaths = []
-minos = None
-in_rpath = False
-in_build_ver = False
-for raw in otool_l.splitlines():
-    line = raw.strip()
-    if line.startswith("Load command "):
-        in_rpath = False
-        in_build_ver = False
-        continue
-    if line.startswith("cmd "):
-        in_rpath = line == "cmd LC_RPATH"
-        in_build_ver = line == "cmd LC_BUILD_VERSION"
-        continue
-    if in_rpath and line.startswith("path "):
-        val = line[len("path ") :].strip()
-        if " (offset " in val and val.endswith(")"):
-            val = val.rsplit(" (offset ", 1)[0]
-        rpaths.append(val)
-        in_rpath = False
-    elif in_build_ver and line.startswith("minos "):
-        minos = line[len("minos ") :].strip()
 
 def is_internal_rpath(p: str) -> bool:
     if not (

@@ -318,8 +318,36 @@ fn texture_atlas_formats_extrude_and_multipage_work() {
         multi_report.page_paths.len() >= 2,
         "tight max dimensions with deduplicate=false must spill onto multiple atlas pages"
     );
+    let mut initial_page_bytes = Vec::new();
     for p in &multi_report.page_paths {
         assert!(p.is_file());
+        initial_page_bytes.push((p.clone(), fs::read(p).unwrap()));
+    }
+
+    // IO-05: If metadata destination fails (e.g. replaced by a directory), pre-existing multi-page
+    // atlas images must remain byte-identical with zero partial page updates or leftover temp files.
+    fs::remove_file(dir.join("multi.json")).unwrap();
+    fs::create_dir_all(dir.join("multi.json")).unwrap();
+    let mut changed_project = project.clone();
+    changed_project.background = [12, 200, 90, 255];
+    assert!(
+        export_project_atlas(&changed_project, dir.join("multi.webp"), &multi_opts).is_err(),
+        "atlas export must fail when metadata destination is a directory"
+    );
+    for (p, expected_bytes) in &initial_page_bytes {
+        assert_eq!(
+            &fs::read(p).unwrap(),
+            expected_bytes,
+            "failed atlas export must preserve existing page {}",
+            p.display()
+        );
+    }
+    for entry in fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".neoflash-"),
+            "no temporary staging file may remain after failed atlas export: {name}"
+        );
     }
 
     let _ = fs::remove_dir_all(dir);

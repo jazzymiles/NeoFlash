@@ -5258,3 +5258,88 @@ fn t380_empty_movie_clip_stage_edges_inspectors_nudge_duplicate_clipboard_and_ar
     );
     editor.project.validate().unwrap();
 }
+
+#[test]
+fn t511_ed64_delete_selected_batches_multi_element_layers_in_one_undo() {
+    let ctx = egui::Context::default();
+    let mut project = Project::blank();
+    let mut layer2 = Layer {
+        id: "layer-2".into(),
+        name: "Layer 2".into(),
+        visible: true,
+        locked: false,
+        properties: LayerProperties::default(),
+        keyframes: vec![Keyframe::default()],
+    };
+    for i in 0..8 {
+        project.symbols[0].timeline.layers[0].keyframes[0]
+            .elements
+            .push(Element {
+                id: format!("l1-{i}"),
+                kind: ElementKind::Rectangle {
+                    width: 10.0,
+                    height: 10.0,
+                    fill: [200, 50, 50, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                ..Default::default()
+            });
+        layer2.keyframes[0].elements.push(Element {
+            id: format!("l2-{i}"),
+            kind: ElementKind::Rectangle {
+                width: 10.0,
+                height: 10.0,
+                fill: [50, 50, 200, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+            },
+            ..Default::default()
+        });
+    }
+    project.symbols[0].timeline.layers.push(layer2);
+    project.validate().unwrap();
+    let before = project.clone();
+
+    let mut editor = Editor::from_project(&ctx, project);
+    let l1_id = editor.symbol().timeline.layers[0].id.clone();
+    editor.set_selection(vec![
+        crate::selection::SelectionTarget {
+            layer: l1_id.clone(),
+            element: "l1-1".into(),
+        },
+        crate::selection::SelectionTarget {
+            layer: l1_id.clone(),
+            element: "l1-3".into(),
+        },
+        crate::selection::SelectionTarget {
+            layer: l1_id,
+            element: "l1-6".into(),
+        },
+        crate::selection::SelectionTarget {
+            layer: "layer-2".into(),
+            element: "l2-0".into(),
+        },
+        crate::selection::SelectionTarget {
+            layer: "layer-2".into(),
+            element: "l2-7".into(),
+        },
+    ]);
+    editor.delete_selected();
+    assert_eq!(
+        editor.symbol().timeline.layers[0].keyframes[0]
+            .elements
+            .len(),
+        5
+    );
+    assert_eq!(
+        editor.symbol().timeline.layers[1].keyframes[0]
+            .elements
+            .len(),
+        6
+    );
+    assert_eq!(editor.history.undo_len(), 1);
+    editor.project.validate().unwrap();
+    editor.undo();
+    assert_eq!(editor.project, before);
+}

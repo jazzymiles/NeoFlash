@@ -464,7 +464,10 @@
       if(!record){
         if(records.size>=MAX_OBJECTS)throw new RangeError('At most 256 local SharedObjects may be opened in a publication session.');
         const text=access(store=>store.getItem(key)),loaded=text===null?{data:{},encoding:as2?0:defaultEncoding}:unpack(text,as2);
-        record={key,name,...loaded,generation,epoch:0,busy:false,modern:null,legacy:null,peers:new Set(),clients:new WeakMap()};records.set(key,record);
+        const savedBase64=(text!==null&&Object.keys(loaded.data).length>0)
+          ?amf.base64(amf.encode(loaded.data,loaded.encoding,{ignoreRootDynamicWriter:true}))
+          :null;
+        record={key,name,...loaded,savedBase64,savedEncoding:loaded.encoding,generation,epoch:0,busy:false,modern:null,legacy:null,peers:new Set(),clients:new WeakMap()};records.set(key,record);
       }
       if(as2){if(!record.legacy)record.legacy=new LegacySharedObject(token,record);return record.legacy;}
       if(!record.modern)record.modern=new SharedObject(token,record);return record.modern;
@@ -484,7 +487,7 @@
       ev.changeList=Array.isArray(changeList)?changeList:[];
       return ev;
     }
-    function broadcastSync(record,changeList,handlerCall=null){
+    function broadcastSync(record,changeList,handlerCall=null,persisted=false){
       if(!syncChannel)return;
       try{
         const encoded=record.data&&Object.keys(record.data).length?amf.base64(bytes(record)):null;
@@ -494,6 +497,7 @@
           name:record.name||'',
           encoding:record.encoding,
           bytes:encoded,
+          persisted:Boolean(persisted),
           changeList,
           handlerCall,
         });
@@ -506,16 +510,25 @@
       if(typeof msg.bytes==='string'&&msg.bytes.length>0){
         try{
           const payload=amf.unbase64(msg.bytes);
-          const decoded=amf.decode(payload,msg.encoding??rec.encoding,{complete:true,record:true});
+          const nextEncoding=msg.encoding??rec.encoding;
+          const decoded=amf.decode(payload,nextEncoding,{complete:true,record:true});
           if(decoded?.value&&typeof decoded.value==='object'){
             for(const k of Object.keys(rec.data))delete rec.data[k];
             Object.assign(rec.data,decoded.value);
             rec.epoch++;
+            if(msg.persisted&&!rec.remote){
+              rec.savedBase64=Object.keys(rec.data).length>0?amf.base64(bytes(rec)):null;
+              rec.savedEncoding=rec.encoding;
+            }
           }
         }catch(err){warn(err);}
       }else if(msg.bytes===null&&Array.isArray(msg.changeList)&&msg.changeList.some(c=>c?.code==='clear')){
         for(const k of Object.keys(rec.data))delete rec.data[k];
         rec.epoch++;
+        if(msg.persisted&&!rec.remote){
+          rec.savedBase64=null;
+          rec.savedEncoding=rec.encoding;
+        }
       }
       const changes=Array.isArray(msg.changeList)?msg.changeList:[{code:'change'}];
       if(rec.modern)hub.dispatch(rec.modern,makeSyncEvent(changes));
@@ -586,18 +599,25 @@
         return so;
       }finally{if(locked)existing.busy=false;}
     }
-    function flushRecord(record,minDiskSpace=0){
+    function flushRecord(record,minDiskSpace=0,onlyIfChanged=false){
       if(!Number.isInteger(minDiskSpace)||minDiskSpace<0||minDiskSpace>MAX_BYTES)throw new RangeError('SharedObject.flush minDiskSpace requires an integer from 0 through 16777216; browser quota cannot be reserved.');
       if(record.busy)throw new Error('Recursive SharedObject serialization is not supported.');
       record.busy=true;const epoch=record.epoch,session=generation;
       try{
         const data=bytes(record);if(data.length>MAX_BYTES)throw new RangeError('SharedObject AMF data exceeds 16 MiB.');
         if(disposed||generation!==session||record.generation!==generation||record.epoch!==epoch)throw new Error('SharedObject changed or was reset during serialization.');
-        if(!record.remote){
-          if(Object.keys(record.data).length===0)access(store=>store.removeItem(record.key));
-          else access(store=>store.setItem(record.key,JSON.stringify({version:1,encoding:record.encoding,bytes:amf.base64(data)})));
+        const isEmpty=Object.keys(record.data).length===0;
+        const currentBase64=isEmpty?null:amf.base64(data);
+        if(onlyIfChanged&&!record.remote&&currentBase64===record.savedBase64&&(isEmpty||record.encoding===record.savedEncoding)){
+          return 'flushed';
         }
-        broadcastSync(record,Object.keys(record.data).map(k=>({code:'change',name:k})));
+        if(!record.remote){
+          if(isEmpty)access(store=>store.removeItem(record.key));
+          else access(store=>store.setItem(record.key,JSON.stringify({version:1,encoding:record.encoding,bytes:currentBase64})));
+          record.savedBase64=currentBase64;
+          record.savedEncoding=record.encoding;
+        }
+        broadcastSync(record,Object.keys(record.data).map(k=>({code:'change',name:k})),null,true);
         return 'flushed';
       }finally{record.busy=false;}
     }
@@ -608,7 +628,11 @@
       if(!record.remote)access(store=>store.removeItem(record.key));
       record.epoch++;
       if(as2){for(const key of Reflect.ownKeys(record.data))delete record.data[key];}else record.data={};
-      broadcastSync(record,[{code:'clear'}]);
+      if(!record.remote){
+        record.savedBase64=null;
+        record.savedEncoding=record.encoding;
+      }
+      broadcastSync(record,[{code:'clear'}],null,true);
     }
     function remoteData(peer,rec){
         if(!rec.proxies)rec.proxies=new WeakMap();
@@ -861,7 +885,7 @@
       },
     });
     const _as3Hook=Object.freeze({network,setNetworkEvents(sync,status){networkSync=sync;networkStatus=status;},createRemoteModern,remoteRecords,state:v=>state(v,false),bytes,amf,encoding,hub,events,warn,MAX_BYTES,isDisposed:()=>disposed,getGeneration:()=>generation,broadcastSync,handleRemoteSyncMessage,makeSyncEvent});
-    function flushAll(){open();const failures=[];for(const record of records.values()){try{flushRecord(record);}catch(error){failures.push(error);warn(error);}}return failures;}
+    function flushAll(){open();const failures=[];for(const record of records.values()){try{flushRecord(record,0,true);}catch(error){failures.push(error);warn(error);}}return failures;}
     function reset(){open();network.reset();generation++;records.clear();remoteRecords.clear();hub.clear();defaultEncoding=3;dynamicWriter=null;}
     function dispose(){if(disposed)return;reset();try{syncChannel?.close?.();}catch(_){}syncChannel=null;disposed=true;}
     return Object.freeze({SharedObject,LegacySharedObject,ObjectEncoding,SharedObjectFlushStatus,flushAll,reset,dispose,_as3Hook});
