@@ -90,7 +90,7 @@ impl Clipboard {
                 let shared = std::sync::Arc::new(std::sync::Mutex::new(cb));
                 let reader_cb = std::sync::Arc::clone(&shared);
                 let reader: WaylandReader = std::sync::Arc::new(move || {
-                    let mut guard = reader_cb
+                    let guard = reader_cb
                         .lock()
                         .map_err(|_| "Wayland clipboard lock poisoned".to_owned())?;
                     guard.load().map_err(|err| err.to_string())
@@ -194,7 +194,7 @@ impl Clipboard {
         ))]
         if let Some(clipboard) = &self.smithay {
             return match clipboard.lock() {
-                Ok(mut guard) => match guard.load() {
+                Ok(guard) => match guard.load() {
                     Ok(text) => Some(text),
                     Err(err) => {
                         log::error!("smithay paste error: {err}");
@@ -234,7 +234,7 @@ impl Clipboard {
             feature = "smithay-clipboard"
         ))]
         if let Some(clipboard) = &self.smithay {
-            if let Ok(mut guard) = clipboard.lock() {
+            if let Ok(guard) = clipboard.lock() {
                 guard.store(text);
             }
             return;
