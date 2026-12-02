@@ -31,6 +31,11 @@ function findChromeBinary() {
     process.env.CHROME_BIN,
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/snap/bin/chromium',
   ].filter(Boolean);
   for (const bin of candidates) {
     if (bin.startsWith('/') && fs.existsSync(bin)) return bin;
@@ -1763,4 +1768,20 @@ test('Recorded NetStream preserves lastFrame across collectFrames() GC and caps 
   } finally {
     videoHost.dispose();
   }
+});
+
+test('T-513: AudioFormats.inspect accepts Flash 5512 Hz and retro 6500 Hz PCM WAVs while rejecting < 3000 Hz', () => {
+  const wav5512 = buildCueMarkedStereoWav({ sampleRate: 5512, durationSec: 0.2 });
+  const info5512 = AudioFormats.inspect(wav5512, 48000);
+  assert.equal(info5512.format, 'wav');
+  assert.equal(info5512.sampleRate, 5512);
+  assert.equal(info5512.channels, 2);
+
+  const wav6500 = buildCueMarkedStereoWav({ sampleRate: 6500, durationSec: 0.2 });
+  const info6500 = AudioFormats.inspect(wav6500, 44100);
+  assert.equal(info6500.format, 'wav');
+  assert.equal(info6500.sampleRate, 6500);
+
+  const wavTooLow = buildCueMarkedStereoWav({ sampleRate: 2000, durationSec: 0.2 });
+  assert.throws(() => AudioFormats.inspect(wavTooLow, 48000), /Unsupported WAV encoding/);
 });

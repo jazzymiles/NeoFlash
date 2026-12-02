@@ -22,6 +22,10 @@ The patch is deliberately local to `src/lib.rs`:
 3. Match `TouchPhase::{Moved, Ended, Cancelled}` strictly against `Some(touch.id)` and release the
    emulated primary pointer offscreen on `TouchPhase::Cancelled` so cancelled touches neither leave
    `primary_down` stuck nor synthesize a click (`T-511`).
+4. Share a single `Arc<Mutex<smithay_clipboard::Clipboard>>` across viewports on Wayland via
+   `egui::Context` data (`new_with_context`), skip eager X11 `arboard` initialization when running
+   under a Wayland display handle, and register a Wayland clipboard reader callback so menu-invoked
+   `Edit ▸ Paste` / `Paste in Place` read the same `wl_data_device` selection as `Ctrl+V` (`T-513`).
 
 The existing clipboard read, CRLF normalization, empty/error behavior, shortcut
 recognition, key-repeat policy and all other event translation remain unchanged.

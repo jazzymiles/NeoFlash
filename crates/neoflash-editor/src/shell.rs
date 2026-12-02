@@ -90,8 +90,9 @@ impl Editor {
             .next()
             .unwrap_or(&self.status)
             .to_owned();
+        let lower = message.to_ascii_lowercase();
         let ok =
-            !message.to_lowercase().contains("error") && !message.to_lowercase().contains("fail");
+            !lower.contains("error") && !lower.contains("fail") && !lower.contains("unavailable");
         let raw_hints = if standalone_as {
             vec![
                 (self.sc(crate::commands::CommandId::FileSave), "save"),

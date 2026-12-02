@@ -51,6 +51,7 @@ pub fn detect_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
         }
     }
     for fallback in [
+        "/usr/lib/neoflash/media/bin/ffprobe",
         "/opt/homebrew/bin/ffprobe",
         "/usr/local/bin/ffprobe",
         "/usr/bin/ffprobe",

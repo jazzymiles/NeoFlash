@@ -1357,10 +1357,37 @@ fn translate_path_command(command: PathCommand, dx: f64, dy: f64) -> PathCommand
     }
 }
 
+fn system_family_query(family: &str) -> FamilyName {
+    match family.trim().to_ascii_lowercase().as_str() {
+        "_sans" | "sans-serif" | "system-ui" => FamilyName::SansSerif,
+        "_serif" | "serif" => FamilyName::Serif,
+        "_typewriter" | "monospace" => FamilyName::Monospace,
+        _ => FamilyName::Title(family.trim().to_owned()),
+    }
+}
+
+fn format_font_selection_error(
+    family: &str,
+    style: Option<&str>,
+    error: &font_kit::error::SelectionError,
+) -> String {
+    let label = match style {
+        Some(s) if !s.is_empty() => format!("'{family}' ({s})"),
+        _ => format!("'{family}'"),
+    };
+    match error {
+        font_kit::error::SelectionError::NotFound => {
+            format!("Font {label} is unavailable on this system; showing fallback.")
+        }
+        other => format!("Font {label} is unavailable: {other:?}"),
+    }
+}
+
 fn load_system_font(family: &str, properties: &Properties) -> Result<FontData, String> {
+    let query = [system_family_query(family)];
     let handle = SystemSource::new()
-        .select_best_match(&[FamilyName::Title(family.to_owned())], properties)
-        .map_err(|e| format!("Font '{family}' is unavailable: {e:?}"))?;
+        .select_best_match(&query, properties)
+        .map_err(|e| format_font_selection_error(family, None, &e))?;
     let (mut bytes, mut font_index) = match &handle {
         font_kit::handle::Handle::Path { path, font_index } => {
             (std::fs::read(path).map_err(|e| e.to_string())?, *font_index)
@@ -1420,9 +1447,10 @@ pub(crate) fn embeddable_font_bytes(family: &str, style: &str) -> Result<Vec<u8>
         },
         ..Properties::new()
     };
+    let query = [system_family_query(family)];
     let handle = SystemSource::new()
-        .select_best_match(&[FamilyName::Title(family.to_owned())], &properties)
-        .map_err(|error| format!("Font '{family}' ({style}) is unavailable: {error:?}"))?;
+        .select_best_match(&query, &properties)
+        .map_err(|error| format_font_selection_error(family, Some(style), &error))?;
     let bytes = handle
         .load()
         .map_err(|error| format!("Cannot load font '{family}' ({style}): {error:?}"))?
@@ -1691,5 +1719,38 @@ mod tests {
             let relayout = crate::text_boxes::layout(&p, &kind).unwrap();
             assert!(!relayout.lines.is_empty());
         });
+    }
+
+    #[test]
+    fn t513_flash_generic_device_fonts_map_to_system_families_and_missing_font_avoids_debug_enum() {
+        assert_eq!(system_family_query("_sans"), FamilyName::SansSerif);
+        assert_eq!(system_family_query("sans-serif"), FamilyName::SansSerif);
+        assert_eq!(system_family_query("_serif"), FamilyName::Serif);
+        assert_eq!(system_family_query("_typewriter"), FamilyName::Monospace);
+        assert_eq!(
+            system_family_query("CustomFont"),
+            FamilyName::Title("CustomFont".into())
+        );
+
+        let msg = format_font_selection_error(
+            "MissingFontT513",
+            None,
+            &font_kit::error::SelectionError::NotFound,
+        );
+        assert!(msg.contains("MissingFontT513"));
+        assert!(msg.contains("is unavailable"));
+        assert!(
+            !msg.contains("NotFound"),
+            "must not leak raw Debug enum: {msg}"
+        );
+
+        // Generic Flash `_sans` resolves through the OS sans-serif family on macOS/Linux/Windows.
+        let ctx = egui::Context::default();
+        let mut fonts = Fonts::new();
+        fonts.install_ui(&ctx);
+        assert!(
+            fonts.load(&ctx, "_sans").is_ok(),
+            "_sans generic device font should load via FamilyName::SansSerif"
+        );
     }
 }

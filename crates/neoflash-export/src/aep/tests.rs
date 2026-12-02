@@ -595,17 +595,43 @@ if (!Array.isArray(pos4) || Math.abs(pos4[0] - 100) > 1e-3 || Math.abs(pos4[1] -
 }
 "#;
     fs::write(&harness_path, harness).unwrap();
-    let output = Command::new("node")
-        .arg(&harness_path)
-        .arg(jsx_path)
-        .output()
-        .expect("node must be available to run AE ExtendScript + Expression verification");
-    assert!(
-        output.status.success(),
-        "AE ExtendScript & JS Expression runtime verification failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let node_bin = [
+        "node",
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+        "/usr/bin/nodejs",
+    ]
+    .into_iter()
+    .find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if let Some(node_cmd) = node_bin {
+        let output = Command::new(node_cmd)
+            .arg(&harness_path)
+            .arg(jsx_path)
+            .output()
+            .expect("node must run AE ExtendScript + Expression verification");
+        assert!(
+            output.status.success(),
+            "AE ExtendScript & JS Expression runtime verification failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else if std::env::var_os("CI").is_some()
+        || std::env::var_os("NEOFLASH_REQUIRE_NODE").is_some()
+    {
+        panic!("node must be available in CI to run AE ExtendScript + Expression verification");
+    } else {
+        eprintln!(
+            "[skip-node] Skipping optional Node ExtendScript subprocess check on workstation without Node.js."
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

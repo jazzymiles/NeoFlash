@@ -307,6 +307,19 @@ impl Editor {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(target_os = "macos")]
         crate::clipboard::enable_native_rich_clipboard(&cc.egui_ctx);
+        // Wayland's `xdg_toplevel` protocol deliberately forbids client-controlled global window
+        // coordinates (`OuterPosition`) and `WindowLevel::AlwaysOnTop`, which otherwise causes
+        // detached `Tools` / `Color` / `Output` windows to disappear behind the main editor window
+        // as soon as the Stage is clicked (`T-513`). Render detached panels as embedded NF2
+        // floating panels inside the root Wayland surface unless explicitly overridden.
+        if cc
+            .egui_ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::new("egui-winit-wayland-display")))
+            .unwrap_or(false)
+            && std::env::var("NEOFLASH_WAYLAND_NATIVE_VIEWPORTS").as_deref() != Ok("1")
+        {
+            cc.egui_ctx.set_embed_viewports(true);
+        }
         let mut s = Self::from_project(&cc.egui_ctx, Project::demo());
         let is_screenshot = std::env::vars_os().any(|(k, _)| {
             k.to_str()

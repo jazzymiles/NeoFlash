@@ -379,12 +379,29 @@ pub struct VideoExportReport {
     pub warnings: Vec<String>,
 }
 
+const fn bundled_media_platform_subdir() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("linux-x64")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("linux-arm64")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows-x64")
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Some("windows-arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("macos-x86_64")
+    } else {
+        None
+    }
+}
+
 fn detect_bundled_media_tool(tool_stem: &str) -> Option<PathBuf> {
     let tool_names = if cfg!(windows) {
         [format!("{tool_stem}.exe"), tool_stem.to_owned()]
     } else {
         [tool_stem.to_owned(), format!("{tool_stem}.exe")]
     };
+    let platform_sub = bundled_media_platform_subdir();
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe_path) = env::current_exe() {
@@ -396,17 +413,32 @@ fn detect_bundled_media_tool(tool_stem: &str) -> Option<PathBuf> {
             // 1. macOS .app bundle (`Contents/MacOS/<exe>` -> `Contents/Resources/media/bin` or `Contents/Helpers/media/bin`)
             search_dirs.push(exe_dir.join("../Resources/media/bin"));
             search_dirs.push(exe_dir.join("../Helpers/media/bin"));
-            // 2. Windows / portable bundle (`<exe_dir>/media/bin`)
+            // 2. Windows / Linux portable or .deb bundle (`<exe_dir>/media/bin`)
             search_dirs.push(exe_dir.join("media/bin"));
-            // 3. Ancestor target/bundled-media/bin (for CLI/dev/test binaries under target/)
+            // 3. Ancestor target/bundled-media[/<platform>]/bin (for CLI/dev/test binaries under target/)
             for ancestor in exe_dir.ancestors().take(8) {
                 search_dirs.push(ancestor.join("bundled-media/bin"));
                 search_dirs.push(ancestor.join("target/bundled-media/bin"));
+                if let Some(sub) = platform_sub {
+                    search_dirs.push(ancestor.join("bundled-media").join(sub).join("bin"));
+                    search_dirs.push(ancestor.join("target/bundled-media").join(sub).join("bin"));
+                }
             }
         }
     }
     #[cfg(debug_assertions)]
-    search_dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bundled-media/bin"));
+    {
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        search_dirs.push(manifest_root.join("../../target/bundled-media/bin"));
+        if let Some(sub) = platform_sub {
+            search_dirs.push(
+                manifest_root
+                    .join("../../target/bundled-media")
+                    .join(sub)
+                    .join("bin"),
+            );
+        }
+    }
 
     for dir in search_dirs {
         for name in &tool_names {
@@ -429,7 +461,7 @@ pub fn detect_bundled_ffprobe() -> Option<PathBuf> {
     detect_bundled_media_tool("ffprobe")
 }
 
-/// Returns `true` when `binary` points inside a NeoFlash self-contained media bundle (`.../media/bin/*` or `.../bundled-media/bin/*`).
+/// Returns `true` when `binary` points inside a NeoFlash self-contained media bundle (`.../media/bin/*` or `.../bundled-media[/<platform>]/bin/*`).
 pub fn is_bundled_media_binary(binary: &Path) -> bool {
     let Some(bin_dir) = binary.parent() else {
         return false;
@@ -440,9 +472,29 @@ pub fn is_bundled_media_binary(binary: &Path) -> bool {
     let Some(bundle_root) = bin_dir.parent() else {
         return false;
     };
-    matches!(
-        bundle_root.file_name().and_then(|s| s.to_str()),
+    let root_name = bundle_root.file_name().and_then(|s| s.to_str());
+    if matches!(
+        root_name,
         Some("media" | "bundled-media" | "bundled-media-lgpl")
+    ) {
+        return true;
+    }
+    matches!(
+        root_name,
+        Some(
+            "linux-x64"
+                | "linux-arm64"
+                | "windows-x64"
+                | "windows-arm64"
+                | "macos-x86_64"
+                | "macos-arm64"
+        )
+    ) && matches!(
+        bundle_root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str()),
+        Some("bundled-media" | "bundled-media-lgpl")
     )
 }
 
@@ -488,6 +540,7 @@ pub fn detect_ffmpeg() -> Option<PathBuf> {
         }
     }
     for fallback in [
+        "/usr/lib/neoflash/media/bin/ffmpeg",
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
         "/usr/bin/ffmpeg",
@@ -836,3 +889,31 @@ const MAX_EAGER_VIDEO_FRAMES: usize = 180;
 /// Pinned CPU decoded-frame ring budget per long-form video stream (`T-229`).
 const MAX_WINDOWED_RING_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WINDOWED_RING_FRAMES: usize = 32;
+
+#[cfg(test)]
+mod t513_bundled_media_path_tests {
+    use super::*;
+
+    #[test]
+    fn t513_is_bundled_media_binary_recognizes_platform_subdirs() {
+        assert!(is_bundled_media_binary(Path::new(
+            "/usr/lib/neoflash/media/bin/ffmpeg"
+        )));
+        assert!(is_bundled_media_binary(Path::new(
+            "/repo/target/bundled-media/bin/ffmpeg"
+        )));
+        assert!(is_bundled_media_binary(Path::new(
+            "/repo/target/bundled-media/linux-x64/bin/ffmpeg"
+        )));
+        assert!(is_bundled_media_binary(Path::new(
+            "/repo/target/bundled-media/windows-x64/bin/ffmpeg.exe"
+        )));
+        assert!(is_bundled_media_binary(Path::new(
+            "/repo/target/bundled-media/macos-x86_64/bin/ffprobe"
+        )));
+        assert!(!is_bundled_media_binary(Path::new("/usr/bin/ffmpeg")));
+        assert!(!is_bundled_media_binary(Path::new(
+            "/opt/homebrew/bin/ffmpeg"
+        )));
+    }
+}

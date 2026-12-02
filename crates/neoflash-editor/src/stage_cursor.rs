@@ -115,7 +115,12 @@ impl Editor {
             {
                 continue;
             }
-            if let Some(geom) = window.geometry {
+            let embedded_id = egui::Id::new(("floating-dock", window.id));
+            if let Some(embedded_rect) = ctx.memory(|m| m.area_rect(embedded_id)) {
+                if embedded_rect.contains(pos) {
+                    return true;
+                }
+            } else if let Some(geom) = window.geometry {
                 let height_os = if self.workspace.collapsed_floating.contains(&window.id) {
                     collapsed_h_os
                 } else {
@@ -128,13 +133,6 @@ impl Editor {
                 if rect.contains(global_os_pt) {
                     return true;
                 }
-            }
-            let embedded_id = egui::Id::new(("floating-dock", window.id));
-            if ctx
-                .memory(|m| m.area_rect(embedded_id))
-                .is_some_and(|r| r.contains(pos))
-            {
-                return true;
             }
         }
         false
@@ -375,5 +373,50 @@ mod tests {
         editor.workspace.collapsed_floating.insert(PanelId::Tools);
         assert!(editor.pointer_over_floating_panel(&ctx, egui::pos2(30.0, 25.0)));
         assert!(!editor.pointer_over_floating_panel(&ctx, egui::pos2(30.0, 100.0)));
+    }
+
+    #[test]
+    fn t513_embedded_floating_panel_uses_live_area_rect_instead_of_stale_outer_geometry() {
+        use crate::workspace::{PanelId, PanelPlacement, WindowGeometry};
+
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        let mut editor = Editor::from_project(&ctx, neoflash_core::Project::blank());
+        editor.show_panel(PanelId::Color);
+        editor.set_panel_placement(&ctx, PanelId::Color, PanelPlacement::Detached);
+        editor.workspace.remember_floating_geometry(
+            PanelId::Color,
+            WindowGeometry {
+                outer_position: [900.0, 140.0],
+                inner_size: [260.0, 280.0],
+            },
+        );
+        let embedded_id = egui::Id::new(("floating-dock", PanelId::Color));
+        // Move embedded window away from initial `(900, 140)` to `(120, 160)`:
+        ctx.data_mut(|d| d.insert_temp(embedded_id.with("position"), egui::pos2(120.0, 160.0)));
+        for step in 1..=3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    time: Some(f64::from(step) * 0.1),
+                    ..Default::default()
+                },
+                |ctx| {
+                    editor.dock_grid(ctx);
+                    editor.detached_panels(ctx);
+                },
+            );
+        }
+        let live_rect = ctx
+            .memory(|m| m.area_rect(embedded_id))
+            .expect("embedded Color rect");
+        assert!(editor.pointer_over_floating_panel(&ctx, live_rect.center()));
+        assert!(
+            !editor.pointer_over_floating_panel(&ctx, egui::pos2(950.0, 200.0)),
+            "old outer_position (900, 140) must not create a phantom Stage cursor dead-zone"
+        );
     }
 }

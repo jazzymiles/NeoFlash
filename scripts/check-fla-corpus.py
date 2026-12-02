@@ -54,7 +54,7 @@ def main():
     # provenance metadata are exempt; generated build/report files belong in target/.
     root_exempt = {"manifest.json", "behavioral-oracles.json", "VERIFICATION.md"}
     for path in CORPUS.rglob("*"):
-        if not path.is_file():
+        if not path.is_file() or path.name == ".DS_Store":
             continue
         rel = path.relative_to(CORPUS)
         is_root_meta = path.parent == CORPUS and path.name in root_exempt

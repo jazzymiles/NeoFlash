@@ -3252,9 +3252,6 @@ impl Editor {
         // The header replaces egui's title bar, so it moves the window itself.
         let position_id = id.with("position");
         let mut window = egui::Window::new(titles.join(" + ")).id(id);
-        if let Some(position) = ctx.data(|d| d.get_temp::<egui::Pos2>(position_id)) {
-            window = window.current_pos(position);
-        }
         let lone_tools = visible.as_slice() == [PanelId::Tools];
         // Top of the window content on screen: the Tools panel reports its desired height from
         // the viewport origin, which an embedded window does not start at.
@@ -3272,6 +3269,37 @@ impl Editor {
         } else {
             crate::workspace::default_window_size(visible.first().copied().unwrap_or(window_id))
         };
+        if let Some(position) = ctx.data(|d| d.get_temp::<egui::Pos2>(position_id)) {
+            window = window.current_pos(position);
+        } else {
+            let vp = ctx.viewport_rect();
+            let min_x = vp.left() + neoflash_ui::tokens::space::s2();
+            let min_y =
+                vp.top() + neoflash_ui::metrics::top_bar() + neoflash_ui::tokens::space::s2();
+            let max_x =
+                (vp.right() - default_size[0] - neoflash_ui::tokens::space::s2()).max(min_x);
+            let max_y =
+                (vp.bottom() - default_size[1] - neoflash_ui::tokens::space::s2()).max(min_y);
+            let float_idx = self
+                .workspace
+                .floating
+                .iter()
+                .position(|w| w.id == window_id)
+                .unwrap_or(0) as f32;
+            let saved_pos = self
+                .workspace
+                .floating
+                .iter()
+                .find(|w| w.id == window_id)
+                .and_then(|w| w.geometry)
+                .map(|g| egui::pos2(g.outer_position[0], g.outer_position[1]));
+            let raw_pos = saved_pos
+                .unwrap_or_else(|| egui::pos2(min_x + float_idx * 28.0, min_y + float_idx * 24.0));
+            window = window.default_pos(egui::pos2(
+                raw_pos.x.clamp(min_x, max_x),
+                raw_pos.y.clamp(min_y, max_y),
+            ));
+        }
         window = window.default_size(default_size);
         if lone_tools {
             window = window.min_width(floating_tools_width());
@@ -3310,7 +3338,26 @@ impl Editor {
                 if header.drag.dragged() {
                     let delta = header.drag.drag_delta();
                     if let Some(rect) = ctx.memory(|m| m.area_rect(id)) {
-                        ctx.data_mut(|d| d.insert_temp(position_id, rect.min + delta));
+                        let vp = ctx.viewport_rect();
+                        let min_y = vp.top() + neoflash_ui::metrics::top_bar();
+                        let max_y = (vp.bottom() - neoflash_ui::metrics::panel_tab()).max(min_y);
+                        let min_x = vp.left() - (rect.width() - 48.0).max(0.0);
+                        let max_x = (vp.right() - 48.0).max(min_x);
+                        let next_pos = egui::pos2(
+                            (rect.min.x + delta.x).clamp(min_x, max_x),
+                            (rect.min.y + delta.y).clamp(min_y, max_y),
+                        );
+                        ctx.data_mut(|d| d.insert_temp(position_id, next_pos));
+                        if let Some(w) = self
+                            .workspace
+                            .floating
+                            .iter_mut()
+                            .find(|w| w.id == window_id)
+                            && let Some(geom) = &mut w.geometry
+                        {
+                            geom.outer_position = [next_pos.x, next_pos.y];
+                            self.persist_workspace_requested = true;
+                        }
                         ctx.request_repaint();
                     }
                 }

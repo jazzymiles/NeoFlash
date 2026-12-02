@@ -45,6 +45,15 @@ pub(crate) fn set_test_stage_clipboard_flavors(
     });
 }
 
+#[cfg(not(test))]
+fn read_wayland_clipboard_text(ctx: &egui::Context) -> Option<Result<String, String>> {
+    type WaylandReader = std::sync::Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+    let reader = ctx.data(|d| {
+        d.get_temp::<WaylandReader>(egui::Id::new("neoflash-wayland-clipboard-reader"))
+    })?;
+    Some(reader())
+}
+
 fn read_stage_flavors_for_paste_event(
     ctx: &egui::Context,
     generation: Option<u64>,
@@ -62,7 +71,9 @@ fn read_stage_flavors_for_paste_event(
         if native_rich_clipboard_enabled(ctx) {
             return native::read_stage_flavors(generation);
         }
-        let _ = (ctx, generation);
+        if read_wayland_clipboard_text(ctx).is_some() && std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
         let mut cb = arboard::Clipboard::new().ok()?;
         let html = cb
             .get()
@@ -120,7 +131,27 @@ fn read_os_stage_clipboard_flavors(ctx: &egui::Context) -> Result<StageClipboard
         }
         return Ok(flavors);
     }
-    let _ = ctx;
+    if let Some(res) = read_wayland_clipboard_text(ctx) {
+        let plain_text = Some(res?).filter(|t| !t.is_empty());
+        let (mut html, mut png) = (None, None);
+        if plain_text.is_none()
+            && std::env::var_os("DISPLAY").is_some()
+            && let Ok(mut cb) = arboard::Clipboard::new()
+        {
+            html = cb.get().html().ok().filter(|h| !h.is_empty());
+            png = encode_arboard_image_png(&mut cb);
+        }
+        return Ok(StageClipboardFlavors {
+            generation: clipboard_generation(ctx),
+            neoflash: None,
+            plain_text,
+            html,
+            pdf: None,
+            eps: None,
+            svg: None,
+            png,
+        });
+    }
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     let plain_text = cb.get_text().ok().filter(|t| !t.is_empty());
     let html = cb.get().html().ok().filter(|h| !h.is_empty());
@@ -180,6 +211,7 @@ pub(crate) fn paste_generation(ctx: &egui::Context) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClipboardWriteOutcome {
     Committed(Option<u64>),
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     Superseded,
 }
 
@@ -2061,7 +2093,14 @@ impl Editor {
                 return;
             }
         }
-        self.request_clipboard_with(ctx, command, || {
+        let wayland_ctx = ctx.clone();
+        self.request_clipboard_with(ctx, command, move || {
+            #[cfg(not(test))]
+            if let Some(res) = read_wayland_clipboard_text(&wayland_ctx) {
+                return res;
+            }
+            #[cfg(test)]
+            let _ = &wayland_ctx;
             arboard::Clipboard::new()
                 .and_then(|mut clipboard| clipboard.get_text())
                 .map_err(|error| error.to_string())

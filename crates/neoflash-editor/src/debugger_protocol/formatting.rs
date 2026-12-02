@@ -514,8 +514,9 @@ pub(super) fn remote_summary_inner(value: &Value, multiline: bool) -> String {
     )
 }
 
-/// Verify the full known generated body inside Chrome's Function wrapper. A matching sourceURL
-/// alone is insufficient: authored strings and unrelated scripts must not gain forged locations.
+/// Verify the full known generated body inside Chrome's `Function` or DOM `<script>` wrapper.
+/// A matching `sourceURL` alone is insufficient: authored strings and unrelated scripts must not
+/// gain forged locations.
 pub(super) fn wrapper_offset(source: &DebugSource, script: &str) -> Option<(usize, usize)> {
     if source.code.is_empty() || script.len() > MAX_SOURCE_BYTES {
         return None;
@@ -525,26 +526,53 @@ pub(super) fn wrapper_offset(source: &DebugSource, script: &str) -> Option<(usiz
         return None;
     }
     let prefix = &script[..index];
-    let suffix = &script[index + source.code.len()..];
-    let function = prefix
-        .trim_start_matches('(')
-        .strip_prefix("function anonymous(")?;
-    let (parameters, body_prefix) = function.split_once(") {\n")?;
-    if !parameters
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ',' || c.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let (wanted_prefix, wanted_suffix) = if source.source_url == "neoflash-project.js" {
-        ("", format!("\n//# sourceURL={}\n}}", source.source_url))
-    } else {
-        (
-            "\"use strict\";\nreturn (function () {\n",
-            format!("\n}}).call(this);\n//# sourceURL={}\n}}", source.source_url),
-        )
+    let suffix = script[index + source.code.len()..].trim_end();
+    let valid_params = |parameters: &str| {
+        parameters
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ',' || c.is_ascii_whitespace())
     };
-    if body_prefix != wanted_prefix || suffix.trim_end_matches(')').trim_end() != wanted_suffix {
+    let is_project = source.source_url == "neoflash-project.js";
+    let matched = if let Some(dom_fn) = prefix
+        .trim_start_matches('\n')
+        .strip_prefix("globalThis.__nfCompiledSlot = function(")
+    {
+        let (parameters, body_prefix) = dom_fn.split_once(')')?;
+        let (wanted_prefix, wanted_suffix) = if is_project {
+            (
+                " {\n",
+                format!("\n}};\n//# sourceURL={}", source.source_url),
+            )
+        } else {
+            (
+                " { \"use strict\";\nreturn (function () {\n",
+                format!(
+                    "\n}}).call(this);\n}};\n//# sourceURL={}",
+                    source.source_url
+                ),
+            )
+        };
+        valid_params(parameters) && body_prefix == wanted_prefix && suffix == wanted_suffix
+    } else if let Some(anon_fn) = prefix
+        .trim_start_matches('(')
+        .strip_prefix("function anonymous(")
+    {
+        let (parameters, body_prefix) = anon_fn.split_once(") {\n")?;
+        let (wanted_prefix, wanted_suffix) = if is_project {
+            ("", format!("\n//# sourceURL={}\n}}", source.source_url))
+        } else {
+            (
+                "\"use strict\";\nreturn (function () {\n",
+                format!("\n}}).call(this);\n//# sourceURL={}\n}}", source.source_url),
+            )
+        };
+        valid_params(parameters)
+            && body_prefix == wanted_prefix
+            && suffix.trim_end_matches(')').trim_end() == wanted_suffix
+    } else {
+        false
+    };
+    if !matched {
         return None;
     }
     Some((

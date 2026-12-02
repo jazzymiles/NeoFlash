@@ -3576,7 +3576,34 @@ console.log(`VERIFIED_RUNTIME_EXAMPLES=${{payload.items.length}}`);
 "#
             );
 
-            let mut child = Command::new("node")
+            let node_bin = [
+                "node",
+                "/opt/homebrew/bin/node",
+                "/usr/local/bin/node",
+                "/usr/bin/node",
+                "/usr/bin/nodejs",
+            ]
+            .into_iter()
+            .find(|candidate| {
+                Command::new(candidate)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            let Some(node_cmd) = node_bin else {
+                if std::env::var_os("CI").is_some()
+                    || std::env::var_os("NEOFLASH_REQUIRE_NODE").is_some()
+                {
+                    panic!("node must be available in CI to run runtime example verification");
+                }
+                eprintln!(
+                    "[skip-node] Skipping optional Node runtime example check on workstation without Node.js."
+                );
+                return;
+            };
+            let mut child = Command::new(node_cmd)
                 .args(["--input-type=module", "-e", &runner_mjs])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

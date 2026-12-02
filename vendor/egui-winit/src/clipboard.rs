@@ -21,7 +21,7 @@ pub struct Clipboard {
         ),
         feature = "smithay-clipboard"
     ))]
-    smithay: Option<smithay_clipboard::Clipboard>,
+    smithay: Option<std::sync::Arc<std::sync::Mutex<smithay_clipboard::Clipboard>>>,
 
     /// Fallback manual clipboard.
     clipboard: String,
@@ -29,13 +29,141 @@ pub struct Clipboard {
 
 impl Clipboard {
     /// Construct a new instance
-    pub fn new(_raw_display_handle: Option<RawDisplayHandle>) -> Self {
+    pub fn new(raw_display_handle: Option<RawDisplayHandle>) -> Self {
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ),
+            feature = "smithay-clipboard"
+        ))]
+        let smithay = init_smithay_clipboard(raw_display_handle)
+            .map(|cb| std::sync::Arc::new(std::sync::Mutex::new(cb)));
+
+        Self::from_smithay(
+            #[cfg(all(
+                any(
+                    target_os = "linux",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd"
+                ),
+                feature = "smithay-clipboard"
+            ))]
+            smithay,
+            matches!(raw_display_handle, Some(RawDisplayHandle::Wayland(_))),
+        )
+    }
+
+    /// Construct a clipboard bound to `egui_ctx` so multi-viewport Wayland sessions share one
+    /// `wl_data_device` clipboard instance and expose synchronous Wayland text reads to menu actions.
+    pub fn new_with_context(
+        egui_ctx: &egui::Context,
+        raw_display_handle: Option<RawDisplayHandle>,
+    ) -> Self {
+        let is_wayland = matches!(raw_display_handle, Some(RawDisplayHandle::Wayland(_)));
+        if is_wayland {
+            egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("egui-winit-wayland-display"), true));
+        }
+
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ),
+            feature = "smithay-clipboard"
+        ))]
+        let smithay = {
+            type SharedSmithay = std::sync::Arc<std::sync::Mutex<smithay_clipboard::Clipboard>>;
+            type WaylandReader = std::sync::Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+            let handle_id = egui::Id::new("egui-winit-smithay-clipboard");
+            if let Some(existing) = egui_ctx.data(|d| d.get_temp::<SharedSmithay>(handle_id)) {
+                Some(existing)
+            } else if let Some(cb) = init_smithay_clipboard(raw_display_handle) {
+                let shared = std::sync::Arc::new(std::sync::Mutex::new(cb));
+                let reader_cb = std::sync::Arc::clone(&shared);
+                let reader: WaylandReader = std::sync::Arc::new(move || {
+                    let mut guard = reader_cb
+                        .lock()
+                        .map_err(|_| "Wayland clipboard lock poisoned".to_owned())?;
+                    guard.load().map_err(|err| err.to_string())
+                });
+                egui_ctx.data_mut(|d| {
+                    d.insert_temp(handle_id, std::sync::Arc::clone(&shared));
+                    d.insert_temp(egui::Id::new("neoflash-wayland-clipboard-reader"), reader);
+                });
+                Some(shared)
+            } else {
+                None
+            }
+        };
+
+        Self::from_smithay(
+            #[cfg(all(
+                any(
+                    target_os = "linux",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd"
+                ),
+                feature = "smithay-clipboard"
+            ))]
+            smithay,
+            is_wayland,
+        )
+    }
+
+    fn from_smithay(
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ),
+            feature = "smithay-clipboard"
+        ))]
+        smithay: Option<std::sync::Arc<std::sync::Mutex<smithay_clipboard::Clipboard>>>,
+        is_wayland: bool,
+    ) -> Self {
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ),
+            feature = "smithay-clipboard"
+        ))]
+        let skip_arboard = smithay.is_some() || is_wayland;
+        #[cfg(not(all(
+            any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ),
+            feature = "smithay-clipboard"
+        )))]
+        let skip_arboard = is_wayland;
+
         Self {
             #[cfg(all(
                 not(any(target_os = "android", target_os = "ios")),
                 feature = "arboard",
             ))]
-            arboard: init_arboard(),
+            arboard: if skip_arboard { None } else { init_arboard() },
 
             #[cfg(all(
                 any(
@@ -47,7 +175,7 @@ impl Clipboard {
                 ),
                 feature = "smithay-clipboard"
             ))]
-            smithay: init_smithay_clipboard(_raw_display_handle),
+            smithay,
 
             clipboard: Default::default(),
         }
@@ -64,13 +192,16 @@ impl Clipboard {
             ),
             feature = "smithay-clipboard"
         ))]
-        if let Some(clipboard) = &mut self.smithay {
-            return match clipboard.load() {
-                Ok(text) => Some(text),
-                Err(err) => {
-                    log::error!("smithay paste error: {err}");
-                    None
-                }
+        if let Some(clipboard) = &self.smithay {
+            return match clipboard.lock() {
+                Ok(mut guard) => match guard.load() {
+                    Ok(text) => Some(text),
+                    Err(err) => {
+                        log::error!("smithay paste error: {err}");
+                        None
+                    }
+                },
+                Err(_) => None,
             };
         }
 
@@ -102,8 +233,10 @@ impl Clipboard {
             ),
             feature = "smithay-clipboard"
         ))]
-        if let Some(clipboard) = &mut self.smithay {
-            clipboard.store(text);
+        if let Some(clipboard) = &self.smithay {
+            if let Ok(mut guard) = clipboard.lock() {
+                guard.store(text);
+            }
             return;
         }
 

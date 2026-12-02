@@ -128,6 +128,11 @@ impl State {
             ..Default::default()
         };
 
+        let clipboard = clipboard::Clipboard::new_with_context(
+            &egui_ctx,
+            display_target.display_handle().ok().map(|h| h.as_raw()),
+        );
+
         let mut slf = Self {
             egui_ctx,
             viewport_id,
@@ -138,9 +143,7 @@ impl State {
             any_pointer_button_down: false,
             current_cursor_icon: None,
 
-            clipboard: clipboard::Clipboard::new(
-                display_target.display_handle().ok().map(|h| h.as_raw()),
-            ),
+            clipboard,
 
             simulate_touch_screen: false,
             pointer_touch_id: None,

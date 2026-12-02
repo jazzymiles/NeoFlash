@@ -180,12 +180,15 @@ fn t349_macos_wgpu_options_disable_indirect_call_validation() {
 ///    Tier-1 GPUs (`T-504`).
 fn native_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut config = eframe::egui_wgpu::WgpuConfiguration::default();
-    if cfg!(target_os = "windows") && std::env::var_os("WGPU_PRESENT_MODE").is_none() {
-        // Windows DWM always composites redirected window surfaces tear-free on VBlank, whereas
-        // `PresentMode::Fifo` (`wglSwapIntervalEXT(1)`) on WGL blocks the single shared `HGLRC`
-        // mutex once per open viewport (`Root` + floating panels such as `Output`), cutting
-        // multi-window drag/cursor frame rate to `60 / N` Hz (`T-505`). `AutoNoVsync` resolves
-        // through `wgpu-core` to `Immediate` on WGL and `Mailbox` / `Fifo` on DX12/Vulkan.
+    if cfg!(any(target_os = "windows", target_os = "linux"))
+        && std::env::var_os("WGPU_PRESENT_MODE").is_none()
+    {
+        // Windows DWM and Linux Wayland/X11 compositors composite redirected window surfaces
+        // tear-free on VBlank, whereas `PresentMode::Fifo` (`wglSwapIntervalEXT(1)` /
+        // `eglSwapInterval(1)`) on OpenGL/EGL blocks the single shared context mutex once per open
+        // viewport (cutting multi-window drag/cursor frame rate to `60 / N` Hz) and stalls on
+        // occluded Wayland surfaces (`T-505`, `T-513`). `AutoNoVsync` resolves through `wgpu-core`
+        // to `Immediate` on WGL/EGL and `Mailbox` / `Fifo` on DX12/Vulkan.
         config.present_mode = wgpu::PresentMode::AutoNoVsync;
     }
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = config.wgpu_setup {

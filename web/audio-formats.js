@@ -54,7 +54,7 @@
       if(tag(bytes,offset,'fmt ')){
         if(format||size<16)fail('Invalid or repeated WAV format chunk.');
         const kind=view.getUint16(start,true),channels=view.getUint16(start+2,true),rate=view.getUint32(start+4,true),byteRate=view.getUint32(start+8,true),align=view.getUint16(start+12,true),bits=view.getUint16(start+14,true);
-        if((kind!==1&&kind!==3)||(channels!==1&&channels!==2)||rate<8000||rate>192000||(kind===1?![8,16,24,32].includes(bits):bits!==32))fail('Unsupported WAV encoding, sample rate or channel layout.');
+        if((kind!==1&&kind!==3)||(channels!==1&&channels!==2)||rate<3000||rate>192000||(kind===1?![8,16,24,32].includes(bits):bits!==32))fail('Unsupported WAV encoding, sample rate or channel layout.');
         if(align!==channels*bits/8||byteRate!==rate*align)fail('Inconsistent WAV sample sizes.');
         format={rate,channels,align};
       }else if(tag(bytes,offset,'data')){
