@@ -1136,12 +1136,33 @@ fn sanitize_stage_prop_ident(raw: &str) -> String {
     escape_swift_ident(&cleaned)
 }
 
-/// Iteratively flatten chained `a + b + c + ...` expressions into an ordered operand slice.
-pub(crate) fn flatten_plus_chain<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+/// Iteratively flatten chained `a + b + c + ...` expressions into an ordered operand slice,
+/// descending into sub-`+` nodes only when `should_descend(op, lhs, rhs)` holds.
+pub(crate) fn flatten_plus_chain_with<'a>(
+    expr: &'a Expr,
+    out: &mut Vec<&'a Expr>,
+    mut should_descend: impl FnMut(&str, &'a Expr, &'a Expr) -> bool,
+) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
         if let Expr::Binary(op, lhs, rhs) = cur
             && (op == "+" || op == "add")
+            && should_descend(op, lhs, rhs)
+        {
+            stack.push(rhs);
+            stack.push(lhs);
+        } else {
+            out.push(cur);
+        }
+    }
+}
+
+/// Iteratively flatten chained comma expressions `(a, b, c)` into an ordered slice.
+pub(crate) fn flatten_comma_chain<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Binary(op, lhs, rhs) = cur
+            && op == ","
         {
             stack.push(rhs);
             stack.push(lhs);

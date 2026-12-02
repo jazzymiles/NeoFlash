@@ -1723,3 +1723,327 @@ struct VerifyAdhocMain {
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+#[test]
+fn t512_xs01_through_xs05_regressions_compile_and_execute() {
+    let tmp = TempDir::new().unwrap();
+
+    // --- Part 1: XS-01, XS-02, XS-03 (TS module + AS3 class + Swift 6 execution & xcodebuild) ---
+    let mut proj = Project::demo();
+    proj.name = "AlphaScene".into();
+    proj.width = 640;
+    proj.height = 480;
+    proj.script_language = Some(neoflash_core::ScriptLanguage::TypeScript);
+    proj.sources.push(neoflash_core::SourceUnit {
+        id: "src-t512-mod".into(),
+        path: "bridge_helpers.ts".into(),
+        language: neoflash_core::ScriptLanguage::TypeScript,
+        source: r#"
+declare const SwiftHost: any;
+declare const stage: any;
+
+export let moduleCounter: number = 10;
+
+export function runModuleBridgeAndOps(tag: string): string {
+    const post = moduleCounter++;
+    const pre = ++moduleCounter;
+    const arr: number[] = [5, 10];
+    let idx = 0;
+    const oldCell = arr[idx++]++;
+    const seqLog: string[] = [];
+    const seqVal: number = (seqLog.push("s1"), seqLog.push("s2"), moduleCounter + arr[0]);
+    let loopHits = 0;
+    for (let a = 0, b = 4; a < b; a++, b--) {
+        loopHits++;
+    }
+    const pxLabel = (1 + 2) + " px" + "!";
+    const strLeft = "a" + 1 + 2;
+    const order: string[] = [];
+    try {
+        order.push("try");
+    } finally {
+        order.push("finally");
+    }
+    order.push("after");
+    const hostReply: string = SwiftHost.moduleFormatTag(tag, Math.round(stage.stageWidth));
+    return [
+        String(post),
+        String(pre),
+        String(oldCell),
+        String(arr[0]),
+        String(idx),
+        seqLog.join("+") + "=" + String(seqVal),
+        String(loopHits),
+        pxLabel,
+        strLeft,
+        order.join(">"),
+        hostReply,
+    ].join("|");
+}
+"#
+        .into(),
+    });
+    proj.sources.push(neoflash_core::SourceUnit {
+        id: "src-t512-as3".into(),
+        path: "TryCatchOrderProbe.as".into(),
+        language: neoflash_core::ScriptLanguage::ActionScript3,
+        source: r#"package {
+    public class TryCatchOrderProbe {
+        public function runProbe():String {
+            var steps:Array = [];
+            try {
+                try {
+                    steps.push("inner-try");
+                    throw new RangeError("bad-index");
+                } catch (te:TypeError) {
+                    steps.push("wrong-type");
+                } catch (re:RangeError) {
+                    steps.push("caught:" + re.message);
+                } finally {
+                    steps.push("inner-finally");
+                }
+                steps.push("between");
+            } finally {
+                steps.push("outer-finally");
+            }
+            steps.push("done");
+            var k:int = 3;
+            var sumStr:String = (k++ + ++k) + " items" + ".";
+            return steps.join(">") + "|" + sumStr + "|k=" + k;
+        }
+    }
+}
+"#
+        .into(),
+    });
+    if let Some(root) = proj.symbol_mut(&proj.root.clone()) {
+        root.timeline.scripts.clear();
+        root.timeline.scripts.push(neoflash_core::FrameScript {
+            frame: 0,
+            layer: None,
+            script: neoflash_core::Script {
+                language: neoflash_core::ScriptLanguage::TypeScript,
+                source: "declare const SwiftHost: any;\nSwiftHost.updateMetric(42);\nSwiftHost.fetchStatus(1);\n".into(),
+            },
+        });
+    }
+
+    let out_dir = tmp.path().join("t512_repub");
+    let rep1 = export_xcode_project(&proj, &out_dir, &XcodeExportOptions::default(), None)
+        .expect("export AlphaScene");
+    assert_eq!(rep1.scheme_name, "AlphaScene");
+    assert!(out_dir.join("App/AlphaSceneApp.swift").is_file());
+    assert!(out_dir.join("AlphaScene.xcodeproj").is_dir());
+
+    let contract1 =
+        fs::read_to_string(out_dir.join("Generated/Scenes/SwiftHostContract.swift")).unwrap();
+    let scenes1 =
+        fs::read_to_string(out_dir.join("Generated/Scenes/GeneratedScenes.swift")).unwrap();
+    let host1 = fs::read_to_string(out_dir.join("App/AppSwiftHost.swift")).unwrap();
+
+    // XS-02: module free function discovered in SwiftHostContract & AppSwiftHost, using activeHost/activeStage (never `self.stage`)
+    assert!(
+        contract1.contains("func moduleFormatTag(tag: String, arg1: Double) -> String"),
+        "XS-02: moduleFormatTag missing from SwiftHostContract.swift:\n{contract1}"
+    );
+    assert!(
+        host1.contains("func moduleFormatTag("),
+        "XS-02: moduleFormatTag stub missing from AppSwiftHost.swift:\n{host1}"
+    );
+    assert!(
+        scenes1.contains("NFRuntime.activeHost?.moduleFormatTag(")
+            && scenes1.contains("NFRuntime.activeStage?.stageWidth"),
+        "XS-02: free module function must resolve activeHost/activeStage without self.stage:\n{scenes1}"
+    );
+
+    // Add developer code into AppSwiftHost.swift + a custom developer Swift file in App/
+    let dev_helper_path = out_dir.join("App/DeveloperHelper.swift");
+    fs::write(
+        &dev_helper_path,
+        "import Foundation\n\nenum DeveloperHelper { static let tag = \"kept\" }\n",
+    )
+    .unwrap();
+    let customized_host = host1.replace(
+        "    func updateMetric(arg0: Int) {\n    }",
+        "    func updateMetric(arg0: Int) {\n        // developer int metric implementation\n        _ = arg0 + 1\n    }",
+    );
+    assert!(
+        customized_host.contains("developer int metric implementation"),
+        "expected initial Int stub in AppSwiftHost.swift:\n{host1}"
+    );
+    fs::write(out_dir.join("App/AppSwiftHost.swift"), &customized_host).unwrap();
+
+    // --- Part 2: XS-04 (rename project -> single @main) & XS-05 (signature change Int -> String & Void -> String) ---
+    proj.name = "BetaScene".into();
+    if let Some(root) = proj.symbol_mut(&proj.root.clone()) {
+        root.timeline.scripts[0].script.source =
+            "declare const SwiftHost: any;\nSwiftHost.updateMetric(\"forty-two\");\nconst st: string = SwiftHost.fetchStatus(1);\n"
+                .into();
+    }
+
+    let rep2 = export_xcode_project(&proj, &out_dir, &XcodeExportOptions::default(), None)
+        .expect("re-export renamed BetaScene");
+    assert_eq!(rep2.scheme_name, "BetaScene");
+    assert!(
+        out_dir.join("App/BetaSceneApp.swift").is_file(),
+        "XS-04: unmodified AlphaSceneApp.swift should migrate to BetaSceneApp.swift"
+    );
+    assert!(
+        !out_dir.join("App/AlphaSceneApp.swift").exists(),
+        "XS-04: stale AlphaSceneApp.swift must be removed after migrating unmodified @main"
+    );
+    assert!(
+        !out_dir.join("AlphaScene.xcodeproj").exists()
+            && out_dir.join("BetaScene.xcodeproj").is_dir(),
+        "XS-04: stale AlphaScene.xcodeproj must be cleaned up when BetaScene.xcodeproj is written"
+    );
+    assert!(
+        dev_helper_path.is_file(),
+        "XS-04: custom developer Swift files in App/ must be preserved"
+    );
+
+    let host2 = fs::read_to_string(out_dir.join("App/AppSwiftHost.swift")).unwrap();
+    assert!(
+        host2.contains("developer int metric implementation")
+            && host2.contains("func updateMetric(arg0: String)")
+            && host2.contains("func fetchStatus(arg0: Int) -> String"),
+        "XS-05: signature changes must preserve old developer method and append new conformance stubs:\n{host2}"
+    );
+
+    // Re-exporting BetaScene again must be 100% idempotent (0 duplicate stubs appended)
+    let rep2_idem = export_xcode_project(&proj, &out_dir, &XcodeExportOptions::default(), None)
+        .expect("idempotent BetaScene re-export");
+    assert!(
+        rep2_idem.appended_host_methods.is_empty(),
+        "XS-05: re-export with unchanged signatures must not re-append stubs: {:?}",
+        rep2_idem.appended_host_methods
+    );
+
+    // XS-04b: Developer customizes `BetaSceneApp.swift`, then renames project to `GammaScene` ->
+    // customized `BetaSceneApp.swift` is preserved as the sole `@main` without creating `GammaSceneApp.swift`!
+    let beta_app_path = out_dir.join("App/BetaSceneApp.swift");
+    let custom_beta_app = fs::read_to_string(&beta_app_path).unwrap().replace(
+        "ContentView()",
+        "ContentView() // custom developer @main tweak",
+    );
+    fs::write(&beta_app_path, &custom_beta_app).unwrap();
+
+    proj.name = "GammaScene".into();
+    let rep3 = export_xcode_project(&proj, &out_dir, &XcodeExportOptions::default(), None)
+        .expect("re-export renamed GammaScene with customized @main");
+    assert!(
+        beta_app_path.is_file()
+            && fs::read_to_string(&beta_app_path)
+                .unwrap()
+                .contains("custom developer @main tweak"),
+        "XS-04b: customized @main file must be preserved untouched"
+    );
+    assert!(
+        !out_dir.join("App/GammaSceneApp.swift").exists(),
+        "XS-04b: exporter must not create a second @main file when a developer-customized @main exists"
+    );
+    assert!(
+        !out_dir.join("BetaScene.xcodeproj").exists()
+            && out_dir.join("GammaScene.xcodeproj").is_dir(),
+        "XS-04b: stale BetaScene.xcodeproj must be replaced by GammaScene.xcodeproj"
+    );
+
+    // Verify full Xcode project builds cleanly with zero duplicate `@main` or conformance errors!
+    assert_xcodebuild_succeeds(
+        &rep3.xcodeproj_path,
+        &rep3.scheme_name,
+        &tmp.path().join("dd-t512"),
+    );
+
+    if !xcode_toolchain_available() {
+        return;
+    }
+
+    // Compile & execute generated scenes + runtime harness under strict Swift 6 `-warnings-as-errors`!
+    let verify_swift = tmp.path().join("VerifyT512Runtime.swift");
+    let verify_bin = tmp.path().join("VerifyT512Bin");
+    fs::write(
+        &verify_swift,
+        r#"import Foundation
+import CoreGraphics
+
+@MainActor
+final class T512SpyHost: SwiftHostProtocol {
+    var metrics: [String] = []
+    func moduleFormatTag(tag: String, arg1: Double) -> String {
+        return "\(tag)@\(Int(arg1))"
+    }
+    func updateMetric(arg0: String) {
+        metrics.append(arg0)
+    }
+    func fetchStatus(arg0: Int) -> String {
+        return "status-\(arg0)"
+    }
+}
+
+@main
+@MainActor
+struct VerifyT512Main {
+    static func main() throws {
+        let spy = T512SpyHost()
+        let scene = MainScene()
+        scene.host = spy
+        let stage = NFStage(scene: scene)
+        _ = stage
+        assert(spy.metrics == ["forty-two"], "frame 0 updateMetric failed: \(spy.metrics)")
+
+        let tsOut = runModuleBridgeAndOps("ok")
+        assert(
+            tsOut == "10|12|5|6|1|s1+s2=18|2|3 px!|a12|try>finally>after|ok@640",
+            "XS-01/XS-02/XS-03 TS runtime mismatch: \(tsOut)"
+        )
+        assert(moduleCounter == 12, "XS-01 moduleCounter mutation not persisted: \(moduleCounter)")
+
+        let as3Probe = TryCatchOrderProbe()
+        let as3Out = try as3Probe.runProbe()
+        assert(
+            as3Out == "inner-try>caught:bad-index>inner-finally>between>outer-finally>done|8 items.|k=5",
+            "XS-01/XS-03 AS3 runtime mismatch: \(as3Out)"
+        )
+        print("T512_ALL_XS_OK")
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let swiftc_out = Command::new("/usr/bin/swiftc")
+        .args([
+            "-swift-version",
+            "6",
+            "-strict-concurrency=complete",
+            "-warnings-as-errors",
+        ])
+        .arg(out_dir.join("Generated/NeoFlashKit/NFValue.swift"))
+        .arg(out_dir.join("Generated/NeoFlashKit/NFDisplayList.swift"))
+        .arg(out_dir.join("Generated/NeoFlashKit/NFData.swift"))
+        .arg(out_dir.join("Generated/NeoFlashKit/NFRenderer.swift"))
+        .arg(out_dir.join("Generated/NeoFlashKit/NFAudio.swift"))
+        .arg(out_dir.join("Generated/Scenes/SwiftHostContract.swift"))
+        .arg(out_dir.join("Generated/Scenes/GeneratedScenes.swift"))
+        .arg(&verify_swift)
+        .arg("-o")
+        .arg(&verify_bin)
+        .output()
+        .expect("swiftc VerifyT512Bin");
+    assert!(
+        swiftc_out.status.success(),
+        "VerifyT512Bin swiftc failed:\n{}",
+        String::from_utf8_lossy(&swiftc_out.stderr)
+    );
+    let run_out = Command::new(&verify_bin)
+        .output()
+        .expect("run VerifyT512Bin");
+    assert!(
+        run_out.status.success()
+            && String::from_utf8_lossy(&run_out.stdout).contains("T512_ALL_XS_OK"),
+        "VerifyT512Bin failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

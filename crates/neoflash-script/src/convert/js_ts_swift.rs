@@ -1252,11 +1252,15 @@ impl<'a> OxcSwiftLowerer<'a> {
             Expression::TSNonNullExpression(a) => self.lower_expr(&a.expression),
             Expression::TSSatisfiesExpression(a) => self.lower_expr(&a.expression),
             Expression::TSInstantiationExpression(a) => self.lower_expr(&a.expression),
-            Expression::SequenceExpression(seq) => seq
-                .expressions
-                .last()
-                .map(|e| self.lower_expr(e))
-                .unwrap_or_else(|| Expr::Literal("undefined".into())),
+            Expression::SequenceExpression(seq) => {
+                let mut iter = seq.expressions.iter().map(|e| self.lower_expr(e));
+                let Some(first) = iter.next() else {
+                    return Expr::Literal("undefined".into());
+                };
+                iter.fold(first, |acc, next| {
+                    Expr::Binary(",".into(), Box::new(acc), Box::new(next))
+                })
+            }
             Expression::ChainExpression(ch) => match &ch.expression {
                 ChainElement::CallExpression(call) => self.lower_call_expr(call),
                 ChainElement::TSNonNullExpression(nn) => self.lower_expr(&nn.expression),

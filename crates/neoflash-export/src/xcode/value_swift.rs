@@ -1654,6 +1654,9 @@ public enum NFRuntime {
     public static weak var activeHostObject: (any NFHostObjectProtocol)?
 
     @MainActor
+    public static weak var activeStageObject: AnyObject?
+
+    @MainActor
     public static var globalObject: NFValue = .fromObject([])
 
     public static func formatFlashNumber(_ d: Double) -> String {

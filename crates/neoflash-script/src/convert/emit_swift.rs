@@ -9,11 +9,12 @@ use super::emit_as3::op_prec;
 use super::emit_swift_helpers::{
     HoistedVarSpec, LinkedStageBinding, assign_swift_class_names, collect_dynamic_this_props,
     collect_hoisted_vars, compute_linked_stage_bindings, encode_swift_string_literal,
-    flatten_plus_chain, format_swift_literal, inherits_nf_event_dispatcher, stmts_return_null,
+    flatten_comma_chain, flatten_plus_chain_with, format_swift_literal,
+    inherits_nf_event_dispatcher, stmts_return_null,
 };
 use super::hir::{
-    AccessorKind, HirType, ParsedClass, ParsedMethod, ParsedScript, ProjectStageIndex, TypeEnv,
-    decode_string_literal, fold_100_to_01, is_atomic_expr, map_as2_direct_prop_to_modern,
+    AccessorKind, HirType, ParsedClass, ParsedField, ParsedMethod, ParsedScript, ProjectStageIndex,
+    TypeEnv, decode_string_literal, fold_100_to_01, is_atomic_expr, map_as2_direct_prop_to_modern,
     map_as2_key_constant, map_as2_percent_prop_to_modern, map_as3_keyboard_constant,
     parse_class_unit, parse_timeline_script, sanitize_swift_type_ident, short_type_name,
     stmts_use_key_is_down,
@@ -24,9 +25,7 @@ use super::swift_contract::{
     map_portable_as_type_to_swift,
 };
 use super::{ConversionIssue, ConversionIssueKind};
-use crate::actionscript::ast::{
-    Case, CatchClause, Expr, Function, LegacyTrigger, PropertyKey, Stmt,
-};
+use crate::actionscript::ast::{Case, Expr, Function, LegacyTrigger, PropertyKey, Stmt};
 use crate::byte_offset_to_line_col;
 use neoflash_core::{
     AuthoredPlayback, ObjectEvent, Project, ResourceUnit, Script, ScriptLanguage, Symbol,
@@ -219,7 +218,10 @@ fn stmt_can_throw_uncaught(stmt: &Stmt) -> bool {
         Stmt::For(init, _, _, b) => stmt_can_throw_uncaught(init) || stmt_can_throw_uncaught(b),
         Stmt::Switch(_, cases) => cases.iter().any(|c| stmts_can_throw_uncaught(&c.body)),
         Stmt::Try(body, catches, fin) => {
-            let body_uncaught = catches.is_empty() && stmts_can_throw_uncaught(body);
+            let has_catch_all = catches
+                .iter()
+                .any(|c| is_catch_all_clause_type(c.ty.as_deref()));
+            let body_uncaught = !has_catch_all && stmts_can_throw_uncaught(body);
             let catch_uncaught = catches.iter().any(|c| stmts_can_throw_uncaught(&c.body));
             let fin_uncaught = fin.as_ref().is_some_and(|f| stmts_can_throw_uncaught(f));
             body_uncaught || catch_uncaught || fin_uncaught
@@ -764,15 +766,20 @@ pub fn compile_project_scripts_to_swift(project: &Project) -> SwiftCompiledProje
         .map(|(_, p)| p.short_name.clone())
         .collect();
 
-    // 1b. Discover implicit / ad-hoc Flash proxy calls across classes, timeline scripts & object handlers.
+    // 1b. Discover implicit / ad-hoc Flash proxy calls across classes, module functions/vars, timeline scripts & object handlers.
+    let js_ts_scan = JsTsProxyScanCtx {
+        module_fields: &js_ts_lowered.module_fields,
+        module_functions: &js_ts_lowered.module_functions,
+        type_aliases: &js_ts_lowered.type_aliases,
+        declared_classes: &js_ts_declared_classes,
+    };
     let discovered_proxies = discover_implicit_host_proxies(
         project,
         &parsed_units,
         &stage,
         &includes,
         &host_method_map,
-        &js_ts_lowered.type_aliases,
-        &js_ts_declared_classes,
+        &js_ts_scan,
     );
     for m in discovered_proxies {
         host_method_map.insert(m.name.clone(), m.clone());
@@ -944,6 +951,7 @@ pub fn compile_project_scripts_to_swift(project: &Project) -> SwiftCompiledProje
                 None,
                 None,
             );
+            emitter.class_has_stage = false;
             let fname = escape_swift_ident(&f.name);
             let ty =
                 f.ty.as_deref()
@@ -981,6 +989,7 @@ pub fn compile_project_scripts_to_swift(project: &Project) -> SwiftCompiledProje
                     None,
                     None,
                 );
+                emitter.class_has_stage = false;
                 let code = emitter.emit_helper_method(fname, func);
                 issues.extend(emitter.issues);
                 mod_lines.push(code);
@@ -1955,8 +1964,24 @@ impl<'a> SwiftEmitter<'a> {
         });
     }
 
+    fn has_instance_stage(&self) -> bool {
+        self.class_has_stage && self.has_instance_self()
+    }
+
+    fn is_global_stage_expr(&self, expr: &Expr) -> bool {
+        !matches!(expr, Expr::Name(n) if self.is_local(n)) && is_stage_expr(expr)
+    }
+
+    fn stage_receiver(&self) -> &'static str {
+        if self.has_instance_stage() {
+            "self.stage?"
+        } else {
+            "NFRuntime.activeStage?"
+        }
+    }
+
     fn host_receiver(&self) -> &'static str {
-        if self.class_has_stage {
+        if self.has_instance_stage() {
             "self.stage?.host?"
         } else {
             "NFRuntime.activeHost?"
@@ -2071,7 +2096,7 @@ impl<'a> SwiftEmitter<'a> {
                     )
             }
             Expr::Member(base, prop) => {
-                if is_stage_expr(base) {
+                if self.is_global_stage_expr(base) {
                     return !matches!(prop.as_str(), "stageWidth" | "stageHeight" | "stage3Ds");
                 }
                 if !self.source_is_as3 && matches!(base.as_ref(), Expr::Name(c) if c == "Stage") {
@@ -2237,6 +2262,7 @@ impl<'a> SwiftEmitter<'a> {
             return true;
         }
         match expr {
+            Expr::Binary(op, _, rhs) if op == "," => self.expr_produces_optional(rhs),
             Expr::Member(base, _) => self.expr_produces_optional(base),
             Expr::Call(callee, _, _) => {
                 if let Expr::Member(base, _) = callee.as_ref() {
@@ -2272,6 +2298,13 @@ impl<'a> SwiftEmitter<'a> {
             Expr::NewClass(ty, _, _) | Expr::NewBuiltin(ty, _, _) | Expr::NewValue(ty, _, _) => {
                 return HirType::from_annotation(ty);
             }
+            Expr::Update(_, target, _) => {
+                let tty = self.infer(target);
+                if !self.lvalue_expects_nfvalue(target) && tty.is_integer() {
+                    return tty;
+                }
+                return HirType::Float;
+            }
             Expr::Unary(op, inner) => match op.as_str() {
                 "!" | "not" => return HirType::Bool,
                 "~" => return HirType::Int,
@@ -2304,6 +2337,7 @@ impl<'a> SwiftEmitter<'a> {
                     return HirType::UInt;
                 }
                 match op.as_str() {
+                    "," => return self.infer(rhs),
                     "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "and" | "or" | "eq"
                     | "ne" | "<>" | "in" => return HirType::Bool,
                     "&&" | "||" => {
@@ -3373,6 +3407,21 @@ impl<'a> SwiftEmitter<'a> {
                 format!("{pad}func {fname}({params}){ret_str} {{\n{body}\n{pad}}}")
             }
             Stmt::Expr(expr) => {
+                if let Expr::Binary(op, _, _) = expr
+                    && op == ","
+                {
+                    let mut seq = Vec::new();
+                    flatten_comma_chain(expr, &mut seq);
+                    let mut parts = Vec::new();
+                    for item in seq {
+                        let s = self
+                            .emit_stmt(&Stmt::Located(offset, Box::new(Stmt::Expr(item.clone()))));
+                        if !s.trim().is_empty() {
+                            parts.push(s);
+                        }
+                    }
+                    return parts.join("\n");
+                }
                 if let Some(special) = self.try_emit_special_swift_stmt(expr, offset) {
                     return special;
                 }
@@ -3770,20 +3819,28 @@ impl<'a> SwiftEmitter<'a> {
             Stmt::Try(body, catches, fin) => {
                 let saved_top = self.top_level_is_symbol_frame;
                 self.top_level_is_symbol_frame = false;
-                let mut out = Vec::new();
+
+                let has_finally = fin.is_some();
+                if has_finally {
+                    self.indent += 1;
+                }
+                let inner_pad = self.pad();
+                let mut inner_parts = Vec::new();
+
                 if let Some(fin_body) = fin {
                     self.push_scope();
                     self.indent += 1;
                     let fb = self.emit_stmt_list(fin_body);
                     self.indent -= 1;
                     self.pop_scope();
-                    out.push(format!("{pad}defer {{\n{fb}\n{pad}}}"));
+                    if fb.trim().is_empty() {
+                        inner_parts.push(format!("{inner_pad}defer {{}}"));
+                    } else {
+                        inner_parts.push(format!("{inner_pad}defer {{\n{fb}\n{inner_pad}}}"));
+                    }
                 }
 
-                if let Some(CatchClause {
-                    name, body: cbody, ..
-                }) = catches.first()
-                {
+                if !catches.is_empty() {
                     self.in_try_depth += 1;
                     self.push_scope();
                     self.indent += 1;
@@ -3793,44 +3850,193 @@ impl<'a> SwiftEmitter<'a> {
                     self.pop_scope();
                     self.in_try_depth -= 1;
 
-                    let cname = escape_swift_ident(name);
-                    self.push_scope();
-                    self.mark_local(name);
-                    self.env
-                        .define(name.clone(), HirType::Class("Error".into()));
-                    self.indent += 1;
-                    let catch_pad = self.pad();
-                    let cb = self.emit_stmt_list(cbody);
-                    self.indent -= 1;
-                    self.pop_scope();
-
                     let do_inner = if b.trim().is_empty() {
                         format!("{try_pad}try NFRuntime.checkTryScope()")
                     } else {
                         format!("{try_pad}try NFRuntime.checkTryScope()\n{b}")
                     };
-                    let catch_bind = format!(
-                        "{catch_pad}let {cname} = (_nfCaught as? NFScriptError) ?? NFScriptError(String(describing: _nfCaught))\n\
-                         {catch_pad}_ = {cname}"
-                    );
-                    let catch_inner = if cb.trim().is_empty() {
-                        catch_bind
+
+                    if catches.len() == 1 && is_catch_all_clause_type(catches[0].ty.as_deref()) {
+                        let clause = &catches[0];
+                        let cname = escape_swift_ident(&clause.name);
+                        self.push_scope();
+                        self.mark_local(&clause.name);
+                        self.env
+                            .define(clause.name.clone(), HirType::Class("Error".into()));
+                        self.indent += 1;
+                        let catch_pad = self.pad();
+                        let cb = self.emit_stmt_list(&clause.body);
+                        self.indent -= 1;
+                        self.pop_scope();
+
+                        let catch_bind = format!(
+                            "{catch_pad}let {cname} = (_nfCaught as? NFScriptError) ?? NFScriptError(String(describing: _nfCaught))\n\
+                             {catch_pad}_ = {cname}"
+                        );
+                        let catch_inner = if cb.trim().is_empty() {
+                            catch_bind
+                        } else {
+                            format!("{catch_bind}\n{cb}")
+                        };
+                        inner_parts.push(format!(
+                            "{inner_pad}do {{\n{do_inner}\n{inner_pad}}} catch let _nfCaught {{\n{catch_inner}\n{inner_pad}}}"
+                        ));
                     } else {
-                        format!("{catch_bind}\n{cb}")
-                    };
-                    out.push(format!(
-                        "{pad}do {{\n{do_inner}\n{pad}}} catch let _nfCaught {{\n{catch_inner}\n{pad}}}"
-                    ));
+                        self.indent += 1;
+                        let catch_pad = self.pad();
+                        let mut catch_lines = vec![format!(
+                            "{catch_pad}let _nfScriptErr = (_nfCaught as? NFScriptError) ?? NFScriptError(String(describing: _nfCaught))"
+                        )];
+                        let mut branches: Vec<(Option<String>, String)> = Vec::new();
+                        let mut reached_catch_all = false;
+
+                        for clause in catches {
+                            if reached_catch_all {
+                                break;
+                            }
+                            let cname = escape_swift_ident(&clause.name);
+                            let raw_ty = clause.ty.as_deref().map(str::trim).unwrap_or("*");
+                            let short_ty = short_type_name(raw_ty);
+
+                            self.push_scope();
+                            self.mark_local(&clause.name);
+                            self.indent += 1;
+                            let br_pad = self.pad();
+
+                            let (cond_opt, bind_lines) = if is_catch_all_clause_type(Some(raw_ty)) {
+                                reached_catch_all = true;
+                                self.env
+                                    .define(clause.name.clone(), HirType::Class("Error".into()));
+                                (
+                                    None,
+                                    format!(
+                                        "{br_pad}let {cname} = _nfScriptErr\n{br_pad}_ = {cname}"
+                                    ),
+                                )
+                            } else if short_ty == "String" || short_ty == "string" {
+                                self.env.define(clause.name.clone(), HirType::String);
+                                (
+                                    Some(format!("case .string(let {cname}) = _nfScriptErr.value")),
+                                    format!("{br_pad}_ = {cname}"),
+                                )
+                            } else if short_ty == "Boolean" || short_ty == "boolean" {
+                                self.env.define(clause.name.clone(), HirType::Bool);
+                                (
+                                    Some(format!("case .bool(let {cname}) = _nfScriptErr.value")),
+                                    format!("{br_pad}_ = {cname}"),
+                                )
+                            } else if short_ty == "Number" || short_ty == "number" {
+                                self.env.define(clause.name.clone(), HirType::Float);
+                                (
+                                    Some(format!("case .number(let {cname}) = _nfScriptErr.value")),
+                                    format!("{br_pad}_ = {cname}"),
+                                )
+                            } else if short_ty == "int" {
+                                self.env.define(clause.name.clone(), HirType::Int);
+                                (
+                                    Some("case .number(let _nfNum) = _nfScriptErr.value".into()),
+                                    format!(
+                                        "{br_pad}let {cname} = NFRuntime.toInt(_nfNum)\n{br_pad}_ = {cname}"
+                                    ),
+                                )
+                            } else if short_ty == "uint" {
+                                self.env.define(clause.name.clone(), HirType::UInt);
+                                (
+                                    Some("case .number(let _nfNum) = _nfScriptErr.value".into()),
+                                    format!(
+                                        "{br_pad}let {cname} = NFRuntime.toUInt(_nfNum)\n{br_pad}_ = {cname}"
+                                    ),
+                                )
+                            } else if is_builtin_error_subclass(short_ty) {
+                                self.env
+                                    .define(clause.name.clone(), HirType::Class("Error".into()));
+                                (
+                                    Some(format!("_nfScriptErr.name == \"{short_ty}\"")),
+                                    format!(
+                                        "{br_pad}let {cname} = _nfScriptErr\n{br_pad}_ = {cname}"
+                                    ),
+                                )
+                            } else {
+                                let target_hir = HirType::from_annotation(raw_ty);
+                                let sw_ty = swift_type_for_hir(&target_hir);
+                                self.env.define(clause.name.clone(), target_hir);
+                                (
+                                    Some(format!(
+                                        "let {cname} = _nfScriptErr.value.asObject(as: {sw_ty}.self)"
+                                    )),
+                                    format!("{br_pad}_ = {cname}"),
+                                )
+                            };
+
+                            let cb = self.emit_stmt_list(&clause.body);
+                            self.indent -= 1;
+                            self.pop_scope();
+
+                            let full_br = if cb.trim().is_empty() {
+                                bind_lines
+                            } else {
+                                format!("{bind_lines}\n{cb}")
+                            };
+                            branches.push((cond_opt, full_br));
+                        }
+
+                        let mut chain_str = String::new();
+                        for (idx, (cond_opt, br_body)) in branches.into_iter().enumerate() {
+                            if idx == 0 {
+                                let cond = cond_opt.unwrap_or_else(|| "true".into());
+                                chain_str.push_str(&format!(
+                                    "{catch_pad}if {cond} {{\n{br_body}\n{catch_pad}}}"
+                                ));
+                            } else if let Some(cond) = cond_opt {
+                                chain_str.push_str(&format!(
+                                    " else if {cond} {{\n{br_body}\n{catch_pad}}}"
+                                ));
+                            } else {
+                                chain_str.push_str(&format!(" else {{\n{br_body}\n{catch_pad}}}"));
+                            }
+                        }
+                        if !reached_catch_all {
+                            let rethrow_pad = format!("{catch_pad}    ");
+                            let rethrow_stmt = if self.in_try_depth > 0 || self.in_throwing_fn {
+                                format!("{rethrow_pad}throw _nfCaught")
+                            } else {
+                                format!("{rethrow_pad}NFRuntime.throwError(_nfScriptErr.value)")
+                            };
+                            chain_str.push_str(&format!(" else {{\n{rethrow_stmt}\n{catch_pad}}}"));
+                        }
+                        catch_lines.push(chain_str);
+                        self.indent -= 1;
+
+                        inner_parts.push(format!(
+                            "{inner_pad}do {{\n{do_inner}\n{inner_pad}}} catch let _nfCaught {{\n{}\n{inner_pad}}}",
+                            catch_lines.join("\n")
+                        ));
+                    }
+                } else if has_finally {
+                    self.push_scope();
+                    let b = self.emit_stmt_list(body);
+                    self.pop_scope();
+                    if !b.trim().is_empty() {
+                        inner_parts.push(b);
+                    }
                 } else {
                     self.push_scope();
                     self.indent += 1;
                     let b = self.emit_stmt_list(body);
                     self.indent -= 1;
                     self.pop_scope();
-                    out.push(format!("{pad}do {{\n{b}\n{pad}}}"));
+                    inner_parts.push(format!("{inner_pad}do {{\n{b}\n{inner_pad}}}"));
                 }
+
+                let joined = inner_parts.join("\n");
+                let result = if has_finally {
+                    self.indent -= 1;
+                    format!("{pad}do {{\n{joined}\n{pad}}}")
+                } else {
+                    joined
+                };
                 self.top_level_is_symbol_frame = saved_top;
-                out.join("\n")
+                result
             }
             Stmt::Label(lbl, inner) => {
                 if matches!(
@@ -4133,8 +4339,8 @@ impl<'a> SwiftEmitter<'a> {
     }
 
     fn emit_listener_receiver(&mut self, expr: &Expr, offset: usize) -> String {
-        if is_stage_expr(expr) {
-            return "self.stage?".into();
+        if self.is_global_stage_expr(expr) {
+            return self.stage_receiver().into();
         }
         if matches!(expr, Expr::Name(n) if n == "this") {
             return "self".into();
@@ -4335,8 +4541,12 @@ impl<'a> SwiftEmitter<'a> {
     }
 
     fn emit_bool_cond(&mut self, cond: &Expr, offset: usize) -> String {
-        if is_stage_expr(cond) {
-            return "self.stage != nil".into();
+        if self.is_global_stage_expr(cond) {
+            return if self.has_instance_stage() {
+                "self.stage != nil".into()
+            } else {
+                "NFRuntime.activeStage != nil".into()
+            };
         }
         if let Expr::Binary(op, lhs, rhs) = cond
             && matches!(op.as_str(), "&&" | "||" | "and" | "or")
@@ -4418,7 +4628,7 @@ impl<'a> SwiftEmitter<'a> {
                 _ => true,
             },
             Expr::Member(base, prop) => {
-                if is_stage_expr(base) {
+                if self.is_global_stage_expr(base) {
                     return false;
                 }
                 if matches!(base.as_ref(), Expr::Name(n) if n == "this") {
@@ -4474,7 +4684,7 @@ impl<'a> SwiftEmitter<'a> {
                 _ => true,
             },
             Expr::Member(base, prop) => {
-                if is_stage_expr(base) {
+                if self.is_global_stage_expr(base) {
                     return false;
                 }
                 if matches!(base.as_ref(), Expr::Name(n) if n == "this") {
@@ -4620,12 +4830,112 @@ impl<'a> SwiftEmitter<'a> {
         }
     }
 
+    fn emit_sequence_closure(
+        &mut self,
+        expr: &Expr,
+        offset: usize,
+        explicit_ret: Option<(&HirType, bool)>,
+    ) -> String {
+        let saved_top = self.top_level_is_symbol_frame;
+        self.top_level_is_symbol_frame = false;
+        let mut seq = Vec::new();
+        flatten_comma_chain(expr, &mut seq);
+        let Some((last, leading)) = seq.split_last() else {
+            self.top_level_is_symbol_frame = saved_top;
+            return "NFValue.undefinedVal".into();
+        };
+
+        let mut stmts = Vec::new();
+        for item in leading {
+            let s = self.emit_stmt(&Stmt::Located(
+                offset,
+                Box::new(Stmt::Expr((*item).clone())),
+            ));
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                stmts.push(trimmed.to_owned());
+            }
+        }
+
+        if let Some((expected, allow_optional_nil)) = explicit_ret {
+            let res = if let Expr::Assign(_, lhs, _) = last {
+                let s = self.emit_stmt(&Stmt::Located(
+                    offset,
+                    Box::new(Stmt::Expr((*last).clone())),
+                ));
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    stmts.push(trimmed.to_owned());
+                }
+                if allow_optional_nil {
+                    self.emit_coerced_property_init(lhs, expected, offset)
+                } else {
+                    self.emit_coerced_expr(lhs, expected, offset)
+                }
+            } else if allow_optional_nil {
+                self.emit_coerced_property_init(last, expected, offset)
+            } else {
+                self.emit_coerced_expr(last, expected, offset)
+            };
+            let sw_ty = swift_type_for_hir(expected);
+            let full_ty = if allow_optional_nil && self.is_swift_reference_class(expected) {
+                format!("{sw_ty}?")
+            } else {
+                sw_ty
+            };
+            stmts.push(format!("let __nfSeqRes: {full_ty} = {res}"));
+            stmts.push("return __nfSeqRes".into());
+        } else {
+            let rt = self.infer(last);
+            if rt == HirType::Void {
+                let s = self.emit_stmt(&Stmt::Located(
+                    offset,
+                    Box::new(Stmt::Expr((*last).clone())),
+                ));
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    stmts.push(trimmed.to_owned());
+                }
+            } else if let Expr::Assign(_, lhs, _) = last {
+                let s = self.emit_stmt(&Stmt::Located(
+                    offset,
+                    Box::new(Stmt::Expr((*last).clone())),
+                ));
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    stmts.push(trimmed.to_owned());
+                }
+                let res = self.emit_expr_with_offset(lhs, offset);
+                stmts.push(format!("return {res}"));
+            } else if is_null_or_undef(last) {
+                stmts.push("return NFValue.null".into());
+            } else {
+                let res = self.emit_expr_with_offset(last, offset);
+                if !Self::is_nfvalue_type(&rt) && !self.expr_produces_optional(last) {
+                    let sw_ty = swift_type_for_hir(&rt);
+                    stmts.push(format!("let __nfSeqRes: {sw_ty} = {res}"));
+                    stmts.push("return __nfSeqRes".into());
+                } else {
+                    stmts.push(format!("return {res}"));
+                }
+            }
+        }
+
+        self.top_level_is_symbol_frame = saved_top;
+        format!("{{ {} }}()", stmts.join("; "))
+    }
+
     fn emit_coerced_property_init(
         &mut self,
         expr: &Expr,
         prop_ty: &HirType,
         offset: usize,
     ) -> String {
+        if let Expr::Binary(op, _, _) = expr
+            && op == ","
+        {
+            return self.emit_sequence_closure(expr, offset, Some((prop_ty, true)));
+        }
         if let Expr::Conditional(cond, yes, no) = expr {
             let c = self.emit_bool_cond(cond, offset);
             let y = self.emit_coerced_property_init(yes, prop_ty, offset);
@@ -4661,6 +4971,11 @@ impl<'a> SwiftEmitter<'a> {
     }
 
     fn emit_coerced_expr(&mut self, expr: &Expr, expected: &HirType, offset: usize) -> String {
+        if let Expr::Binary(op, _, _) = expr
+            && op == ","
+        {
+            return self.emit_sequence_closure(expr, offset, Some((expected, false)));
+        }
         if let Expr::Conditional(cond, yes, no) = expr {
             let c = self.emit_bool_cond(cond, offset);
             let y = self.emit_coerced_expr(yes, expected, offset);
@@ -5044,21 +5359,86 @@ impl<'a> SwiftEmitter<'a> {
                     self.emit_expr_with_offset(target, offset)
                 )
             }
-            Expr::Update(op, target, _) => {
-                let target_ty = self.infer(target);
-                let is_int = target_ty.is_integer() && !self.lvalue_expects_nfvalue(target);
-                let t = self.emit_lvalue_swift(target, offset);
-                if is_int && target_ty == HirType::UInt {
-                    let wop = if op == "++" { "&+" } else { "&-" };
-                    return format!("(({t} {wop} 1) & 0xFFFF_FFFF)");
+            Expr::Update(op, target, is_prefix) => {
+                if !self.source_is_as3
+                    && let Some((base_sw, modern)) =
+                        self.match_as2_percent_lvalue_swift(target, offset)
+                {
+                    let is_nf = matches!(
+                        target.as_ref(),
+                        Expr::Member(b, _) if Self::is_nfvalue_type(&self.infer(b))
+                    );
+                    let step = if op == "++" { "+ 0.01" } else { "- 0.01" };
+                    let ret_expr = if *is_prefix {
+                        "__nfNew * 100.0"
+                    } else {
+                        "__nfOld * 100.0"
+                    };
+                    if is_nf {
+                        return format!(
+                            "{{ let __nfOld: Double = NFRuntime.toNumber({base_sw}.{modern}); let __nfNew: Double = __nfOld {step}; {base_sw}.{modern} = .number(__nfNew); return {ret_expr} }}()"
+                        );
+                    }
+                    let read_cur = if has_top_level_optional_chain(&base_sw) {
+                        format!("({base_sw}.{modern} ?? 0.0)")
+                    } else {
+                        format!("{base_sw}.{modern}")
+                    };
+                    return format!(
+                        "{{ let __nfOld: Double = {read_cur}; let __nfNew: Double = __nfOld {step}; {base_sw}.{modern} = __nfNew; return {ret_expr} }}()"
+                    );
                 }
-                let delta = match (op.as_str(), is_int) {
-                    ("++", true) => "&+ 1",
-                    ("++", false) => "+ 1",
-                    (_, true) => "&- 1",
-                    (_, false) => "- 1",
+
+                let expects_nf = self.lvalue_expects_nfvalue(target);
+                let target_ty = self.infer(target);
+                let (pre, t) = self.prepare_update_lvalue(target, offset);
+                let ret_var = if *is_prefix { "__nfNew" } else { "__nfOld" };
+
+                if expects_nf {
+                    let read_nf = if has_top_level_optional_chain(&t) {
+                        format!("({t} ?? .undefinedVal)")
+                    } else {
+                        t.clone()
+                    };
+                    let step = if op == "++" { "+ 1.0" } else { "- 1.0" };
+                    return format!(
+                        "{{ {pre}let __nfOld: Double = NFRuntime.toNumber({read_nf}); let __nfNew: Double = __nfOld {step}; {t} = .number(__nfNew); return {ret_var} }}()"
+                    );
+                }
+
+                if target_ty == HirType::UInt {
+                    let read_t = if has_top_level_optional_chain(&t) {
+                        format!("({t} ?? 0)")
+                    } else {
+                        t.clone()
+                    };
+                    let wop = if op == "++" { "&+" } else { "&-" };
+                    return format!(
+                        "{{ {pre}let __nfOld: UInt = {read_t}; let __nfNew: UInt = (__nfOld {wop} 1) & 0xFFFF_FFFF; {t} = __nfNew; return {ret_var} }}()"
+                    );
+                }
+
+                if target_ty == HirType::Int {
+                    let read_t = if has_top_level_optional_chain(&t) {
+                        format!("({t} ?? 0)")
+                    } else {
+                        t.clone()
+                    };
+                    let wop = if op == "++" { "&+" } else { "&-" };
+                    return format!(
+                        "{{ {pre}let __nfOld: Int = {read_t}; let __nfNew: Int = __nfOld {wop} 1; {t} = __nfNew; return {ret_var} }}()"
+                    );
+                }
+
+                let read_t = if has_top_level_optional_chain(&t) {
+                    format!("({t} ?? 0.0)")
+                } else {
+                    t.clone()
                 };
-                format!("({t} {delta})")
+                let fop = if op == "++" { "+" } else { "-" };
+                format!(
+                    "{{ {pre}let __nfOld: Double = {read_t}; let __nfNew: Double = __nfOld {fop} 1.0; {t} = __nfNew; return {ret_var} }}()"
+                )
             }
             Expr::Binary(op, lhs, rhs) => self.emit_swift_binary(op, lhs, rhs, offset),
             Expr::Conditional(cond, yes, no) => {
@@ -5591,6 +5971,11 @@ impl<'a> SwiftEmitter<'a> {
             };
         }
 
+        if op == "," {
+            let expr = Expr::Binary(op.to_owned(), Box::new(lhs.clone()), Box::new(rhs.clone()));
+            return self.emit_sequence_closure(&expr, offset, None);
+        }
+
         // Division `a / b` ALWAYS promotes to floating-point `Double(a) / Double(b)` in ActionScript!
         if op == "/" {
             let ld = self.wrap_double(lhs, offset);
@@ -5646,8 +6031,13 @@ impl<'a> SwiftEmitter<'a> {
         // String concatenation `+` when either operand is String (flatten 3+ chains to O(N) `[...].joined()`)
         if (op == "+" || op == "add") && (lt == HirType::String || rt == HirType::String) {
             let mut chain = Vec::new();
-            flatten_plus_chain(lhs, &mut chain);
-            flatten_plus_chain(rhs, &mut chain);
+            let descend = |sub_op: &str, a: &Expr, b: &Expr| {
+                sub_op == "add"
+                    || self.infer(a) == HirType::String
+                    || self.infer(b) == HirType::String
+            };
+            flatten_plus_chain_with(lhs, &mut chain, descend);
+            flatten_plus_chain_with(rhs, &mut chain, descend);
             if chain.len() >= 3 {
                 let parts: Vec<String> = chain
                     .into_iter()
@@ -5980,14 +6370,19 @@ impl<'a> SwiftEmitter<'a> {
 
     fn emit_swift_ident(&mut self, name: &str) -> String {
         match name {
-            "this" => return "self".into(),
+            "this" => {
+                if self.has_instance_self() {
+                    return "self".into();
+                }
+                return "NFRuntime.globalObject".into();
+            }
             "null" | "undefined" => return "nil".into(),
             "true" | "false" => return name.to_owned(),
             "NaN" => return "Double.nan".into(),
             "Infinity" => return "Double.infinity".into(),
             "_global" => return "NFRuntime.globalObject".into(),
             "_root" | "_level0" => {
-                if self.class_has_stage {
+                if self.has_instance_stage() {
                     return "NFValue(self.root)".into();
                 }
                 return "NFRuntime.globalObject".into();
@@ -6037,7 +6432,7 @@ impl<'a> SwiftEmitter<'a> {
             }
         }
 
-        if self.class_has_stage
+        if self.has_instance_stage()
             && matches!(
                 name,
                 "stage"
@@ -6060,6 +6455,9 @@ impl<'a> SwiftEmitter<'a> {
             )
         {
             return format!("self.{name}");
+        }
+        if name == "stage" {
+            return "NFRuntime.activeStage".into();
         }
 
         if let Some(cinfo) = self.lookup_class_info(name) {
@@ -6130,14 +6528,15 @@ impl<'a> SwiftEmitter<'a> {
                 let prop_lit = encode_swift_string_literal(prop);
                 return format!("self.root?[{prop_lit}]");
             }
-            if is_stage_expr(base) {
-                return format!("self.stage?.{}", escape_swift_ident(prop));
+            if self.is_global_stage_expr(base) {
+                return format!("{}.{}", self.stage_receiver(), escape_swift_ident(prop));
             }
             if !self.source_is_as3
                 && let Expr::Name(cls) = base.as_ref()
+                && !self.is_local(cls)
                 && cls == "Stage"
             {
-                return format!("self.stage?.{}", escape_swift_ident(prop));
+                return format!("{}.{}", self.stage_receiver(), escape_swift_ident(prop));
             }
             if let Expr::Name(cls) = base.as_ref()
                 && !self.is_local(cls)
@@ -6176,6 +6575,79 @@ impl<'a> SwiftEmitter<'a> {
         self.emit_expr_with_offset(lhs, offset)
     }
 
+    fn prepare_update_lvalue(&mut self, target: &Expr, offset: usize) -> (String, String) {
+        if let Expr::Index(base, idx) = target {
+            if is_root_display_expr(base) {
+                let i = self.emit_coerced_expr(idx, &HirType::String, offset);
+                return (
+                    format!("let __nfUpdIdx = {i}; "),
+                    "self.root?[__nfUpdIdx]".into(),
+                );
+            }
+            let base_ty = self.infer(base);
+            let i = if matches!(base_ty, HirType::Vector(_))
+                || matches!(&base_ty, HirType::Class(cn) if matches!(short_type_name(cn), "ByteArray" | "XML" | "XMLList"))
+            {
+                self.wrap_int(idx, offset)
+            } else {
+                self.emit_expr_with_offset(idx, offset)
+            };
+            if !matches!(base.as_ref(), Expr::Name(_))
+                && (self.is_swift_reference_class(&base_ty) || Self::is_nfvalue_type(&base_ty))
+            {
+                let b_expr = self.emit_expr_with_offset(base, offset);
+                let opt_q = if self.expr_produces_optional(base) && !Self::is_nfvalue_type(&base_ty)
+                {
+                    "?"
+                } else {
+                    ""
+                };
+                return (
+                    format!("let __nfUpdBase = {b_expr}; let __nfUpdIdx = {i}; "),
+                    format!("__nfUpdBase{opt_q}[__nfUpdIdx]"),
+                );
+            }
+            let b = self.emit_lvalue_chain_base(base, offset);
+            if matches!(idx.as_ref(), Expr::Literal(_)) {
+                return (String::new(), format!("{b}[{i}]"));
+            }
+            return (
+                format!("let __nfUpdIdx = {i}; "),
+                format!("{b}[__nfUpdIdx]"),
+            );
+        }
+
+        if let Expr::Member(base, prop) = target
+            && !matches!(base.as_ref(), Expr::Name(_))
+            && !is_root_display_expr(base)
+            && !self.is_global_stage_expr(base)
+        {
+            let base_ty = self.infer(base);
+            if self.is_swift_reference_class(&base_ty) || Self::is_nfvalue_type(&base_ty) {
+                let b_expr = self.emit_expr_with_offset(base, offset);
+                let opt_q = if self.expr_produces_optional(base) && !Self::is_nfvalue_type(&base_ty)
+                {
+                    "?"
+                } else {
+                    ""
+                };
+                let mapped = if !self.source_is_as3 {
+                    map_as2_direct_prop_to_modern(prop)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| escape_swift_ident(prop))
+                } else {
+                    escape_swift_ident(prop)
+                };
+                return (
+                    format!("let __nfUpdBase = {b_expr}; "),
+                    format!("__nfUpdBase{opt_q}.{mapped}"),
+                );
+            }
+        }
+
+        (String::new(), self.emit_lvalue_swift(target, offset))
+    }
+
     fn emit_lvalue_chain_base(&mut self, base: &Expr, offset: usize) -> String {
         if let Expr::Member(rb, prop) = base
             && is_root_display_expr(rb)
@@ -6194,8 +6666,8 @@ impl<'a> SwiftEmitter<'a> {
     }
 
     fn emit_optional_chain_base(&mut self, base: &Expr, offset: usize) -> String {
-        if is_stage_expr(base) {
-            return "self.stage?".into();
+        if self.is_global_stage_expr(base) {
+            return self.stage_receiver().into();
         }
         if is_root_display_expr(base) {
             return "self.root?".into();
@@ -6361,12 +6833,13 @@ impl<'a> SwiftEmitter<'a> {
                 return "NFValue.bool(true)".into();
             }
             if !self.source_is_as3 && cls == "Stage" {
+                let stg = self.stage_receiver();
                 return match prop {
-                    "width" => "(self.stage?.stageWidth ?? 0.0)".into(),
-                    "height" => "(self.stage?.stageHeight ?? 0.0)".into(),
-                    "scaleMode" => "(self.stage?.scaleMode ?? \"showAll\")".into(),
-                    "align" => "(self.stage?.align ?? \"\")".into(),
-                    _ => format!("self.stage?.{}", escape_swift_ident(prop)),
+                    "width" => format!("({stg}.stageWidth ?? 0.0)"),
+                    "height" => format!("({stg}.stageHeight ?? 0.0)"),
+                    "scaleMode" => format!("({stg}.scaleMode ?? \"showAll\")"),
+                    "align" => format!("({stg}.align ?? \"\")"),
+                    _ => format!("{stg}.{}", escape_swift_ident(prop)),
                 };
             }
             if cls == "Math" {
@@ -6399,7 +6872,7 @@ impl<'a> SwiftEmitter<'a> {
             }
         }
 
-        if is_stage_expr(base) {
+        if self.is_global_stage_expr(base) {
             if prop == "stage3Ds" {
                 self.record_issue(
                     ConversionIssueKind::ManualAttention,
@@ -6408,9 +6881,10 @@ impl<'a> SwiftEmitter<'a> {
                 );
                 return "/* FIXME [NeoFlash Swift]: stage.stage3Ds */ []".into();
             }
+            let stg = self.stage_receiver();
             return match prop {
-                "stageWidth" | "stageHeight" => format!("(self.stage?.{prop} ?? 0.0)"),
-                _ => format!("self.stage?.{}", escape_swift_ident(prop)),
+                "stageWidth" | "stageHeight" => format!("({stg}.{prop} ?? 0.0)"),
+                _ => format!("{stg}.{}", escape_swift_ident(prop)),
             };
         }
 
@@ -6610,7 +7084,7 @@ impl<'a> SwiftEmitter<'a> {
                     return format!("NFRuntime.parseFloat({s})");
                 }
                 "stopAllSounds" if args.is_empty() && !self.is_local(fn_name) => {
-                    if self.class_has_stage {
+                    if self.has_instance_stage() {
                         return "self.stopAllSounds()".into();
                     }
                     return "NFRuntime.stopAllSounds()".into();
@@ -7048,7 +7522,7 @@ impl<'a> SwiftEmitter<'a> {
     fn callee_is_nfvalue_callable(&self, callee: &Expr) -> bool {
         match callee {
             Expr::Member(base, method) => {
-                if is_stage_expr(base) {
+                if self.is_global_stage_expr(base) {
                     return false;
                 }
                 if matches!(base.as_ref(), Expr::Name(n) if n == "this") {
@@ -7212,7 +7686,8 @@ impl<'a> SwiftEmitter<'a> {
                 format!("NFRectangle({x}, {y}, {w}, {h})")
             }
             "Error" | "TypeError" | "RangeError" | "ArgumentError" | "ReferenceError"
-            | "SyntaxError" | "VerifyError" | "SecurityError" | "EOFError" | "IOError" => {
+            | "SyntaxError" | "VerifyError" | "SecurityError" | "EOFError" | "IOError"
+            | "MemoryError" | "DefinitionError" | "EvalError" | "URIError" => {
                 let msg = args
                     .first()
                     .map(|a| self.emit_coerced_expr(a, &HirType::String, offset))
@@ -7221,7 +7696,11 @@ impl<'a> SwiftEmitter<'a> {
                     .get(1)
                     .map(|a| self.wrap_int(a, offset))
                     .unwrap_or_else(|| "0".into());
-                format!("NFScriptError({msg}, {code})")
+                if short == "Error" {
+                    format!("NFScriptError({msg}, {code})")
+                } else {
+                    format!("NFScriptError(.string({msg}), name: \"{short}\", id: {code})")
+                }
             }
             "SoundTransform" => {
                 let vol = args
@@ -8775,6 +9254,11 @@ impl<'a> ProxyCallScanner<'a> {
                 self.scan_expr(b, Some("NFValue"));
             }
             Expr::Binary(op, lhs, rhs) => {
+                if op == "," {
+                    self.scan_expr(lhs, None);
+                    self.scan_expr(rhs, expected_ret);
+                    return;
+                }
                 let hint = match op.as_str() {
                     "&&" | "||" | "and" | "or" => Some("Bool"),
                     "-" | "*" | "/" | "%" => Some("Double"),
@@ -8872,15 +9356,25 @@ impl<'a> ProxyCallScanner<'a> {
     }
 }
 
+struct JsTsProxyScanCtx<'a> {
+    module_fields: &'a [(String, ParsedField)],
+    module_functions: &'a [(String, Function)],
+    type_aliases: &'a BTreeMap<String, String>,
+    declared_classes: &'a BTreeSet<String>,
+}
+
 fn discover_implicit_host_proxies(
     project: &Project,
     parsed_units: &[(String, ParsedClass)],
     stage: &ProjectStageIndex,
     includes: &BTreeMap<String, ResourceUnit>,
     explicit_host_methods: &BTreeMap<String, SwiftProxyMethod>,
-    js_ts_type_aliases: &BTreeMap<String, String>,
-    js_ts_declared_classes: &BTreeSet<String>,
+    js_ts: &JsTsProxyScanCtx<'_>,
 ) -> Vec<SwiftProxyMethod> {
+    let module_fields = js_ts.module_fields;
+    let module_functions = js_ts.module_functions;
+    let js_ts_type_aliases = js_ts.type_aliases;
+    let js_ts_declared_classes = js_ts.declared_classes;
     let mut scanner = ProxyCallScanner {
         stage,
         explicit_host_methods,
@@ -8909,6 +9403,40 @@ fn discover_implicit_host_proxies(
         }
         for m in &parsed.methods {
             scanner.scan_function(&m.function);
+        }
+    }
+
+    // 1b. Scan top-level / exported JS/TS module constants and free functions
+    if !module_fields.is_empty() || !module_functions.is_empty() {
+        let mut mod_env = TypeEnv::new(None, None);
+        for (_, f) in module_fields {
+            let fty =
+                f.ty.as_deref()
+                    .map_or(HirType::Unknown, HirType::from_annotation);
+            mod_env.define(f.name.clone(), fty);
+        }
+        for (_, func) in module_functions {
+            if let Some(fname) = &func.name {
+                let rty = func
+                    .returns
+                    .as_deref()
+                    .map_or(HirType::Void, HirType::from_annotation);
+                mod_env.functions.insert(fname.clone(), rty);
+            }
+        }
+        scanner.env = mod_env;
+        for (_, f) in module_fields {
+            if let Some(val) = &f.value {
+                let hint =
+                    f.ty.as_deref()
+                        .and_then(map_portable_as_type_to_swift)
+                        .map(|(sw, _)| sw)
+                        .or(Some("NFValue"));
+                scanner.scan_expr(val, hint);
+            }
+        }
+        for (_, func) in module_functions {
+            scanner.scan_function(func);
         }
     }
 
@@ -8998,6 +9526,35 @@ fn discover_implicit_host_proxies(
             })
         })
         .collect()
+}
+
+fn is_catch_all_clause_type(raw_ty: Option<&str>) -> bool {
+    let Some(trimmed) = raw_ty.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    matches!(
+        short_type_name(trimmed),
+        "*" | "any" | "unknown" | "Object" | "Error"
+    )
+}
+
+fn is_builtin_error_subclass(short_ty: &str) -> bool {
+    matches!(
+        short_ty,
+        "TypeError"
+            | "RangeError"
+            | "ArgumentError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "VerifyError"
+            | "SecurityError"
+            | "EOFError"
+            | "IOError"
+            | "MemoryError"
+            | "DefinitionError"
+            | "EvalError"
+            | "URIError"
+    )
 }
 
 fn has_top_level_optional_chain(s: &str) -> bool {

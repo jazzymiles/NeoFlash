@@ -226,6 +226,9 @@ pub fn export_xcode_project(
     let resources_dir = generated_dir.join("Resources");
     let app_dir = out_dir.join("App");
 
+    let marker_rel_name = ".neoflash-xcode-export.json";
+    let prior_marker = read_prior_xcode_marker(&generated_dir.join(marker_rel_name));
+
     // `Generated/` is 100% owned by NeoFlash and cleanly regenerated on every export.
     if fs::symlink_metadata(&generated_dir).is_ok() {
         fs::remove_dir_all(&generated_dir)?;
@@ -234,11 +237,8 @@ pub fn export_xcode_project(
     fs::create_dir_all(&scenes_dir)?;
     fs::create_dir_all(&resources_dir)?;
     fs::create_dir_all(&app_dir)?;
-    let marker_path = generated_dir.join(".neoflash-xcode-export.json");
-    atomic_write(
-        &marker_path,
-        br#"{"generator":"neoflash-xcode","schema":1}"#,
-    )?;
+    let marker_path = generated_dir.join(marker_rel_name);
+    write_xcode_marker(&marker_path, None, None)?;
 
     // 1. Extract resources & Info.plist into Generated/Resources/
     let extracted = extract_xcode_resources(
@@ -295,20 +295,19 @@ pub fn export_xcode_project(
 
     // 4. Write or non-destructively update developer-owned App/ shell
     let host_methods = scripts.map(|s| s.host_methods.as_slice()).unwrap_or(&[]);
-    let app_entry_filename = format!("{target_name}App.swift");
-    let app_entry_path = app_dir.join(&app_entry_filename);
     let content_view_path = app_dir.join("ContentView.swift");
     let app_host_path = app_dir.join("AppSwiftHost.swift");
 
     let mut preserved_app_files = Vec::new();
     let mut appended_host_methods = Vec::new();
 
-    if options.overwrite_app_shell || !app_entry_path.exists() {
-        let code = app_shell::render_app_entry_swift(&target_name);
-        atomic_write(&app_entry_path, code.as_bytes())?;
-    } else {
-        preserved_app_files.push(app_entry_path.clone());
-    }
+    let active_app_entry_filename = resolve_or_write_app_entry(
+        &app_dir,
+        &target_name,
+        options.overwrite_app_shell,
+        prior_marker.as_ref(),
+        &mut preserved_app_files,
+    )?;
 
     if options.overwrite_app_shell || !content_view_path.exists() {
         let code = app_shell::render_content_view_swift();
@@ -353,7 +352,8 @@ pub fn export_xcode_project(
     }
 
     // 5. Generate `<PascalProjectName>.xcodeproj/project.pbxproj` + shared `.xcscheme`
-    let xcodeproj_path = out_dir.join(format!("{target_name}.xcodeproj"));
+    let xcodeproj_dirname = format!("{target_name}.xcodeproj");
+    let xcodeproj_path = out_dir.join(&xcodeproj_dirname);
     let schemes_dir = xcodeproj_path.join("xcshareddata").join("xcschemes");
     fs::create_dir_all(&schemes_dir)?;
 
@@ -372,6 +372,13 @@ pub fn export_xcode_project(
     let scheme_path = schemes_dir.join(format!("{target_name}.xcscheme"));
     let scheme_xml = pbxproj::generate_xcscheme(&target_name);
     atomic_write(&scheme_path, scheme_xml.as_bytes())?;
+
+    cleanup_stale_xcodeproj_dirs(out_dir, &xcodeproj_dirname, prior_marker.as_ref())?;
+    write_xcode_marker(
+        &marker_path,
+        Some(&active_app_entry_filename),
+        Some(&xcodeproj_dirname),
+    )?;
 
     let host_method_count = host_methods.len();
 
@@ -863,6 +870,213 @@ fn is_root_or_home_dir(path: &Path) -> bool {
         }
     }
     false
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct XcodeExportMarker {
+    generator: String,
+    schema: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_entry_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xcodeproj_name: Option<String>,
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn read_prior_xcode_marker(marker_path: &Path) -> Option<XcodeExportMarker> {
+    if !is_regular_nonsymlink_file(marker_path) {
+        return None;
+    }
+    let raw = fs::read_to_string(marker_path).ok()?;
+    let parsed: XcodeExportMarker = serde_json::from_str(&raw).ok()?;
+    (parsed.generator == "neoflash-xcode").then_some(parsed)
+}
+
+fn write_xcode_marker(
+    marker_path: &Path,
+    app_entry_file: Option<&str>,
+    xcodeproj_name: Option<&str>,
+) -> Result<(), ExportError> {
+    let marker = XcodeExportMarker {
+        generator: "neoflash-xcode".to_owned(),
+        schema: 2,
+        app_entry_file: app_entry_file.map(str::to_owned),
+        xcodeproj_name: xcodeproj_name.map(str::to_owned),
+    };
+    let json = serde_json::to_vec(&marker).map_err(|e| ExportError::Options(e.to_string()))?;
+    atomic_write(marker_path, &json)?;
+    Ok(())
+}
+
+fn resolve_or_write_app_entry(
+    app_dir: &Path,
+    target_name: &str,
+    overwrite_app_shell: bool,
+    prior_marker: Option<&XcodeExportMarker>,
+    preserved_app_files: &mut Vec<PathBuf>,
+) -> Result<String, ExportError> {
+    let desired_filename = format!("{target_name}App.swift");
+    let desired_path = app_dir.join(&desired_filename);
+
+    let mut existing_swift: Vec<(String, PathBuf, String)> = Vec::new();
+    for entry in fs::read_dir(app_dir)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() || !ftype.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("swift"))
+        {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Ok(src) = fs::read_to_string(&path) {
+            existing_swift.push((fname.to_owned(), path, src));
+        }
+    }
+    existing_swift.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let prior_recorded_name = prior_marker
+        .and_then(|m| m.app_entry_file.as_deref())
+        .filter(|n| is_safe_single_filename(n));
+
+    if overwrite_app_shell {
+        for (fname, path, src) in &existing_swift {
+            if fname != &desired_filename
+                && (prior_recorded_name == Some(fname.as_str())
+                    || app_shell::is_unmodified_generated_app_entry(src, fname))
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let code = app_shell::render_app_entry_swift(target_name);
+        atomic_write(&desired_path, code.as_bytes())?;
+        return Ok(desired_filename);
+    }
+
+    if desired_path.exists() {
+        for (fname, path, src) in &existing_swift {
+            if fname != &desired_filename
+                && app_shell::is_unmodified_generated_app_entry(src, fname)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+        preserved_app_files.push(desired_path);
+        return Ok(desired_filename);
+    }
+
+    // `desired_path` is absent (fresh export or renamed republish): look for an existing `@main` file.
+    let chosen_main = prior_recorded_name
+        .and_then(|rec| {
+            existing_swift.iter().find(|(fname, _, src)| {
+                fname == rec && app_shell::file_declares_swift_main_entry(src)
+            })
+        })
+        .or_else(|| {
+            existing_swift
+                .iter()
+                .find(|(_, _, src)| app_shell::file_declares_swift_main_entry(src))
+        });
+
+    if let Some((main_fname, main_path, main_src)) = chosen_main {
+        if app_shell::is_unmodified_generated_app_entry(main_src, main_fname) {
+            let code = app_shell::render_app_entry_swift(target_name);
+            atomic_write(&desired_path, code.as_bytes())?;
+            for (fname, path, src) in &existing_swift {
+                if fname != &desired_filename
+                    && app_shell::is_unmodified_generated_app_entry(src, fname)
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            return Ok(desired_filename);
+        }
+
+        // Developer customized the existing `@main` file — preserve it intact and remove only
+        // any leftover unmodified generated `*App.swift` files so there is only one `@main`.
+        for (fname, path, src) in &existing_swift {
+            if fname != main_fname && app_shell::is_unmodified_generated_app_entry(src, fname) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        preserved_app_files.push(main_path.clone());
+        return Ok(main_fname.clone());
+    }
+
+    let code = app_shell::render_app_entry_swift(target_name);
+    atomic_write(&desired_path, code.as_bytes())?;
+    Ok(desired_filename)
+}
+
+fn dir_contains_symlinks(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            return true;
+        };
+        if ft.is_symlink() {
+            return true;
+        }
+        if ft.is_dir() && dir_contains_symlinks(&entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cleanup_stale_xcodeproj_dirs(
+    out_dir: &Path,
+    active_xcodeproj_name: &str,
+    prior_marker: Option<&XcodeExportMarker>,
+) -> Result<(), ExportError> {
+    let prior_recorded = prior_marker
+        .and_then(|m| m.xcodeproj_name.as_deref())
+        .filter(|n| is_safe_single_filename(n) && n.ends_with(".xcodeproj"));
+
+    for entry in fs::read_dir(out_dir)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() || !ftype.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".xcodeproj") || name_str == active_xcodeproj_name {
+            continue;
+        }
+        let bundle_path = entry.path();
+        let pbx = bundle_path.join("project.pbxproj");
+        let is_neoflash_pbx = is_regular_nonsymlink_file(&pbx)
+            && fs::read_to_string(&pbx)
+                .map(|s| s.contains("NeoFlashKit"))
+                .unwrap_or(false);
+        if (prior_recorded == Some(name_str) || is_neoflash_pbx)
+            && is_neoflash_pbx
+            && !dir_contains_symlinks(&bundle_path)
+        {
+            fs::remove_dir_all(&bundle_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_regular_nonsymlink_file(path: &Path) -> bool {

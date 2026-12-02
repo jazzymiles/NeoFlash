@@ -4969,6 +4969,7 @@ public final class NFStage: NFSprite {
             if let hostObject {
                 NFRuntime.activeHostObject = hostObject
             }
+            NFRuntime.activeStage = self
         }
     }
     public let audioManager: NFAudioManager
@@ -5039,6 +5040,7 @@ public final class NFStage: NFSprite {
         self.viewHeight = safeH
         self.audioManager = audioManager ?? NFAudioManager.shared
         super.init(name: "stage")
+        NFRuntime.activeStage = self
         recalculateViewport(notifyIfChanged: false)
     }
 
@@ -5748,6 +5750,14 @@ public final class NFStage: NFSprite {
         for s in streams {
             s.close()
         }
+    }
+}
+
+extension NFRuntime {
+    @MainActor
+    public static var activeStage: NFStage? {
+        get { activeStageObject as? NFStage }
+        set { activeStageObject = newValue }
     }
 }
 "##
