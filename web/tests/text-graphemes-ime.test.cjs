@@ -15,6 +15,7 @@ const {
   findCargoBinary,
   cargoSubprocessEnv,
   findChromeBinary,
+  killProcessTree,
 } = require('../../scripts/test-cargo.cjs');
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -1652,7 +1653,7 @@ test('Browser HTML5 (Canvas + DOM): graphemes, mixed-run IME commit/cancel, rich
         const t = setTimeout(resolve, 1500);
         t.unref?.();
         cdp.chromeProc.once('exit', () => { clearTimeout(t); resolve(); });
-        cdp.chromeProc.kill('SIGKILL');
+        killProcessTree(cdp.chromeProc, 'SIGKILL');
       });
     }
     if (serverInfo?.server) {

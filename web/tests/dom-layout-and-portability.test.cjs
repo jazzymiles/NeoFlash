@@ -1661,7 +1661,7 @@ test('Clean-machine browser runtime loads embedded @font-face before Frame 0 lay
   const { spawn } = require('node:child_process');
   const http = require('node:http');
   const os = require('node:os');
-  const { findChromeBinary } = require('../../scripts/test-cargo.cjs');
+  const { findChromeBinary, killProcessTree } = require('../../scripts/test-cargo.cjs');
 
   const chromeBin = findChromeBinary();
   assert.ok(chromeBin, 'Headless Chrome binary not found');
@@ -2173,7 +2173,7 @@ test('Clean-machine browser runtime loads embedded @font-face before Frame 0 lay
         const t = setTimeout(resolve, 1500);
         t.unref?.();
         chromeProc.once('exit', () => { clearTimeout(t); resolve(); });
-        chromeProc.kill('SIGKILL');
+        killProcessTree(chromeProc, 'SIGKILL');
       });
     }
     server.closeAllConnections?.();

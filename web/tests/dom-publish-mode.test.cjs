@@ -12,6 +12,7 @@ const {
   findCargoBinary,
   cargoSubprocessEnv,
   findChromeBinary,
+  killProcessTree,
 } = require('../../scripts/test-cargo.cjs');
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -1569,7 +1570,7 @@ test('DOM publish mode (T-307): Full/Compact/Shared across HTTP & file://, forms
         const t = setTimeout(resolve, 1500);
         t.unref?.();
         cdp.chromeProc.once('exit', () => { clearTimeout(t); resolve(); });
-        cdp.chromeProc.kill('SIGKILL');
+        killProcessTree(cdp.chromeProc, 'SIGKILL');
       });
     }
     if (serverInfo?.sockets) {

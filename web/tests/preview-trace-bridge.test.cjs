@@ -13,6 +13,7 @@ const {
   findCargoBinary,
   cargoSubprocessEnv,
   findChromeBinary,
+  killProcessTree,
 } = require('../../scripts/test-cargo.cjs');
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -790,9 +791,7 @@ test('T-356: preview HTML relays Frame-1 trace, onEnterFrame, button click, mapp
             clearTimeout(t);
             resolve();
           });
-          try {
-            cdp.chromeProc.kill('SIGKILL');
-          } catch (_) {}
+          killProcessTree(cdp.chromeProc, 'SIGKILL');
         });
       }
     }
@@ -1142,9 +1141,7 @@ test('T-368: Test Movie relays structured AS2 2D/3D arrays & classes, AS3 Vector
             clearTimeout(t);
             resolve();
           });
-          try {
-            cdp.chromeProc.kill('SIGKILL');
-          } catch (_) {}
+          killProcessTree(cdp.chromeProc, 'SIGKILL');
         });
       }
     }
@@ -1660,9 +1657,7 @@ test('T-379 & T-382: Test Movie relays figure.length() line + sourceLine, catche
             clearTimeout(t);
             resolve();
           });
-          try {
-            cdp.chromeProc.kill('SIGKILL');
-          } catch (_) {}
+          killProcessTree(cdp.chromeProc, 'SIGKILL');
         });
       }
     }

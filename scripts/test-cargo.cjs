@@ -221,6 +221,21 @@ function runCargo(cargo, args, options = {}) {
   return result;
 }
 
+function killProcessTree(proc, signal = 'SIGTERM') {
+  if (!proc) return;
+  if (process.platform === 'win32' && proc.pid) {
+    try {
+      spawnSync('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch {}
+  }
+  try {
+    proc.kill(signal);
+  } catch {}
+}
+
 module.exports = {
   runCargo,
   targetDebugBin,
@@ -228,4 +243,5 @@ module.exports = {
   cargoSubprocessEnv,
   findChromeBinary,
   findOpensslBinary,
+  killProcessTree,
 };

@@ -12,7 +12,7 @@
  * writes a structured JSON report. check.sh passes its fresh Rust fixtures via --input-dir.
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -491,7 +491,18 @@ async function launchChrome(chromeBin) {
       cdp.close();
       proc.stderr?.destroy();
       if (proc.exitCode === null) {
-        proc.kill('SIGTERM');
+        if (process.platform === 'win32' && proc.pid) {
+          try {
+            spawnSync('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+          } catch {}
+        } else {
+          try {
+            proc.kill('SIGTERM');
+          } catch {}
+        }
         await Promise.race([
           new Promise((r) => proc.once('exit', r)),
           sleep(2000).then(() => {

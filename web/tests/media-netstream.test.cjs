@@ -13,6 +13,7 @@ const {
   findCargoBinary,
   cargoSubprocessEnv,
   findChromeBinary,
+  killProcessTree,
 } = require('../../scripts/test-cargo.cjs');
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -466,10 +467,10 @@ async function launchCdpSession(chromeBin, userDataDir) {
     try { ws.close(); } catch (_) {}
     try { chromeProc.stderr?.destroy(); } catch (_) {}
     if (chromeProc.exitCode === null) {
-      try { chromeProc.kill('SIGTERM'); } catch (_) {}
+      killProcessTree(chromeProc, 'SIGTERM');
       await new Promise((resolve) => {
         const t = setTimeout(() => {
-          try { chromeProc.kill('SIGKILL'); } catch (_) {}
+          killProcessTree(chromeProc, 'SIGKILL');
           resolve();
         }, 2000);
         t.unref?.();

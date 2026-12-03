@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +14,23 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / "examples/fla-corpus"
+
+
+def documents_equal(actual, expected, float_tol=1e-12):
+    """Compare decoded JSON documents, allowing <=1e-12 ULP drift across OS libm implementations."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, float):
+        return math.isclose(actual, expected, rel_tol=float_tol, abs_tol=float_tol)
+    if isinstance(actual, dict):
+        if actual.keys() != expected.keys():
+            return False
+        return all(documents_equal(actual[k], expected[k], float_tol) for k in actual)
+    if isinstance(actual, list):
+        if len(actual) != len(expected):
+            return False
+        return all(documents_equal(a, b, float_tol) for a, b in zip(actual, expected))
+    return actual == expected
 
 
 def corpus_path(relative):
@@ -115,7 +133,7 @@ def main():
                     raise ValueError(f"{case_id}: expected import: {conversion.stderr.strip()}")
                 actual = json.loads(output.read_text(encoding="utf-8"))
                 native = json.loads(corpus_path(case["native_project"]).read_text(encoding="utf-8"))
-                if actual != native:
+                if not documents_equal(actual, native):
                     raise ValueError(f"{case_id}: imported document differs from checked-in native project")
                 if report["statistics"] != expected["statistics"]:
                     raise ValueError(f"{case_id}: imported element/frame/script counts changed")

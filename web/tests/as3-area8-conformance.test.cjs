@@ -20,7 +20,7 @@ const {
   findCargoBinary,
   cargoSubprocessEnv,
   findChromeBinary,
-  findOpensslBinary,
+  killProcessTree,
 } = require('../../scripts/test-cargo.cjs');
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -678,6 +678,79 @@ function createArea8LiveHost(wasm, extraOptions = {}) {
   };
 }
 
+function generateSelfSignedRsaTestCert() {
+  const derLen = n => {
+    if (n < 0x80) return Buffer.from([n]);
+    const bytes = [];
+    let v = n;
+    while (v > 0) {
+      bytes.unshift(v & 0xff);
+      v >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derTlv = (tag, body) => Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  const derSeq = (...items) => derTlv(0x30, Buffer.concat(items));
+  const derSet = (...items) => derTlv(0x31, Buffer.concat(items));
+  const derOid = bytes => derTlv(0x06, Buffer.from(bytes));
+  const derUtf8 = s => derTlv(0x0c, Buffer.from(s, 'utf8'));
+  const derPrintable = s => derTlv(0x13, Buffer.from(s, 'ascii'));
+  const derUtcTime = d => {
+    const pad = n => String(n).padStart(2, '0');
+    const yy = pad(d.getUTCFullYear() % 100);
+    const s = `${yy}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+    return derTlv(0x17, Buffer.from(s, 'ascii'));
+  };
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+
+  // sha256WithRSAEncryption (1.2.840.113549.1.1.11) + NULL
+  const sigAlg = derSeq(
+    derOid([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]),
+    Buffer.from([0x05, 0x00]),
+  );
+  // Name: C=US, O=NeoFlash TLS Test CA, CN=127.0.0.1
+  const nameDer = derSeq(
+    derSet(derSeq(derOid([0x55, 0x04, 0x06]), derPrintable('US'))),
+    derSet(derSeq(derOid([0x55, 0x04, 0x0a]), derUtf8('NeoFlash TLS Test CA'))),
+    derSet(derSeq(derOid([0x55, 0x04, 0x03]), derUtf8('127.0.0.1'))),
+  );
+  const now = Date.now();
+  const validity = derSeq(
+    derUtcTime(new Date(now - 3600_000)),
+    derUtcTime(new Date(now + 48 * 3600_000)),
+  );
+  const serialBytes = crypto.randomBytes(16);
+  serialBytes[0] &= 0x7f;
+  if (serialBytes[0] === 0) serialBytes[0] = 1;
+  // v3 extension: basicConstraints (2.5.29.19) = CA:TRUE
+  const basicConstraintsExt = derSeq(
+    derOid([0x55, 0x1d, 0x13]),
+    derTlv(0x04, derSeq(Buffer.from([0x01, 0x01, 0xff]))),
+  );
+  const tbsDer = derSeq(
+    derTlv(0xa0, Buffer.from([0x02, 0x01, 0x02])),
+    derTlv(0x02, serialBytes),
+    sigAlg,
+    nameDer,
+    validity,
+    nameDer,
+    spkiDer,
+    derTlv(0xa3, derSeq(basicConstraintsExt)),
+  );
+  const sig = crypto.sign('sha256', tbsDer, privateKey);
+  const certDerBuf = derSeq(
+    tbsDer,
+    sigAlg,
+    derTlv(0x03, Buffer.concat([Buffer.from([0x00]), sig])),
+  );
+  const b64Lines = certDerBuf.toString('base64').match(/.{1,64}/g).join('\n');
+  const certPem = `-----BEGIN CERTIFICATE-----\n${b64Lines}\n-----END CERTIFICATE-----\n`;
+  return { keyPem, certPem, certDer: new Uint8Array(certDerBuf) };
+}
+
 // ============================================================================
 // 1. Socket, SecureSocket, and XMLSocket over Real RFC 6455 ws:// & TLS wss://
 // ============================================================================
@@ -685,20 +758,12 @@ test('Area 8 Conformance 1: Socket, SecureSocket, and XMLSocket over real loopba
   const wasm = await loadWasmRuntime();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nf-area8-tls-'));
 
-  // Generate real RSA 2048 X.509 certificate + key via system openssl for TLS wss:// server
-  const opensslBin = findOpensslBinary();
+  // Generate real RSA 2048 X.509 certificate + key via built-in node:crypto for TLS wss:// server
   const keyPemPath = path.join(tmpDir, 'server.key');
   const certPemPath = path.join(tmpDir, 'server.crt');
-  const certDerPath = path.join(tmpDir, 'server.der');
-  execFileSync(opensslBin, [
-    'req', '-x509', '-nodes', '-newkey', 'rsa:2048',
-    '-keyout', keyPemPath,
-    '-out', certPemPath,
-    '-days', '2',
-    '-subj', '/CN=127.0.0.1/O=NeoFlash TLS Test CA/C=US',
-  ], { stdio: 'ignore' });
-  execFileSync(opensslBin, ['x509', '-in', certPemPath, '-outform', 'DER', '-out', certDerPath], { stdio: 'ignore' });
-  const serverCertDer = new Uint8Array(fs.readFileSync(certDerPath));
+  const { keyPem, certPem, certDer: serverCertDer } = generateSelfSignedRsaTestCert();
+  fs.writeFileSync(keyPemPath, keyPem);
+  fs.writeFileSync(certPemPath, certPem);
 
   // 1) Plain ws:// binary + XML server
   const wsHttpServer = http.createServer();
@@ -1877,9 +1942,9 @@ async function startSharedObjectRelay(defer, origins, store) {
   const stop = async () => {
     try { relay.stdout?.destroy(); } catch (_) {}
     if (relay.pid && relay.exitCode === null && relay.signalCode === null) {
-      try { relay.kill('SIGTERM'); } catch (_) {}
+      killProcessTree(relay, 'SIGTERM');
       const killTimer = setTimeout(() => {
-        try { relay.kill('SIGKILL'); } catch (_) {}
+        killProcessTree(relay, 'SIGKILL');
       }, 1500);
       killTimer.unref?.();
       await Promise.race([
@@ -2472,9 +2537,9 @@ test('Area 8 Conformance 5: Headless Chrome end-to-end verification (Browser Web
     try { cdpWs?.close(); } catch (_) {}
     try { chromeProc.stderr?.destroy(); } catch (_) {}
     if (chromeProc.exitCode === null && chromeProc.signalCode === null) {
-      try { chromeProc.kill('SIGTERM'); } catch (_) {}
+      killProcessTree(chromeProc, 'SIGTERM');
       const killTimer = setTimeout(() => {
-        try { chromeProc.kill('SIGKILL'); } catch (_) {}
+        killProcessTree(chromeProc, 'SIGKILL');
       }, 2000);
       killTimer.unref?.();
       await Promise.race([

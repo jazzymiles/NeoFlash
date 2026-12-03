@@ -28,6 +28,7 @@ const {
   findCargoBinary,
   cargoSubprocessEnv,
   findChromeBinary,
+  killProcessTree,
 } = require('../../scripts/test-cargo.cjs');
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -1759,11 +1760,11 @@ test('T-460 Headless Chrome E2E: Self-worker Web Worker + SharedArrayBuffer Byte
     );
   } finally {
     cdp?.close();
-    try { chromeProc.kill('SIGTERM'); } catch (_) {}
+    killProcessTree(chromeProc, 'SIGTERM');
     if (chromeProc.exitCode === null) {
       await new Promise(resolve => {
         const tmr = setTimeout(() => {
-          try { chromeProc.kill('SIGKILL'); } catch (_) {}
+          killProcessTree(chromeProc, 'SIGKILL');
           resolve();
         }, 1500);
         tmr.unref?.();

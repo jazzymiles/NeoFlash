@@ -1,20 +1,63 @@
 // Harness protocol checks using tiny fake tools; no Rust builds or WASM required.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+const { homedir, tmpdir } = require('node:os');
+const { join, resolve } = require('node:path');
 const { runCargo } = require('../test-cargo.cjs');
+
+let winShimTemplate = null;
+function ensureWinShimTemplate() {
+  if (winShimTemplate && fs.existsSync(winShimTemplate)) return winShimTemplate;
+  const dir = fs.mkdtempSync(join(tmpdir(), 'neoflash-win-shim-'));
+  process.once('exit', () => {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  const srcPath = join(dir, 'shim.rs');
+  const exePath = join(dir, 'shim.exe');
+  fs.writeFileSync(srcPath, `
+fn main() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let script = exe.with_extension("cjs");
+    let status = std::process::Command::new(env!("TEST_NODE_EXEC"))
+        .arg(&script)
+        .args(std::env::args_os().skip(1))
+        .status()
+        .expect("spawn node");
+    std::process::exit(status.code().unwrap_or(1));
+}
+`);
+  const home = process.env.USERPROFILE || homedir();
+  const localRustc = resolve(home, '.cargo', 'bin', 'rustc.exe');
+  const rustc = fs.existsSync(localRustc) ? localRustc : 'rustc';
+  execFileSync(rustc, [srcPath, '-o', exePath], {
+    env: { ...process.env, TEST_NODE_EXEC: process.execPath },
+    stdio: 'inherit',
+  });
+  winShimTemplate = exePath;
+  return winShimTemplate;
+}
+
+function writeExecutableScript(basePath, scriptBody) {
+  if (process.platform === 'win32') {
+    const exePath = `${basePath}.exe`;
+    const cjsPath = `${basePath}.cjs`;
+    fs.copyFileSync(ensureWinShimTemplate(), exePath);
+    fs.writeFileSync(cjsPath, scriptBody);
+    return exePath;
+  }
+  fs.writeFileSync(basePath, `#!/usr/bin/env node\n${scriptBody}`, { mode: 0o755 });
+  return basePath;
+}
 
 function fixture(t) {
   const root = fs.mkdtempSync(join(tmpdir(), 'neoflash-test-cargo-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const cargo = join(root, 'fake-cargo');
-  const executable = join(root, 'separate target', 'actual tool');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const log = join(root, 'calls.jsonl');
   fs.mkdirSync(join(root, 'separate target'));
   fs.mkdirSync(join(root, 'cargo-home'));
-  fs.writeFileSync(cargo, `#!/usr/bin/env node
+  const cargo = writeExecutableScript(join(root, 'fake-cargo'), `
 const fs = require('node:fs');
 const args = process.argv.slice(2), input = fs.readFileSync(0, 'utf8');
 fs.appendFileSync(process.env.TEST_CARGO_LOG, JSON.stringify({args,input})+'\\n');
@@ -28,13 +71,13 @@ if (!process.env.TEST_MISSING_ARTIFACT) {
   console.log(JSON.stringify({reason:'compiler-artifact',target:{name:'unrelated',kind:['bin']},executable:'/not-the-tool'}));
   console.log(JSON.stringify({reason:'compiler-artifact',target:{name,kind:[example?'example':'bin']},executable:process.env.TEST_EXECUTABLE}));
 }
-`, { mode: 0o755 });
-  fs.writeFileSync(executable, `#!/usr/bin/env node
+`);
+  const executable = writeExecutableScript(join(root, 'separate target', 'actual tool'), `
 const fs = require('node:fs');
-process.stdout.write(JSON.stringify({args:process.argv.slice(2),input:fs.readFileSync(0,'utf8'),cwd:process.cwd(),marker:process.env.TEST_MARKER,
+process.stdout.write(JSON.stringify({args:process.argv.slice(2),input:fs.readFileSync(0,'utf8'),cwd:fs.realpathSync(process.cwd()),marker:process.env.TEST_MARKER,
   deployment:process.env.TEST_REPORT_DEPLOYMENT?process.env.MACOSX_DEPLOYMENT_TARGET:undefined}));
 if (process.argv.includes('--fail')) { process.stderr.write('application failure\\n'); process.exit(23); }
-`, { mode: 0o755 });
+`);
   const env = { ...process.env, CARGO_HOME: join(root, 'cargo-home'),
     TEST_CARGO_LOG: log, TEST_EXECUTABLE: executable, TEST_MARKER: 'retained' };
   // Keep these tests native regardless of the developer's normal Rust flags.
