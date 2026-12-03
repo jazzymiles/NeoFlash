@@ -214,7 +214,7 @@ def write_icon_composer(path: Path) -> None:
         f'{circle(dot_r)}"/>'
         "</svg>\n"
     )
-    (path / "Assets" / "mark.svg").write_text(svg)
+    (path / "Assets" / "mark.svg").write_text(svg, encoding="utf-8")
     doc = {
         "fill-specializations": [
             {"value": {"linear-gradient": [srgb_string(LIGHT["plate_top"]), srgb_string(LIGHT["plate_bottom"])]}},
@@ -243,7 +243,7 @@ def write_icon_composer(path: Path) -> None:
         ],
         "supported-platforms": {"squares": ["macOS"]},
     }
-    (path / "icon.json").write_text(json.dumps(doc, indent=2) + "\n")
+    (path / "icon.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> int:

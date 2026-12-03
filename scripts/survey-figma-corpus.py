@@ -151,7 +151,7 @@ def main() -> None:
             if args.out:
                 out_file = args.out / f"doc_{idx:03d}.json"
                 out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_text(inspect_run.stdout or inspect_run.stderr)
+                out_file.write_text(inspect_run.stdout or inspect_run.stderr, encoding="utf-8")
 
             if inspect_run.returncode != 0:
                 total_elapsed += inspect_dt

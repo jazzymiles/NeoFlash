@@ -25,6 +25,7 @@ def corpus_path(relative):
 def run_importer(binary, *args):
     return subprocess.run(
         [str(binary), *map(str, args)], cwd=ROOT, text=True,
+        encoding="utf-8", errors="replace",
         capture_output=True, timeout=30, check=False,
     )
 
@@ -36,7 +37,7 @@ def main():
     parser.add_argument("--importer", type=Path,
                         help="use an already built CLI instead of cargo build")
     args = parser.parse_args()
-    manifest = json.loads((CORPUS / "manifest.json").read_text())
+    manifest = json.loads((CORPUS / "manifest.json").read_text(encoding="utf-8"))
     if manifest["schema_version"] != 1:
         raise ValueError("Unsupported corpus manifest version")
     seen = set()
@@ -69,13 +70,15 @@ def main():
     if args.importer:
         binary = args.importer.resolve()
     else:
-        cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+        cargo_exe = "cargo.exe" if os.name == "nt" else "cargo"
+        cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / cargo_exe)
         subprocess.run([cargo, "build", "--locked", "-p", "neoflash-import"],
                        cwd=ROOT, check=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         if not target.is_absolute():
             target = ROOT / target
-        binary = target / "debug/neoflash-import"
+        importer_exe = "neoflash-import.exe" if os.name == "nt" else "neoflash-import"
+        binary = target / "debug" / importer_exe
     reports = ROOT / "target/fla-corpus/reports"
     reports.mkdir(parents=True, exist_ok=True)
     summary = []
@@ -92,7 +95,7 @@ def main():
             if result.returncode:
                 raise ValueError(f"{case_id}: inspect failed: {result.stderr.strip()}")
             report = json.loads(result.stdout)
-            (reports / f"{case_id}.json").write_text(result.stdout)
+            (reports / f"{case_id}.json").write_text(result.stdout, encoding="utf-8")
             expected = case["expected"]
             for key in ("format", "can_import"):
                 if report[key] != expected[key]:
@@ -110,8 +113,8 @@ def main():
             if expected["can_import"]:
                 if conversion.returncode or not output.is_file():
                     raise ValueError(f"{case_id}: expected import: {conversion.stderr.strip()}")
-                actual = json.loads(output.read_text())
-                native = json.loads(corpus_path(case["native_project"]).read_text())
+                actual = json.loads(output.read_text(encoding="utf-8"))
+                native = json.loads(corpus_path(case["native_project"]).read_text(encoding="utf-8"))
                 if actual != native:
                     raise ValueError(f"{case_id}: imported document differs from checked-in native project")
                 if report["statistics"] != expected["statistics"]:
@@ -138,7 +141,7 @@ def main():
     for item in manifest["files"]:
         if hashlib.sha256(corpus_path(item["path"]).read_bytes()).hexdigest() != item["sha256"]:
             raise ValueError(f"Importer changed source file: {item['path']}")
-    (reports / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (reports / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Passed {len(summary)} cases. Reports: {reports.relative_to(ROOT)}")
     return 0
 

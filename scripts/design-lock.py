@@ -64,13 +64,13 @@ def main() -> int:
                 sort_keys=True,
             )
             + "\n"
-        )
+        , encoding="utf-8")
         print(f"design lock written: {len(current)} files")
         return 0
     if not LOCK.exists():
         print("design lock missing: interface/design-system/DESIGN-LOCK.json", file=sys.stderr)
         return 1
-    pinned = json.loads(LOCK.read_text())["files"]
+    pinned = json.loads(LOCK.read_text(encoding="utf-8"))["files"]
     changed = sorted(p for p in current if pinned.get(p) != current[p] and p in pinned)
     added = sorted(p for p in current if p not in pinned)
     removed = sorted(p for p in pinned if p not in current)

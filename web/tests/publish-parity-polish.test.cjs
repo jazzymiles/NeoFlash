@@ -5,29 +5,23 @@ const http = require('node:http');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 
+const {
+  targetDebugBin,
+  findCargoBinary,
+  cargoSubprocessEnv,
+  findChromeBinary,
+} = require('../../scripts/test-cargo.cjs');
+
 const repoRoot = path.resolve(__dirname, '../..');
 const runtimeDir = path.join(repoRoot, 'target/web-runtime');
-const exportBin = path.join(repoRoot, 'target/debug/neoflash-export');
-
-function findChromeBinary() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    'google-chrome',
-    'chromium',
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    if (bin.startsWith('/') && fs.existsSync(bin)) return bin;
-  }
-  return null;
-}
+const exportBin = targetDebugBin(repoRoot, 'neoflash-export');
 
 function ensureExportBinary() {
   if (fs.existsSync(exportBin)) return exportBin;
-  execFileSync('cargo', ['build', '--locked', '-p', 'neoflash-export', '--bin', 'neoflash-export'], {
+  execFileSync(findCargoBinary(), ['build', '--locked', '-p', 'neoflash-export', '--bin', 'neoflash-export'], {
     cwd: repoRoot,
     stdio: 'inherit',
+    env: cargoSubprocessEnv(),
   });
   return exportBin;
 }

@@ -10,7 +10,7 @@ pub(crate) fn set_win32_physical_dock_query(active: bool) {
     WIN32_PHYSICAL_DOCK_QUERY.store(active, Ordering::Relaxed);
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(any(test, not(target_os = "windows")), allow(dead_code))]
 pub(crate) fn is_win32_physical_dock_query() -> bool {
     WIN32_PHYSICAL_DOCK_QUERY.load(Ordering::Relaxed)
 }

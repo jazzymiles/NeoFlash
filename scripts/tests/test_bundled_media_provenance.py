@@ -197,9 +197,9 @@ class BundledMediaProvenanceTests(unittest.TestCase):
             binary = media / "bin" / "ffmpeg"
             binary.write_bytes(b"fixture-ffmpeg-after-codesign")
             provenance.refresh_staged_hashes(media)
-            sbom = json.loads((media / "provenance" / "media-sbom.json").read_text())
+            sbom = json.loads((media / "provenance" / "media-sbom.json").read_text(encoding="utf-8"))
             self.assertEqual(sbom["executables"][0]["sha256"], digest(binary))
-            self.assertIn(digest(binary), (media / "provenance" / "SHA256SUMS.txt").read_text())
+            self.assertIn(digest(binary), (media / "provenance" / "SHA256SUMS.txt").read_text(encoding="utf-8"))
             output = base / "signed-source"
             report = provenance.build_provenance(
                 media_root=media,
@@ -210,7 +210,7 @@ class BundledMediaProvenanceTests(unittest.TestCase):
                 allow_download=True,
             )
             self.assertTrue(report["release_ready"], report["missing"])
-            manifest = json.loads((output / "manifest.json").read_text())
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 manifest["components"][0]["staged_files"][0]["sha256"],
                 digest(binary),

@@ -53,9 +53,21 @@ class PortablePackageError(RuntimeError):
     """The requested portable package cannot be proven complete."""
 
 
+def fs_path(path: Path) -> Path:
+    resolved = path.resolve()
+    if os.name != "nt":
+        return resolved
+    raw = str(resolved)
+    if raw.startswith("\\\\?\\"):
+        return resolved
+    if raw.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + raw[2:])
+    return Path("\\\\?\\" + raw)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with fs_path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -1593,9 +1605,10 @@ def validate_source_archive(path: Path) -> dict[str, Any]:
 
 
 def copy_tree_exact(source: Path, destination: Path) -> None:
-    if not source.is_dir():
+    src_fs = fs_path(source)
+    if not src_fs.is_dir():
         raise PortablePackageError(f"required directory does not exist: {source}")
-    shutil.copytree(source, destination, copy_function=shutil.copy2)
+    shutil.copytree(src_fs, fs_path(destination), copy_function=shutil.copy2)
 
 
 def validate_media_source_pair(
@@ -1612,9 +1625,10 @@ def validate_media_source_pair(
 
 
 def stage_package(args: argparse.Namespace) -> None:
-    if args.stage_dir.exists():
-        shutil.rmtree(args.stage_dir)
-    args.stage_dir.mkdir(parents=True)
+    stage_fs = fs_path(args.stage_dir)
+    if stage_fs.exists():
+        shutil.rmtree(stage_fs)
+    stage_fs.mkdir(parents=True)
 
     check_binary_magic(args.executable, args.platform, "NeoFlash executable")
     if args.platform == "windows-x64":
@@ -1830,6 +1844,8 @@ def _normalized_archive_file_mode(path: Path) -> int:
 
 def deterministic_zip(stage_dir: Path, archive_path: Path, root_name: str) -> None:
     root_name = safe_archive_root(root_name)
+    stage_dir = fs_path(stage_dir)
+    archive_path = fs_path(archive_path)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     temp = archive_path.with_suffix(archive_path.suffix + ".tmp")
     if temp.exists():
@@ -1851,6 +1867,8 @@ def deterministic_zip(stage_dir: Path, archive_path: Path, root_name: str) -> No
 
 def deterministic_tar_gz(stage_dir: Path, archive_path: Path, root_name: str) -> None:
     root_name = safe_archive_root(root_name)
+    stage_dir = fs_path(stage_dir)
+    archive_path = fs_path(archive_path)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     temp = archive_path.with_suffix(archive_path.suffix + ".tmp")
     if temp.exists():

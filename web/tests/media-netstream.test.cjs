@@ -8,9 +8,16 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync, spawn } = require('node:child_process');
 
+const {
+  targetDebugBin,
+  findCargoBinary,
+  cargoSubprocessEnv,
+  findChromeBinary,
+} = require('../../scripts/test-cargo.cjs');
+
 const repoRoot = path.resolve(__dirname, '../..');
 const runtimeDir = path.join(repoRoot, 'target/web-runtime');
-const exportBin = path.join(repoRoot, 'target/debug/neoflash-export');
+const exportBin = targetDebugBin(repoRoot, 'neoflash-export');
 
 const Events = require('../events.js');
 const Binary = require('../byte-array.js');
@@ -19,30 +26,6 @@ const AudioFormats = require('../audio-formats.js');
 const Audio = require('../audio.js');
 const Video = require('../video.js');
 
-function findCargoBinary() {
-  const homeCargo = path.join(process.env.HOME || '', '.cargo/bin/cargo');
-  if (process.env.CARGO) return process.env.CARGO;
-  if (fs.existsSync(homeCargo)) return homeCargo;
-  return 'cargo';
-}
-
-function findChromeBinary() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/snap/bin/chromium',
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    if (bin.startsWith('/') && fs.existsSync(bin)) return bin;
-  }
-  return null;
-}
-
 let exportBuiltOnce = false;
 function ensureFreshExportBinary() {
   if (exportBuiltOnce && fs.existsSync(exportBin)) return exportBin;
@@ -50,10 +33,7 @@ function ensureFreshExportBinary() {
   execFileSync(cargo, ['build', '--quiet', '--locked', '-p', 'neoflash-export', '--bin', 'neoflash-export'], {
     cwd: repoRoot,
     stdio: 'inherit',
-    env: {
-      ...process.env,
-      PATH: `${path.join(process.env.HOME || '', '.cargo/bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
-    },
+    env: cargoSubprocessEnv(),
   });
   exportBuiltOnce = true;
   return exportBin;

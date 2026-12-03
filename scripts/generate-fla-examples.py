@@ -193,7 +193,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="import-",dir=reports) as tmp:
             temporary=Path(tmp)/"project.nflash"
             subprocess.run([str(importer),"import",str(archive),str(temporary)],check=True,capture_output=True,text=True)
-            project=json.loads(temporary.read_text())
+            project=json.loads(temporary.read_text(encoding="utf-8"))
             if len(project["symbols"]) != case["symbol_count"]:
                 raise RuntimeError("Symbol count changed")
             root=next(s for s in project["symbols"] if s["id"]==project["root"])
@@ -205,8 +205,8 @@ def main():
             if any(s["script"]["language"] != case["language"] for s in scripts):
                 raise RuntimeError("Script language changed")
             native.write_bytes(temporary.read_bytes())
-        (reports/(case["id"]+"-archive.json")).write_text(json.dumps(report,indent=2)+"\n")
-        (reports/(case["id"]+"-directory.json")).write_text(json.dumps(directory_report,indent=2)+"\n")
+        (reports/(case["id"]+"-archive.json")).write_text(json.dumps(report,indent=2)+"\n", encoding="utf-8")
+        (reports/(case["id"]+"-directory.json")).write_text(json.dumps(directory_report,indent=2)+"\n", encoding="utf-8")
         records=[]
         for path in sorted(folder.rglob("*")):
             if path.is_file():
@@ -215,7 +215,7 @@ def main():
         entries.append({**case,"source_kind":"neoflash-authored-synthetic-xfl","license":"MIT OR Apache-2.0","can_import":True,"fla":str(archive.relative_to(DEST)),"xfl":str(xfl.relative_to(DEST)),"native":str(native.relative_to(DEST)),"files":records})
         print(f"{case['id']}: XFL + ZIP accepted, {case['symbol_count']} symbols, {case['root_frames']} frames, {case['script_count']} scripts")
     metadata={"schema_version":1,"generator":"scripts/generate-fla-examples.py","notice":"Original NeoFlash fixture content. FLA files are deterministic synthetic ZIP/XFL packages, not files saved by Adobe Flash or historical binary FLA.","cases":entries}
-    (DEST/"metadata.json").write_text(json.dumps(metadata,indent=2)+"\n")
+    (DEST/"metadata.json").write_text(json.dumps(metadata,indent=2)+"\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

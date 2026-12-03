@@ -48,7 +48,7 @@ BEHAVIORAL_PARITY_BASIS = (
 
 
 def save(path, value):
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def digest(path):
@@ -123,7 +123,7 @@ def plan_scene_frames(
 
 def case_inputs(folder):
     if folder is None:
-        for case in json.loads((CORPUS / "manifest.json").read_text())["cases"]:
+        for case in json.loads((CORPUS / "manifest.json").read_text(encoding="utf-8"))["cases"]:
             yield case["id"], CORPUS / case["path"], True
     else:
         for source in sorted(folder.rglob("*")):
@@ -186,11 +186,11 @@ def prepare(destination, folder):
         if marker.stat().st_size:
             inputs.append("\t".join((case_id, marker.relative_to(case).as_posix(), row["capture_token"])))
         else:
-            (case / "complete.txt").write_text("empty input")
+            (case / "complete.txt").write_text("empty input", encoding="utf-8")
         rows.append(row)
     if not rows:
         raise ValueError("No FLA inputs found")
-    (destination / "inputs.tsv").write_text("\n".join(inputs) + "\n")
+    (destination / "inputs.tsv").write_text("\n".join(inputs) + "\n", encoding="utf-8")
     save(destination / "inputs.json", rows)
     shutil.copyfile(JSFL, destination / "corpus.jsfl")
     print(f"Prepared {len(rows)} cases. Run {destination / 'corpus.jsfl'} in Animate.")
@@ -229,10 +229,10 @@ def behavior(case, source, cli):
     if (digest(movie), digest(expected), digest(config)) != (
             oracle["movie_sha256"], oracle["expected_sha256"], oracle["config_sha256"]):
         raise ValueError("Companion movie, trace or playback settings changed")
-    settings = tomllib.loads(config.read_text())
+    settings = tomllib.loads(config.read_text(encoding="utf-8"))
     ticks = settings.get("num_frames", settings.get("num_ticks"))
     result = helper(cli, "playback", movie, ticks)
-    lines = expected.read_text().splitlines()
+    lines = expected.read_text(encoding="utf-8").splitlines()
     match = result["traces"] == lines
     return {"status": "match" if match and not result["diagnostics"] else "difference",
             "subject": "original companion SWF", "reference": "pinned Flash Player trace",
@@ -369,7 +369,7 @@ def compare_case(
             if frame_mode == "sampled"
             else f"native-result-{frame_mode}-{max_frames_per_scene}.json"
         )
-        cache = json.loads(cached.read_text()) if cached.is_file() else {}
+        cache = json.loads(cached.read_text(encoding="utf-8")) if cached.is_file() else {}
         signature = [CACHE_SCHEMA, helper_hash, source["source_sha256"]]
         if frame_mode != "sampled":
             signature.extend([frame_mode, int(max_frames_per_scene)])
@@ -420,7 +420,7 @@ def compare_case(
         }
         return row
     mark = case / "complete.txt"
-    adobe = mark.read_text().strip() if mark.is_file() else "Adobe capture missing"
+    adobe = mark.read_text(encoding="utf-8").strip() if mark.is_file() else "Adobe capture missing"
     if adobe != source["capture_token"]:
         if adobe not in ("Adobe capture missing", "empty input", "in progress") and not adobe.startswith("error:"):
             raise ValueError("Adobe capture belongs to a different source or capture command")
@@ -435,13 +435,13 @@ def compare_case(
         row["scripted_playback"] = build_scripted_playback(native, row["behavior"])
         row["behavioral_parity"] = build_behavioral_parity(native, row["behavior"])
         return row
-    stage_fields = (case / "stage.tsv").read_text().strip().split("\t")
+    stage_fields = (case / "stage.tsv").read_text(encoding="utf-8").strip().split("\t")
     stage = list(map(float, stage_fields[:3]))
     background = stage_fields[3].lower()
-    adobe_scenes = [list(map(int, line.split("\t"))) for line in (case / "scenes.tsv").read_text().splitlines()]
+    adobe_scenes = [list(map(int, line.split("\t"))) for line in (case / "scenes.tsv").read_text(encoding="utf-8").splitlines()]
     same_lengths = [scene[0] for scene in native["scenes"]] == [scene[0] for scene in adobe_scenes]
     stage_equal = native["stage"] == stage and same_lengths
-    row["adobe_host"] = (case / "host.txt").read_text().strip()
+    row["adobe_host"] = (case / "host.txt").read_text(encoding="utf-8").strip()
     row["editable"] = {"status": "stage match" if stage_equal else "stage difference",
                        "adobe_stage": stage, "adobe_background": background,
                        "background_equal": background == native["background"], "native": native,
@@ -513,7 +513,7 @@ def compare(
 ):
     if frame_mode not in FRAME_MODES:
         raise ValueError(f"Unsupported frame_mode {frame_mode!r}; expected one of {FRAME_MODES}")
-    sources = json.loads((destination / "inputs.json").read_text())
+    sources = json.loads((destination / "inputs.json").read_text(encoding="utf-8"))
     recipe_hash = digest(destination / "corpus.jsfl")
     if any(row["capture_token"] != ":".join((row["id"], row["source_sha256"], recipe_hash)) for row in sources):
         raise ValueError("Prepared input or Adobe capture command changed; prepare a fresh evidence directory")
@@ -523,7 +523,7 @@ def compare(
         if frame_mode == "sampled"
         else f"unique keyframe starts, tween midpoints, middle and last frame per scene (bounded to {max_frames_per_scene}), zero-based, transparent stage"
     )
-    report = {"adobe_host": host.read_text().strip() if host.is_file() else None,
+    report = {"adobe_host": host.read_text(encoding="utf-8").strip() if host.is_file() else None,
               "frame_mode": frame_mode,
               "max_frames_per_scene": int(max_frames_per_scene),
               "frame_basis": frame_basis,
@@ -603,11 +603,11 @@ def companion_stage(movie, fla, directory, capture, importer):
     receipt = directory / "complete.txt"
     if not stage_file.is_file() or not scene_file.is_file():
         return {"status": "Adobe capture unavailable"}
-    if (not capture or not receipt.is_file() or receipt.read_text().strip() != capture["capture_token"]
+    if (not capture or not receipt.is_file() or receipt.read_text(encoding="utf-8").strip() != capture["capture_token"]
             or digest(fla) != capture["source_sha256"]):
         return {"status": "stale or incomplete Adobe capture"}
-    stage_fields = stage_file.read_text().strip().split("\t")
-    total_frames = sum(int(line.split("\t")[0]) for line in scene_file.read_text().splitlines())
+    stage_fields = stage_file.read_text(encoding="utf-8").strip().split("\t")
+    total_frames = sum(int(line.split("\t")[0]) for line in scene_file.read_text(encoding="utf-8").splitlines())
     adobe_stage = [*map(float, stage_fields[:3]), total_frames]
     try:
         # Inspection does not execute the original movie's bytecode.
@@ -622,7 +622,7 @@ def companion_stage(movie, fla, directory, capture, importer):
 
 def inventory(folder, destination, importer=None, adobe=None):
     sources = {}
-    captures = {row["id"]: row for row in json.loads((adobe / "inputs.json").read_text())} if adobe else {}
+    captures = {row["id"]: row for row in json.loads((adobe / "inputs.json").read_text(encoding="utf-8"))} if adobe else {}
     for p in folder.rglob("*"):
         if p.is_file() and p.suffix.lower() == ".fla":
             sources.setdefault((p.parent, p.stem.casefold()), []).append(p)

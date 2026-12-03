@@ -31,7 +31,7 @@ def git(root, *args):
 
 
 def methodology(root, revision=None):
-    raw = git(root, "show", f"{revision}:docs/progress/methodology.json") if revision else (root / "docs/progress/methodology.json").read_text()
+    raw = git(root, "show", f"{revision}:docs/progress/methodology.json") if revision else (root / "docs/progress/methodology.json").read_text(encoding="utf-8")
     version = json.loads(raw)["version"]
     if type(version) is not int or version < 1:
         raise ValueError("Methodology version must be a positive integer")
@@ -46,7 +46,7 @@ def read_inventory(root, revision=None):
         path = f"docs/progress/{name}"
         if files is not None and path not in files:
             raise ValueError(f"Incomplete historical inventory at {revision}")
-        content = git(root, "show", f"{revision}:{path}") if revision else (root / path).read_text()
+        content = git(root, "show", f"{revision}:{path}") if revision else (root / path).read_text(encoding="utf-8")
         data = json.loads(content)
         if data.get("schemaVersion") != 1:
             raise ValueError(f"{path}: unsupported schemaVersion")
@@ -288,7 +288,7 @@ def reports(root, categories, features, write=False):
         REPORT_END,
     ])
     readme_path = root / "README.md"
-    readme = readme_path.read_text()
+    readme = readme_path.read_text(encoding="utf-8")
     if REPORT_START not in readme or REPORT_END not in readme:
         raise ValueError("README needs progress:start and progress:end markers")
     before, rest = readme.split(REPORT_START, 1)
@@ -307,12 +307,12 @@ def reports(root, categories, features, write=False):
     audit_path = root / "docs/progress/ACTIONSCRIPT.md"
     audit_report = catalog_report(catalog, targets)
     if write:
-        readme_path.write_text(updated)
-        detail_path.write_text(details)
-        audit_path.write_text(audit_report)
-    elif readme != updated or not detail_path.exists() or detail_path.read_text() != details:
+        readme_path.write_text(updated, encoding="utf-8")
+        detail_path.write_text(details, encoding="utf-8")
+        audit_path.write_text(audit_report, encoding="utf-8")
+    elif readme != updated or not detail_path.exists() or detail_path.read_text(encoding="utf-8") != details:
         raise ValueError("Progress reports are stale: python3 scripts/progress.py --write-reports")
-    elif not audit_path.exists() or audit_path.read_text() != audit_report:
+    elif not audit_path.exists() or audit_path.read_text(encoding="utf-8") != audit_report:
         raise ValueError("ActionScript report is stale: python3 scripts/progress.py --write-reports")
 
 
@@ -405,11 +405,11 @@ def build(root, output, revision):
     for name in ("index.html", "history.html", "style.css", "app.js"):
         # Source and evidence links always describe the same immutable revision.
         content = git(root, "show", f"{revision}:web/progress/{name}")
-        (output / name).write_text(content + "\n")
-    (output / "progress.html").write_text((output / "index.html").read_text())
-    (output / ".nojekyll").write_text("")
-    (output / "progress.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    (output / "history.json").write_text(json.dumps(data["history"], ensure_ascii=False, indent=2) + "\n")
+        (output / name).write_text(content + "\n", encoding="utf-8")
+    (output / "progress.html").write_text((output / "index.html").read_text(encoding="utf-8"), encoding="utf-8")
+    (output / ".nojekyll").write_text("", encoding="utf-8")
+    (output / "progress.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (output / "history.json").write_text(json.dumps(data["history"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return data
 
 

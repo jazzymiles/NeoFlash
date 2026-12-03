@@ -180,15 +180,30 @@ function findChromeBinary() {
     return override;
   }
 
-  const staticCandidates = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/snap/bin/chromium',
-  ];
+  const staticCandidates = process.platform === 'win32'
+    ? [
+        process.env.PROGRAMFILES,
+        process.env['PROGRAMFILES(X86)'],
+        process.env.LOCALAPPDATA,
+        'C:\\Program Files',
+        'C:\\Program Files (x86)',
+      ]
+        .filter(Boolean)
+        .flatMap((base) => [
+          path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          path.join(base, 'Chromium', 'Application', 'chrome.exe'),
+          path.join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        ])
+    : [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/usr/bin/google-chrome',
+        '/usr/bin/google-chrome-stable',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        '/snap/bin/chromium',
+      ];
   for (const candidate of staticCandidates) {
     if (fs.existsSync(candidate)) {
       return candidate;
@@ -196,8 +211,11 @@ function findChromeBinary() {
   }
 
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const pathExes = process.platform === 'win32'
+    ? ['chrome.exe', 'chromium.exe', 'msedge.exe']
+    : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome'];
   for (const dir of pathDirs) {
-    for (const exe of ['google-chrome', 'chromium', 'chromium-browser', 'chrome']) {
+    for (const exe of pathExes) {
       const candidate = path.join(dir, exe);
       if (fs.existsSync(candidate)) {
         return candidate;
@@ -208,6 +226,7 @@ function findChromeBinary() {
   const pwCaches = [
     path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
     path.join(os.homedir(), '.cache', 'ms-playwright'),
+    ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'ms-playwright')] : []),
   ];
   for (const cacheDir of pwCaches) {
     if (!fs.existsSync(cacheDir)) continue;
@@ -1131,7 +1150,7 @@ async function main() {
       ...process.env,
       NEOFLASH_PUBLISH_GATE_DIR: gateDir,
       NEOFLASH_CHECK_TIER: 'release',
-      PATH: `${path.join(os.homedir(), '.cargo', 'bin')}:${process.env.PATH || ''}`,
+      PATH: `${path.join(os.homedir(), '.cargo', 'bin')}${path.delimiter}${process.env.PATH || ''}`,
     };
     execFileSync(
       'cargo',

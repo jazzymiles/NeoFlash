@@ -3592,9 +3592,8 @@ fn t511_posix_swap_helper_rolls_back_crashing_relaunch_and_background_staging_su
 #[test]
 fn t511_b19_b20_b21_portable_user_files_pagination_and_streaming_archives() {
     use crate::updater::{
-        UPDATE_READY_ENV_VAR, apply_staged_bundle_swap, build_linux_swap_script_with_readiness,
-        extract_tar_gz_safely, extract_zip_archive_safely, inspect_zip_safety_file,
-        prepare_verified_install_with_config,
+        apply_staged_bundle_swap, extract_tar_gz_safely, extract_zip_archive_safely,
+        inspect_zip_safety_file, prepare_verified_install_with_config,
     };
 
     let dir = TempDirGuard::new("neoflash-t511-b19-b20-b21");
@@ -3717,6 +3716,7 @@ fn t511_b19_b20_b21_portable_user_files_pagination_and_streaming_archives() {
     // Also verify the real POSIX helper script preserves user files on both crash rollback and success!
     #[cfg(unix)]
     {
+        use crate::updater::{UPDATE_READY_ENV_VAR, build_linux_swap_script_with_readiness};
         use std::os::unix::fs::PermissionsExt;
         let linux_dir = dir.0.join("Apps/NeoFlashLinuxPortable");
         std::fs::create_dir_all(linux_dir.join("saved")).unwrap();

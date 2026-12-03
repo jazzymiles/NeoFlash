@@ -5,9 +5,108 @@
 const { spawnSync } = require('node:child_process');
 const { existsSync, readFileSync, realpathSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { resolve, dirname } = require('node:path');
+const { resolve, dirname, join, delimiter } = require('node:path');
 
 const executables = new Map();
+
+function exeSuffix() {
+  return process.platform === 'win32' ? '.exe' : '';
+}
+
+function targetDebugBin(repoRoot, name, env = process.env) {
+  const rawTarget = env.CARGO_TARGET_DIR;
+  const targetDir = rawTarget ? resolve(repoRoot, rawTarget) : resolve(repoRoot, 'target');
+  return resolve(targetDir, 'debug', name + exeSuffix());
+}
+
+function findCargoBinary(env = process.env) {
+  if (env.CARGO) return env.CARGO;
+  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir();
+  const suffix = exeSuffix();
+  const localCargo = resolve(home, '.cargo', 'bin', 'cargo' + suffix);
+  if (existsSync(localCargo)) return localCargo;
+  for (const dir of (env.PATH || '').split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, 'cargo' + suffix);
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'cargo';
+}
+
+function cargoSubprocessEnv(env = process.env) {
+  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir();
+  const cargoBinDir = resolve(home, '.cargo', 'bin');
+  const extraDirs = process.platform === 'win32'
+    ? [cargoBinDir]
+    : [cargoBinDir, '/opt/homebrew/bin', '/usr/local/bin'];
+  const combinedPath = [...extraDirs, env.PATH || ''].filter(Boolean).join(delimiter);
+  return { ...env, PATH: combinedPath };
+}
+
+function findChromeBinary(env = process.env) {
+  const override = env.CHROME_BIN || env.NEOFLASH_GATE_CHROME;
+  if (override && existsSync(override)) return override;
+
+  const staticCandidates = process.platform === 'win32'
+    ? [
+        env.PROGRAMFILES,
+        env['PROGRAMFILES(X86)'],
+        env.LOCALAPPDATA,
+        'C:\\Program Files',
+        'C:\\Program Files (x86)',
+      ]
+        .filter(Boolean)
+        .flatMap(base => [
+          join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          join(base, 'Chromium', 'Application', 'chrome.exe'),
+          join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        ])
+    : [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/usr/bin/google-chrome',
+        '/usr/bin/google-chrome-stable',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        '/snap/bin/chromium',
+      ];
+  for (const candidate of staticCandidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+
+  const exeNames = process.platform === 'win32'
+    ? ['chrome.exe', 'chromium.exe', 'msedge.exe']
+    : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome'];
+  for (const dir of (env.PATH || '').split(delimiter).filter(Boolean)) {
+    for (const exe of exeNames) {
+      const candidate = join(dir, exe);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function findOpensslBinary(env = process.env) {
+  if (env.OPENSSL_BIN && existsSync(env.OPENSSL_BIN)) return env.OPENSSL_BIN;
+  const exe = process.platform === 'win32' ? 'openssl.exe' : 'openssl';
+  for (const dir of (env.PATH || '').split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, exe);
+    if (existsSync(candidate)) return candidate;
+  }
+  const staticCandidates = process.platform === 'win32'
+    ? [
+        'C:\\DevTools\\git\\usr\\bin\\openssl.exe',
+        'C:\\DevTools\\git\\mingw64\\bin\\openssl.exe',
+        join(env.PROGRAMFILES || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe'),
+        join(env.PROGRAMFILES || 'C:\\Program Files', 'Git', 'mingw64', 'bin', 'openssl.exe'),
+        join(env.PROGRAMFILES || 'C:\\Program Files', 'OpenSSL-Win64', 'bin', 'openssl.exe'),
+      ]
+    : ['/usr/bin/openssl', '/opt/homebrew/bin/openssl', '/usr/local/bin/openssl'];
+  for (const candidate of staticCandidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'openssl';
+}
 
 function nativeConfig(cwd, env) {
   const directories = new Set();
@@ -122,4 +221,11 @@ function runCargo(cargo, args, options = {}) {
   return result;
 }
 
-module.exports = { runCargo };
+module.exports = {
+  runCargo,
+  targetDebugBin,
+  findCargoBinary,
+  cargoSubprocessEnv,
+  findChromeBinary,
+  findOpensslBinary,
+};

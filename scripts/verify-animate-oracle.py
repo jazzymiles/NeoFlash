@@ -31,7 +31,7 @@ def prepare(root, cli):
         shutil.copyfile(FIXTURES / filename, root / filename)
     for version in (1, 2, 3):
         stem = f"as{version}"
-        project = json.loads((FIXTURES / "nested.nflash").read_text())
+        project = json.loads((FIXTURES / "nested.nflash").read_text(encoding="utf-8"))
         project["name"] = f"Oracle-{stem}"
         project["script_language"] = f"action_script{version}"
         for frame in project["symbols"][0]["timeline"]["scripts"]:
@@ -39,7 +39,7 @@ def prepare(root, cli):
             script["language"] = project["script_language"]
             script["source"] = script["source"].replace("oracle_", f"oracle_{stem}_")
         source = root / f"{stem}.nflash"
-        source.write_text(json.dumps(project, indent=2) + "\n")
+        source.write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
         for kind, dest in (("fla", f"{stem}.fla"), ("xfl", f"{stem}.dir"), ("swf", f"{stem}.swf")):
             flags = ["--swf-target", "fp10" if version == 3 else "fp8"] if kind == "swf" else []
             editor(cli, "export", "--project", source, "--target", kind, "--out", root / dest, *flags)
@@ -82,7 +82,7 @@ def require_equal(actual, expected, name):
 
 
 def check(root, cli, temp, ffmpeg):
-    rows = (root / "author.txt").read_text().splitlines()
+    rows = (root / "author.txt").read_text(encoding="utf-8").splitlines()
     print(f"Adobe authoring host: {rows[0]}")
     require_equal(rows[1:], [f"as{v}\t{kind}\t3\t128\t72\t8\t5"
                              for v in (1, 2, 3) for kind in ("fla", "xfl")],

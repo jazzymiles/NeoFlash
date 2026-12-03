@@ -1661,14 +1661,10 @@ test('Clean-machine browser runtime loads embedded @font-face before Frame 0 lay
   const { spawn } = require('node:child_process');
   const http = require('node:http');
   const os = require('node:os');
+  const { findChromeBinary } = require('../../scripts/test-cargo.cjs');
 
-  const chromeCandidates = [
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ].filter(Boolean);
-  const chromeBin = chromeCandidates.find((p) => fs.existsSync(p));
-  assert.ok(chromeBin, `Headless Chrome binary not found; checked ${chromeCandidates.join(', ')}`);
+  const chromeBin = findChromeBinary();
+  assert.ok(chromeBin, 'Headless Chrome binary not found');
 
   const interBytes = fs.readFileSync(
     path.resolve(__dirname, '../../crates/neoflash-ui/assets/fonts/Inter-Regular.ttf')

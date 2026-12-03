@@ -24,7 +24,7 @@ class CaptureProvenanceTests(unittest.TestCase):
                 "source_sha256": corpus.digest(staged),
                 "capture_token": "case:new-input:recipe",
             }
-            (case / "complete.txt").write_text("case:old-input:recipe")
+            (case / "complete.txt").write_text("case:old-input:recipe", encoding="utf-8")
             with patch.object(corpus, "helper", return_value={"scenes": []}):
                 with self.assertRaisesRegex(ValueError, "different source"):
                     corpus.compare_case(case, source, Path("unused"), "helper hash")
@@ -36,25 +36,25 @@ class CaptureProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             tool = root / "helper"
-            tool.write_text("first build")
+            tool.write_text("first build", encoding="utf-8")
             recipe = root / "corpus.jsfl"
-            recipe.write_text("capture command")
+            recipe.write_text("capture command", encoding="utf-8")
             source = {
                 "id": "case",
                 "source_sha256": "source",
                 "capture_token": "case:source:" + corpus.digest(recipe),
             }
-            (root / "inputs.json").write_text(json.dumps([source]))
+            (root / "inputs.json").write_text(json.dumps([source]), encoding="utf-8")
 
             def replace_helper(*_args, **_kwargs):
-                tool.write_text("second build")
+                tool.write_text("second build", encoding="utf-8")
                 return {"id": "case"}
 
             with patch.object(corpus, "compare_case", side_effect=replace_helper):
                 with self.assertRaisesRegex(ValueError, "changed during measurement"):
                     corpus.compare(root, tool)
             self.assertFalse((root / "comparison.json").exists())
-            recipe.write_text("changed capture command")
+            recipe.write_text("changed capture command", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "capture command changed"):
                 corpus.compare(root, tool)
 
@@ -62,9 +62,9 @@ class CaptureProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             tool = root / "helper"
-            tool.write_text("stable helper binary")
+            tool.write_text("stable helper binary", encoding="utf-8")
             recipe = root / "corpus.jsfl"
-            recipe.write_text("t.currentFrame = f; doc.exportPNG(out, true, true);")
+            recipe.write_text("t.currentFrame = f; doc.exportPNG(out, true, true);", encoding="utf-8")
 
             case = root / "nested-mc-case"
             (case / "source").mkdir(parents=True)
@@ -73,10 +73,10 @@ class CaptureProvenanceTests(unittest.TestCase):
             src_sha = corpus.digest(staged)
             token = f"nested-mc-case:{src_sha}:{corpus.digest(recipe)}"
 
-            (case / "complete.txt").write_text(token)
-            (case / "host.txt").write_text("Adobe Animate 24.0")
-            (case / "stage.tsv").write_text("320\t240\t24\t#112233\n")
-            (case / "scenes.tsv").write_text("48\t2\t3\t0\t1\n")
+            (case / "complete.txt").write_text(token, encoding="utf-8")
+            (case / "host.txt").write_text("Adobe Animate 24.0", encoding="utf-8")
+            (case / "stage.tsv").write_text("320\t240\t24\t#112233\n", encoding="utf-8")
+            (case / "scenes.tsv").write_text("48\t2\t3\t0\t1\n", encoding="utf-8")
             for f in (0, 23, 47):
                 (case / f"adobe-s0-f{f}.png").write_bytes(f"adobe-{f}".encode())
 
@@ -86,7 +86,7 @@ class CaptureProvenanceTests(unittest.TestCase):
                 "source_sha256": src_sha,
                 "capture_token": token,
             }
-            (root / "inputs.json").write_text(json.dumps([source]))
+            (root / "inputs.json").write_text(json.dumps([source]), encoding="utf-8")
 
             authored_payload = {
                 "evaluation_mode": "editable_stage",
@@ -167,7 +167,7 @@ class CaptureProvenanceTests(unittest.TestCase):
                 rc = corpus.compare(root, tool)
             self.assertEqual(rc, 0)
 
-            report = json.loads((root / "comparison.json").read_text())
+            report = json.loads((root / "comparison.json").read_text(encoding="utf-8"))
             self.assertEqual(report["frame_mode"], "sampled")
             self.assertEqual(report["summary"]["editable_stage"], {"exact": 1})
             self.assertEqual(
@@ -205,9 +205,9 @@ class CaptureProvenanceTests(unittest.TestCase):
             movie = case / "test.swf"
             movie.write_bytes(b"FWS\x08")
             expected = case / "output.txt"
-            expected.write_text("frame0\nframe1\n")
+            expected.write_text("frame0\nframe1\n", encoding="utf-8")
             config = case / "test.toml"
-            config.write_text("num_frames = 2\n")
+            config.write_text("num_frames = 2\n", encoding="utf-8")
 
             source = {
                 "id": "pinned-trace-case",
@@ -221,7 +221,7 @@ class CaptureProvenanceTests(unittest.TestCase):
                     "config_sha256": corpus.digest(config),
                 },
             }
-            (case / "complete.txt").write_text("Adobe capture missing")
+            (case / "complete.txt").write_text("Adobe capture missing", encoding="utf-8")
 
             def fake_helper(_cli, mode, *rest):
                 if mode == "playback":
@@ -289,9 +289,9 @@ class CaptureProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             tool = root / "helper"
-            tool.write_text("stable helper v3")
+            tool.write_text("stable helper v3", encoding="utf-8")
             recipe = root / "corpus.jsfl"
-            recipe.write_text("t.currentFrame = f; doc.exportPNG(out, true, true);")
+            recipe.write_text("t.currentFrame = f; doc.exportPNG(out, true, true);", encoding="utf-8")
 
             case = root / "motion-arc-case"
             (case / "source").mkdir(parents=True)
@@ -303,10 +303,10 @@ class CaptureProvenanceTests(unittest.TestCase):
             swf_sha = corpus.digest(companion)
             token = f"motion-arc-case:{src_sha}:{corpus.digest(recipe)}"
 
-            (case / "complete.txt").write_text(token)
-            (case / "host.txt").write_text("Adobe Animate 24.0")
-            (case / "stage.tsv").write_text("400\t300\t24\t#ffffff\n")
-            (case / "scenes.tsv").write_text("21\t1\t3\t2\t1\n")
+            (case / "complete.txt").write_text(token, encoding="utf-8")
+            (case / "host.txt").write_text("Adobe Animate 24.0", encoding="utf-8")
+            (case / "stage.tsv").write_text("400\t300\t24\t#ffffff\n", encoding="utf-8")
+            (case / "scenes.tsv").write_text("21\t1\t3\t2\t1\n", encoding="utf-8")
             for f in (0, 10, 20):
                 (case / f"adobe-s0-f{f}.png").write_bytes(f"adobe-{f}".encode())
 
@@ -320,7 +320,7 @@ class CaptureProvenanceTests(unittest.TestCase):
                     "movie_sha256": swf_sha,
                 },
             }
-            (root / "inputs.json").write_text(json.dumps([source]))
+            (root / "inputs.json").write_text(json.dumps([source]), encoding="utf-8")
 
             planned = [0, 5, 10, 15, 20]
             recorded_authored_args = []
@@ -426,7 +426,7 @@ class CaptureProvenanceTests(unittest.TestCase):
             self.assertIn("8", recorded_authored_args[0])
             self.assertIn("--companion-swf", recorded_authored_args[0])
 
-            report = json.loads((root / "comparison.json").read_text())
+            report = json.loads((root / "comparison.json").read_text(encoding="utf-8"))
             self.assertEqual(report["frame_mode"], "keyframes-and-midpoints")
             self.assertEqual(report["max_frames_per_scene"], 8)
             self.assertEqual(report["summary"]["editable_stage"], {"exact": 1})

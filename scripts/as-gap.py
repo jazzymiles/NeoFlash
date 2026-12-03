@@ -30,7 +30,7 @@ def signatures():
     for name in ["as2.json", "as2-components.json", "as2-components-supplement.json", "as3.json"]:
         path = REFERENCE / name
         if path.exists():
-            for ref in json.loads(path.read_text())["entries"]:
+            for ref in json.loads(path.read_text(encoding="utf-8"))["entries"]:
                 key = (ref["language"].upper(), ref.get("owner") or "", ref["name"], ref["kind"])
                 found.setdefault(key, ref.get("signature") or "")
     return found
@@ -50,9 +50,9 @@ def main():
     parser.add_argument("--limit", type=int, default=400)
     args = parser.parse_args()
 
-    entries = [e for e in json.loads(CATALOG.read_text())["entries"] if e["language"] == args.lang]
+    entries = [e for e in json.loads(CATALOG.read_text(encoding="utf-8"))["entries"] if e["language"] == args.lang]
     if args.stage:
-        priorities = json.loads(PRIORITIES.read_text())
+        priorities = json.loads(PRIORITIES.read_text(encoding="utf-8"))
         stage_id = next(s["id"] for s in priorities["stages"] if s["order"] == args.stage)
         owners = {o for o, (_, stage) in priorities["ownerDefaults"].items() if stage == stage_id}
         entries = [e for e in entries if owner_of(e) in owners]

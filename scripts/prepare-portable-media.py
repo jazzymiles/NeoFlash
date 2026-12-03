@@ -82,15 +82,28 @@ def require_target_output(path: Path, label: str) -> Path:
     return resolved
 
 
+def fs_path(path: Path) -> Path:
+    resolved = path.resolve()
+    if os.name != "nt":
+        return resolved
+    raw = str(resolved)
+    if raw.startswith("\\\\?\\"):
+        return resolved
+    if raw.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + raw[2:])
+    return Path("\\\\?\\" + raw)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with fs_path(path).open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
 def validate_component_license_bundle(root: Path) -> None:
+    root = fs_path(root)
     manifest_path = root / "component-license-manifest.json"
     if not manifest_path.is_file():
         raise MediaPreparationError("component license bundle manifest is missing")
@@ -300,11 +313,12 @@ def prepare_binary(
     if absent:
         raise MediaPreparationError(f"BtbN asset is missing required files: {absent}")
 
-    if destination.exists():
-        shutil.rmtree(destination)
-    bin_dir = destination / "bin"
-    licenses = destination / "licenses"
-    provenance = destination / "provenance"
+    destination_fs = fs_path(destination)
+    if destination_fs.exists():
+        shutil.rmtree(destination_fs)
+    bin_dir = destination_fs / "bin"
+    licenses = destination_fs / "licenses"
+    provenance = destination_fs / "provenance"
     bin_dir.mkdir(parents=True)
     licenses.mkdir(parents=True)
     provenance.mkdir(parents=True)
@@ -344,7 +358,7 @@ def prepare_binary(
     (licenses / "FFmpeg-COPYING.GPLv3.txt").write_bytes(ffmpeg_license)
     (licenses / "BtbN-FFmpeg-Builds-LICENSE.txt").write_bytes(btbn_license)
     validate_component_license_bundle(component_licenses)
-    shutil.copytree(component_licenses, licenses / "components")
+    shutil.copytree(fs_path(component_licenses), licenses / "components")
     notice = f"""NeoFlash portable media helper notice
 =====================================
 
@@ -404,6 +418,8 @@ archive. No nonfree NeoFlash media profile is used.
 
 
 def deterministic_source_archive(root: Path, destination: Path) -> None:
+    root = fs_path(root)
+    destination = fs_path(destination)
     temp = destination.with_suffix(destination.suffix + ".tmp")
     temp.unlink(missing_ok=True)
     with temp.open("wb") as raw:
@@ -807,11 +823,12 @@ def prepare_source(
             ):
                 path.unlink()
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    dest_parent_fs = fs_path(destination.parent)
+    dest_parent_fs.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
-        prefix="neoflash-media-source-", dir=destination.parent
+        prefix="neoflash-media-source-", dir=str(dest_parent_fs)
     ) as temporary:
-        root = Path(temporary)
+        root = fs_path(Path(temporary))
         scripts_dir = root / "release-build-scripts"
         btbn_sources = root / "components" / "btbn-ffmpeg-builds" / BTBN_COMMIT / "sources"
         btbn_licenses = root / "components" / "btbn-ffmpeg-builds" / BTBN_COMMIT / "licenses"
@@ -839,14 +856,16 @@ def prepare_source(
             "package-portable.py",
             "portable-media-pins.json",
         ):
-            shutil.copy2(project_root / "scripts" / script_name, scripts_dir / script_name)
+            shutil.copy2(fs_path(project_root / "scripts" / script_name), scripts_dir / script_name)
         for dockerfile in dockerfiles:
-            shutil.copy2(dockerfile, generated_dir / dockerfile.name)
+            shutil.copy2(fs_path(dockerfile), generated_dir / dockerfile.name)
         def link_or_copy(source: Path, output: Path) -> None:
+            src_fs = fs_path(source)
+            out_fs = fs_path(output)
             try:
-                os.link(source, output)
+                os.link(src_fs, out_fs)
             except OSError:
-                shutil.copy2(source, output)
+                shutil.copy2(src_fs, out_fs)
 
         link_or_copy(build_archive, btbn_sources / build_archive.name)
         link_or_copy(ffmpeg_archive, ffmpeg_sources / ffmpeg_archive.name)
@@ -900,9 +919,10 @@ def prepare_source(
         (component_licenses / "component-license-manifest.json").write_text(
             canonical_json(license_manifest), encoding="utf-8", newline="\n"
         )
-        if license_output.exists():
-            shutil.rmtree(license_output)
-        shutil.copytree(component_licenses, license_output)
+        license_output_fs = fs_path(license_output)
+        if license_output_fs.exists():
+            shutil.rmtree(license_output_fs)
+        shutil.copytree(component_licenses, license_output_fs)
         (dependency_licenses / "README.txt").write_text(
             "Exact extracted license evidence for every selected static dependency is in "
             "../../../../component-licenses/.\n",

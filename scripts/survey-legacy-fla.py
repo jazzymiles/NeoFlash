@@ -48,7 +48,7 @@ def main():
         if args.out:
             target = args.out / (name.replace("/", "__") + ".json")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(run.stdout or run.stderr)
+            target.write_text(run.stdout or run.stderr, encoding="utf-8")
         if run.returncode != 0:
             cause = "container: " + run.stderr.strip()[:120]
             blocked[cause] += 1

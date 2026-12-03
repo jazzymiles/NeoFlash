@@ -33,13 +33,13 @@ output.mkdir(parents=True)
 (output / "index.html").write_text("<html><body>fixture</body></html>")
 (output / "argv.json").write_text(json.dumps(sys.argv[1:]))
 print("Exported fixture")
-''')
+''', encoding="utf-8")
         self.exporter.chmod(0o755)
         self.output = self.root / "batch"
 
     def source(self, name):
         path = self.root / name
-        path.write_text('{"original":true}\n')
+        path.write_text('{"original":true}\n', encoding="utf-8")
         return path
 
     def run_batch(self, *arguments):
@@ -47,7 +47,7 @@ print("Exported fixture")
             return batch.main(["--exporter", str(self.exporter), "--output", str(self.output), *map(str, arguments)])
 
     def report(self):
-        return json.loads((self.output / "batch.json").read_text())
+        return json.loads((self.output / "batch.json").read_text(encoding="utf-8"))
 
     def test_independent_failures_continue_and_never_claim_browser_success(self):
         good = self.source("good with spaces;$(never-run).nflash")
@@ -62,7 +62,7 @@ print("Exported fixture")
         first = report["cases"][0]
         self.assertEqual(first["source_sha256"], hashlib.sha256(good.read_bytes()).hexdigest())
         exported = self.output / first["url"]
-        self.assertEqual(json.loads(exported.with_name("argv.json").read_text())[0], str(good.resolve()))
+        self.assertEqual(json.loads(exported.with_name("argv.json").read_text(encoding="utf-8"))[0], str(good.resolve()))
         self.assertEqual(first["export"]["files"]["index.html"], hashlib.sha256(exported.read_bytes()).hexdigest())
 
     def test_fresh_runs_do_not_reuse_a_previous_successful_bundle(self):
@@ -79,12 +79,12 @@ print("Exported fixture")
         project = self.source("good.nflash")
         manifest = self.root / "manifest.json"
         manifest.write_text(json.dumps({"cases": [{"id": "case", "path": str(project),
-            "title": "</script><script>alert('injection')</script>", "checks": ["Check artwork"]}]}))
+            "title": "</script><script>alert('injection')</script>", "checks": ["Check artwork"]}]}), encoding="utf-8")
         self.assertEqual(self.run_batch("--manifest", manifest), 0)
-        html = (self.output / "index.html").read_text()
+        html = (self.output / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("<script>alert('injection')</script>", html)
         self.assertIn("\\u003c/script\\u003e", html)
-        manifest.write_text(json.dumps({"cases": [{"id": "../escape", "path": str(project)}]}))
+        manifest.write_text(json.dumps({"cases": [{"id": "../escape", "path": str(project)}]}), encoding="utf-8")
         self.assertEqual(self.run_batch("--manifest", manifest), 2)
         self.assertFalse((self.root / "escape").exists())
 
@@ -96,9 +96,9 @@ print("Exported fixture")
     def test_unowned_destination_is_preserved(self):
         self.output.mkdir()
         original = self.output / "index.html"
-        original.write_text("existing unrelated work")
+        original.write_text("existing unrelated work", encoding="utf-8")
         self.assertEqual(self.run_batch(self.source("good.nflash")), 2)
-        self.assertEqual(original.read_text(), "existing unrelated work")
+        self.assertEqual(original.read_text(encoding="utf-8"), "existing unrelated work")
         self.assertFalse((self.output / "runs").exists())
 
 

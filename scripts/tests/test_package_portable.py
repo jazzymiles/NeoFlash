@@ -361,7 +361,7 @@ class PortablePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(package_portable.PortablePackageError, "hash mismatch"):
             package_portable.validate_media_root(media, "windows-x64")
         media = self.media_root(source_root)
-        next((media / "licenses/components/evidence").rglob("*LICENSE")).write_text("changed")
+        next((media / "licenses/components/evidence").rglob("*LICENSE")).write_text("changed", encoding="utf-8")
         with self.assertRaisesRegex(package_portable.PortablePackageError, "evidence mismatch"):
             package_portable.validate_media_root(media, "windows-x64")
         media = self.media_root(source_root)
@@ -414,7 +414,7 @@ class PortablePackageTests(unittest.TestCase):
         self.assertEqual(selected, [source])
         self.assertEqual(len(records), 2)
         bad = dockerfiles[0]
-        bad.write_text(bad.read_text().replace(self.dep_name, f"50-fdk-aac_{'f' * 64}.tar.xz"))
+        bad.write_text(bad.read_text(encoding="utf-8").replace(self.dep_name, f"50-fdk-aac_{'f' * 64}.tar.xz"), encoding="utf-8")
         self.pins["generated_dockerfiles"][bad.name] = digest_file(bad)
         with self.assertRaisesRegex(prepare_media.MediaPreparationError, "nonfree"):
             prepare_media.selected_cache_sources(dockerfiles, cache)
@@ -590,7 +590,7 @@ class PortablePackageTests(unittest.TestCase):
         self.assertTrue((args.stage_dir / "PACKAGE-SHA256SUMS.txt").is_file())
         self.assertEqual(digest_file(args.source_output), digest_file(source_archive))
         sums = package_portable.parse_sha_manifest(
-            args.checksum_file.read_text(), "fixture external sums"
+            args.checksum_file.read_text(encoding="utf-8"), "fixture external sums"
         )
         self.assertEqual(set(sums), {args.archive.name, args.source_output.name})
         with zipfile.ZipFile(args.archive) as archive:

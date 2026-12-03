@@ -202,16 +202,16 @@ def missing_members(catalog, references, languages):
 
 
 def build():
-    catalog = json.loads(CATALOG.read_text())["entries"]
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))["entries"]
     limits = {
         (rule["id"], entry["catalogId"]): entry.get("scopeNote", "")
-        for rule in json.loads(AUDIT.read_text())["rules"]
+        for rule in json.loads(AUDIT.read_text(encoding="utf-8"))["rules"]
         for entry in rule.get("reviewedEntries", [])
     }
     # A metadata-only refresh can use the versioned signatures if their catalogue hash is
     # unchanged. Never generate new API declarations without the local reference snapshot.
     if any(not (REFERENCE / name).exists() for name in REFERENCE_FILES) and OUTPUT.exists():
-        existing = json.loads(OUTPUT.read_text())
+        existing = json.loads(OUTPUT.read_text(encoding="utf-8"))
         current = existing.get("catalogSha256") == hashlib.sha256(CATALOG.read_bytes()).hexdigest()
         # The missing lists and reference metadata need schema >= 4.
         if (
@@ -239,7 +239,7 @@ def build():
         path = REFERENCE / name
         if not path.exists():
             sys.exit(f"missing {path}: restore the local reference snapshot first")
-        for ref in json.loads(path.read_text())["entries"]:
+        for ref in json.loads(path.read_text(encoding="utf-8"))["entries"]:
             references.setdefault(key(ref), ref)
             if ref["kind"] in ("class", "interface"):
                 class_refs.setdefault((ref["language"].upper(), qualified_class(ref, ref)), ref)
@@ -301,13 +301,13 @@ def main():
         # Cheap staleness check without the local reference: the asset records the catalogue
         # hash it was built from. Any status change rewrites the catalogue and its hash.
         current = hashlib.sha256(CATALOG.read_bytes()).hexdigest()
-        built = json.loads(OUTPUT.read_text()) if OUTPUT.exists() else {}
+        built = json.loads(OUTPUT.read_text(encoding="utf-8")) if OUTPUT.exists() else {}
         if built.get("catalogSha256") != current or built.get("auditSha256") != hashlib.sha256(AUDIT.read_bytes()).hexdigest():
             sys.exit(f"{OUTPUT.relative_to(ROOT)} is stale: run python3 scripts/editor-api-index.py")
         return
     text = json.dumps(build(), ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(text)
+    OUTPUT.write_text(text, encoding="utf-8")
     data = json.loads(text)["languages"]
     print(
         f"wrote {OUTPUT.relative_to(ROOT)}: "

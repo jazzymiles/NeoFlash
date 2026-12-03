@@ -2024,6 +2024,9 @@ pub(crate) fn assemble_with_config(
         || effective_scripts
             .iter()
             .any(|s| s.language.is_actionscript());
+    let preserve_preview_locations = has_as_units
+        && config.is_none_or(|c| !c.chrome.effective_clean() || !c.minify || c.source_maps);
+    let minify_as_units = slim_bundle && !preserve_preview_locations;
     let ships_program = !(level.trims_content() && scriptless);
     let raw_as_prelude = neoflash_script::as_runtime_prelude_js();
     let mut uses_as_prelude = false;
@@ -2031,10 +2034,10 @@ pub(crate) fn assemble_with_config(
         let (deduped, hit) = replace_as_prelude_once_with_newlines(
             &effective_program_code,
             &raw_as_prelude,
-            !slim_bundle,
+            !minify_as_units,
         );
         uses_as_prelude |= hit;
-        if slim_bundle {
+        if minify_as_units {
             neoflash_script::minify_function_body_js(&deduped, AS_PRELUDE_MARKER)
         } else {
             deduped
@@ -2056,22 +2059,29 @@ pub(crate) fn assemble_with_config(
         String::new()
     };
     for script in &mut effective_scripts {
+        let minify_script = if script.language.is_actionscript() {
+            minify_as_units
+        } else {
+            slim_bundle
+        };
         let (deduped, hit) =
-            replace_as_prelude_once_with_newlines(&script.code, &raw_as_prelude, !slim_bundle);
+            replace_as_prelude_once_with_newlines(&script.code, &raw_as_prelude, !minify_script);
         if hit {
             uses_as_prelude = true;
-            script.code = if slim_bundle {
+            script.code = if minify_script {
                 neoflash_script::minify_function_body_js(&deduped, AS_PRELUDE_MARKER)
             } else {
                 deduped
             };
-        } else if slim_bundle {
+        } else if minify_script {
             script.code = neoflash_script::minify_function_body_js(&script.code, "");
         }
         if slim_bundle {
             script.source_map =
                 neoflash_script::SourceMap::from_segments(None, vec![], vec![], vec![], vec![]);
-            script.source_locations.clear();
+            if minify_script {
+                script.source_locations.clear();
+            }
         } else if script.source_map.sources.len() == 1
             && script.source_map.sources[0] == script.location
         {
@@ -2137,7 +2147,7 @@ pub(crate) fn assemble_with_config(
         source_map: (!slim_bundle)
             .then_some(effective_program_map.as_ref())
             .flatten(),
-        source_locations: if slim_bundle {
+        source_locations: if minify_as_units || (slim_bundle && !preserve_preview_locations) {
             Vec::new()
         } else {
             effective_program_map
@@ -4224,7 +4234,7 @@ pub fn path_is_inside_dir(candidate: &Path, dir: &Path) -> bool {
                 return false;
             }
         }
-        return true;
+        true
     }
     #[cfg(not(windows))]
     {

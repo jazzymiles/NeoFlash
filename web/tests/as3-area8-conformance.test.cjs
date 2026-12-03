@@ -15,9 +15,17 @@ const vm = require('node:vm');
 const { execFileSync, spawn } = require('node:child_process');
 const { Worker: NodeThreadWorker } = require('node:worker_threads');
 
+const {
+  targetDebugBin,
+  findCargoBinary,
+  cargoSubprocessEnv,
+  findChromeBinary,
+  findOpensslBinary,
+} = require('../../scripts/test-cargo.cjs');
+
 const repoRoot = path.resolve(__dirname, '../..');
 const runtimeDir = path.join(repoRoot, 'target/web-runtime');
-const exportBin = path.join(repoRoot, 'target/debug/neoflash-export');
+const exportBin = targetDebugBin(repoRoot, 'neoflash-export');
 
 const Events = require('../events.js');
 const Binary = require('../byte-array.js');
@@ -32,25 +40,6 @@ const NeoFlashAS3MediaEvents = require('../as3-media-events.js');
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
-function findCargoBinary() {
-  const homeCargo = path.join(process.env.HOME || '', '.cargo/bin/cargo');
-  if (process.env.CARGO) return process.env.CARGO;
-  if (fs.existsSync(homeCargo)) return homeCargo;
-  return 'cargo';
-}
-
-function findChromeBinary() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    if (bin.startsWith('/') && fs.existsSync(bin)) return bin;
-  }
-  return null;
-}
-
 let exportBuiltOnce = false;
 function ensureFreshExportBinary() {
   if (exportBuiltOnce && fs.existsSync(exportBin)) return exportBin;
@@ -58,10 +47,7 @@ function ensureFreshExportBinary() {
   execFileSync(cargo, ['build', '--quiet', '--locked', '-p', 'neoflash-export', '--bin', 'neoflash-export'], {
     cwd: repoRoot,
     stdio: 'inherit',
-    env: {
-      ...process.env,
-      PATH: `${path.join(process.env.HOME || '', '.cargo/bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
-    },
+    env: cargoSubprocessEnv(),
   });
   exportBuiltOnce = true;
   return exportBin;
@@ -700,17 +686,18 @@ test('Area 8 Conformance 1: Socket, SecureSocket, and XMLSocket over real loopba
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nf-area8-tls-'));
 
   // Generate real RSA 2048 X.509 certificate + key via system openssl for TLS wss:// server
+  const opensslBin = findOpensslBinary();
   const keyPemPath = path.join(tmpDir, 'server.key');
   const certPemPath = path.join(tmpDir, 'server.crt');
   const certDerPath = path.join(tmpDir, 'server.der');
-  execFileSync('/usr/bin/openssl', [
+  execFileSync(opensslBin, [
     'req', '-x509', '-nodes', '-newkey', 'rsa:2048',
     '-keyout', keyPemPath,
     '-out', certPemPath,
     '-days', '2',
     '-subj', '/CN=127.0.0.1/O=NeoFlash TLS Test CA/C=US',
   ], { stdio: 'ignore' });
-  execFileSync('/usr/bin/openssl', ['x509', '-in', certPemPath, '-outform', 'DER', '-out', certDerPath], { stdio: 'ignore' });
+  execFileSync(opensslBin, ['x509', '-in', certPemPath, '-outform', 'DER', '-out', certDerPath], { stdio: 'ignore' });
   const serverCertDer = new Uint8Array(fs.readFileSync(certDerPath));
 
   // 1) Plain ws:// binary + XML server
@@ -1879,8 +1866,11 @@ function createCleanupStack(t) {
 }
 
 async function startSharedObjectRelay(defer, origins, store) {
-  execFileSync(findCargoBinary(), ['build','--quiet','--locked','-p','neoflash-sync'], {cwd:repoRoot});
-  const relay = spawn(path.join(repoRoot,'target/debug/neoflash-sync'), [
+  execFileSync(findCargoBinary(), ['build','--quiet','--locked','-p','neoflash-sync'], {
+    cwd: repoRoot,
+    env: cargoSubprocessEnv(),
+  });
+  const relay = spawn(targetDebugBin(repoRoot, 'neoflash-sync'), [
     '--bind','127.0.0.1:0', ...origins.flatMap(origin=>['--origin',origin]), ...(store ? ['--store',store] : []),
   ], {stdio:['ignore','pipe','ignore']});
   const exited = new Promise(resolve => relay.once('exit', (code, signal) => resolve(signal ?? code)));

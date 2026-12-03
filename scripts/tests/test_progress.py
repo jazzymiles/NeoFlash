@@ -50,7 +50,7 @@ class ProgressTests(unittest.TestCase):
     def write(self, path, text):
         path = self.root / path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
 
     def write_json(self, path, value):
         self.write(path, json.dumps(value) + "\n")
@@ -183,10 +183,10 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(data["history"][0]["total"]["implemented"], 1)
         self.assertEqual(data["actionscript"]["targets"]["AS2"]["target"]["total"], 2)
         self.assertNotIn("entries", data["actionscript"])
-        self.assertEqual((output / "index.html").read_text(), "committed index.html\n")
+        self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "committed index.html\n")
         self.assertEqual((output / "progress.html").read_bytes(), (output / "index.html").read_bytes())
-        self.assertEqual(json.loads((output / "progress.json").read_text()), data)
-        self.assertEqual(json.loads((output / "history.json").read_text()), data["history"])
+        self.assertEqual(json.loads((output / "progress.json").read_text(encoding="utf-8")), data)
+        self.assertEqual(json.loads((output / "history.json").read_text(encoding="utf-8")), data["history"])
         self.assertTrue((output / ".nojekyll").is_file())
 
     def test_history_switches_product_unit_and_recounts_actionscript_targets(self):
@@ -214,11 +214,11 @@ class ProgressTests(unittest.TestCase):
         categories, features = self.inventory()
         progress.reports(self.root, categories, features, write=True)
         progress.reports(self.root, categories, features)
-        readme = (self.root / "README.md").read_text()
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
         self.assertIn("| ActionScript 2 — Flash Player | 1 of 2 (50.0%) | 1 of 2 (50.0%) | 1 / 0 | AS2 UI components 2", readme)
         self.assertNotIn("ActionScript 3 — Flash Player", readme)
         self.assertNotIn("history.html", readme)
-        report = (self.root / "docs/progress/ACTIONSCRIPT.md").read_text()
+        report = (self.root / "docs/progress/ACTIONSCRIPT.md").read_text(encoding="utf-8")
         self.assertIn("| 1. Mathematics and 2D geometry | 2 | 1 | 1 | 0 | 0 | 50.0% | 100.0% |", report)
         self.assertIn("## Full reference catalogue", report)
         self.write("docs/progress/ACTIONSCRIPT.md", "Outdated audit report.\n")
@@ -245,8 +245,8 @@ class ProgressTests(unittest.TestCase):
         categories, features = self.inventory()
         progress.reports(self.root, categories, features, write=True)
         progress.reports(self.root, categories, features)
-        self.assertTrue((self.root / "README.md").read_text().startswith("Before\n"))
-        self.assertTrue((self.root / "README.md").read_text().endswith("\nAfter\n"))
+        self.assertTrue((self.root / "README.md").read_text(encoding="utf-8").startswith("Before\n"))
+        self.assertTrue((self.root / "README.md").read_text(encoding="utf-8").endswith("\nAfter\n"))
         features[0]["items"].append({"id": "new-function", "title": "New function", "status": "working"})
         with self.assertRaisesRegex(ValueError, "stale"):
             progress.reports(self.root, categories, features)
@@ -266,9 +266,9 @@ class ProgressTests(unittest.TestCase):
         self.inventory()
         self.write("src/module/mod.rs", "pub fn decomposed() {}\n")
         manifest_path = self.root / "docs/progress/product.json"
-        data = json.loads(manifest_path.read_text())
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
         data["features"][0]["evidence"] = ["src/module.rs"]
-        manifest_path.write_text(json.dumps(data) + "\n")
+        manifest_path.write_text(json.dumps(data) + "\n", encoding="utf-8")
         rev = self.commit("decomposed module into mod.rs")
         self.assertTrue(progress.revision_has_evidence_blob(self.root, rev, "src/module.rs"))
         records = progress.history(self.root, rev)

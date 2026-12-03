@@ -18,7 +18,7 @@ STATUSES = ("implemented_subset", "partial", "missing", "needs_review")
 
 def write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, sort_keys=True) + "\n")
+    path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def fingerprint(path):
@@ -127,13 +127,13 @@ class CatalogTests(unittest.TestCase):
 
     def test_changed_source_bytes_fail_even_if_the_json_still_parses(self):
         path = self.source / "as3.json"
-        path.write_text(path.read_text() + "\n")
+        path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "hash differs"):
             self.import_catalog()
 
     def test_later_verification_keeps_its_snapshot_scope_and_omits_private_logs(self):
         path = self.source / "implementation-evidence.json"
-        evidence = json.loads(path.read_text())
+        evidence = json.loads(path.read_text(encoding="utf-8"))
         row = self.audit["entries"][0]
         row["rule_id"] = "independent-visibility"
         evidence["source_files"] = {"web/runtime.js": "b" * 64}
@@ -161,13 +161,13 @@ class CatalogTests(unittest.TestCase):
 
     def test_changed_evidence_bytes_fail(self):
         path = self.source / "implementation-evidence.json"
-        path.write_text(path.read_text() + "\n")
+        path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "hash differs"):
             self.import_catalog()
 
     def test_duplicate_source_id_fails_after_hash_verification(self):
         path = self.source / "as2.json"
-        catalog = json.loads(path.read_text())
+        catalog = json.loads(path.read_text(encoding="utf-8"))
         catalog["entries"].append(dict(catalog["entries"][0]))
         write_json(path, catalog)
         self.audit["catalog_sha256"]["as2.json"] = fingerprint(path)
@@ -193,7 +193,7 @@ class CatalogTests(unittest.TestCase):
     def test_normalized_catalogue_bytes_are_bound_to_the_audit_hash(self):
         self.import_catalog()
         path = self.root / progress_catalog.CATALOG_PATH
-        path.write_text(path.read_text() + "\n")
+        path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "hash differs"):
             progress_catalog.load_catalog(self.root)
 
@@ -282,7 +282,7 @@ class CatalogTests(unittest.TestCase):
         original = self.import_catalog()
         catalog_path = self.root / progress_catalog.CATALOG_PATH
         (self.root / "tests").mkdir()
-        (self.root / "tests/as3.mjs").write_text("// fixture test\n")
+        (self.root / "tests/as3.mjs").write_text("// fixture test\n", encoding="utf-8")
         rows = {row["status"]: row["catalog_id"] for row in original["entries"] if row["language"] == "AS3"}
         review_path = self.root / "docs/progress/reviews/2026-11-01-as3-core.json"
         document = {"schemaVersion": 2, "baseCatalogSha256": fingerprint(catalog_path), "reviews": [{
@@ -327,7 +327,7 @@ class CatalogTests(unittest.TestCase):
         catalog_path = self.root / progress_catalog.CATALOG_PATH
         audit_path = self.root / progress_catalog.AUDIT_PATH
         (self.root / "tests").mkdir()
-        (self.root / "tests/as3.mjs").write_text("// fixture test\n")
+        (self.root / "tests/as3.mjs").write_text("// fixture test\n", encoding="utf-8")
         rows = {row["status"]: row["catalog_id"] for row in original["entries"] if row["language"] == "AS3"}
         review_path = self.root / "docs/progress/reviews/2026-11-02-as3-masks.json"
 
@@ -374,7 +374,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_source_references_cannot_escape_the_repository(self):
         path = self.source / "implementation-evidence.json"
-        evidence = json.loads(path.read_text())
+        evidence = json.loads(path.read_text(encoding="utf-8"))
         evidence["source_files"] = {"../private/source.rs": "b" * 64}
         write_json(path, evidence)
         self.audit["evidence_sha256"] = fingerprint(path)

@@ -8,14 +8,32 @@ use neoflash_core::{
     ObjectEvent, ObjectScript, Project, PublishSettings, Script, ScriptLanguage, SourceUnit,
     Symbol, SymbolKind, Timeline, Transform,
 };
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 fn node_binary() -> &'static str {
     ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
         .into_iter()
         .find(|path| std::path::Path::new(path).exists())
         .unwrap_or("node")
+}
+
+fn run_node_stdin(js_harness: &str) -> Output {
+    let mut child = Command::new(node_binary())
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to launch node");
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(js_harness.as_bytes())
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("failed to write script to node stdin: {err}");
+    }
+    child.wait_with_output().expect("failed to wait for node")
 }
 
 fn load_example(name: &str) -> Project {
@@ -151,11 +169,7 @@ console.log("NODE_TETRIS_OK:" + clip.scoreText.text + ":" + clip.statusText.text
         handler_json = serde_json::to_string(&compiled_handler).unwrap()
     );
 
-    let output = Command::new(node_binary())
-        .arg("-e")
-        .arg(&harness)
-        .output()
-        .expect("failed to launch node");
+    let output = run_node_stdin(&harness);
     assert!(
         output.status.success(),
         "Node execution of converted Tetris JS failed!\nstdout: {}\nstderr: {}\nJS source:\n{}",
@@ -1060,11 +1074,7 @@ fn warnings_guardrails_validate_swift_host_contract_and_xcode_target_constructs(
 }
 
 fn eval_node_script(js_harness: &str, context_label: &str) -> String {
-    let out = Command::new(node_binary())
-        .arg("-e")
-        .arg(js_harness)
-        .output()
-        .expect("failed to launch node");
+    let out = run_node_stdin(js_harness);
     assert!(
         out.status.success(),
         "Node execution failed ({context_label}):\nstdout: {}\nstderr: {}",

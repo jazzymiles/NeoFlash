@@ -46,7 +46,7 @@ class RustDependencyLicenseTests(unittest.TestCase):
         package_root = self.root / relative
         package_root.mkdir(parents=True, exist_ok=True)
         manifest = package_root / "Cargo.toml"
-        manifest.write_text(f"[package]\nname='{name}'\nversion='{version}'\n")
+        manifest.write_text(f"[package]\nname='{name}'\nversion='{version}'\n", encoding="utf-8")
         package_id = (
             f"{source}#{name}@{version}"
             if source
@@ -184,7 +184,7 @@ class RustDependencyLicenseTests(unittest.TestCase):
             (first / stage_rust_licenses.MANIFEST_MARKDOWN).read_bytes(),
             (second / stage_rust_licenses.MANIFEST_MARKDOWN).read_bytes(),
         )
-        markdown = (first / stage_rust_licenses.MANIFEST_MARKDOWN).read_text()
+        markdown = (first / stage_rust_licenses.MANIFEST_MARKDOWN).read_text(encoding="utf-8")
         self.assertIn("Apache-2.0 AND ISC", markdown)
         self.assertIn("CDLA-Permissive-2.0", markdown)
 
@@ -423,7 +423,7 @@ class RustDependencyLicenseTests(unittest.TestCase):
             )
         self.assertEqual(result, 0)
         payload = json.loads(
-            (destination / stage_rust_licenses.MANIFEST_JSON).read_text()
+            (destination / stage_rust_licenses.MANIFEST_JSON).read_text(encoding="utf-8")
         )
         self.assertEqual(payload["root_package"], "neoflash-editor")
         self.assertEqual(payload["package_count"], 1)

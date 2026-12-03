@@ -61,7 +61,7 @@ class AS3PriorityTests(unittest.TestCase):
         self.save()
 
     def save(self):
-        self.path.write_text(json.dumps(self.manifest) + "\n")
+        self.path.write_text(json.dumps(self.manifest) + "\n", encoding="utf-8")
 
     def test_player_class_air_member_unknown_member_and_library_are_separate(self):
         rows = progress_as3.classify_entries(self.manifest, self.catalog)

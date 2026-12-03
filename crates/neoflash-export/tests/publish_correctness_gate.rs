@@ -2619,39 +2619,58 @@ fn publish_gate_mapped_diagnostics_and_source_maps() {
         );
     }
 
-    // 2. Runtime diagnostic exports preserve mapped source_locations / source_map metadata in bundle.js.
+    // 2. Runtime diagnostic exports preserve mapped source_locations / source_map metadata across
+    // Full, Balanced, and Compact Preview bundles, while Clean Publish (minify && !source_maps) strips them.
     for case in build_diagnostic_cases() {
         check_project(&case.project).expect("runtime diagnostic project must compile");
-        let out_dir = temp.0.join(case.id);
-        export_project_with_options(&case.project, &out_dir, &rt, &full_options(SizeLevel::Full))
-            .expect("export diagnostic project");
-        let bundle = bundle_json_from_file(&out_dir.join("bundle.js"));
-        let mut all_sources = Vec::<String>::new();
-        if let Some(arr) = bundle["program"]["source_locations"].as_array() {
-            for loc in arr {
-                if let Some(s) = loc["source"].as_str() {
-                    all_sources.push(s.to_owned());
-                }
-            }
-        }
-        if let Some(scripts) = bundle["scripts"].as_array() {
-            for sc in scripts {
-                if let Some(arr) = sc["source_locations"].as_array() {
-                    for loc in arr {
-                        if let Some(s) = loc["source"].as_str() {
-                            all_sources.push(s.to_owned());
-                        }
-                    }
-                }
-            }
-        }
         let expected_file = case.expected_error_substrings[1]
             .split(':')
             .next()
             .expect("file prefix");
+        for level in [SizeLevel::Full, SizeLevel::Balanced, SizeLevel::Compact] {
+            let out_dir = temp.0.join(format!("{}-{level:?}", case.id));
+            export_project_with_options(&case.project, &out_dir, &rt, &full_options(level.clone()))
+                .expect("export diagnostic project");
+            let bundle = bundle_json_from_file(&out_dir.join("bundle.js"));
+            let mut all_sources = Vec::<String>::new();
+            if let Some(arr) = bundle["program"]["source_locations"].as_array() {
+                for loc in arr {
+                    if let Some(s) = loc["source"].as_str() {
+                        all_sources.push(s.to_owned());
+                    }
+                }
+            }
+            if let Some(scripts) = bundle["scripts"].as_array() {
+                for sc in scripts {
+                    if let Some(arr) = sc["source_locations"].as_array() {
+                        for loc in arr {
+                            if let Some(s) = loc["source"].as_str() {
+                                all_sources.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                all_sources.iter().any(|s| s == expected_file),
+                "{} ({level:?}): expected mapped source '{expected_file}' in bundle source_locations, got: {all_sources:?}",
+                case.id
+            );
+        }
+
+        let clean_dir = temp.0.join(format!("{}-clean-compact", case.id));
+        export_project_with_config(
+            &case.project,
+            &clean_dir,
+            &rt,
+            &full_options(SizeLevel::Compact),
+            &HtmlPublishConfig::clean_publish_default(),
+        )
+        .expect("export clean compact diagnostic project");
+        let clean_bundle = bundle_json_from_file(&clean_dir.join("bundle.js"));
         assert!(
-            all_sources.iter().any(|s| s == expected_file),
-            "{}: expected mapped source '{expected_file}' in bundle source_locations, got: {all_sources:?}",
+            clean_bundle["program"].get("source_locations").is_none(),
+            "{}: Clean Compact bundle without source_maps must omit program.source_locations",
             case.id
         );
     }
