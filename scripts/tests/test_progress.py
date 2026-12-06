@@ -170,10 +170,12 @@ class ProgressTests(unittest.TestCase):
 
     def test_build_uses_committed_inventory_and_assets_even_with_dirty_files(self):
         self.inventory()
+        self.write("web/progress/google1234567890abcdef.html", "google-site-verification: google1234567890abcdef.html\n")
         revision = self.commit("published measurement")
         self.write("docs/progress/product.json", "uncommitted invalid JSON")
         self.write("docs/progress/actionscript-catalog.json", "invalid uncommitted catalogue")
         self.write("web/progress/index.html", "uncommitted page")
+        self.write("web/progress/google1234567890abcdef.html", "uncommitted verification")
         (self.root / "src/evidence.txt").unlink()
         output = self.root / "target/artifacts/site"
         data = progress.build(self.root, output, revision)
@@ -185,6 +187,17 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn("entries", data["actionscript"])
         self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "committed index.html\n")
         self.assertEqual((output / "progress.html").read_bytes(), (output / "index.html").read_bytes())
+        self.assertEqual(
+            (output / "google1234567890abcdef.html").read_text(encoding="utf-8"),
+            "google-site-verification: google1234567890abcdef.html\n",
+        )
+        sitemap = (output / "sitemap.xml").read_text(encoding="utf-8")
+        self.assertIn("<loc>https://jazzymiles.github.io/NeoFlash/</loc>", sitemap)
+        self.assertIn("<loc>https://jazzymiles.github.io/NeoFlash/history.html</loc>", sitemap)
+        self.assertIn("<lastmod>2026-10-27</lastmod>", sitemap)
+        robots = (output / "robots.txt").read_text(encoding="utf-8")
+        self.assertIn("Allow: /", robots)
+        self.assertIn("Sitemap: https://jazzymiles.github.io/NeoFlash/sitemap.xml", robots)
         self.assertEqual(json.loads((output / "progress.json").read_text(encoding="utf-8")), data)
         self.assertEqual(json.loads((output / "history.json").read_text(encoding="utf-8")), data["history"])
         self.assertTrue((output / ".nojekyll").is_file())

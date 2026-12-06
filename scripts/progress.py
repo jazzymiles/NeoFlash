@@ -18,6 +18,8 @@ STATUSES = ("implemented", "partial", "planned")
 ITEM_STATUSES = ("working", "partial", "planned")
 LANGUAGES = (("as2", "AS2"), ("as3", "AS3"))
 REPOSITORY = "https://github.com/jazzymiles/NeoFlash"
+SITE_URL = "https://jazzymiles.github.io/NeoFlash"
+CORE_SITE_ASSETS = ("index.html", "history.html", "style.css", "app.js")
 REPORT_START = "<!-- progress:start -->"
 REPORT_END = "<!-- progress:end -->"
 STATUS_DEFINITIONS = ("**Working**: the main behavior from the Adobe reference runs and a linked test proves it. "
@@ -402,12 +404,28 @@ def build(root, output, revision):
         },
     }
     output.mkdir(parents=True, exist_ok=True)
-    for name in ("index.html", "history.html", "style.css", "app.js"):
+    for name in CORE_SITE_ASSETS:
         # Source and evidence links always describe the same immutable revision.
         content = git(root, "show", f"{revision}:web/progress/{name}")
         (output / name).write_text(content + "\n", encoding="utf-8")
+    for entry in git(root, "ls-tree", "--name-only", revision, "web/progress/").splitlines():
+        extra_name = Path(entry).name
+        if extra_name not in CORE_SITE_ASSETS and "/" not in entry.removeprefix("web/progress/"):
+            raw = subprocess.check_output(["git", "-C", str(root), "cat-file", "-p", f"{revision}:{entry}"])
+            (output / extra_name).write_bytes(raw)
     (output / "progress.html").write_text((output / "index.html").read_text(encoding="utf-8"), encoding="utf-8")
     (output / ".nojekyll").write_text("", encoding="utf-8")
+    lastmod = data["generatedAt"][:10]
+    sitemap = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"  <url>\n    <loc>{SITE_URL}/</loc>\n    <lastmod>{lastmod}</lastmod>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n"
+        f"  <url>\n    <loc>{SITE_URL}/history.html</loc>\n    <lastmod>{lastmod}</lastmod>\n    <changefreq>daily</changefreq>\n    <priority>0.8</priority>\n  </url>\n"
+        "</urlset>\n"
+    )
+    (output / "sitemap.xml").write_text(sitemap, encoding="utf-8")
+    robots = f"User-agent: *\nAllow: /\n\nSitemap: {SITE_URL}/sitemap.xml\n"
+    (output / "robots.txt").write_text(robots, encoding="utf-8")
     (output / "progress.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (output / "history.json").write_text(json.dumps(data["history"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return data

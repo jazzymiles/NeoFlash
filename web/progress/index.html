@@ -3,9 +3,86 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Open implementation tracking for NeoFlash: ActionScript 2, ActionScript 3, the editor, timelines, HTML5 and imports.">
+  <meta name="description" content="NeoFlash by jazzymiles (github.com/jazzymiles/NeoFlash) — open-source Flash-inspired vector animation, nested timelines, AS2/AS3/JS/TS scripting, and HTML5 + WebAssembly authoring studio in Rust for macOS (Apple Silicon &amp; Intel), Windows, and Linux.">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+  <meta name="author" content="Alexander Redinger (jazzymiles)">
   <meta name="color-scheme" content="light">
-  <title>NeoFlash — implementation progress</title>
+  <link rel="canonical" href="https://jazzymiles.github.io/NeoFlash/">
+  <link rel="sitemap" type="application/xml" title="Sitemap" href="sitemap.xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="NeoFlash">
+  <meta property="og:title" content="NeoFlash (jazzymiles/NeoFlash) — Open-Source Flash-Inspired Authoring Studio in Rust">
+  <meta property="og:description" content="Vector animation, nested timelines, ActionScript 2/3 &amp; TypeScript scripting, and self-contained HTML5 + WebAssembly publishing for macOS, Windows, and Linux.">
+  <meta property="og:url" content="https://jazzymiles.github.io/NeoFlash/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/jazzymiles/NeoFlash/main/docs/screenshots/workspace-dark.png">
+  <meta property="og:image:alt" content="NeoFlash Authoring Studio — Dark Theme">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="NeoFlash (jazzymiles/NeoFlash) — Open-Source Flash-Inspired Studio in Rust">
+  <meta name="twitter:description" content="Open-source vector animation, nested timelines, AS2/AS3/JS/TS scripting, and HTML5 + WebAssembly publishing.">
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/jazzymiles/NeoFlash/main/docs/screenshots/workspace-dark.png">
+  <title>NeoFlash (jazzymiles/NeoFlash) — Open-Source Flash-Inspired Authoring Studio in Rust · GitHub &amp; Progress</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Person",
+        "@id": "https://github.com/jazzymiles#person",
+        "name": "Alexander Redinger",
+        "alternateName": "jazzymiles",
+        "url": "https://github.com/jazzymiles",
+        "sameAs": [
+          "https://github.com/jazzymiles",
+          "https://redinger.cc/"
+        ]
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://jazzymiles.github.io/NeoFlash/#software",
+        "name": "NeoFlash",
+        "alternateName": "jazzymiles/NeoFlash",
+        "url": "https://jazzymiles.github.io/NeoFlash/",
+        "description": "Open-source Flash-inspired vector animation, interactive media, and application authoring studio in Rust with ActionScript 2.0, ActionScript 3.0, JavaScript, and TypeScript scripting and self-contained HTML5 + WebAssembly publishing.",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "macOS 15+ (Apple Silicon), macOS 12+ (Intel), Windows 10/11 x64, Ubuntu 24.04 x64",
+        "softwareVersion": "0.1.0-beta.2",
+        "downloadUrl": "https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2",
+        "releaseNotes": "https://github.com/jazzymiles/NeoFlash/blob/main/CHANGELOG.md",
+        "screenshot": "https://raw.githubusercontent.com/jazzymiles/NeoFlash/main/docs/screenshots/workspace-dark.png",
+        "license": [
+          "https://github.com/jazzymiles/NeoFlash/blob/main/LICENSE-MIT",
+          "https://github.com/jazzymiles/NeoFlash/blob/main/LICENSE-APACHE"
+        ],
+        "sameAs": [
+          "https://github.com/jazzymiles/NeoFlash",
+          "https://github.com/jazzymiles/NeoFlash/releases"
+        ],
+        "author": { "@id": "https://github.com/jazzymiles#person" },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "@id": "https://github.com/jazzymiles/NeoFlash#repo",
+        "name": "jazzymiles/NeoFlash",
+        "codeRepository": "https://github.com/jazzymiles/NeoFlash",
+        "url": "https://github.com/jazzymiles/NeoFlash",
+        "programmingLanguage": ["Rust", "JavaScript", "ActionScript", "TypeScript"],
+        "runtimePlatform": "HTML5 / WebAssembly",
+        "version": "0.1.0-beta.2",
+        "license": [
+          "https://github.com/jazzymiles/NeoFlash/blob/main/LICENSE-MIT",
+          "https://github.com/jazzymiles/NeoFlash/blob/main/LICENSE-APACHE"
+        ],
+        "author": { "@id": "https://github.com/jazzymiles#person" },
+        "targetProduct": { "@id": "https://jazzymiles.github.io/NeoFlash/#software" }
+      }
+    ]
+  }
+  </script>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
@@ -30,6 +107,6 @@
     <section class="history-callout"><div><p class="eyebrow">HISTORY IN GIT</p><h2>Follow progress day by day.</h2><p>Each snapshot records the register at the last commit of the day in UTC. Tracking starts with the first recorded snapshot.</p></div><a class="button-link" href="history.html">View history <span aria-hidden="true">→</span></a></section>
     <noscript><p class="load-error">The interactive overview requires JavaScript. All data is available as <a href="progress.json">JSON</a>, with the counting rules in the <a href="https://github.com/jazzymiles/NeoFlash/blob/main/docs/progress/README.md">repository</a>.</p></noscript>
   </main>
-  <footer><span>NeoFlash · Open development</span><div><a data-method href="https://github.com/jazzymiles/NeoFlash/blob/main/docs/progress/README.md">Methodology</a><a data-compat href="https://github.com/jazzymiles/NeoFlash/blob/main/docs/COMPATIBILITY.md">Compatibility</a><a href="progress.json">Raw data</a></div></footer>
+  <footer><span>NeoFlash · <a href="https://github.com/jazzymiles">jazzymiles</a></span><div><a data-repo href="https://github.com/jazzymiles/NeoFlash">jazzymiles/NeoFlash on GitHub</a><a href="https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2">Download v0.1.0-beta.2</a><a data-method href="https://github.com/jazzymiles/NeoFlash/blob/main/docs/progress/README.md">Methodology</a><a data-compat href="https://github.com/jazzymiles/NeoFlash/blob/main/docs/COMPATIBILITY.md">Compatibility</a><a href="sitemap.xml">Sitemap</a><a href="progress.json">Raw data</a></div></footer>
 </body>
 </html>
