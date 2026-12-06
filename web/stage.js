@@ -180,32 +180,35 @@
   };
   Object.defineProperty(MouseCursorData, Symbol.hasInstance, { value: MouseCursorData.__nfIs });
   const accessibilityPropRecords = new WeakMap();
+  let accessibilityPropEpoch = 1;
   class AccessibilityProperties {
     constructor() {
       const rec = { description: '', forceSimple: false, live: 'off', name: '', noAutoLabeling: false, role: '', shortcut: '', silent: false };
       accessibilityPropRecords.set(this, rec);
     }
     get description() { return accessibilityPropRecords.get(this).description; }
-    set description(value) { accessibilityPropRecords.get(this).description = value == null ? '' : String(value); }
+    set description(value) { accessibilityPropRecords.get(this).description = value == null ? '' : String(value); accessibilityPropEpoch++; }
     get forceSimple() { return accessibilityPropRecords.get(this).forceSimple; }
-    set forceSimple(value) { accessibilityPropRecords.get(this).forceSimple = Boolean(value); }
+    set forceSimple(value) { accessibilityPropRecords.get(this).forceSimple = Boolean(value); accessibilityPropEpoch++; }
     get live() { return accessibilityPropRecords.get(this).live; }
     set live(value) {
       const next = value == null ? 'off' : String(value).trim().toLowerCase();
       accessibilityPropRecords.get(this).live = (next === 'polite' || next === 'assertive') ? next : 'off';
+      accessibilityPropEpoch++;
     }
     get name() { return accessibilityPropRecords.get(this).name; }
-    set name(value) { accessibilityPropRecords.get(this).name = value == null ? '' : String(value); }
+    set name(value) { accessibilityPropRecords.get(this).name = value == null ? '' : String(value); accessibilityPropEpoch++; }
     get noAutoLabeling() { return accessibilityPropRecords.get(this).noAutoLabeling; }
-    set noAutoLabeling(value) { accessibilityPropRecords.get(this).noAutoLabeling = Boolean(value); }
+    set noAutoLabeling(value) { accessibilityPropRecords.get(this).noAutoLabeling = Boolean(value); accessibilityPropEpoch++; }
     get role() { return accessibilityPropRecords.get(this).role; }
-    set role(value) { accessibilityPropRecords.get(this).role = value == null ? '' : String(value).trim(); }
+    set role(value) { accessibilityPropRecords.get(this).role = value == null ? '' : String(value).trim(); accessibilityPropEpoch++; }
     get shortcut() { return accessibilityPropRecords.get(this).shortcut; }
-    set shortcut(value) { accessibilityPropRecords.get(this).shortcut = value == null ? '' : String(value); }
+    set shortcut(value) { accessibilityPropRecords.get(this).shortcut = value == null ? '' : String(value); accessibilityPropEpoch++; }
     get silent() { return accessibilityPropRecords.get(this).silent; }
-    set silent(value) { accessibilityPropRecords.get(this).silent = Boolean(value); }
+    set silent(value) { accessibilityPropRecords.get(this).silent = Boolean(value); accessibilityPropEpoch++; }
   }
   AccessibilityProperties.__nfIs = value => accessibilityPropRecords.has(value);
+  AccessibilityProperties.__nfEpoch = () => accessibilityPropEpoch;
   AccessibilityProperties.__nfInitialize = receiver => {
     if (!accessibilityPropRecords.has(receiver)) {
       accessibilityPropRecords.set(receiver, { description: '', forceSimple: false, live: 'off', name: '', noAutoLabeling: false, role: '', shortcut: '', silent: false });

@@ -2710,7 +2710,7 @@
           onQualityChanged:()=>{if(!inDispatch&&typeof context!=='undefined')render();},
           onColorCorrectionChanged:()=>{if(!inDispatch&&typeof context!=='undefined')render();},
           onInvalidate:requestTimerRender,
-          onFocusChanged:(next,previous)=>{if(familyDisposed)return;fte3dHost?.handleFocusChange?.(next,previous);const handled=(domStageHost||textInputHost)?.focusChanged(next,previous);return syncSemanticFocus(next,previous,handled)||handled;},ownsTextInput:node=>(domStageHost||textInputHost)?.owns(node),canFocus:(value,reason)=>{const ih=domStageHost||textInputHost;if(ih&&!ih.canFocus(value))return false;if(reason==='mouse'||reason==='key')return !isFilteredEditingTarget(value);assertUnfilteredEditing(value);return true;},
+          onFocusChanged:(next,previous)=>{if(familyDisposed)return;fte3dHost?.handleFocusChange?.(next,previous);const handled=(domStageHost||textInputHost)?.focusChanged(next,previous);requestTimerRender();return syncSemanticFocus(next,previous,handled)||handled;},ownsTextInput:node=>(domStageHost||textInputHost)?.owns(node),canFocus:(value,reason)=>{const ih=domStageHost||textInputHost;if(ih&&!ih.canFocus(value))return false;if(reason==='mouse'||reason==='key')return !isFilteredEditingTarget(value);assertUnfilteredEditing(value);return true;},
           hitTest:event=>{const p=stagePointFromEvent(event);return p&&p.inside?display.pick(p.x,p.y):null;},
           coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:null;},
           isInputEnabled:()=>!familyDisposed&&(typeof failed==='undefined'||(!failed&&!preview.panMode&&!preview.suppressClick)),
@@ -5459,6 +5459,7 @@
       fpsIntervals.length = 0;
     }
     let renderDirty = true;
+    let lastAccPropEpoch = 0;
     let stagePainter = null;
     if (player && typeof player === 'object') {
       if (!player.__nfInvalidators) player.__nfInvalidators = [];
@@ -5468,6 +5469,8 @@
     }
     function render() {
       renderDirty = false;
+      const accClass = stageHost?.AccessibilityProperties || global.NeoFlashStage?.AccessibilityProperties;
+      if (typeof accClass?.__nfEpoch === 'function') lastAccPropEpoch = accClass.__nfEpoch();
       flushStageRender();
       let snapshot=graphMode?(display?.snapshot?display.snapshot():JSON.parse(player.runtime_snapshot_json())):null;
       if(snapshot&&typeof videoHost!=='undefined'&&videoHost)snapshot=videoHost.prepareSnapshot(snapshot);
@@ -5975,7 +5978,9 @@
             }
           }
           lastTime = now;
-          if (!graphMode || advanced || renderDirty || hasActiveAsyncVisuals()) {
+          const accClass = stageHost?.AccessibilityProperties || global.NeoFlashStage?.AccessibilityProperties;
+          const accDirty = typeof accClass?.__nfEpoch === 'function' && accClass.__nfEpoch() !== lastAccPropEpoch;
+          if (!graphMode || advanced || renderDirty || accDirty || hasActiveAsyncVisuals()) {
             render();
           }
         } catch (error) { fail(error); }
