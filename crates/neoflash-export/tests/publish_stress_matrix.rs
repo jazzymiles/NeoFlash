@@ -275,18 +275,48 @@ fn pass1_size_levels_fonts_and_audio_policies_across_real_projects() {
             };
             let cfg = HtmlPublishConfig::clean_publish_default();
             let out = dir.join(format!("sound-audio-{audio_policy:?}"));
-            export_project_with_config(sound_proj, &out, &rt, &options, &cfg)
-                .expect("export sound project with audio policy");
-            let est = estimate_publish_options_cancellable_with_config(
-                sound_proj,
-                &rt,
-                &options,
-                &cfg,
-                || false,
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(folder_totals(&out), (est.files, est.bytes, est.gzip_bytes));
+            match export_project_with_config(sound_proj, &out, &rt, &options, &cfg) {
+                Ok(_) => {
+                    let est = estimate_publish_options_cancellable_with_config(
+                        sound_proj,
+                        &rt,
+                        &options,
+                        &cfg,
+                        || false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(folder_totals(&out), (est.files, est.bytes, est.gzip_bytes));
+                }
+                Err(err)
+                    if matches!(
+                        audio_policy,
+                        AudioExportPolicy::Mp3_64
+                            | AudioExportPolicy::Mp3_96
+                            | AudioExportPolicy::Mp3_128
+                            | AudioExportPolicy::Mp3_160
+                            | AudioExportPolicy::Mp3_192
+                            | AudioExportPolicy::Mp3_256
+                            | AudioExportPolicy::Mp3_320
+                    ) && neoflash_export::video::detect_ffmpeg().is_none() =>
+                {
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains("requires FFmpeg"),
+                        "expected actionable FFmpeg diagnostic for MP3 policy, got: {msg}"
+                    );
+                    let est_err = estimate_publish_options_cancellable_with_config(
+                        sound_proj,
+                        &rt,
+                        &options,
+                        &cfg,
+                        || false,
+                    )
+                    .expect_err("size estimate must mirror MP3 FFmpeg requirement");
+                    assert!(est_err.to_string().contains("requires FFmpeg"));
+                }
+                Err(err) => panic!("export sound project with audio policy: {err:?}"),
+            }
         }
     }
 

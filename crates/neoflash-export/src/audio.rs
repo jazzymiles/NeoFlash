@@ -1879,25 +1879,28 @@ pub fn encode_aac(
     {
         let (in_wav, out_m4a) = temp_audio_pair("m4a");
         if fs::write(&in_wav, &wav_bytes).is_ok() {
-            let status = Command::new("/usr/bin/afconvert")
-                .args([
-                    "-f",
-                    "m4af",
-                    "-d",
-                    "aac",
-                    "-b",
-                    &(bit_rate_kbps.clamp(64, 320) * 1000).to_string(),
-                    in_wav.to_str().unwrap_or_default(),
-                    out_m4a.to_str().unwrap_or_default(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let result = if status.is_ok_and(|s| s.success()) {
-                fs::read(&out_m4a).ok()
-            } else {
-                None
+            let in_str = in_wav.to_str().unwrap_or_default();
+            let out_str = out_m4a.to_str().unwrap_or_default();
+            let target_bps = (bit_rate_kbps.clamp(64, 320) * 1000).to_string();
+            let run_afconvert = |with_bitrate: bool| {
+                let mut cmd = Command::new("/usr/bin/afconvert");
+                cmd.args(["-f", "m4af", "-d", "aac"]);
+                if with_bitrate {
+                    cmd.args(["-b", &target_bps]);
+                }
+                cmd.args([in_str, out_str])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
             };
+            // AudioToolbox rejects high target bitrates (e.g. 128 kbps) on low-rate mono inputs;
+            // fall back to afconvert's highest valid rate for the stream layout when `-b` fails.
+            let ok = run_afconvert(true) || {
+                let _ = fs::remove_file(&out_m4a);
+                run_afconvert(false)
+            };
+            let result = if ok { fs::read(&out_m4a).ok() } else { None };
             let _ = fs::remove_file(&in_wav);
             let _ = fs::remove_file(&out_m4a);
             if let Some(bytes) = result

@@ -1701,11 +1701,14 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     use serde_json::json;
     use std::process::Command;
 
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
     let artifact_root = std::env::var_os("NEOFLASH_T347_ARTIFACT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from("/Users/miles/Projects/NeoFlash/target/artifacts/t347-updater-live")
-        });
+        .unwrap_or_else(|| workspace_root.join("target/artifacts/t347-updater-live"));
     std::fs::create_dir_all(&artifact_root).expect("create t347 artifact dir");
 
     let ctx = egui::Context::default();
@@ -1832,10 +1835,9 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     );
 
     // 2. Sandboxed Build-605 -> Newer Build Upgrade & Rollback Handoff
-    let backup_605_app = PathBuf::from(
-        "/Users/miles/Projects/NeoFlash/target/artifacts/t488-stapled-arm64-605-backup/NeoFlash.app",
-    );
-    let newer_source_app = PathBuf::from("/Users/miles/Projects/NeoFlash/dist/NeoFlash.app");
+    let backup_605_app =
+        workspace_root.join("target/artifacts/t488-stapled-arm64-605-backup/NeoFlash.app");
+    let newer_source_app = workspace_root.join("dist/NeoFlash.app");
     assert!(
         backup_605_app.is_dir(),
         "missing stapled build-605 backup app at {}",
@@ -1862,8 +1864,14 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     // and record exact SHA-256 digests to prove zero mutation/loss across upgrade and rollback.
     let mut prefs = WorkspacePrefs::default();
     prefs.general.recent_files = vec![
-        "/Users/miles/Projects/NeoFlash/examples/games/fallout-as2.nflash".into(),
-        "/Users/miles/Projects/NeoFlash/examples/games/doom-as2.nflash".into(),
+        workspace_root
+            .join("examples/games/fallout-as2.nflash")
+            .display()
+            .to_string(),
+        workspace_root
+            .join("examples/games/doom-as2.nflash")
+            .display()
+            .to_string(),
     ];
     let workspace_json_path = app_support.join("workspace.json");
     let workspace_bytes = serde_json::to_vec_pretty(&prefs).unwrap();
@@ -2153,14 +2161,14 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     assert!(!sandbox_dir.exists());
 
     let report = json!({
-        "task": "T-347",
-        "verified_at_utc": "2026-11-26",
+        "task": "T-520",
+        "verified_at_utc": "2026-12-06",
         "github_repo": "jazzymiles/NeoFlash",
         "live_github_releases_check": {
             "endpoint": "https://api.github.com/repos/jazzymiles/NeoFlash/releases?per_page=20",
             "beta_from_pre_beta1": live_platforms,
-            "beta_at_0_1_0_beta_1": "UpToDate (0.1.0-beta.1)",
-            "stable_at_0_1_0_beta_1": "UpToDate (none)",
+            "beta_at_0_1_0_beta_2": "UpToDate (0.1.0-beta.2)",
+            "stable_at_0_1_0_beta_2": "NoReleasesFound / UpToDate",
         },
         "sandbox_upgrade_and_rollback": {
             "initial_build_605": initial_605_info,
