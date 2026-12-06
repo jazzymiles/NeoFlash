@@ -716,13 +716,28 @@ fn export_audio_modal_renders_both_themes_and_exports_wav_mp3_ogg_and_aac() {
             d.options.trim_silence = true;
         });
         let path = temp_dir.join(format!("out.{ext}"));
-        let report = editor
-            .confirm_export_audio_to_path(&ctx, &path)
-            .expect("audio export succeeds");
-        assert!(!has_export_audio_dialog(&ctx), "dialog closes after export");
-        assert_eq!(report.format, fmt);
-        assert!(report.bytes > 0);
-        assert!(path.exists());
+        let needs_ffmpeg = matches!(fmt, AudioFormat::Mp3 | AudioFormat::Ogg)
+            || (!cfg!(target_os = "macos") && fmt == AudioFormat::Aac);
+        match editor.confirm_export_audio_to_path(&ctx, &path) {
+            Ok(report) => {
+                assert!(!has_export_audio_dialog(&ctx), "dialog closes after export");
+                assert_eq!(report.format, fmt);
+                assert!(report.bytes > 0);
+                assert!(path.exists());
+            }
+            Err(err) if needs_ffmpeg && neoflash_export::video::detect_ffmpeg().is_none() => {
+                assert!(
+                    err.contains("requires FFmpeg"),
+                    "expected actionable FFmpeg diagnostic for {fmt:?}, got: {err}"
+                );
+                assert!(
+                    has_export_audio_dialog(&ctx),
+                    "dialog stays open when FFmpeg is unavailable"
+                );
+                editor.cancel_export_audio(&ctx);
+            }
+            Err(err) => panic!("audio export succeeds ({fmt:?}): {err}"),
+        }
     }
 
     editor.open_export_audio(&ctx, None);

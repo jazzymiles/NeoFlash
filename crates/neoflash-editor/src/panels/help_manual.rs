@@ -628,7 +628,7 @@ pub(crate) const HELP_BROWSER_TOPICS: [&[&str]; 19] = [
         "Ruler guides can be dragged from either ruler, moved on the Pasteboard, locked, hidden or removed by dropping them back on a ruler.",
         "Object, pixel, grid, guide and alignment snapping can be combined; visible snap rings identify the winning target.",
         "Switch between Animator, Classic, Designer, Developer, Small Screen and Video edit montage workspaces, four NF2 themes (Dark, Light, Mid Neutral Gray, Dark Graphite) and three densities (Comfortable, Compact, Classic Flash).",
-        "NeoFlash 0.1.0-beta.1 supports macOS 15+ (Apple Silicon, arm64) and macOS 12+ (Intel, x86_64), alongside Windows x64 and Ubuntu 24.04-compatible Linux x64 Technical Previews; every archive includes its licence bundle, SHA256SUMS.txt checksums and media-source notice.",
+        "NeoFlash 0.1.0-beta.2 supports macOS 15+ (Apple Silicon, arm64) and macOS 12+ (Intel, x86_64), alongside Windows x64 and Ubuntu 24.04-compatible Linux x64 Technical Previews; every archive includes its licence bundle, SHA256SUMS.txt checksums and media-source notice.",
     ],
     &[
         "Merge Drawing lets fills and strokes cut, join and reshape each other; Object Drawing keeps every stroke or fill isolated until Break Apart.",
@@ -652,7 +652,7 @@ pub(crate) const HELP_BROWSER_TOPICS: [&[&str]; 19] = [
         "Pencil modes Straighten, Smooth and Ink choose how aggressively the captured stroke is simplified.",
     ],
     &[
-        "Brush (B) supports normal, fill, behind, selection and inside paint modes together with pressure, tilt, size, shape and Lock Fill. Graphics-tablet pressure, pen tilt and switching between pen tip and eraser are experimental in 0.1.0-beta.1 and have not been checked on every tablet and driver.",
+        "Brush (B) supports normal, fill, behind, selection and inside paint modes together with pressure, tilt, size, shape and Lock Fill. Graphics-tablet pressure, pen tilt and switching between pen tip and eraser are experimental in 0.1.0-beta.2 and have not been checked on every tablet and driver.",
         "Paint Bucket (K) closes configurable gaps, applies solid or gradient fills and can drag a gradient direction directly on the Stage.",
         "Gradient Transform (F) edits linear and radial boundaries, width, radius, rotation, centre and focal point handles.",
         "Eraser (E) includes normal, fills, lines, selected fills, inside and whole-object modes plus round or square tips and Faucet behavior.",
@@ -697,7 +697,7 @@ pub(crate) const HELP_BROWSER_TOPICS: [&[&str]; 19] = [
         "Packaged macOS builds bundle ffmpeg and ffprobe in Contents/Resources/media/bin/, with optional NEOFLASH_FFMPEG override; exact Rust/media licences are inside and the corresponding source is verified by the supplied SHA256SUMS.txt. Keep versioned .nflash backups. Include a minimal project, Output diagnostics and the About NeoFlash commit when reporting an issue.",
         #[cfg(not(target_os = "macos"))]
         "Packaged builds bundle ffmpeg and ffprobe in media/bin/, with optional NEOFLASH_FFMPEG override; exact Rust/media licences are inside and the corresponding source is verified by the supplied SHA256SUMS.txt. Keep versioned .nflash backups. Include a minimal project, Output diagnostics and the About NeoFlash commit when reporting an issue.",
-        "Beta 1 known issues and limits: Spoken VoiceOver output has not been verified; macOS Apple Silicon (15+, arm64) and Intel (12+, x86_64) ship as separate signed bundles rather than a fat universal binary; updates are checked and downloaded via Preferences ▸ Updates (SHA-256 verified) and installed manually without silent self-replacement; the Windows preview is unsigned, so SmartScreen may warn before the first launch, and it has no connected debugger; the Linux preview is available as a Debian package or portable archive for Ubuntu 24.04 x64 with X11 and Wayland; import of legacy Flash files is bounded; graphics-tablet support is experimental.",
+        "Beta 2 known issues and limits: Spoken VoiceOver output has not been verified; macOS Apple Silicon (15+, arm64) and Intel (12+, x86_64) ship as separate signed bundles rather than a fat universal binary; Preferences ▸ Updates checks and downloads SHA-256 verified archives with user-confirmed Install and Relaunch (never silent background self-updating); the Windows preview is unsigned unless signed with -Sign, so SmartScreen may warn before the first launch; the Linux preview is available as a Debian package or portable archive for Ubuntu 24.04 x64 with X11 and Wayland; import of legacy Flash files is bounded; graphics-tablet support is experimental.",
     ],
     &[
         "ActionScript 1.0 and 2.0 execute on the AVM1 timeline and target-path hierarchy (_level0, _root, _parent, this) with 1-based frame indexing.",
@@ -755,7 +755,7 @@ pub(crate) const HELP_BROWSER_TOPICS: [&[&str]; 19] = [
         "Network requests via fetch(url, init) and JSON parsing obey browser CORS, Content-Security-Policy (CSP), and HTTPS mixed-content rules.",
         "Web Audio (AudioContext) and HTMLMediaElement playback require a user gesture (pointer click or key press) before audio unmutes in modern browsers.",
         "Persistent client state uses window.localStorage and sessionStorage scoped to the page origin; filesystem (fs) and raw TCP/UDP sockets do not exist in the browser sandbox.",
-        "HTML5 packages published by NeoFlash 0.1.0-beta.1 include an accessibility layer for screen readers and keyboard users: every accessible object gets a role, a name and a tab stop, and focus rings appear only during keyboard navigation. Not in Beta 1: verified spoken VoiceOver inside the editor, fat universal macOS binaries (Apple Silicon and Intel x86_64 ship separately), automatic self-replacing installation of updates and full graphics-tablet certification.",
+        "HTML5 packages published by NeoFlash 0.1.0-beta.2 include an accessibility layer for screen readers and keyboard users: every accessible object gets a role, a name and a tab stop, and focus rings appear only during keyboard navigation. Not in Beta 2: verified spoken VoiceOver inside the editor, fat universal macOS binaries (Apple Silicon and Intel x86_64 ship separately), silent background self-updating and full graphics-tablet certification.",
     ],
 ];
 
@@ -3969,28 +3969,28 @@ fn chapter_scripting_import_and_publish(
 
     section_overline(
         ui,
-        "NeoFlash 0.1.0-beta.1 — Install, Manual Update, Bundled Media, Backups & Known Issues",
+        "NeoFlash 0.1.0-beta.2 — Install, Updates, Bundled Media, Backups & Known Issues",
     );
     mode_card(
         ui,
         Some(i16::DESKTOP),
-        "NeoFlash 0.1.0-beta.1 — Release Operations & Boundaries",
-        "0.1.0-beta.1",
+        "NeoFlash 0.1.0-beta.2 — Release Operations & Boundaries",
+        "0.1.0-beta.2",
         BadgeType::Accent,
         "About NeoFlash / F2",
         &[
             #[cfg(target_os = "macos")]
-            "Release Identity & Manual Update: NeoFlash 0.1.0-beta.1 supports macOS 15+ (Apple Silicon, arm64) and macOS 12+ (Intel, x86_64) as Developer ID signed, Apple-notarized bundles. Preferences ▸ Updates checks GitHub Releases (Stable or Beta channel, with opt-in daily checks) and downloads SHA-256 verified archives for manual replacement without silent self-install. To install or update macOS, quit NeoFlash and replace NeoFlash.app in /Applications; preferences, custom workspaces, recent files, and crash-recovery snapshots under ~/Library/Application Support/NeoFlash are preserved.",
+            "Release Identity & Updates: NeoFlash 0.1.0-beta.2 supports macOS 15+ (Apple Silicon, arm64) and macOS 12+ (Intel, x86_64) as Developer ID signed, Apple-notarized bundles. Preferences ▸ Updates checks GitHub Releases (Stable or Beta channel, with opt-in daily checks), downloads SHA-256 verified archives, and offers user-confirmed Install and Relaunch with signature verification and .rollback recovery (never silent background self-install). Replacing NeoFlash.app in /Applications preserves preferences, custom workspaces, recent files, and crash-recovery snapshots under ~/Library/Application Support/NeoFlash.",
             #[cfg(target_os = "windows")]
-            "Release Identity & Manual Update: NeoFlash 0.1.0-beta.1 provides a Windows x64 Technical Preview. Preferences ▸ Updates checks GitHub Releases (Stable or Beta channel, with opt-in daily checks) and downloads SHA-256 verified archives for manual replacement without silent self-install. To install or update Windows, extract the portable ZIP into a clean or existing NeoFlash folder and launch neoflash-editor.exe (if Windows SmartScreen warns before the first launch, choose More info -> Run anyway); preferences, custom workspaces, recent files, and crash-recovery snapshots in your user NeoFlash data directory (%APPDATA%\\NeoFlash) are preserved.",
+            "Release Identity & Updates: NeoFlash 0.1.0-beta.2 provides a Windows x64 Technical Preview. Preferences ▸ Updates checks GitHub Releases (Stable or Beta channel, with opt-in daily checks), downloads SHA-256 verified archives, and offers user-confirmed Install and Relaunch with .rollback recovery (never silent background self-install). To install manually, extract the portable ZIP (or run Install-NeoFlash.ps1) and launch neoflash-editor.exe (if Windows SmartScreen warns before the first launch, choose More info -> Run anyway); preferences, custom workspaces, recent files, and crash-recovery snapshots in your user NeoFlash data directory (%APPDATA%\\NeoFlash) are preserved.",
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            "Release Identity & Manual Update: NeoFlash 0.1.0-beta.1 provides an Ubuntu 24.04-compatible Linux x64 Technical Preview. Preferences ▸ Updates checks GitHub Releases (Stable or Beta channel, with opt-in daily checks) and downloads SHA-256 verified archives for manual replacement without silent self-install. To install or update Linux, run sudo apt install ./neoflash_*.deb (launch neoflash) or extract the portable tar.gz archive and run neoflash-editor; preferences, custom workspaces, recent files, and crash-recovery snapshots under ~/.local/share/NeoFlash are preserved.",
+            "Release Identity & Updates: NeoFlash 0.1.0-beta.2 provides an Ubuntu 24.04-compatible Linux x64 Technical Preview. Preferences ▸ Updates checks GitHub Releases (Stable or Beta channel, with opt-in daily checks), downloads SHA-256 verified archives, and offers user-confirmed Install and Relaunch for portable/AppImage installs (or reveals the verified archive for system .deb installs). To install manually, run sudo apt install ./neoflash_*.deb (launch neoflash) or extract the portable tar.gz archive and run neoflash-editor; preferences, custom workspaces, recent files, and crash-recovery snapshots under ~/.local/share/NeoFlash are preserved.",
             #[cfg(target_os = "macos")]
             "Bundled Media & Licences: Packaged macOS builds include ffmpeg and ffprobe in Contents/Resources/media/bin/. Exact application, Rust and media licence evidence is already included; verify the application and corresponding-source archives with the supplied SHA256SUMS.txt. Set NEOFLASH_FFMPEG / NEOFLASH_FFPROBE only for a custom override.",
             #[cfg(not(target_os = "macos"))]
             "Bundled Media & Licences: Packaged builds include ffmpeg and ffprobe in media/bin/ (or /usr/lib/neoflash/media/bin/ in Debian installs). Exact application, Rust and media licence evidence is already included; verify the archive and corresponding-source archive with the supplied SHA256SUMS.txt. Set NEOFLASH_FFMPEG / NEOFLASH_FFPROBE only for a custom override.",
             "Project backups and diagnostics: Keep versioned .nflash projects in Git or maintain regular backups. For a reproducible issue, record the steps, Output panel diagnostics (F2) and the build in About NeoFlash.",
-            "Beta 1 known issues and limits: Spoken VoiceOver output has not been verified; macOS Apple Silicon (15+, arm64) and Intel (12+, x86_64) ship as separate signed bundles rather than a fat universal binary; updates are checked and downloaded via Preferences ▸ Updates (SHA-256 verified) and installed manually without silent self-replacement; the Windows preview is unsigned, so SmartScreen may warn before the first launch, and it has no connected debugger; the Linux preview is available as a Debian package or portable archive for Ubuntu 24.04 x64 with X11 and Wayland; import of legacy Flash files is bounded; graphics-tablet support is experimental.",
+            "Beta 2 known issues and limits: Spoken VoiceOver output has not been verified; macOS Apple Silicon (15+, arm64) and Intel (12+, x86_64) ship as separate signed bundles rather than a fat universal binary; Preferences ▸ Updates checks and downloads SHA-256 verified archives with user-confirmed Install and Relaunch (never silent background self-updating); the Windows preview is unsigned unless signed with -Sign, so SmartScreen may warn before the first launch; the Linux preview is available as a Debian package or portable archive for Ubuntu 24.04 x64 with X11 and Wayland; import of legacy Flash files is bounded; graphics-tablet support is experimental.",
         ],
     );
 
@@ -4694,7 +4694,7 @@ mod tests {
                     std::fs::read_to_string(&html_path).expect("read generated browser help html");
                 assert!(!disk_html.contains("<script"));
                 for needle in [
-                    "0.1.0-beta.1",
+                    "0.1.0-beta.2",
                     "macOS 15+",
                     "Apple Silicon",
                     "Windows x64",

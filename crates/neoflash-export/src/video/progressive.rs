@@ -174,7 +174,7 @@ fn progressive_download_agent(remaining: Duration, allow_private: bool) -> ureq:
         // Redirects are followed manually so every target passes the same DNS/address policy.
         .max_redirects(0)
         .max_response_header_size(32 * 1024)
-        .user_agent("NeoFlash/0.1.0-beta.1");
+        .user_agent("NeoFlash/0.1.0-beta.2");
     if !allow_private {
         // An environment proxy could resolve the target itself and bypass the checked resolver.
         // Trusted private/proxy workflows remain available through the explicit expert override.

@@ -134,7 +134,7 @@ shasum() { command "$shasum_bin" "$@"; }
 forward_swap_mv() { command "$mv_bin" "$@"; }
 xattr() { command "$xattr_bin" "$@"; }
 
-version="${NEOFLASH_VERSION:-0.1.0-beta.1}"
+version="${NEOFLASH_VERSION:-0.1.0-beta.2}"
 dist_dir="${NEOFLASH_DIST_DIR:-$project_root/dist}"
 app_dir="$dist_dir/NeoFlash.app"
 entitlements="${NEOFLASH_ENTITLEMENTS_PLIST:-$project_root/scripts/macos-entitlements.plist}"

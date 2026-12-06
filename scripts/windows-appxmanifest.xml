@@ -16,7 +16,7 @@
   <Properties>
     <DisplayName>NeoFlash (Technical Preview)</DisplayName>
     <PublisherDisplayName>NeoFlash Contributors</PublisherDisplayName>
-    <Description>NeoFlash 0.1.0-beta.1 Windows 11 x64 Technical Preview — Rust authoring environment for classic Flash workflows and HTML5 publishing.</Description>
+    <Description>NeoFlash 0.1.0-beta.2 Windows 11 x64 Technical Preview — Rust authoring environment for classic Flash workflows and HTML5 publishing.</Description>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 

@@ -2,11 +2,11 @@
 
 NeoFlash provides an open-source Flash-inspired studio in Rust for interactive websites, web applications, 2D games, and animation, with HTML5 + WebAssembly as its primary publishing target.
 
-**[Beta 1 (`0.1.0-beta.1`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.1) ships Developer ID signed, Apple-notarized builds for macOS 15+ (Apple Silicon) and macOS 12+ (Intel), alongside Windows x64 and Ubuntu 24.04 x64 Technical Previews.** What already works today is recorded in the [detailed capability registry](progress/DETAILS.md), [ActionScript declaration audit](progress/ACTIONSCRIPT.md), and [compatibility matrix](COMPATIBILITY.md). This page tracks remaining product, runtime, and platform work.
+**[Beta 2 (`0.1.0-beta.2`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2) ships Developer ID signed, Apple-notarized builds for macOS 15+ (Apple Silicon) and macOS 12+ (Intel), alongside Windows x64 and Ubuntu 24.04 x64 Technical Previews.** What already works today is recorded in the [detailed capability registry](progress/DETAILS.md), [ActionScript declaration audit](progress/ACTIONSCRIPT.md), and [compatibility matrix](COMPATIBILITY.md). This page tracks remaining product, runtime, and platform work.
 
 ## Remaining Product & Platform Work
 
-| Area | Open work beyond `0.1.0-beta.1` |
+| Area | Open work beyond `0.1.0-beta.2` |
 | --- | --- |
 | **Drawing & stage tools** | Predictive stroke-smoothing preview, multi-object group numeric skew, and richer direct Stage gestures for `Deco` / `Spray Brush` symbol templates (Merge & Object Drawing partial fill/stroke erasing with Round/Square brushes, `Ragged`/`Stipple`/`Hatched` stroke styles, calligraphic/artistic `Brushes` presets, and persisted IK `Bind` multi-bone skin weights & joint constraints already work). |
 | **Timelines, text & media** | OS-native IME candidate-window parity across platforms and richer HTML/CSS text authoring controls (OpenType `GSUB`/`GPOS` + UAX #9 Bidi complex-script shaping, `>100,000`-node element-patch Undo budgets, and dropped-frame Web Audio `Stream` resynchronization already work). |
@@ -29,7 +29,7 @@ ActionScript 2 (`1,236 / 1,238` Working) and ActionScript 3 (`4,162 / 4,164` Wor
 | **4. Display list, events & input** | `DisplayObjectContainer`, event phases, masks, `scrollRect`, `Stage` scale/align/fullscreen, keyboard/mouse/focus | Automatic keyboard tab ordering and focus-restoration edge cases. |
 | **5. Graphics, bitmaps & effects** | `Graphics`, gradients, bitmap fills, `BitmapData` (incl. PNG/JPEG/JPEG-XR encode), 8 filter families, 14 blend modes + Pixel Bender `SHADER` | Exact Flash software-rasterizer pixel parity on subpixel strokes, noise seeds, and complex filter chains. |
 | **6. Text & fonts** | `TextField`, `TextFormat`, `StyleSheet`, embedded TrueType/OpenType/WOFF1 fonts, Flash Text Engine (`flash.text.engine.*`), IME | Host-independent glyph metric parity with Flash's proprietary text rasterizer. |
-| **7. Local sound & video** | `Sound`, `SoundChannel`, 2×2 `SoundTransform`, `SoundMixer`, progressive `NetStream` & `Video`, cue points | Unbundled legacy video codecs and sub-frame cue-point timing in browsers. |
+| **7. Local sound & video** | `Sound`, `SoundChannel`, 2×2 `SoundTransform`, `SoundMixer`, progressive `NetStream` & `Video`, cue points | Sub-frame cue-point timing in browsers (pure-Rust Sorenson Spark, On2 VP6/VP6-Alpha, ScreenVideo v1/v2, and `.flv` decoding already work). |
 | **8. External services & Player APIs** | `URLLoader`, `SharedObject` + AMF0/AMF3 `.sol` + `neoflash-sync`, `ExternalInterface`, `Loader` SWF, `Worker`, `Socket`, `ContextMenu`, `PrintJob`, `Camera`/`Microphone`, `Stage3D`, DRM | Browser sandbox boundaries (raw TCP sockets, OS binary self-update, hardware EME CDMs) and native RTMP/FMS servers. |
 
 **Outside the Flash Player target (never counted in percentages):** AIR-only desktop/mobile APIs (`1,448` AS3 entries), Flex `mx.*`/`spark.*`, `fl.*` UI components, TLF `flashx.textLayout.*`, and external libraries (`37,990` AS3 and `1,069` AS2 entries) remain unscheduled far-future tracks unless priorities explicitly change. Note that JSFL (`docs/JSFL-COMPATIBILITY.md`) is authoring-time editor automation, not a published Player runtime API.

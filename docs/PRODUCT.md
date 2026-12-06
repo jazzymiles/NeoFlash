@@ -2,12 +2,12 @@
 
 NeoFlash is an open-source authoring studio in Rust inspired by classic Macromedia/Adobe Flash before Animate, designed for interactive websites, web applications, 2D games, and vector animation. Its primary publishing target is self-contained **HTML5 + WebAssembly** (`Canvas` and semantic `Web App · DOM`), requiring no Flash Player, browser plug-in, or external CDN.
 
-## Supported Platforms (`0.1.0-beta.1`)
+## Supported Platforms (`0.1.0-beta.2`)
 
 - **macOS 15+ (Apple Silicon, `arm64`)** — Developer ID signed and Apple-notarized `.dmg` and `.zip`.
 - **macOS 12+ (Intel, `x86_64`)** — Developer ID signed and Apple-notarized `.dmg` and `.zip`.
-- **Windows 10/11 x64** — Portable `.zip` Technical Preview (`neoflash-editor.exe`, plus per-user `Install-NeoFlash.ps1` / `Uninstall-NeoFlash.ps1` setup scripts on `main`).
-- **Ubuntu 24.04+ x64 (`amd64`)** — Installable `.deb` package and portable `.tar.gz` Technical Preview (plus AppImage staging on `main`).
+- **Windows 10/11 x64** — Portable `.zip` Technical Preview (`neoflash-editor.exe`, plus bundled per-user `Install-NeoFlash.ps1` / `Uninstall-NeoFlash.ps1` setup scripts).
+- **Ubuntu 24.04+ x64 (`amd64`)** — Installable `.deb` package and portable `.tar.gz` Technical Preview (plus AppImage staging).
 
 Every platform archive bundles self-contained `ffmpeg` and `ffprobe` media helpers, offline HTML5 publishing assets, and exact Rust/media licence notices, accompanied by checksummed corresponding-source archives.
 

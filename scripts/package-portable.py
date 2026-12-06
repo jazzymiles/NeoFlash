@@ -2087,7 +2087,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--platform", choices=("windows-x64", "linux-x64"))
     parser.add_argument("--project-root", required=True, type=Path)
-    parser.add_argument("--version", default="0.1.0-beta.1")
+    parser.add_argument("--version", default="0.1.0-beta.2")
     parser.add_argument("--profile", choices=("release", "debug"), default="release")
     parser.add_argument("--commit")
     parser.add_argument("--build-number", type=int)

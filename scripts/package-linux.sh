@@ -21,7 +21,7 @@ if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
   exit 1
 fi
 
-version="0.1.0-beta.1"
+version="0.1.0-beta.2"
 package_name="NeoFlash-${version}-linux-x64-preview"
 commit="$(git rev-parse --verify HEAD)"
 build_number="$(git rev-list --count HEAD)"

@@ -102,7 +102,7 @@ class MacosReleaseScriptTests(unittest.TestCase):
                 "$icon_plist_keys",
                 "<key>CFBundleIconFile</key><string>NeoFlash</string>",
             )
-            .replace("$version", "0.1.0-beta.1")
+            .replace("$version", "0.1.0-beta.2")
             .replace("$build_number", "100")
             .replace("$commit", "deadbeef")
             .replace("$profile", "release")
@@ -367,7 +367,7 @@ class MacosReleaseScriptTests(unittest.TestCase):
             'fi\n'
             'out_dir="${target_dir:-${CARGO_TARGET_DIR:-target}}/$profile"\n'
             'mkdir -p "$out_dir"\n'
-            'emit_ver="${MOCK_BINARY_VERSION:-0.1.0-beta.1}"\n'
+            'emit_ver="${MOCK_BINARY_VERSION:-0.1.0-beta.2}"\n'
             'emit_commit="${MOCK_BINARY_COMMIT:-$NEOFLASH_GIT_COMMIT}"\n'
             'emit_build="${MOCK_BINARY_BUILD:-$NEOFLASH_BUILD_NUMBER}"\n'
             'cat > "$out_dir/neoflash-editor" <<EOF\n'
@@ -430,14 +430,14 @@ class MacosReleaseScriptTests(unittest.TestCase):
         (old_app / "neoflash-editor").write_bytes(b"OLD-VALID-MACOS-APP-BINARY")
         (old_app / "neoflash-editor").chmod(0o755)
         (dist / "NeoFlash.app/Contents/Info.plist").write_bytes(b"OLD-VALID-INFO-PLIST")
-        (dist / "NeoFlash-0.1.0-beta.1-macos-arm64.zip").write_bytes(b"OLD-VALID-MACOS-ZIP")
-        (dist / "NeoFlash-0.1.0-beta.1-macos-arm64.dmg").write_bytes(b"OLD-VALID-MACOS-DMG")
-        (dist / "NeoFlash-0.1.0-beta.1-media-corresponding-source.tar.xz").write_bytes(
+        (dist / "NeoFlash-0.1.0-beta.2-macos-arm64.zip").write_bytes(b"OLD-VALID-MACOS-ZIP")
+        (dist / "NeoFlash-0.1.0-beta.2-macos-arm64.dmg").write_bytes(b"OLD-VALID-MACOS-DMG")
+        (dist / "NeoFlash-0.1.0-beta.2-media-corresponding-source.tar.xz").write_bytes(
             b"OLD-VALID-MACOS-SOURCE"
         )
-        (dist / "NeoFlash-0.1.0-beta.1-SHA256SUMS.txt").write_bytes(b"OLD-VALID-MACOS-SUMS\n")
-        (dist / "NeoFlash-0.1.0-beta.1-windows-x64-preview.zip").write_bytes(b"WIN-PREVIEW-ZIP")
-        (dist / "NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz").write_bytes(
+        (dist / "NeoFlash-0.1.0-beta.2-SHA256SUMS.txt").write_bytes(b"OLD-VALID-MACOS-SUMS\n")
+        (dist / "NeoFlash-0.1.0-beta.2-windows-x64-preview.zip").write_bytes(b"WIN-PREVIEW-ZIP")
+        (dist / "NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz").write_bytes(
             b"PORTABLE-MEDIA-SRC"
         )
 
@@ -523,15 +523,15 @@ class MacosReleaseScriptTests(unittest.TestCase):
             )
             self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
             self.assertEqual(
-                (dist / "NeoFlash-0.1.0-beta.1-macos-arm64.dmg").read_bytes(),
+                (dist / "NeoFlash-0.1.0-beta.2-macos-arm64.dmg").read_bytes(),
                 b"UDZO-MOCK-NEW-DMG",
             )
             self.assertEqual(
-                (dist / "NeoFlash-0.1.0-beta.1-windows-x64-preview.zip").read_bytes(),
+                (dist / "NeoFlash-0.1.0-beta.2-windows-x64-preview.zip").read_bytes(),
                 b"WIN-PREVIEW-ZIP",
             )
             self.assertEqual(
-                (dist / "NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz").read_bytes(),
+                (dist / "NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz").read_bytes(),
                 b"PORTABLE-MEDIA-SRC",
             )
 

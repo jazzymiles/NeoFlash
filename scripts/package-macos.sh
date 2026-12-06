@@ -52,7 +52,7 @@ if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
   printf '%s\n' 'Refusing to package a shallow checkout: the real build number is unavailable.' >&2
   exit 1
 fi
-version="0.1.0-beta.1"
+version="0.1.0-beta.2"
 commit="$(git rev-parse --verify HEAD)"
 build_number="$(git rev-list --count HEAD)"
 dist_dir="${NEOFLASH_DIST_DIR:-$project_root/dist}"

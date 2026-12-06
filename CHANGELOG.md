@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0-beta.1 — 26 November 2026
+## 0.1.0-beta.2 — 6 December 2026
 
-Download build **605** for Apple Silicon (macOS 15+) or Intel (macOS 12+) as a Developer ID signed and notarized disk image or ZIP. Windows x64 and Ubuntu 24.04 x64 are available as Technical Previews. [Downloads and checksums](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.1)
+Download build **666** for Apple Silicon (macOS 15+) or Intel (macOS 12+) as a Developer ID signed and notarized disk image or ZIP. Windows x64 and Ubuntu 24.04 x64 are available as Technical Previews. [Downloads and checksums](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2)
 
 - Implemented the **`v0.1.0-beta.2` zero-copy resource memory architecture, pure-Rust legacy Flash video codecs, and modular crate architecture** (`T-518`):
   - **Zero-Copy `ResourcePayload` Memory Architecture (`Stage 2`):** Replaced in-memory base64 `Arc<str>` heap buffers in `ResourceUnit.data_base64` with `ResourcePayload` (`Arc<[u8]>` with invalid-base64 validation parity), streaming zero-allocation `Base64Display` JSON serialization, eager canonical base64 deserialization, and zero-base64 `NFLASHB1` binary `.nflash` bundle encode/decode across `neoflash-core`, `neoflash-import`, `neoflash-export`, and `neoflash-editor`, eliminating ~33% in-RAM base64 expansion and transient decode allocations across bitmap, audio, font, and video pipelines.
@@ -65,6 +65,10 @@ Download build **605** for Apple Silicon (macOS 15+) or Intel (macOS 12+) as a D
   - **Headless CLI & JSFL Completeness:** Honored `project.script_language` in `--headless batch` `set_script`, aligned built-in `--headless export` `Balanced`/`Compact`/`Web Banner · Native`/`Criteo` presets to MP3 audio (`--audio-policy mp3`) while preserving already-compact MP3 resources without generational re-encoding, added in-memory `--headless eval --vm swf` (`SwfBytecodePlayer` with `--max-steps`) and `--strict` diagnostics without GUI-only shortcut hints, added full `TextBox` alignment/style options in `batch` `add_element`, exposed non-internal media resources and text alignment/style properties in JSFL `doc.library.items` and `Element`, and added `--resource-id` / `--frame-index` / SWF profile labels in `--headless import` and `export`.
 
 - Fixed Flash Player 8 SWF publishing of AS2 library-only audio and bitmap assets (`T-489`): supported bundled PCM WAV/MP3 and decodable image media now emit dictionary characters plus deterministic `ExportAssets` aliases for `Sound.attachSound(...)` and `BitmapData.loadBitmap(...)`; ambiguous aliases, unsupported codecs and invalid media block with located compatibility diagnostics instead of silently disappearing.
+
+## 0.1.0-beta.1 — 26 November 2026
+
+Download build **605** for Apple Silicon (macOS 15+) or Intel (macOS 12+) as a Developer ID signed and notarized disk image or ZIP. Windows x64 and Ubuntu 24.04 x64 are available as Technical Previews. [Downloads and checksums](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.1)
 
 - Fixed rapid stage resize shaking and flashing scrollbars in HTML5 **Test Movie** / **Test Scene** on Linux and Windows HiDPI browsers with classic non-overlay scrollbars (`T-483`): `#viewport` now defaults to `overflow: hidden` in `Fit` and `Stretch` modes while re-enabling `overflow: auto` for zoomed (`25%–400%` / `Fill`) panning, `Preview.resize()` floors subpixel HiDPI viewport dimensions (`viewportBox`) and clamps IEEE-754 float `Fit` bounds so `#stage-space` never overflows by `0.5px` into a `ResizeObserver` scrollbar loop, and `#trace` in the preview footer stays on a stable single line across `trace()` updates.
 

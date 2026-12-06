@@ -125,7 +125,7 @@ $ProjectRoot = if (-not [string]::IsNullOrWhiteSpace($env:NEOFLASH_PACKAGE_PROJE
 } else {
     $DefaultProjectRoot
 }
-$Version = "0.1.0-beta.1"
+$Version = "0.1.0-beta.2"
 $PackageName = "NeoFlash-$Version-windows-x64-preview"
 $DistDir = if (-not [string]::IsNullOrWhiteSpace($env:NEOFLASH_DIST_DIR)) {
     [System.IO.Path]::GetFullPath($env:NEOFLASH_DIST_DIR)

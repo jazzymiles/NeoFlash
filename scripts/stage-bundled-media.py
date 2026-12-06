@@ -339,7 +339,7 @@ def stage_bundle(dest_dir: Path, src_ffmpeg: Path, src_ffprobe: Path) -> None:
    FFmpeg or its codec libraries.
 
 2. License of the Bundled Media Helpers
-   The standard macOS Beta 1 media helper bundle includes `ffmpeg` ({ffmpeg_ver})
+   The standard macOS Beta 2 media helper bundle includes `ffmpeg` ({ffmpeg_ver})
    configured with `--enable-gpl --enable-version3` and software codec libraries
    including `libx264` (GPLv2+), `libx265` (GPLv2+), `libvpx` (BSD-3-Clause),
    `libopus` (BSD-3-Clause), `libmp3lame` (LGPLv2+), and `dav1d` (BSD-2-Clause).
@@ -396,7 +396,7 @@ def stage_bundle(dest_dir: Path, src_ffmpeg: Path, src_ffprobe: Path) -> None:
     sbom = {
         "schema_version": 1,
         "component": "neoflash-bundled-media",
-        "neoflash_version": "0.1.0-beta.1",
+        "neoflash_version": "0.1.0-beta.2",
         "neoflash_license": "MIT OR Apache-2.0",
         "helper_license": "GPL-3.0-or-later",
         "aggregation_boundary": "Separate subprocess executables invoked via Command::new; no static or dynamic linking with NeoFlash binaries.",

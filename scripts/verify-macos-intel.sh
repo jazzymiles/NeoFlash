@@ -129,7 +129,7 @@ if cargo_toml.is_file():
     if match:
         print(match.group(1))
         raise SystemExit(0)
-print("0.1.0-beta.1")
+print("0.1.0-beta.2")
 PY
 )"
 commit="$(git rev-parse --verify HEAD 2>/dev/null || printf 'dev')"

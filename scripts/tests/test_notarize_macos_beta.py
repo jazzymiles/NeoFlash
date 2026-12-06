@@ -34,7 +34,7 @@ PROVENANCE_SCRIPT = ROOT / "scripts" / "bundled-media-provenance.py"
 ENTITLEMENTS_SRC = ROOT / "scripts" / "macos-entitlements.plist"
 ICON_SRC = ROOT / "crates" / "neoflash-editor" / "assets" / "app-icon" / "NeoFlash.icns"
 
-VERSION = "0.1.0-beta.1"
+VERSION = "0.1.0-beta.2"
 ZIP_NAME = f"NeoFlash-{VERSION}-macos-arm64.zip"
 DMG_NAME = f"NeoFlash-{VERSION}-macos-arm64.dmg"
 SOURCE_NAME = f"NeoFlash-{VERSION}-media-corresponding-source.tar.xz"
@@ -650,7 +650,7 @@ STUB_DRIVER_SOURCE = textwrap.dedent(
         dest = Path(args[args.index("--dest") + 1])
         dest.mkdir(parents=True, exist_ok=True)
         dest.chmod(0o755)
-        pkg_dir = dest / "packages" / "neoflash-editor-0.1.0-beta.1"
+        pkg_dir = dest / "packages" / "neoflash-editor-0.1.0-beta.2"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         pkg_dir.chmod(0o755)
         (dest / "packages").chmod(0o755)
@@ -661,7 +661,7 @@ STUB_DRIVER_SOURCE = textwrap.dedent(
             "schema_version": 1,
             "root_package": "neoflash-editor",
             "package_count": 1,
-            "packages": [{"name": "neoflash-editor", "version": "0.1.0-beta.1", "spdx": "MIT OR Apache-2.0"}],
+            "packages": [{"name": "neoflash-editor", "version": "0.1.0-beta.2", "spdx": "MIT OR Apache-2.0"}],
         }
         manifest_json = dest / "rust-dependency-licenses.json"
         manifest_json.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")

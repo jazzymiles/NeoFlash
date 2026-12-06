@@ -58,7 +58,7 @@ jobs:
             --dockerfile target/linux64-gpl-9.0.Dockerfile \
             --dockerfile target/win64-gpl-9.0.Dockerfile \
             --component-licenses target/bundled-media/component-licenses \
-            --archive target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz \
+            --archive target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz \
             --prune-unselected
       - name: Stage exact Windows and Linux static-dependency helpers
         run: |
@@ -91,7 +91,7 @@ jobs:
           spec.loader.exec_module(package_portable)
 
           source = package_portable.validate_source_archive(
-              Path("target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz")
+              Path("target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz")
           )
           for platform in ("windows-x64", "linux-x64"):
               media = package_portable.validate_media_root(
@@ -108,7 +108,7 @@ jobs:
           enableCrossOsArchive: true
           path: |
             target/bundled-media-runtime.tar.gz
-            target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz
+            target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz
 
   windows-x64:
     name: Windows x64 compatible portable preview
@@ -130,7 +130,7 @@ jobs:
           fail-on-cache-miss: true
           path: |
             target/bundled-media-runtime.tar.gz
-            target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz
+            target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz
       - name: Restore mode-preserving portable media payload
         shell: pwsh
         run: |
@@ -153,8 +153,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $archive = 'dist/NeoFlash-0.1.0-beta.1-windows-x64-preview.zip'
-          foreach ($line in Get-Content 'dist/NeoFlash-0.1.0-beta.1-windows-x64-SHA256SUMS.txt') {
+          $archive = 'dist/NeoFlash-0.1.0-beta.2-windows-x64-preview.zip'
+          foreach ($line in Get-Content 'dist/NeoFlash-0.1.0-beta.2-windows-x64-SHA256SUMS.txt') {
             if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Invalid external checksum line: $line" }
             $expectedHash = $Matches[1]
             $artifactName = $Matches[2]
@@ -225,13 +225,13 @@ jobs:
           if ($process.ExitCode -ne 0 -or -not (Test-Path $env:NEOFLASH_SCREENSHOT)) { throw 'Packaged WARP screenshot failed.' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: NeoFlash-0.1.0-beta.1-windows-x64-preview-server2022-compatible
+          name: NeoFlash-0.1.0-beta.2-windows-x64-preview-server2022-compatible
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
           path: |
-            dist/NeoFlash-0.1.0-beta.1-windows-x64-preview.zip
-            dist/NeoFlash-0.1.0-beta.1-windows-x64-SHA256SUMS.txt
+            dist/NeoFlash-0.1.0-beta.2-windows-x64-preview.zip
+            dist/NeoFlash-0.1.0-beta.2-windows-x64-SHA256SUMS.txt
             target/technical-preview/windows-dx12-warp.png
             target/technical-preview/ffprobe.txt
 
@@ -255,7 +255,7 @@ jobs:
           fail-on-cache-miss: true
           path: |
             target/bundled-media-runtime.tar.gz
-            target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz
+            target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz
       - name: Restore mode-preserving portable media payload
         run: |
           mkdir -p target/bundled-media
@@ -277,12 +277,12 @@ jobs:
         run: ./scripts/package-linux.sh release
       - name: Verify external and internal hashes in a clean directory
         run: |
-          (cd dist && sha256sum -c NeoFlash-0.1.0-beta.1-linux-x64-SHA256SUMS.txt)
+          (cd dist && sha256sum -c NeoFlash-0.1.0-beta.2-linux-x64-SHA256SUMS.txt)
           clean="$RUNNER_TEMP/neoflash-linux-unpacked"
           rm -rf "$clean"
           mkdir -p "$clean" target/technical-preview
-          tar -xzf dist/NeoFlash-0.1.0-beta.1-linux-x64-preview.tar.gz -C "$clean"
-          root="$clean/NeoFlash-0.1.0-beta.1-linux-x64-preview"
+          tar -xzf dist/NeoFlash-0.1.0-beta.2-linux-x64-preview.tar.gz -C "$clean"
+          root="$clean/NeoFlash-0.1.0-beta.2-linux-x64-preview"
           (cd "$root" && sha256sum -c PACKAGE-SHA256SUMS.txt)
           (cd "$root" && sed -E 's/^[0-9a-f]{64}  //' PACKAGE-SHA256SUMS.txt | LC_ALL=C sort > "$RUNNER_TEMP/expected-files.txt")
           (cd "$root" && find . -type f ! -name PACKAGE-SHA256SUMS.txt -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/actual-files.txt")
@@ -366,14 +366,14 @@ jobs:
           cmp examples/animation/timeline-tweens.nflash "$HOME/installer-smoke.nflash"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: NeoFlash-0.1.0-beta.1-linux-x64-preview-ubuntu24.04
+          name: NeoFlash-0.1.0-beta.2-linux-x64-preview-ubuntu24.04
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
           path: |
-            dist/NeoFlash-0.1.0-beta.1-linux-x64-preview.tar.gz
+            dist/NeoFlash-0.1.0-beta.2-linux-x64-preview.tar.gz
             dist/neoflash_*_amd64.deb
-            dist/NeoFlash-0.1.0-beta.1-linux-x64-SHA256SUMS.txt
+            dist/NeoFlash-0.1.0-beta.2-linux-x64-SHA256SUMS.txt
             target/technical-preview/linux-x11-vulkan.png
             target/technical-preview/linux-wayland-gles.png
             target/technical-preview/weston.log
@@ -397,14 +397,14 @@ jobs:
           fail-on-cache-miss: true
           path: |
             target/bundled-media-runtime.tar.gz
-            target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz
+            target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: NeoFlash-0.1.0-beta.1-portable-media-corresponding-source
+          name: NeoFlash-0.1.0-beta.2-portable-media-corresponding-source
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-          path: target/bundled-media/NeoFlash-0.1.0-beta.1-portable-media-corresponding-source.tar.xz
+          path: target/bundled-media/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz
 
   cleanup-intermediate:
     name: Remove one-run portable-media cache

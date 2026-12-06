@@ -1738,8 +1738,8 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
             );
         };
         assert_eq!(
-            update.version, "0.1.0-beta.1",
-            "expected live GitHub release tag v0.1.0-beta.1 for {platform:?}"
+            update.version, "0.1.0-beta.2",
+            "expected live GitHub release tag v0.1.0-beta.2 for {platform:?}"
         );
         assert!(
             validate_release_url(&update.release_notes_url, None).is_ok(),
@@ -1786,9 +1786,9 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         }));
     }
 
-    // Also verify live UpToDate behavior when current_version == "0.1.0-beta.1" on Beta & Stable.
+    // Also verify live UpToDate behavior when current_version == "0.1.0-beta.2" on Beta & Stable.
     let mut ctrl_beta_cur = UpdaterController::new(UpdaterConfig {
-        current_version: "0.1.0-beta.1".into(),
+        current_version: "0.1.0-beta.2".into(),
         platform: PlatformTarget::MacosArm64,
         check_timeout: Duration::from_secs(20),
         ..Default::default()
@@ -1802,14 +1802,14 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
                 channel: UpdateChannel::Beta,
                 latest_version: Some(v),
                 ..
-            } if v == "0.1.0-beta.1"
+            } if v == "0.1.0-beta.2"
         ),
-        "expected UpToDate at 0.1.0-beta.1 on Beta, got {:?}",
+        "expected UpToDate at 0.1.0-beta.2 on Beta, got {:?}",
         ctrl_beta_cur.state
     );
 
     let mut ctrl_stable_cur = UpdaterController::new(UpdaterConfig {
-        current_version: "0.1.0-beta.1".into(),
+        current_version: "0.1.0-beta.2".into(),
         platform: PlatformTarget::MacosArm64,
         check_timeout: Duration::from_secs(20),
         ..Default::default()

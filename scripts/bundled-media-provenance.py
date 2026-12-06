@@ -400,19 +400,60 @@ def receipt_bottle_tag(receipt: dict[str, Any]) -> str | None:
     return match.group(1) if match else None
 
 
+def fetch_official_formula_api(
+    formula: str,
+    version: str,
+    cache_dir: Path | None,
+    allow_download: bool,
+) -> dict[str, Any] | None:
+    cache_file = (
+        cache_dir / f"formula-api--{safe_leaf(formula)}--{safe_leaf(version)}.json"
+        if cache_dir is not None
+        else None
+    )
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = load_json(cache_file)
+            if formula_pkg_version(cached) == version:
+                return cached
+        except (OSError, ValueError, json.JSONDecodeError):
+            cache_file.unlink(missing_ok=True)
+    if not allow_download:
+        return None
+    api_url = (
+        "https://formulae.brew.sh/api/formula/"
+        f"{urllib.parse.quote(formula, safe='')}.json"
+    )
+    try:
+        with urllib.request.urlopen(api_url, timeout=30) as response:
+            raw = response.read(16 * 1024 * 1024)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, urllib.error.URLError):
+        return None
+    if not isinstance(payload, dict) or formula_pkg_version(payload) != version:
+        return None
+    if cache_file is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(canonical_json(payload), encoding="utf-8")
+    return payload
+
+
 def resolve_bottle_provenance(
     formula: str,
     version: str,
     receipt: dict[str, Any],
     bottle_packages: list[dict[str, Any]],
     brew_bin: Path = DEFAULT_BREW_BIN,
+    cache_dir: Path | None = None,
+    allow_download: bool = False,
 ) -> tuple[str | None, str | None, str]:
     """Return exact bottle URL/hash, using formula API metadata only when version-exact.
 
     Homebrew's newer internal-package installs occasionally omit `SPDXRef-Bottle-*` from the keg
-    SBOM even though the receipt says the keg was poured from a bottle.  The signed formula API
-    still records the exact tag and digest; using it is safe only while its package version equals
-    the installed keg version.
+    SBOM even though the receipt says the keg was poured from a bottle, and `brew info --json=v2`
+    from the internal per-OS bundle omits bottle tags for earlier macOS versions after an OS upgrade.
+    The signed formula API still records the exact tag and digest; using it is safe only while its
+    package version equals the installed keg version.
     """
     if len(bottle_packages) == 1:
         package = bottle_packages[0]
@@ -421,20 +462,29 @@ def resolve_bottle_provenance(
         if url not in ("", "NOASSERTION", "NONE") and digest:
             return url, digest, "keg-spdx"
 
-    info = brew_formula_info(formula, brew_bin)
-    if not info or formula_pkg_version(info) != version:
-        return None, None, "unresolved"
     tag = receipt_bottle_tag(receipt)
-    files = info.get("bottle", {}).get("stable", {}).get("files", {})
-    if not tag or not isinstance(files, dict):
+    if not tag:
         return None, None, "unresolved"
-    bottle = files.get(tag)
-    if not isinstance(bottle, dict):
-        return None, None, "unresolved"
-    url = str(bottle.get("url", ""))
-    digest = str(bottle.get("sha256", "")).lower()
-    if url and HASH_RE.fullmatch(digest):
-        return url, digest, f"formula-api:{info.get('tap_git_head') or 'signed-api'}:{tag}"
+
+    candidates: list[dict[str, Any]] = []
+    info = brew_formula_info(formula, brew_bin)
+    if info and formula_pkg_version(info) == version:
+        candidates.append(info)
+    api_info = fetch_official_formula_api(formula, version, cache_dir, allow_download)
+    if api_info is not None:
+        candidates.append(api_info)
+
+    for candidate in candidates:
+        files = candidate.get("bottle", {}).get("stable", {}).get("files", {})
+        if not isinstance(files, dict):
+            continue
+        bottle = files.get(tag)
+        if not isinstance(bottle, dict):
+            continue
+        url = str(bottle.get("url", ""))
+        digest = str(bottle.get("sha256", "")).lower()
+        if url and HASH_RE.fullmatch(digest):
+            return url, digest, f"formula-api:{candidate.get('tap_git_head') or 'signed-api'}:{tag}"
     return None, None, "unresolved"
 
 
@@ -904,7 +954,13 @@ def build_provenance(
                 continue
             source_package = source_packages[0]
             bottle_url, bottle_hash, bottle_evidence = resolve_bottle_provenance(
-                formula, version, receipt, bottle_packages, brew_bin
+                formula,
+                version,
+                receipt,
+                bottle_packages,
+                brew_bin,
+                cache_dir=cache_dir,
+                allow_download=allow_download,
             )
             if bottle_hash is None or bottle_url is None:
                 missing.append({"code": "bottle-provenance-incomplete", "component": component_name})
