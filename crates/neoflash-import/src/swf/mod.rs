@@ -7,13 +7,18 @@
 mod avm1;
 mod avm2;
 mod bits;
+pub mod flv_demux;
 mod lzma;
 mod media;
 pub mod player;
 mod shape;
 mod text;
 mod timeline;
+mod video_sorenson;
+mod video_vp6;
+mod video_yuv;
 
+pub use flv_demux::{FlvIndexedContainer, index_flv_container};
 pub use player::{
     SwfAudioEvent, SwfBytecodePlayer, SwfDisplayEntry, SwfFrameState, SwfPlaybackResult, SwfVmKind,
     play_swf_bytes, play_swf_path,

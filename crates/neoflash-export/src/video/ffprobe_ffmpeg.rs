@@ -660,7 +660,93 @@ fn decode_avi_stream_bytes(name: &str, bytes: &[u8]) -> Option<Result<DecodedVid
     }))
 }
 
-/// Decode a video byte buffer (`MP4`, `WebM`, `Ogg`, `AVI`, or deterministic `nfvf` MP4) into RGBA8 frames (`T-201` / `T-229`).
+fn decode_flv_stream_bytes(name: &str, bytes: &[u8]) -> Option<Result<DecodedVideoStream, String>> {
+    let container = match neoflash_import::index_flv_container(bytes) {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(format!("Video '{name}' failed FLV decoding: {e}"))),
+    };
+    let count = container.frame_count();
+    if count == 0 {
+        return None;
+    }
+    let frame_bytes = match checked_on_demand_video_bounds(container.width, container.height, count)
+    {
+        Ok(fb) => fb,
+        Err(e) => return Some(Err(format!("Video '{name}' failed decoding: {e}"))),
+    };
+    let fps = container.fps.max(1.0);
+    let duration_ms = container.duration_ms;
+    if u64::from(duration_ms) > MAX_DECODED_VIDEO_DURATION_MS {
+        return Some(Err(format!(
+            "Video '{name}' duration {duration_ms} ms exceeds the supported {MAX_DECODED_VIDEO_DURATION_MS} ms budget."
+        )));
+    }
+    if should_use_eager_video_frames(frame_bytes, count) {
+        let default_dur_ms = ((1000.0 / f64::from(fps)).round() as u32).max(1);
+        match container.decode_window(bytes, 0, count) {
+            Ok(decoded_frames) => {
+                let frames = decoded_frames
+                    .into_iter()
+                    .map(|(_idx, timestamp_ms, image)| DecodedVideoFrame {
+                        timestamp_ms,
+                        duration_ms: default_dur_ms,
+                        image,
+                    })
+                    .collect();
+                return Some(Ok(DecodedVideoStream {
+                    width: container.width,
+                    height: container.height,
+                    fps,
+                    duration_ms,
+                    frames,
+                    on_demand: None,
+                }));
+            }
+            Err(e) => return Some(Err(format!("Video '{name}' FLV decode failed: {e}"))),
+        }
+    }
+
+    let backing: Arc<[u8]> = bytes.to_vec().into();
+    let backing_len = backing.len();
+    let w = container.width;
+    let h = container.height;
+    let decoder = OnDemandVideoDecoder::new(
+        w,
+        h,
+        fps,
+        frame_bytes,
+        count,
+        backing_len,
+        OnDemandVideoBackend::Flv {
+            bytes: backing,
+            container,
+        },
+    );
+    let initial = match decoder.decode_window_frames(0, decoder.window_fetch_frames) {
+        Ok(frames) if !frames.is_empty() => frames,
+        Ok(_) => {
+            return Some(Err(format!(
+                "Video '{name}' produced 0 decodable FLV frames."
+            )));
+        }
+        Err(e) => return Some(Err(format!("Video '{name}' FLV decode failed: {e}"))),
+    };
+    if let Ok(mut ring) = decoder.ring.lock() {
+        ring.window_fetches = 1;
+        decoder.insert_decoded_batch(&mut ring, initial);
+    }
+    Some(Ok(DecodedVideoStream {
+        width: w,
+        height: h,
+        fps,
+        duration_ms,
+        frames: Vec::new(),
+        on_demand: Some(Arc::new(decoder)),
+    }))
+}
+
+/// Decode a video byte buffer (`MP4`, `WebM`, `Ogg`, `AVI`, `FLV`, or deterministic `nfvf` MP4) into RGBA8 frames (`T-201` / `T-229` / `T-518`).
 pub fn decode_video_stream_bytes(
     name: &str,
     mime: &str,
@@ -684,6 +770,11 @@ pub fn decode_video_stream_bytes(
         && let Some(avi_res) = decode_avi_stream_bytes(name, bytes)
     {
         return avi_res;
+    }
+    if neoflash_core::timeline_video::is_flv_bytes(bytes)
+        && let Some(flv_res) = decode_flv_stream_bytes(name, bytes)
+    {
+        return flv_res;
     }
     decode_video_stream_with_ffmpeg(name, mime, bytes)
 }
@@ -718,6 +809,16 @@ pub(super) fn decode_external_video_file(
     if has_nfvf_box_header(&prefix) || neoflash_core::is_avi_bytes(&prefix) {
         let bytes = read_bounded_video_file(candidate, label)?;
         return decode_video_stream_bytes(label, mime, &bytes);
+    }
+    if neoflash_core::timeline_video::is_flv_bytes(&prefix) {
+        let bytes = read_bounded_video_file(candidate, label)?;
+        let diags = inspect_video_resource(label, mime, &bytes, None);
+        if let Some(err_diag) = diags.iter().find(|d| d.is_error) {
+            return Err(err_diag.message.clone());
+        }
+        if let Some(flv_res) = decode_flv_stream_bytes(label, &bytes) {
+            return flv_res;
+        }
     }
     // Inspect full container boxes when small, or prefix for large external MP4/WebM files so
     // explicit codec diagnostics (`hvc1`, unsupported container) fire without reading 512 MiB into RAM.

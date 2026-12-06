@@ -1131,6 +1131,28 @@ fn private_corpus_flv_streams_decode_in_ffmpeg_and_video_compiled_clips_export_t
                     res.id,
                     out.status.code()
                 );
+                if res.media_type == "video/x-flv"
+                    && let Some(flv_dec) = neoflash_import::index_flv_container(&raw)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "pure-Rust FLV index failed on doc #{doc_idx} {}: {e}",
+                                res.id
+                            )
+                        })
+                {
+                    let check_count = flv_dec.frame_count().min(3);
+                    if check_count > 0 {
+                        let frames = flv_dec.decode_window(&raw, 0, check_count).unwrap_or_else(
+                            |e| {
+                                panic!(
+                                    "pure-Rust FLV decode_window failed on doc #{doc_idx} {}: {e}",
+                                    res.id
+                                )
+                            },
+                        );
+                        assert_eq!(frames.len(), check_count);
+                    }
+                }
                 decoded_flv_streams += 1;
             }
         }

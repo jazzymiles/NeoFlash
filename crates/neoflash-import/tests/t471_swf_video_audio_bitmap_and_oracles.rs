@@ -794,6 +794,165 @@ fn t471_large_320x240_screen_video_stage_scene_downsampling_and_sv2_flags() {
 }
 
 #[test]
+fn t518_sorenson_spark_vp6_and_vp6a_swf_streams_decode_step_seek_and_mux_to_flv() {
+    // Genuine FFmpeg-encoded 32x32 Sorenson Spark (`codec_id == 2`) I-frame + motion-compensated P-frame
+    const SORENSON_I: [u8; 260] = [
+        0, 0, 132, 0, 16, 16, 18, 30, 120, 94, 12, 3, 152, 64, 31, 43, 165, 197, 229, 249, 249,
+        155, 7, 138, 235, 115, 88, 245, 141, 60, 240, 184, 24, 7, 48, 128, 63, 87, 11, 139, 139,
+        247, 247, 114, 15, 21, 198, 166, 179, 233, 26, 114, 216, 48, 13, 224, 192, 250, 9, 96, 194,
+        2, 3, 11, 10, 1, 75, 96, 192, 8, 131, 3, 232, 37, 3, 8, 248, 12, 44, 40, 5, 191, 3, 1, 40,
+        36, 3, 1, 24, 12, 7, 194, 145, 248, 244, 24, 8, 144, 80, 230, 249, 66, 144, 66, 30, 129,
+        141, 205, 37, 160, 6, 3, 132, 3, 65, 128, 236, 6, 2, 52, 15, 4, 32, 66, 6, 3, 196, 24, 8,
+        173, 80, 172, 122, 60, 6, 3, 224, 16, 183, 64, 254, 41, 80, 155, 52, 196, 204, 140, 140,
+        140, 167, 28, 90, 30, 23, 131, 0, 26, 16, 7, 234, 233, 121, 121, 118, 254, 230, 209, 234,
+        184, 212, 198, 63, 35, 78, 60, 46, 6, 0, 52, 32, 15, 149, 194, 242, 226, 236, 252, 220,
+        163, 213, 117, 185, 140, 254, 198, 158, 100, 101, 44, 12, 7, 192, 146, 160, 120, 10, 17,
+        248, 243, 20, 40, 30, 253, 66, 140, 197, 25, 185, 153, 195, 207, 64, 192, 70, 0, 96, 31, 4,
+        48, 96, 34, 130, 16, 33, 143, 64, 248, 31, 4, 37, 67, 209, 238, 169, 30, 169, 205, 82, 167,
+        170, 91, 211, 179, 50, 50, 50, 50, 156, 113,
+    ];
+    const SORENSON_P: [u8; 212] = [
+        0, 0, 132, 12, 16, 16, 50, 3, 51, 35, 35, 35, 41, 199, 16, 167, 131, 0, 26, 12, 7, 120, 32,
+        3, 5, 246, 12, 40, 24, 252, 26, 104, 49, 40, 124, 16, 196, 161, 39, 65, 11, 234, 84, 102,
+        243, 241, 182, 132, 121, 9, 129, 160, 54, 6, 0, 108, 24, 1, 128, 96, 158, 1, 132, 5, 6,
+        153, 240, 24, 6, 48, 65, 6, 0, 76, 72, 8, 65, 8, 188, 127, 239, 143, 212, 249, 67, 119,
+        217, 213, 126, 240, 24, 37, 6, 0, 188, 24, 1, 48, 96, 24, 64, 52, 24, 7, 48, 96, 28, 132,
+        160, 128, 94, 168, 33, 69, 69, 224, 127, 106, 175, 43, 82, 58, 31, 43, 87, 205, 47, 172,
+        248, 152, 51, 50, 50, 50, 50, 156, 113, 11, 56, 48, 1, 160, 192, 72, 130, 0, 48, 80, 160,
+        194, 190, 143, 193, 166, 253, 18, 135, 193, 8, 74, 18, 52, 16, 188, 161, 78, 111, 127, 90,
+        104, 71, 180, 156, 127, 241, 36, 73, 87, 20, 124, 75, 31, 255, 203, 85, 127, 174, 8, 10,
+        129, 0, 3, 7, 223, 138, 203, 128, 56, 33, 23, 43, 141, 125, 80, 249, 87, 191, 55, 141, 200,
+        177, 192,
+    ];
+    // Genuine 32x16 On2 VP6 (`codec_id == 4`) and VP6A (`codec_id == 5`) I-frame + InterMV P-frame
+    const VP6_I: [u8; 35] = [
+        61, 64, 0, 16, 1, 2, 1, 2, 0, 0, 3, 176, 0, 0, 0, 0, 253, 229, 224, 217, 224, 172, 62, 88,
+        139, 153, 42, 200, 100, 21, 0, 0, 0, 0, 0,
+    ];
+    const VP6_P: [u8; 25] = [
+        189, 0, 16, 0, 0, 0, 11, 76, 87, 115, 28, 128, 0, 0, 0, 0, 0, 0, 0, 4, 160, 0, 0, 0, 0,
+    ];
+    const VP6A_ALPHA_I: [u8; 30] = [
+        61, 64, 0, 16, 1, 2, 1, 2, 0, 0, 3, 176, 0, 0, 0, 0, 253, 191, 16, 7, 106, 64, 164, 90,
+        129, 248, 0, 0, 0, 0,
+    ];
+
+    let mut vp6a_i = (VP6_I.len() as u32).to_be_bytes()[1..4].to_vec();
+    vp6a_i.extend_from_slice(&VP6_I);
+    vp6a_i.extend_from_slice(&VP6A_ALPHA_I);
+
+    let mut vp6a_p = (VP6_P.len() as u32).to_be_bytes()[1..4].to_vec();
+    vp6a_p.extend_from_slice(&VP6_P);
+    vp6a_p.extend_from_slice(&VP6_P);
+
+    let mut swf = SwfWriter::new();
+    for (cid, w, h, codec_id) in [(60u16, 32u16, 32u16, 2u8), (61, 32, 16, 4), (62, 32, 16, 5)] {
+        let mut def = SwfWriter::new();
+        def.u16(cid);
+        def.u16(2); // 2 frames
+        def.u16(w);
+        def.u16(h);
+        def.u8(0x01); // smoothing = true
+        def.u8(codec_id);
+        swf.tag(60, &def.buf);
+    }
+
+    let push_vf = |w: &mut SwfWriter, stream_id: u16, frame_num: u16, data: &[u8]| {
+        let mut vf = SwfWriter::new();
+        vf.u16(stream_id);
+        vf.u16(frame_num);
+        vf.bytes(data);
+        w.tag(61, &vf.buf);
+    };
+    let move_ratio = |depth: u16, ratio: u16| -> Vec<u8> {
+        let mut p = SwfWriter::new();
+        p.u8(0x11);
+        p.u16(depth);
+        p.u16(ratio);
+        p.buf
+    };
+
+    // Frame 0: place Sorenson (#60) at (0,0), VP6 (#61) at (40,0), VP6A (#62) at (80,0)
+    swf.tag(26, &place_char(1, 60, 0, 0, Some(0)));
+    swf.tag(26, &place_char(2, 61, 40, 0, Some(0)));
+    swf.tag(26, &place_char(3, 62, 80, 0, Some(0)));
+    push_vf(&mut swf, 60, 0, &SORENSON_I);
+    push_vf(&mut swf, 61, 0, &VP6_I);
+    push_vf(&mut swf, 62, 0, &vp6a_i);
+    swf.tag(1, &[]);
+
+    // Frame 1: motion-compensated P-frames across all three streams
+    swf.tag(26, &move_ratio(1, 1));
+    swf.tag(26, &move_ratio(2, 1));
+    swf.tag(26, &move_ratio(3, 1));
+    push_vf(&mut swf, 60, 1, &SORENSON_P);
+    push_vf(&mut swf, 61, 1, &VP6_P);
+    push_vf(&mut swf, 62, 1, &vp6a_p);
+    swf.tag(1, &[]);
+
+    let swf_bytes = swf.into_swf(8, 128, 48, 2);
+    let tmp = TempSwfFile::write("sorenson-vp6-vp6a", &swf_bytes);
+    let project = import_project(tmp.path()).expect("import Sorenson/VP6/VP6A SWF");
+    project.validate().expect("imported project validates");
+
+    // Verify muxed FLV resources decode via pure-Rust index_flv_container without FFmpeg
+    for (cid, expected_alpha_f0) in [(60u16, 255u8), (61, 255), (62, 79)] {
+        let res = project
+            .resource(&format!("swf-video-{cid}"))
+            .expect("muxed FLV resource");
+        let flv_bytes = res.decoded_slice().expect("zero-copy FLV slice");
+        let flv = neoflash_import::index_flv_container(flv_bytes)
+            .expect("FLV parse ok")
+            .expect("supported FLV codec");
+        assert_eq!(flv.frame_count(), 2);
+        let frames = flv
+            .decode_window(flv_bytes, 0, 2)
+            .expect("decode 2 FLV frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            sample_rgba(&frames[0].2.rgba, frames[0].2.width, 4, 4)[3],
+            expected_alpha_f0
+        );
+    }
+
+    // Verify SwfBytecodePlayer live step, backward seek, and forward seek
+    let mut player = SwfBytecodePlayer::from_bytes(&swf_bytes).expect("player");
+    let verify_frame = |player: &SwfBytecodePlayer, f: usize| {
+        let (sw, sh, s_rgba) = player.video_frame_rgba(60).expect("Sorenson #60 RGBA");
+        assert_eq!((sw, sh), (32, 32));
+        let (vw, vh, v_rgba) = player.video_frame_rgba(61).expect("VP6 #61 RGBA");
+        assert_eq!((vw, vh), (32, 16));
+        let (aw, ah, a_rgba) = player.video_frame_rgba(62).expect("VP6A #62 RGBA");
+        assert_eq!((aw, ah), (32, 16));
+
+        if f == 0 {
+            assert!(sample_rgba(s_rgba, 32, 6, 10)[0] > 200);
+            assert!(sample_rgba(s_rgba, 32, 20, 10)[0] < 40);
+            assert_eq!(sample_rgba(v_rgba, 32, 4, 4), [206, 206, 206, 255]);
+            assert_eq!(sample_rgba(v_rgba, 32, 20, 4), [55, 55, 55, 255]);
+            assert_eq!(sample_rgba(a_rgba, 32, 4, 4), [206, 206, 206, 79]);
+            assert_eq!(sample_rgba(a_rgba, 32, 20, 4), [55, 55, 55, 193]);
+        } else {
+            assert!(sample_rgba(s_rgba, 32, 6, 10)[0] < 40);
+            assert!(sample_rgba(s_rgba, 32, 20, 10)[0] > 200);
+            assert_eq!(sample_rgba(v_rgba, 32, 4, 4), [55, 55, 55, 255]);
+            assert_eq!(sample_rgba(v_rgba, 32, 20, 4), [206, 206, 206, 255]);
+            assert_eq!(sample_rgba(a_rgba, 32, 4, 4), [55, 55, 55, 193]);
+            assert_eq!(sample_rgba(a_rgba, 32, 20, 4), [206, 206, 206, 79]);
+        }
+    };
+
+    assert_eq!(player.step_frame().frame, 0);
+    verify_frame(&player, 0);
+    assert_eq!(player.step_frame().frame, 1);
+    verify_frame(&player, 1);
+    assert_eq!(player.seek_to_frame(0).frame, 0);
+    verify_frame(&player, 0);
+    assert_eq!(player.seek_to_frame(1).frame, 1);
+    verify_frame(&player, 1);
+}
+
+#[test]
 fn t471_start_sound_and_start_sound2_trim_windows_and_custom_stereo_envelope_round_trip() {
     let mut swf = SwfWriter::new();
 

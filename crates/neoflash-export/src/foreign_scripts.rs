@@ -731,15 +731,22 @@ mod skipped_foreign_export_tests {
         let vp6_flv = build_synthetic_vp6_flv(false);
         let vp6a_flv = build_synthetic_vp6_flv(true);
 
-        // 1. Native Stage / offline export decode path (`decode_video_stream_bytes`).
-        if crate::video::detect_ffmpeg().is_some() {
-            let decoded =
-                crate::video::decode_video_stream_bytes("legacy-video-1", "video/x-flv", &vp6_flv)
-                    .expect("decode FLV stream via ffprobe_ffmpeg");
-            assert_eq!(decoded.width, 16);
-            assert_eq!(decoded.height, 16);
-            assert!(!decoded.frames.is_empty());
-        }
+        // 1. Native Stage / offline export decode path (`decode_video_stream_bytes`) — pure Rust,
+        //    no FFmpeg dependency required for FLV Sorenson Spark, ScreenVideo, VP6, or VP6A!
+        let decoded =
+            crate::video::decode_video_stream_bytes("legacy-video-1", "video/x-flv", &vp6_flv)
+                .expect("decode VP6 FLV stream in pure Rust");
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 16);
+        assert_eq!(decoded.frames.len(), 1);
+
+        let decoded_alpha =
+            crate::video::decode_video_stream_bytes("legacy-video-2", "video/x-flv", &vp6a_flv)
+                .expect("decode VP6A FLV stream in pure Rust");
+        assert_eq!(decoded_alpha.width, 16);
+        assert_eq!(decoded_alpha.height, 16);
+        assert_eq!(decoded_alpha.logical_frame_count(), 1);
+        assert_eq!(decoded_alpha.frames.len(), 1);
 
         // 2. HTML5 transcode: VP6 -> MP4 (video/mp4), VP6A -> WebM (video/webm with alpha).
         let mut project = Project::blank();

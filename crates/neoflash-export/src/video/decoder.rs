@@ -84,6 +84,10 @@ pub(super) enum OnDemandVideoBackend {
         bytes: Arc<[u8]>,
         container: neoflash_core::AviIndexedContainer,
     },
+    Flv {
+        bytes: Arc<[u8]>,
+        container: neoflash_import::FlvIndexedContainer,
+    },
     Ffmpeg {
         ffmpeg: PathBuf,
         backing: FfmpegMediaBacking,
@@ -199,6 +203,9 @@ impl OnDemandVideoDecoder {
                 .frames
                 .get(idx)
                 .map_or(0, |entry| entry.timestamp_ms),
+            OnDemandVideoBackend::Flv { container, .. } => {
+                container.timestamp_ms_at(idx).unwrap_or(0)
+            }
             OnDemandVideoBackend::Nfvf { .. } | OnDemandVideoBackend::Ffmpeg { .. } => {
                 ((idx as f64 * 1000.0) / f64::from(self.fps)).round() as u32
             }
@@ -215,6 +222,9 @@ impl OnDemandVideoDecoder {
         }
         match &self.backend {
             OnDemandVideoBackend::Avi { container, .. } => container
+                .frame_index_at_ms(target_ms)
+                .map(|idx| idx.min(effective_count - 1)),
+            OnDemandVideoBackend::Flv { container, .. } => container
                 .frame_index_at_ms(target_ms)
                 .map(|idx| idx.min(effective_count - 1)),
             OnDemandVideoBackend::Nfvf { .. } | OnDemandVideoBackend::Ffmpeg { .. } => {
@@ -293,6 +303,22 @@ impl OnDemandVideoDecoder {
                     ));
                 }
                 Ok(out)
+            }
+            OnDemandVideoBackend::Flv { bytes, container } => {
+                let raw = container.decode_window(bytes, start_idx, bounded_count)?;
+                Ok(raw
+                    .into_iter()
+                    .map(|(idx, timestamp_ms, image)| {
+                        (
+                            idx,
+                            DecodedVideoFrame {
+                                timestamp_ms,
+                                duration_ms: self.frame_dur_ms,
+                                image,
+                            },
+                        )
+                    })
+                    .collect())
             }
             OnDemandVideoBackend::Ffmpeg { ffmpeg, backing } => {
                 let seek_sec = ((start_idx as f64 - 0.05) / f64::from(self.fps)).max(0.0);

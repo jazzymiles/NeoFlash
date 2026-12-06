@@ -67,9 +67,9 @@ pub use swc::{
     resolve_swc_dependencies,
 };
 pub use swf::{
-    SwfAudioEvent, SwfBytecodePlayer, SwfCompression, SwfDisplayEntry, SwfFrameState,
-    SwfInspection, SwfPlaybackResult, SwfTagCounts, SwfVmKind, play_swf_bytes, play_swf_path,
-    verify_swf_publication,
+    FlvIndexedContainer, SwfAudioEvent, SwfBytecodePlayer, SwfCompression, SwfDisplayEntry,
+    SwfFrameState, SwfInspection, SwfPlaybackResult, SwfTagCounts, SwfVmKind, index_flv_container,
+    play_swf_bytes, play_swf_path, verify_swf_publication,
 };
 pub use vector_fidelity::*;
 #[doc(hidden)]

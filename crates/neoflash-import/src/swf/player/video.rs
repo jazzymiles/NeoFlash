@@ -1,11 +1,14 @@
-//! Stateful lossless ScreenVideo (`codec_id == 3`) and ScreenVideo v2 (`codec_id == 6`)
-//! frame decoder and Stage projector for `SwfBytecodePlayer`.
+//! Stateful embedded SWF video decoder (`Sorenson Spark` `codec_id == 2`, `ScreenVideo` `3`,
+//! `On2 VP6` `4`, `On2 VP6A` `5`, and `ScreenVideo v2` `6`) and Stage projector for
+//! `SwfBytecodePlayer`.
 
 use super::*;
 use crate::swf::media::{
     apply_screen_video_packet, collect_swf_video_streams, encode_rgba_png,
     is_screen_video_keyframe, is_screen_video_v2_keyframe,
 };
+use crate::swf::video_sorenson::SorensonSparkDecoder;
+use crate::swf::video_vp6::Vp6StreamDecoder;
 use neoflash_core::ResourceUnit;
 use std::ops::Bound::{Excluded, Included};
 
@@ -16,16 +19,64 @@ const MAX_LIVE_VIDEO_RASTER_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct PlayerVideoStreamDef {
     pub width: u16,
     pub height: u16,
+    pub deblocking: u8,
     pub smoothing: bool,
     pub codec_id: u8,
     pub packets: BTreeMap<u16, Vec<u8>>,
     pub keyframes: Vec<u16>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+enum LiveVideoDecoder {
+    ScreenVideo,
+    Sorenson(SorensonSparkDecoder),
+    Vp6(Vp6StreamDecoder),
+}
+
+impl LiveVideoDecoder {
+    fn new(codec_id: u8) -> Self {
+        match codec_id {
+            2 => Self::Sorenson(SorensonSparkDecoder::new()),
+            4 => Self::Vp6(Vp6StreamDecoder::new(false)),
+            5 => Self::Vp6(Vp6StreamDecoder::new(true)),
+            _ => Self::ScreenVideo,
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::ScreenVideo => {}
+            Self::Sorenson(dec) => dec.reset(),
+            Self::Vp6(dec) => dec.reset(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct LiveVideoStreamState {
     pub decoded_frame: Option<u16>,
+    pub width: u16,
+    pub height: u16,
     pub rgba: Vec<u8>,
+    decoder: LiveVideoDecoder,
+}
+
+impl LiveVideoStreamState {
+    fn new(def: &PlayerVideoStreamDef) -> Self {
+        Self {
+            decoded_frame: None,
+            width: def.width,
+            height: def.height,
+            rgba: Vec::new(),
+            decoder: LiveVideoDecoder::new(def.codec_id),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.decoded_frame = None;
+        self.rgba.clear();
+        self.decoder.reset();
+    }
 }
 
 pub(super) fn collect_player_video_streams(
@@ -34,7 +85,7 @@ pub(super) fn collect_player_video_streams(
     let raw_streams = collect_swf_video_streams(tag_stream);
     let mut out = BTreeMap::new();
     for (cid, def) in raw_streams {
-        if def.budget_exceeded || def.frames.is_empty() || !matches!(def.codec_id, 3 | 6) {
+        if def.budget_exceeded || def.frames.is_empty() || !matches!(def.codec_id, 2..=6) {
             continue;
         }
         let width = def.raw_width.clamp(1, 4096);
@@ -47,10 +98,13 @@ pub(super) fn collect_player_video_streams(
         }
         let mut keyframes = Vec::new();
         for (&fnum, pkt) in &def.frames {
-            let is_kf = if def.codec_id == 6 {
-                is_screen_video_v2_keyframe(pkt, width, height)
-            } else {
-                is_screen_video_keyframe(pkt, width, height)
+            let is_kf = match def.codec_id {
+                2 => SorensonSparkDecoder::inspect_is_keyframe(pkt),
+                3 => is_screen_video_keyframe(pkt, width, height),
+                4 => Vp6StreamDecoder::inspect_is_keyframe(pkt, false),
+                5 => Vp6StreamDecoder::inspect_is_keyframe(pkt, true),
+                6 => is_screen_video_v2_keyframe(pkt, width, height),
+                _ => None,
             };
             if is_kf == Some(true) {
                 keyframes.push(fnum);
@@ -61,6 +115,7 @@ pub(super) fn collect_player_video_streams(
             PlayerVideoStreamDef {
                 width,
                 height,
+                deblocking: def.deblocking,
                 smoothing: def.smoothing,
                 codec_id: def.codec_id,
                 packets: def.frames,
@@ -91,18 +146,78 @@ fn collect_active_video_targets(
     }
 }
 
+fn apply_video_packet_step(
+    def: &PlayerVideoStreamDef,
+    state: &mut LiveVideoStreamState,
+    pkt: &[u8],
+) -> bool {
+    match &mut state.decoder {
+        LiveVideoDecoder::ScreenVideo => {
+            apply_screen_video_packet(def.codec_id, pkt, def.width, def.height, &mut state.rgba)
+        }
+        LiveVideoDecoder::Sorenson(dec) => {
+            let force_deblock = match def.deblocking {
+                1 => Some(false),
+                2..=5 => Some(true),
+                _ => None,
+            };
+            let Ok(img) = dec.decode_frame(pkt, force_deblock) else {
+                return false;
+            };
+            let Ok(w) = u16::try_from(img.width) else {
+                return false;
+            };
+            let Ok(h) = u16::try_from(img.height) else {
+                return false;
+            };
+            let raster_len = usize::from(w) * usize::from(h) * 4;
+            if raster_len == 0 || raster_len > MAX_LIVE_VIDEO_RASTER_BYTES {
+                return false;
+            }
+            state.width = w;
+            state.height = h;
+            state.rgba.clear();
+            state.rgba.extend_from_slice(&img.rgba);
+            true
+        }
+        LiveVideoDecoder::Vp6(dec) => {
+            let dims = Some((u32::from(def.width), u32::from(def.height)));
+            let Ok(img) = dec.decode_frame(pkt, (0, 0), dims) else {
+                return false;
+            };
+            let Ok(w) = u16::try_from(img.width) else {
+                return false;
+            };
+            let Ok(h) = u16::try_from(img.height) else {
+                return false;
+            };
+            let raster_len = usize::from(w) * usize::from(h) * 4;
+            if raster_len == 0 || raster_len > MAX_LIVE_VIDEO_RASTER_BYTES {
+                return false;
+            }
+            state.width = w;
+            state.height = h;
+            state.rgba.clear();
+            state.rgba.extend_from_slice(&img.rgba);
+            true
+        }
+    }
+}
+
 fn decode_stream_to_target(
     def: &PlayerVideoStreamDef,
     state: &mut LiveVideoStreamState,
     target_frame: u16,
 ) {
     let Some((&effective_frame, _)) = def.packets.range(..=target_frame).next_back() else {
-        state.decoded_frame = None;
-        state.rgba.clear();
+        state.invalidate();
         return;
     };
-    let expected_len = usize::from(def.width) * usize::from(def.height) * 4;
-    if state.decoded_frame == Some(effective_frame) && state.rgba.len() == expected_len {
+    let cur_expected_len = usize::from(state.width) * usize::from(state.height) * 4;
+    if state.decoded_frame == Some(effective_frame)
+        && cur_expected_len > 0
+        && state.rgba.len() == cur_expected_len
+    {
         return;
     }
 
@@ -114,17 +229,16 @@ fn decode_stream_to_target(
 
     if let Some(cur) = state.decoded_frame
         && cur < effective_frame
-        && state.rgba.len() == expected_len
+        && cur_expected_len > 0
+        && state.rgba.len() == cur_expected_len
         && nearest_kf.is_none_or(|kf| kf <= cur)
     {
         for (_, pkt) in def
             .packets
             .range((Excluded(cur), Included(effective_frame)))
         {
-            if !apply_screen_video_packet(def.codec_id, pkt, def.width, def.height, &mut state.rgba)
-            {
-                state.decoded_frame = None;
-                state.rgba.clear();
+            if !apply_video_packet_step(def, state, pkt) {
+                state.invalidate();
                 return;
             }
         }
@@ -132,16 +246,19 @@ fn decode_stream_to_target(
         return;
     }
 
-    state.rgba.resize(expected_len, 0);
+    state.decoder.reset();
+    state.width = def.width;
+    state.height = def.height;
+    let init_len = usize::from(def.width) * usize::from(def.height) * 4;
+    state.rgba.resize(init_len, 0);
     for px in state.rgba.as_chunks_mut::<4>().0 {
         *px = [0, 0, 0, 255];
     }
     let replay_start = nearest_kf.unwrap_or(0);
     let mut any_applied = false;
     for (_, pkt) in def.packets.range(replay_start..=effective_frame) {
-        if !apply_screen_video_packet(def.codec_id, pkt, def.width, def.height, &mut state.rgba) {
-            state.decoded_frame = None;
-            state.rgba.clear();
+        if !apply_video_packet_step(def, state, pkt) {
+            state.invalidate();
             return;
         }
         any_applied = true;
@@ -149,8 +266,7 @@ fn decode_stream_to_target(
     if any_applied {
         state.decoded_frame = Some(effective_frame);
     } else {
-        state.decoded_frame = None;
-        state.rgba.clear();
+        state.invalidate();
     }
 }
 
@@ -224,16 +340,17 @@ fn rgba_to_scanline_rectangles(sym_id: &str, width: u16, height: u16, rgba: &[u8
 
 impl SwfBytecodePlayer {
     /// Return the decoded straight-RGBA pixels `(width, height, rgba)` of a currently displayed
-    /// embedded `ScreenVideo` (`codec_id == 3` or `6`) character on Stage.
+    /// embedded SWF video (`codec_id` `2` Sorenson Spark, `3` ScreenVideo, `4` On2 VP6,
+    /// `5` On2 VP6A, or `6` ScreenVideo v2) character on Stage.
     pub fn video_frame_rgba(&self, character_id: u16) -> Option<(u32, u32, &[u8])> {
-        let def = self.video_streams.get(&character_id)?;
+        let _def = self.video_streams.get(&character_id)?;
         let state = self.live_videos.get(&character_id)?;
         state.decoded_frame?;
-        let expected = usize::from(def.width) * usize::from(def.height) * 4;
-        if state.rgba.len() != expected {
+        let expected = usize::from(state.width) * usize::from(state.height) * 4;
+        if expected == 0 || state.rgba.len() != expected {
             return None;
         }
-        Some((u32::from(def.width), u32::from(def.height), &state.rgba))
+        Some((u32::from(state.width), u32::from(state.height), &state.rgba))
     }
 
     pub(super) fn sync_live_video_streams(&mut self, root_displayed_frame: u32) {
@@ -254,10 +371,7 @@ impl SwfBytecodePlayer {
                 let state = self
                     .live_videos
                     .entry(cid)
-                    .or_insert_with(|| LiveVideoStreamState {
-                        decoded_frame: None,
-                        rgba: Vec::new(),
-                    });
+                    .or_insert_with(|| LiveVideoStreamState::new(def));
                 decode_stream_to_target(def, state, target_frame);
             }
         }
@@ -272,14 +386,15 @@ impl SwfBytecodePlayer {
             if state.decoded_frame.is_none() || state.rgba.is_empty() {
                 continue;
             }
-            let Some(def) = self.video_streams.get(&cid) else {
+            if !self.video_streams.contains_key(&cid) {
                 continue;
-            };
+            }
             let sym_id = format!("swf-sym-{cid}");
             if project.symbol(&sym_id).is_none() && !overrides.contains_key(&sym_id) {
                 continue;
             }
-            let rects = rgba_to_scanline_rectangles(&sym_id, def.width, def.height, &state.rgba);
+            let rects =
+                rgba_to_scanline_rectangles(&sym_id, state.width, state.height, &state.rgba);
             if rects.is_empty() {
                 continue;
             }
@@ -322,8 +437,8 @@ impl SwfBytecodePlayer {
             let Some(def) = self.video_streams.get(&cid) else {
                 continue;
             };
-            let w = u32::from(def.width);
-            let h = u32::from(def.height);
+            let w = u32::from(state.width);
+            let h = u32::from(state.height);
             let Some(png) = encode_rgba_png(&state.rgba, w, h) else {
                 continue;
             };
