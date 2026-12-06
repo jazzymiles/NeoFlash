@@ -4,6 +4,8 @@ Open-source vector animation, interactive media, and application authoring studi
 
 **Beta 2 (`0.1.0-beta.2`) supports macOS 15+ on Apple Silicon and macOS 12+ on Intel, with Windows x64 and Ubuntu 24.04 x64 Technical Previews.** Open items and format boundaries are tracked in the [compatibility matrix](docs/COMPATIBILITY.md) and [roadmap](docs/ROADMAP.md).
 
+**[Website](https://redinger.cc/neoflash/) · [Design System](https://redinger.cc/neoflash/design-system.html) · [Downloads (`v0.1.0-beta.2`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2) · [Progress Dashboard](https://jazzymiles.github.io/NeoFlash/)**
+
 ## Screenshots
 
 ![NeoFlash Authoring Studio — Dark Theme](docs/screenshots/workspace-dark.png)
