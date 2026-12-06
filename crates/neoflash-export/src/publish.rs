@@ -723,12 +723,9 @@ pub(crate) fn script_corpus(project: &Project) -> String {
         let textual = resource.media_type.starts_with("text/")
             || resource.media_type.contains("javascript")
             || resource.media_type.contains("actionscript");
-        if textual {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            if let Ok(bytes) = STANDARD.decode(resource.data_base64.as_bytes()) {
-                corpus.push_str(&String::from_utf8_lossy(&bytes));
-                corpus.push('\n');
-            }
+        if textual && let Ok(bytes) = resource.decoded_bundle_slice() {
+            corpus.push_str(&String::from_utf8_lossy(bytes));
+            corpus.push('\n');
         }
     }
     corpus

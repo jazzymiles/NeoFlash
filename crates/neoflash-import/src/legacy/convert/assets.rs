@@ -288,14 +288,15 @@ pub(super) fn compact_duplicate_media_under_pressure(
     total: &mut usize,
 ) {
     // Never merge a linked sound (`!id.starts_with("legacy-")`) into another sound.
-    let mut canonical: Vec<(usize, String, String, std::sync::Arc<str>)> = Vec::new();
+    let mut canonical: Vec<(usize, String, String, neoflash_core::ResourcePayload)> = Vec::new();
     let mut remap: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::with_capacity(resources.len());
     for res in resources.drain(..) {
         let is_linked_sound = res.is_audio() && !res.id.starts_with("legacy-");
-        if let Some((canon_idx, canon_id, _, _)) = canonical.iter_mut().find(|(_, _, mt, b64)| {
-            mt == &res.media_type && b64.as_ref() == res.data_base64.as_ref()
-        }) {
+        if let Some((canon_idx, canon_id, _, _)) = canonical
+            .iter_mut()
+            .find(|(_, _, mt, payload)| mt == &res.media_type && payload == &res.data_base64)
+        {
             let canon_is_linked_sound = res.is_audio() && !canon_id.starts_with("legacy-");
             if is_linked_sound && canon_is_linked_sound {
                 // Distinct linked sounds must keep both linkage identifiers intact.

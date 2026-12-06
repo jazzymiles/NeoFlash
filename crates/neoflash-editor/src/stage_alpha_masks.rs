@@ -23,7 +23,7 @@ struct Cached {
     rect: Rect,
     bytes: usize,
     // Retaining resource identities prevents pointer reuse after Replace/Undo.
-    _sources: Vec<Arc<str>>,
+    _sources: Vec<neoflash_core::ResourcePayload>,
     #[cfg(test)]
     image: ColorImage,
 }
@@ -399,7 +399,7 @@ pub(super) fn paint(
         .map(|r| r.data_base64.clone())
         .collect();
     for source in &sources {
-        (Arc::as_ptr(source) as *const () as usize).hash(&mut hash);
+        (source.as_ptr() as usize).hash(&mut hash);
     }
     let key = hash.finish();
     let pass_nr = painter.ctx().cumulative_pass_nr();

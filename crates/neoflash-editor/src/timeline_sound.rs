@@ -194,7 +194,7 @@ impl Drop for Voice {
 }
 
 type DecodedResult = Result<Arc<DecodedSound>, String>;
-type DecodedCache = HashMap<Id, (Arc<str>, DecodedResult)>;
+type DecodedCache = HashMap<Id, (neoflash_core::ResourcePayload, DecodedResult)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WaveformResolution {
@@ -208,7 +208,7 @@ type PeakResult = Result<Arc<WaveformPeaks>, String>;
 
 struct CachedWaveform {
     /// Keep the allocation alive: a naked address can be reused after Replace/Undo.
-    source: Arc<str>,
+    source: neoflash_core::ResourcePayload,
     result: Option<PeakResult>,
 }
 
@@ -223,7 +223,7 @@ struct WaveformJob {
 
 struct WaveformReady {
     key: WaveformKey,
-    source: Arc<str>,
+    source: neoflash_core::ResourcePayload,
     decoded: DecodedResult,
     peaks: PeakResult,
 }
@@ -246,7 +246,11 @@ impl WaveformWorker {
                 while let Ok(job) = jobs.recv() {
                     let source = job.unit.data_base64.clone();
                     let sound = match decoded.get(&job.unit.id) {
-                        Some((cached, result)) if Arc::ptr_eq(cached, &source) => result.clone(),
+                        Some((cached, result))
+                            if neoflash_core::ResourcePayload::ptr_eq(cached, &source) =>
+                        {
+                            result.clone()
+                        }
                         _ => {
                             let result = job
                                 .decoded
@@ -411,7 +415,7 @@ impl TimelineAudio {
             .ok_or_else(|| format!("sound resource {resource} is missing"))?;
         self.collect_waveforms(project);
         if let Some((cached, result)) = self.decoded.get(resource)
-            && Arc::ptr_eq(cached, &unit.data_base64)
+            && neoflash_core::ResourcePayload::ptr_eq(cached, &unit.data_base64)
         {
             return result.clone();
         }
@@ -428,17 +432,16 @@ impl TimelineAudio {
             return;
         };
         while let Ok(ready) = worker.results.try_recv() {
-            if !project
-                .resources
-                .iter()
-                .any(|unit| unit.id == ready.key.0 && Arc::ptr_eq(&unit.data_base64, &ready.source))
-            {
+            if !project.resources.iter().any(|unit| {
+                unit.id == ready.key.0
+                    && neoflash_core::ResourcePayload::ptr_eq(&unit.data_base64, &ready.source)
+            }) {
                 continue;
             }
             self.decoded
                 .insert(ready.key.0.clone(), (ready.source.clone(), ready.decoded));
             if let Some(cached) = self.waveforms.get_mut(&ready.key)
-                && Arc::ptr_eq(&cached.source, &ready.source)
+                && neoflash_core::ResourcePayload::ptr_eq(&cached.source, &ready.source)
             {
                 cached.result = Some(ready.peaks);
             }
@@ -460,13 +463,14 @@ impl TimelineAudio {
             .ok_or_else(|| format!("sound resource {resource} is missing"))?;
         let key = (resource.to_owned(), resolution);
         if let Some(cached) = self.waveforms.get(&key)
-            && Arc::ptr_eq(&cached.source, &unit.data_base64)
+            && neoflash_core::ResourcePayload::ptr_eq(&cached.source, &unit.data_base64)
         {
             return cached.result.clone().transpose();
         }
         // Replace invalidates every zoom. Bound zoom variants retained during continuous zooming.
         self.waveforms.retain(|(id, _), cached| {
-            id != resource || Arc::ptr_eq(&cached.source, &unit.data_base64)
+            id != resource
+                || neoflash_core::ResourcePayload::ptr_eq(&cached.source, &unit.data_base64)
         });
         if self
             .waveforms
@@ -484,7 +488,7 @@ impl TimelineAudio {
         let decoded = self
             .decoded
             .get(resource)
-            .filter(|(source, _)| Arc::ptr_eq(source, &unit.data_base64))
+            .filter(|(source, _)| neoflash_core::ResourcePayload::ptr_eq(source, &unit.data_base64))
             .map(|(_, sound)| sound.clone());
         self.waveform_worker
             .as_ref()
@@ -538,7 +542,7 @@ impl TimelineAudio {
         let resolution = WaveformResolution::Buckets(buckets.clamp(1, MAX_WAVEFORM_BUCKETS));
         let key = (resource.to_owned(), resolution);
         if let Some(cached) = self.waveforms.get(&key)
-            && Arc::ptr_eq(&cached.source, &unit.data_base64)
+            && neoflash_core::ResourcePayload::ptr_eq(&cached.source, &unit.data_base64)
             && let Some(ref ready) = cached.result
         {
             return ready.as_ref().ok().cloned();
@@ -575,7 +579,7 @@ impl TimelineAudio {
         let unit = project.resources.iter().find(|unit| unit.id == resource)?;
         self.decoded
             .get(resource)
-            .filter(|(source, _)| Arc::ptr_eq(source, &unit.data_base64))
+            .filter(|(source, _)| neoflash_core::ResourcePayload::ptr_eq(source, &unit.data_base64))
             .map(|(_, result)| result.clone())
     }
 

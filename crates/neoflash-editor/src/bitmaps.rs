@@ -1,6 +1,6 @@
 //! Bounded native textures for the pure authoring scene. Pixels remain resources.
 use eframe::egui::{self, TextureHandle, TextureId, TextureOptions};
-use neoflash_core::{DrawItem, ElementKind, Project};
+use neoflash_core::{DrawItem, ElementKind, Project, ResourcePayload};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -10,7 +10,7 @@ const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 type Key = (String, usize, bool, bool, [u64; 8]);
 
 struct Texture {
-    source: Arc<str>,
+    source: ResourcePayload,
     handle: TextureHandle,
     bytes: usize,
     image: Arc<egui::ColorImage>,
@@ -194,7 +194,7 @@ fn screen_line_distance_and_cursor(
 pub(crate) struct BitmapTextures {
     textures: HashMap<Key, Texture>,
     used: HashSet<Key>,
-    reported: HashMap<String, Arc<str>>,
+    reported: HashMap<String, ResourcePayload>,
     warnings: Vec<String>,
 }
 
@@ -206,12 +206,14 @@ impl BitmapTextures {
 
     pub fn begin_frame_with_extra(&mut self, project: &Project, extra: Option<&Project>) {
         self.used.clear();
-        let matches_live = |id: &str, src: &Arc<str>| {
+        let matches_live = |id: &str, src: &ResourcePayload| {
             project
                 .resources
                 .iter()
                 .chain(extra.into_iter().flat_map(|p| p.resources.iter()))
-                .any(|resource| resource.id == id && Arc::ptr_eq(&resource.data_base64, src))
+                .any(|resource| {
+                    resource.id == id && ResourcePayload::ptr_eq(&resource.data_base64, src)
+                })
         };
         self.textures
             .retain(|(id, _, _, _, _), texture| matches_live(id, &texture.source));
@@ -246,7 +248,7 @@ impl BitmapTextures {
             .chain(color.offsets)
             .map(f64::to_bits)
             .collect();
-        let source_ptr = Arc::as_ptr(&resource.data_base64) as *const () as usize;
+        let source_ptr = resource.data_base64.as_ptr() as usize;
         let key = (
             resource_id.clone(),
             source_ptr,
@@ -292,7 +294,7 @@ impl BitmapTextures {
         let image = if let Some((_, sibling)) = self.textures.iter().find(|(other, texture)| {
             other.0 == *resource_id
                 && other.4 == key.4
-                && Arc::ptr_eq(&texture.source, &resource.data_base64)
+                && ResourcePayload::ptr_eq(&texture.source, &resource.data_base64)
         }) {
             sibling.image.clone()
         } else if color.is_identity() {
@@ -339,7 +341,7 @@ impl BitmapTextures {
             .map(|texture| (texture.image.clone(), texture.options))
     }
 
-    fn warn(&mut self, id: &str, source: &Arc<str>, message: String) {
+    fn warn(&mut self, id: &str, source: &ResourcePayload, message: String) {
         if !self.reported.contains_key(id) {
             self.reported.insert(id.to_owned(), source.clone());
             self.warnings.push(message);

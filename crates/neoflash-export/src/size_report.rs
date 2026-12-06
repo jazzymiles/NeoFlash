@@ -2,7 +2,6 @@ use super::{
     CompiledScript, ExportError, compile_scripts, embedded_font_families, publishable,
     static_runtime_js_bytes,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use neoflash_core::{ElementKind, Project};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -139,39 +138,6 @@ fn json_serialized_len<T: Serialize>(value: &T) -> Result<usize, serde_json::Err
     let mut counter = JsonByteCounter(0);
     serde_json::to_writer(&mut counter, value)?;
     Ok(counter.0)
-}
-
-pub(crate) fn decoded_base64_len(encoded: &str) -> usize {
-    let bytes = encoded.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    if bytes.len().is_multiple_of(4)
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-    {
-        let pad = bytes
-            .iter()
-            .rev()
-            .take_while(|&&b| b == b'=')
-            .count()
-            .min(2);
-        return (bytes.len() / 4) * 3 - pad;
-    }
-    STANDARD.decode(encoded).map_or_else(
-        |_| {
-            let trimmed = encoded.trim();
-            let pad = trimmed
-                .bytes()
-                .rev()
-                .take_while(|b| *b == b'=')
-                .count()
-                .min(2);
-            (trimmed.len() / 4) * 3 - pad.min((trimmed.len() / 4) * 3)
-        },
-        |bytes| bytes.len(),
-    )
 }
 
 /// Compute a structured project weight and asset load breakdown.
@@ -357,7 +323,7 @@ pub(crate) fn size_report_from(
         (0usize, 0usize, 0usize, 0usize);
     let mut resource_items = Vec::with_capacity(published.resources.len());
     for res in &published.resources {
-        let raw = decoded_base64_len(&res.data_base64);
+        let raw = res.byte_len();
         let b64 = res.data_base64.len();
         total_b64 += b64;
         let category = if res.is_audio() {

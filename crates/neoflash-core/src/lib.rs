@@ -204,8 +204,8 @@ pub use resources::{
     BitmapCompression, BitmapExportSettings, MAX_BUNDLE_RESOURCE_BYTES,
     MAX_BUNDLE_RESOURCE_TOTAL_BYTES, MAX_BUNDLE_RESOURCES, MAX_NFLASH_BUNDLE_BYTES,
     MAX_PROJECT_JSON_BYTES, MAX_RESOURCE_BYTES, MAX_RESOURCE_TOTAL_BYTES, MAX_RESOURCES,
-    ResourceError, ResourceUnit, ResourceVideoSource, SoundCompression, SoundExportQuality,
-    SoundExportSettings, VALID_AUDIO_BIT_RATES_KBPS, VALID_JPEG_QUALITY_RANGE,
+    ResourceError, ResourcePayload, ResourceUnit, ResourceVideoSource, SoundCompression,
+    SoundExportQuality, SoundExportSettings, VALID_AUDIO_BIT_RATES_KBPS, VALID_JPEG_QUALITY_RANGE,
 };
 pub use runtime::{
     AccessibleNode, DisplayNode, FrameLabel, PlaybackCommand, Player, ScriptDispatch, ScriptEvent,

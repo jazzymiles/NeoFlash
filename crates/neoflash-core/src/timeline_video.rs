@@ -2082,8 +2082,8 @@ pub fn video_manifest_entries(project: &Project) -> Vec<VideoManifestEntry> {
                 .resources
                 .iter()
                 .find(|r| r.id == resource_id)
-                .and_then(|r| r.decoded_bundle_bytes().ok())
-                .map_or(0, |b| b.len()),
+                .and_then(|r| r.decoded_len_checked(crate::MAX_BUNDLE_RESOURCE_BYTES).ok())
+                .unwrap_or(0),
             VideoDeploymentMode::External | VideoDeploymentMode::Progressive => 0,
         };
         entries.push(VideoManifestEntry {

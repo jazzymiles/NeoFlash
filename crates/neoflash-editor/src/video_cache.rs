@@ -8,7 +8,7 @@
 
 use eframe::egui::{self, TextureHandle, TextureId, TextureOptions};
 use neoflash_core::{
-    ColorTransform, Project, ResolvedVideoPlacement,
+    ColorTransform, Project, ResolvedVideoPlacement, ResourcePayload,
     timeline_video::{VideoDeploymentMode, timeline_video_sources},
 };
 use neoflash_export::{DecodedVideoFrame, DecodedVideoStream, resolve_and_decode_project_video};
@@ -28,7 +28,7 @@ type TextureKey = (String, usize, [u64; 8]);
 
 struct CachedStream {
     resource_id: String,
-    source_b64: Option<Arc<str>>,
+    source_b64: Option<ResourcePayload>,
     external_stamp: Option<ExternalVideoStamp>,
     last_external_check: Instant,
     result: Result<Arc<DecodedVideoStream>, String>,
@@ -481,7 +481,7 @@ impl VideoTextures {
                 .find(|resource| resource.id == cached.resource_id);
             let source_matches = match (&cached.source_b64, current_resource) {
                 (Some(cached_source), Some(resource)) => {
-                    Arc::ptr_eq(cached_source, &resource.data_base64)
+                    ResourcePayload::ptr_eq(cached_source, &resource.data_base64)
                 }
                 (None, None) => true,
                 _ => false,
@@ -532,7 +532,7 @@ impl VideoTextures {
         let needs_reload = match self.streams.get(&cache_key) {
             Some(cached) => {
                 let b64_match = match (&cached.source_b64, &res_b64) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (Some(a), Some(b)) => ResourcePayload::ptr_eq(a, b),
                     (None, None) => true,
                     _ => false,
                 };

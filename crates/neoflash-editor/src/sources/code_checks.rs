@@ -27,13 +27,17 @@ impl Editor {
             if res.path.ends_with(".as") || res.path.ends_with(".asi") {
                 res.id.hash(&mut h);
                 res.path.hash(&mut h);
-                res.data_base64.len().hash(&mut h);
+                res.byte_len().hash(&mut h);
                 (res.data_base64.as_ptr() as usize).hash(&mut h);
-                if res.data_base64.len() <= 256 {
-                    res.data_base64.hash(&mut h);
+                if let Ok(raw) = res.decoded_bundle_slice() {
+                    if raw.len() <= 256 {
+                        raw.hash(&mut h);
+                    } else {
+                        raw[..64].hash(&mut h);
+                        raw[raw.len() - 64..].hash(&mut h);
+                    }
                 } else {
-                    res.data_base64.as_bytes()[..64].hash(&mut h);
-                    res.data_base64.as_bytes()[res.data_base64.len() - 64..].hash(&mut h);
+                    res.data_base64.hash(&mut h);
                 }
             }
         }

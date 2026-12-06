@@ -2898,7 +2898,7 @@ fn io62_io63_io64_io65_html5_ownership_canvas_override_single_font_and_tabindex(
     let ttf_bytes = include_bytes!("../../neoflash-ui/assets/fonts/Inter-Regular.ttf");
     let font_unit =
         ResourceUnit::from_bytes("inter", "fonts/Inter.ttf", "font/ttf", ttf_bytes).unwrap();
-    let b64 = font_unit.data_base64.clone();
+    let b64 = font_unit.data_base64.to_base64_string();
     font_proj.resources.push(font_unit);
     font_proj.symbols[0].timeline.layers[0].keyframes[0]
         .elements
@@ -2929,8 +2929,8 @@ fn io62_io63_io64_io65_html5_ownership_canvas_override_single_font_and_tabindex(
     .unwrap();
     let embed_bundle = fs::read_to_string(embed_dir.join("bundle.js")).unwrap();
     let embed_html = fs::read_to_string(embed_dir.join("index.html")).unwrap();
-    assert_eq!(embed_bundle.matches(b64.as_ref()).count(), 1);
-    assert_eq!(embed_html.matches(b64.as_ref()).count(), 0);
+    assert_eq!(embed_bundle.matches(b64.as_str()).count(), 1);
+    assert_eq!(embed_html.matches(b64.as_str()).count(), 0);
 
     for (tag, pol) in [
         ("font-device", FontExportPolicy::Device),
@@ -2950,8 +2950,8 @@ fn io62_io63_io64_io65_html5_ownership_canvas_override_single_font_and_tabindex(
         .unwrap();
         let b = fs::read_to_string(pol_dir.join("bundle.js")).unwrap();
         let h = fs::read_to_string(pol_dir.join("index.html")).unwrap();
-        assert_eq!(b.matches(b64.as_ref()).count(), 0, "{tag} leaked font b64");
-        assert_eq!(h.matches(b64.as_ref()).count(), 0, "{tag} leaked font b64");
+        assert_eq!(b.matches(b64.as_str()).count(), 0, "{tag} leaked font b64");
+        assert_eq!(h.matches(b64.as_str()).count(), 0, "{tag} leaked font b64");
     }
 
     // IO-65: Monotonic positive `tab_index` across mixed manual (`5`) and automatic (`6`) items!

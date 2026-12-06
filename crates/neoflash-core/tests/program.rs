@@ -31,7 +31,7 @@ fn program_document_round_trip_and_invalid_source_boundaries() {
     assert!(portable.validate().is_err());
     portable.format_version = 3;
     let shared = portable.clone();
-    assert!(std::sync::Arc::ptr_eq(
+    assert!(ResourcePayload::ptr_eq(
         &portable.resources[0].data_base64,
         &shared.resources[0].data_base64
     ));

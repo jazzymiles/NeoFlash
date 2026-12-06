@@ -50,7 +50,7 @@ pub(super) fn extract_aep_footage(
         {
             continue;
         }
-        let Ok(mut bytes) = STANDARD.decode(res.data_base64.as_ref()) else {
+        let Ok(raw_slice) = res.decoded_bundle_slice() else {
             diagnostics.push(AepDiagnostic {
                 code: "AE_INVALID_RESOURCE",
                 kind: AepDiagnosticKind::Skipped,
@@ -59,9 +59,10 @@ pub(super) fn extract_aep_footage(
             });
             continue;
         };
-        if bytes.is_empty() {
+        if raw_slice.is_empty() {
             continue;
         }
+        let mut bytes = raw_slice.to_vec();
 
         let mut effective_media_type = res.media_type.clone();
         let explicit_webp = res

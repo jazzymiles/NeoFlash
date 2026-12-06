@@ -110,8 +110,10 @@ pub(super) fn deduplicate_project_for_budget(
     project: &mut Project,
     provenance: &mut [serde_json::Value],
 ) -> bool {
-    let mut seen_media: std::collections::HashMap<(String, std::sync::Arc<str>), String> =
-        std::collections::HashMap::new();
+    let mut seen_media: std::collections::HashMap<
+        (String, neoflash_core::ResourcePayload),
+        String,
+    > = std::collections::HashMap::new();
     let mut resource_remap: BTreeMap<String, String> = BTreeMap::new();
     for res in &project.resources {
         if !(res.id.starts_with("legacy-sound-") || res.id.starts_with("legacy-bitmap-")) {

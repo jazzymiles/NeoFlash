@@ -24,7 +24,6 @@ use crate::{
     ExportError, apply_bitmap_export_settings, atomic_write, bitmap_encode::encode_rgba_png,
     font_family_for_resource, is_font_resource, publishable,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neoflash_core::{
     ObjectEvent, Project, ResourceUnit, sfnt_view_bytes, validate_external_video_path,
 };
@@ -503,14 +502,14 @@ fn extract_xcode_resources(
         };
 
         if is_font_resource(res) {
-            let Ok(raw_bytes) = STANDARD.decode(res.data_base64.as_ref()) else {
+            let Ok(raw_bytes) = res.decoded_bundle_slice() else {
                 continue;
             };
             if raw_bytes.is_empty() {
                 continue;
             }
-            let sfnt_cow = sfnt_view_bytes(&raw_bytes);
-            let font_bytes: &[u8] = sfnt_cow.as_deref().unwrap_or(&raw_bytes);
+            let sfnt_cow = sfnt_view_bytes(raw_bytes);
+            let font_bytes: &[u8] = sfnt_cow.as_deref().unwrap_or(raw_bytes);
             let ext = if font_bytes.starts_with(b"OTTO") {
                 "otf"
             } else {
@@ -534,24 +533,25 @@ fn extract_xcode_resources(
 
         let mime = res.media_type.trim().to_ascii_lowercase();
         if mime.starts_with("image/") {
-            let Ok(raw_bytes) = STANDARD.decode(res.data_base64.as_ref()) else {
+            let Ok(raw_bytes) = res.decoded_bundle_slice() else {
                 continue;
             };
             if raw_bytes.is_empty() {
                 continue;
             }
-            let (out_bytes, ext) = if mime == "image/jpeg" || mime == "image/jpg" {
-                (raw_bytes, "jpg")
-            } else if mime == "image/png" {
-                (raw_bytes, "png")
-            } else if let Ok(decoded) = image::load_from_memory(&raw_bytes) {
-                let rgba = decoded.to_rgba8();
-                let png = encode_rgba_png(rgba.as_raw(), rgba.width(), rgba.height())?;
-                (png, "png")
-            } else {
-                let fallback_ext = if raw_ext.is_empty() { "bin" } else { raw_ext };
-                (raw_bytes, fallback_ext)
-            };
+            let (out_bytes, ext): (std::borrow::Cow<'_, [u8]>, &str) =
+                if mime == "image/jpeg" || mime == "image/jpg" {
+                    (std::borrow::Cow::Borrowed(raw_bytes), "jpg")
+                } else if mime == "image/png" {
+                    (std::borrow::Cow::Borrowed(raw_bytes), "png")
+                } else if let Ok(decoded) = image::load_from_memory(raw_bytes) {
+                    let rgba = decoded.to_rgba8();
+                    let png = encode_rgba_png(rgba.as_raw(), rgba.width(), rgba.height())?;
+                    (std::borrow::Cow::Owned(png), "png")
+                } else {
+                    let fallback_ext = if raw_ext.is_empty() { "bin" } else { raw_ext };
+                    (std::borrow::Cow::Borrowed(raw_bytes), fallback_ext)
+                };
             let filename = alloc_unique_filename(raw_stem, ext, &mut occupied_names);
             let dest = resources_dir.join(&filename);
             atomic_write(&dest, &out_bytes)?;
@@ -592,7 +592,7 @@ fn extract_xcode_resources(
             continue;
         }
 
-        let Ok(raw_bytes) = STANDARD.decode(res.data_base64.as_ref()) else {
+        let Ok(raw_bytes) = res.decoded_bundle_slice() else {
             continue;
         };
         if raw_bytes.is_empty() {
@@ -612,7 +612,7 @@ fn extract_xcode_resources(
         };
         let filename = alloc_unique_filename(raw_stem, ext, &mut occupied_names);
         let dest = resources_dir.join(&filename);
-        atomic_write(&dest, &raw_bytes)?;
+        atomic_write(&dest, raw_bytes)?;
         resource_filenames.insert(res.id.clone(), filename.clone());
         ordered_resource_names.push(filename);
         written_paths.push(dest);

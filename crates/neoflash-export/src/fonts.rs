@@ -1,8 +1,6 @@
 //! Portable font policies, @font-face embedding, deterministic subsetting, and glyph outline conversion.
 
 use ab_glyph::{Font, FontRef, OutlineCurve, PxScale};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use neoflash_core::{
     Color, Element, ElementKind, FillRule, InstancePlayback, Keyframe, Layer, LayerProperties,
     PathCommand, Project, ResourceUnit, Symbol, SymbolKind, TextFieldState, TextFieldType,
@@ -3444,7 +3442,8 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
                         bytes: subset_bytes,
                         diagnostic,
                     } => {
-                        res.data_base64 = STANDARD.encode(&subset_bytes).into();
+                        res.data_base64 =
+                            neoflash_core::ResourcePayload::from_bytes(subset_bytes.clone());
                         let default_diag = Some(if runtime_mutable {
                             "Runtime-editable Dynamic/Input text is limited to the explicitly authored embedded-character ranges plus current text. GSUB-reachable glyphs, composite dependencies, GDEF, GPOS, and kern tables are preserved; this does not claim complete shaping-aware subsetting."
                                 .to_owned()

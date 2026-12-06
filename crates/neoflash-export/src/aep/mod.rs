@@ -26,7 +26,6 @@
 //!   extracted `Footage/` bitmaps/audio/video (honoring per-bitmap Library `BitmapExportSettings`).
 
 use crate::{ExportError, apply_bitmap_export_settings, atomic_write};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neoflash_core::{
     AppearancePaintEntry, BlendMode, Color, ColorTransform, Easing, Element, ElementKind, FillRule,
     FilterSpec, GradientKind, GradientPaint, GuideAxis, InstancePlayback, Keyframe, Layer,

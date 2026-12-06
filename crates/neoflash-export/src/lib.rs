@@ -1766,7 +1766,7 @@ pub(crate) fn prepare_with_config(
         // retain lightweight font descriptors (`id`, `path`, `media_type`) without duplicating SFNT/WOFF bytes.
         for res in &mut published.resources {
             if is_font_resource(res) {
-                res.data_base64 = std::sync::Arc::from("");
+                res.data_base64 = neoflash_core::ResourcePayload::empty();
             }
         }
     }
@@ -1951,7 +1951,7 @@ fn transcode_avi_resources_for_html5(
             path_renames.insert(old_path, next_path.clone());
             resource.path = next_path;
             resource.media_type = target_mime.to_owned();
-            resource.data_base64 = STANDARD.encode(&out_bytes).into();
+            resource.data_base64 = neoflash_core::ResourcePayload::from_bytes(out_bytes);
         } else if is_flv {
             warnings.push(format!(
                 "FLV video '{}' could not be transcoded to {target_mime} by ffmpeg; preserving FLV container.",
@@ -2283,7 +2283,7 @@ fn assemble_with_config_inner(
                 && placed_bitmap_ids.contains(&res.id)
                 && !fill_bitmap_ids.contains(&res.id)
             {
-                res.data_base64 = std::sync::Arc::from("");
+                res.data_base64 = neoflash_core::ResourcePayload::empty();
             }
         }
     }
@@ -2412,7 +2412,7 @@ fn assemble_with_config_inner(
             if is_video {
                 extracted_video_paths.insert(res.id.clone(), rel_path);
             }
-            res.data_base64 = std::sync::Arc::from("");
+            res.data_base64 = neoflash_core::ResourcePayload::empty();
         }
 
         if !extracted_video_paths.is_empty() {
@@ -2719,13 +2719,34 @@ fn assemble_with_config_inner(
 
     let embedded = if compute_embedded_parts {
         let project_json_str = project_json.as_deref().unwrap_or_default();
-        let resources: String = effective_published
-            .resources
-            .iter()
-            .map(|resource| resource.data_base64.as_ref())
-            .collect();
-        let resources_gzip = gzip_len(resources.as_bytes());
-        let content_bytes = project_json_str.len().saturating_sub(resources.len());
+        let mut resources_encoded_len = 0usize;
+        for resource in &effective_published.resources {
+            resources_encoded_len += resource.data_base64.len();
+        }
+        let resources_gzip = if resources_encoded_len == 0 {
+            0
+        } else {
+            struct ByteCountWriter(usize);
+            impl std::io::Write for ByteCountWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0 += buf.len();
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(ByteCountWriter(0), flate2::Compression::default());
+            for resource in &effective_published.resources {
+                let _ = write!(encoder, "{}", resource.data_base64);
+            }
+            encoder
+                .finish()
+                .map_or(resources_encoded_len, |sink| sink.0)
+        };
+        let content_bytes = project_json_str.len().saturating_sub(resources_encoded_len);
         let script_text: String = bundle_as_prelude
             .as_deref()
             .into_iter()
@@ -2746,7 +2767,7 @@ fn assemble_with_config_inner(
             },
             SizePart {
                 kind: "resources",
-                bytes: resources.len(),
+                bytes: resources_encoded_len,
                 gzip_bytes: resources_gzip,
             },
             SizePart {

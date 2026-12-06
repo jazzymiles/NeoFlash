@@ -1,6 +1,5 @@
 use crate::ExportError;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use neoflash_core::{ElementKind, Project};
+use neoflash_core::{ElementKind, Project, ResourcePayload};
 
 /// Pure-Rust FIPS 180-4 SHA-256 digest for content-addressed asset caching and deduplication.
 #[must_use]
@@ -25,7 +24,7 @@ pub struct BitmapPublishStats {
 }
 
 type BitmapCacheKey = ([u8; 32], u8, u8);
-type BitmapCacheVal = (String, std::sync::Arc<str>, usize, bool);
+type BitmapCacheVal = (String, ResourcePayload, usize, bool);
 
 static BITMAP_ENCODE_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<BitmapCacheKey, BitmapCacheVal>>,
@@ -34,7 +33,7 @@ static BITMAP_ENCODE_CACHE: std::sync::LazyLock<
 /// Applies personal Library [`neoflash_core::BitmapExportSettings`] (`Photo JPEG` custom or
 /// document-default quality, `Lossless PNG`, `WebP`, and `Allow smoothing`) and global publish
 /// JPEG quality on a derived publish copy, reusing cached re-encodes by SHA-256 content digest
-/// and sharing `Arc<str>` payloads across identical bitmaps (`T-251`).
+/// and sharing `ResourcePayload` (`Arc<[u8]>`) buffers across identical bitmaps (`T-251`).
 pub fn apply_bitmap_export_settings(
     project: &mut Project,
     default_quality: u8,
@@ -44,7 +43,7 @@ pub fn apply_bitmap_export_settings(
     let mut warnings = Vec::new();
     let mut smoothing_overrides: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
-    let mut seen_outputs: std::collections::HashMap<[u8; 32], std::sync::Arc<str>> =
+    let mut seen_outputs: std::collections::HashMap<[u8; 32], ResourcePayload> =
         std::collections::HashMap::new();
 
     for resource in &mut project.resources {
@@ -87,7 +86,7 @@ pub fn apply_bitmap_export_settings(
             }
         };
 
-        let Ok(raw) = STANDARD.decode(resource.data_base64.as_ref()) else {
+        let Ok(raw) = resource.decoded_bundle_slice() else {
             continue;
         };
         if raw.is_empty() {
@@ -96,7 +95,7 @@ pub fn apply_bitmap_export_settings(
         let raw_len = raw.len();
 
         let Some((mode_tag, target_q)) = target else {
-            let digest = sha256_bytes(&raw);
+            let digest = sha256_bytes(raw);
             if let Some(shared_arc) = seen_outputs.get(&digest) {
                 resource.data_base64 = shared_arc.clone();
                 stats.deduplicated += 1;
@@ -106,10 +105,10 @@ pub fn apply_bitmap_export_settings(
             continue;
         };
 
-        let src_digest = sha256_bytes(&raw);
+        let src_digest = sha256_bytes(raw);
         let cache_key: BitmapCacheKey = (src_digest, mode_tag, target_q);
 
-        if let Some((cached_mime, cached_b64, out_len, cached_has_alpha)) = BITMAP_ENCODE_CACHE
+        if let Some((cached_mime, cached_payload, out_len, cached_has_alpha)) = BITMAP_ENCODE_CACHE
             .lock()
             .ok()
             .and_then(|guard| guard.get(&cache_key).cloned())
@@ -122,19 +121,19 @@ pub fn apply_bitmap_export_settings(
             }
             stats.cache_hits += 1;
             stats.saved_bytes += raw_len as isize - out_len as isize;
-            let out_digest = sha256_bytes(cached_b64.as_bytes());
+            let out_digest = sha256_bytes(cached_payload.as_decoded_slice().unwrap_or_default());
             if let Some(shared) = seen_outputs.get(&out_digest) {
                 resource.data_base64 = shared.clone();
                 stats.deduplicated += 1;
             } else {
-                seen_outputs.insert(out_digest, cached_b64.clone());
-                resource.data_base64 = cached_b64;
+                seen_outputs.insert(out_digest, cached_payload.clone());
+                resource.data_base64 = cached_payload;
             }
             resource.media_type = cached_mime;
             continue;
         }
 
-        let Ok(img) = image::load_from_memory(&raw) else {
+        let Ok(img) = image::load_from_memory(raw) else {
             continue;
         };
         let has_alpha = img.to_rgba8().pixels().any(|px| px[3] < 255);
@@ -198,8 +197,9 @@ pub fn apply_bitmap_export_settings(
             _ => continue,
         };
         if out.len() <= neoflash_core::MAX_RESOURCE_BYTES {
-            let b64_arc: std::sync::Arc<str> = STANDARD.encode(&out).into();
             let out_len = out.len();
+            let out_digest = sha256_bytes(&out);
+            let out_payload = ResourcePayload::from_bytes(out);
             stats.reencoded += 1;
             stats.saved_bytes += raw_len as isize - out_len as isize;
             if let Ok(mut guard) = BITMAP_ENCODE_CACHE.lock() {
@@ -208,16 +208,15 @@ pub fn apply_bitmap_export_settings(
                 }
                 guard.insert(
                     cache_key,
-                    (out_mime.to_owned(), b64_arc.clone(), out_len, has_alpha),
+                    (out_mime.to_owned(), out_payload.clone(), out_len, has_alpha),
                 );
             }
-            let out_digest = sha256_bytes(b64_arc.as_bytes());
             if let Some(shared) = seen_outputs.get(&out_digest) {
                 resource.data_base64 = shared.clone();
                 stats.deduplicated += 1;
             } else {
-                seen_outputs.insert(out_digest, b64_arc.clone());
-                resource.data_base64 = b64_arc;
+                seen_outputs.insert(out_digest, out_payload.clone());
+                resource.data_base64 = out_payload;
             }
             resource.media_type = out_mime.to_owned();
         }

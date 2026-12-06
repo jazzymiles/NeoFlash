@@ -20,11 +20,10 @@
 use crate::sha256::Sha256;
 use crate::{
     Id, MAX_BUNDLE_RESOURCE_BYTES, MAX_BUNDLE_RESOURCE_TOTAL_BYTES, MAX_BUNDLE_RESOURCES,
-    MAX_NFLASH_BUNDLE_BYTES, MAX_PROJECT_JSON_BYTES, Project, ProjectError, ResourceUnit,
+    MAX_NFLASH_BUNDLE_BYTES, MAX_PROJECT_JSON_BYTES, Project, ProjectError, ResourcePayload,
+    ResourceUnit,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 /// 8-byte magic header identifying a binary `.nflash` bundle (`b"NFLASHB1"`).
 pub const NFLASH_BUNDLE_MAGIC: &[u8; 8] = b"NFLASHB1";
@@ -190,7 +189,7 @@ impl Project {
                 id: res.id.clone(),
                 path: res.path.clone(),
                 media_type: res.media_type.clone(),
-                data_base64: Arc::from(""),
+                data_base64: ResourcePayload::empty(),
                 audio_export: res.audio_export,
                 bitmap_export: res.bitmap_export,
                 video_source: res.video_source.clone(),
@@ -226,7 +225,10 @@ impl Project {
         let mut entries = Vec::with_capacity(self.resources.len());
         for res in &self.resources {
             let start = raw_blobs.len();
-            append_decoded_base64(&res.data_base64, &mut raw_blobs)?;
+            let raw = res
+                .decoded_bundle_slice()
+                .map_err(|e| ProjectError::Invalid(format!("invalid resource base64: {e}")))?;
+            raw_blobs.extend_from_slice(raw);
             let end = raw_blobs.len();
             let len = end - start;
             if len > MAX_BUNDLE_RESOURCE_BYTES {
@@ -278,34 +280,6 @@ impl Project {
         out.extend_from_slice(&raw_blobs);
         Ok(out)
     }
-}
-
-fn append_decoded_base64(encoded: &str, out: &mut Vec<u8>) -> Result<(), ProjectError> {
-    let raw = encoded.as_bytes();
-    if raw.is_empty() {
-        return Ok(());
-    }
-    const CHUNK_ENC: usize = 65_536;
-    let mut scratch = [0u8; CHUNK_ENC / 4 * 3];
-    let mut offset = 0usize;
-    while offset + CHUNK_ENC < raw.len() {
-        let chunk = &raw[offset..offset + CHUNK_ENC];
-        if chunk.contains(&b'=') {
-            return Err(ProjectError::Invalid(
-                "invalid resource base64: padding before final quantum".into(),
-            ));
-        }
-        let n = STANDARD
-            .decode_slice(chunk, &mut scratch)
-            .map_err(|e| ProjectError::Invalid(format!("invalid resource base64: {e}")))?;
-        out.extend_from_slice(&scratch[..n]);
-        offset += CHUNK_ENC;
-    }
-    let n = STANDARD
-        .decode_slice(&raw[offset..], &mut scratch)
-        .map_err(|e| ProjectError::Invalid(format!("invalid resource base64: {e}")))?;
-    out.extend_from_slice(&scratch[..n]);
-    Ok(())
 }
 
 fn decode_nflash_bundle(bytes: &[u8]) -> Result<Project, ProjectError> {
@@ -463,12 +437,7 @@ fn decode_nflash_bundle(bytes: &[u8]) -> Result<Project, ProjectError> {
         }
         let start = entry.offset as usize;
         let end = start + entry.len as usize;
-        let slice = &blob_section[start..end];
-        res.data_base64 = if slice.is_empty() {
-            Arc::from("")
-        } else {
-            STANDARD.encode(slice).into()
-        };
+        res.data_base64 = ResourcePayload::from_bytes(&blob_section[start..end]);
     }
 
     project.validate()?;
@@ -558,7 +527,7 @@ mod tests {
             id: "too-big".into(),
             path: "media/big.bin".into(),
             media_type: "application/octet-stream".into(),
-            data_base64: Arc::from(""),
+            data_base64: ResourcePayload::empty(),
             audio_export: None,
             bitmap_export: None,
             video_source: None,

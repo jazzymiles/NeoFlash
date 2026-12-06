@@ -411,13 +411,13 @@ fn next_revision() -> u64 {
     REVISIONS.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Deduplicate `Arc<str>` resource buffers against `reference` so history snapshots
-/// share identical resource allocations even after reload or copy-on-write edits.
+/// Deduplicate `ResourcePayload` (`Arc<[u8]>`) resource buffers against `reference` so history
+/// snapshots share identical resource allocations even after reload or copy-on-write edits.
 fn share_resources_slice(reference: &[crate::ResourceUnit], target: &mut [crate::ResourceUnit]) {
     for unit in target.iter_mut() {
         if let Some(existing) = reference.iter().find(|r| r.id == unit.id)
-            && !std::sync::Arc::ptr_eq(&existing.data_base64, &unit.data_base64)
-            && *existing.data_base64 == *unit.data_base64
+            && !crate::ResourcePayload::ptr_eq(&existing.data_base64, &unit.data_base64)
+            && existing.data_base64 == unit.data_base64
         {
             unit.data_base64 = existing.data_base64.clone();
         }
@@ -1997,7 +1997,6 @@ mod tests {
     use crate::{
         Keyframe, Layer, LayerProperties, ResourceUnit, Symbol, SymbolKind, Timeline, Transform,
     };
-    use std::sync::Arc;
 
     #[test]
     fn history_deduplicates_resource_arc_buffers_across_snapshots() {
@@ -2009,17 +2008,17 @@ mod tests {
         project.resources.push(unit);
 
         let mut history = History::new(50);
-        // Simulate a round-trip / distinct Arc<str> allocation with identical base64 content.
+        // Simulate a round-trip / distinct Arc<[u8]> allocation with identical payload bytes.
         history.begin(&project);
         project.name = "Edited".into();
-        project.resources[0].data_base64 = Arc::from(project.resources[0].data_base64.as_ref());
+        project.resources[0].data_base64 = crate::ResourcePayload::from_bytes(bytes.clone());
         assert!(history.commit(&project));
 
         let live_arc = project.resources[0].data_base64.clone();
         assert!(history.undo(&mut project));
         assert!(
-            Arc::ptr_eq(&project.resources[0].data_base64, &live_arc),
-            "Undo snapshot must share the same Arc<str> buffer pointer"
+            crate::ResourcePayload::ptr_eq(&project.resources[0].data_base64, &live_arc),
+            "Undo snapshot must share the same Arc<[u8]> buffer pointer"
         );
     }
 

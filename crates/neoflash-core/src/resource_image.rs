@@ -14,7 +14,7 @@ pub struct DecodedImage {
     pub rgba: Arc<[u8]>,
 }
 struct Cached {
-    source: Weak<str>,
+    source: Weak<[u8]>,
     image: Arc<DecodedImage>,
 }
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -24,36 +24,36 @@ fn cache() -> &'static Mutex<VecDeque<Cached>> {
 }
 impl ResourceUnit {
     pub(crate) fn image_dimensions(&self) -> Result<(u32, u32), ResourceError> {
-        let bytes = self.decoded_bytes()?;
-        encoded_image_dimensions(&bytes)
+        let bytes = self.decoded_slice()?;
+        encoded_image_dimensions(bytes)
     }
 
     pub fn decode_image(&self) -> Result<Arc<DecodedImage>, ResourceError> {
-        {
+        if let Some(shared) = self.data_base64.shared_bytes() {
+            let weak = Arc::downgrade(shared);
             let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|item| item.source.strong_count() > 0);
-            if let Some(index) = cache
-                .iter()
-                .position(|item| item.source.ptr_eq(&Arc::downgrade(&self.data_base64)))
-            {
+            if let Some(index) = cache.iter().position(|item| item.source.ptr_eq(&weak)) {
                 let item = cache.remove(index).expect("cache index");
                 let image = item.image.clone();
                 cache.push_back(item);
                 return Ok(image);
             }
         }
-        let bytes = self.decoded_bytes()?;
-        let result = Arc::new(decode_encoded_image(&bytes)?);
-        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-        let mut bytes: usize = cache.iter().map(|item| item.image.rgba.len()).sum();
-        while bytes + result.rgba.len() > CACHE_BYTES {
-            let Some(item) = cache.pop_front() else { break };
-            bytes -= item.image.rgba.len();
+        let bytes = self.decoded_slice()?;
+        let result = Arc::new(decode_encoded_image(bytes)?);
+        if let Some(shared) = self.data_base64.shared_bytes() {
+            let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+            let mut used_bytes: usize = cache.iter().map(|item| item.image.rgba.len()).sum();
+            while used_bytes + result.rgba.len() > CACHE_BYTES {
+                let Some(item) = cache.pop_front() else { break };
+                used_bytes -= item.image.rgba.len();
+            }
+            cache.push_back(Cached {
+                source: Arc::downgrade(shared),
+                image: result.clone(),
+            });
         }
-        cache.push_back(Cached {
-            source: Arc::downgrade(&self.data_base64),
-            image: result.clone(),
-        });
         Ok(result)
     }
 }

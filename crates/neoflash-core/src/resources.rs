@@ -211,13 +211,290 @@ pub struct ResourceVideoSource {
     pub source_url_or_path: String,
 }
 
+fn shared_empty_bytes() -> Arc<[u8]> {
+    static EMPTY: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from(&[][..])).clone()
+}
+
+/// Zero-copy in-memory binary resource payload (`Arc<[u8]>`) that serializes to and from
+/// canonical standard base64 in JSON without storing 33%-inflated base64 strings on the heap.
+///
+/// Uncanonical or over-budget base64 strings loaded through `From<&str>` or `Deserialize` are
+/// retained in `PayloadRepr::InvalidBase64` only so [`Project::validate`] and
+/// [`ResourceUnit::decoded_bytes`] report the exact canonical-base64 diagnostics.
+#[derive(Clone, Debug)]
+pub struct ResourcePayload(PayloadRepr);
+
+#[derive(Clone, Debug)]
+enum PayloadRepr {
+    Bytes(Arc<[u8]>),
+    InvalidBase64(Arc<str>),
+}
+
+impl ResourcePayload {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self(PayloadRepr::Bytes(shared_empty_bytes()))
+    }
+
+    #[must_use]
+    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let arc: Arc<[u8]> = bytes.into();
+        if arc.is_empty() {
+            Self::empty()
+        } else {
+            Self(PayloadRepr::Bytes(arc))
+        }
+    }
+
+    #[must_use]
+    pub fn from_base64(encoded: &str) -> Self {
+        if encoded.is_empty() {
+            return Self::empty();
+        }
+        if encoded.len() <= MAX_ENCODED_BUNDLE_RESOURCE_BYTES
+            && let Ok(decoded) = STANDARD.decode(encoded.as_bytes())
+        {
+            return Self::from_bytes(decoded);
+        }
+        Self(PayloadRepr::InvalidBase64(Arc::from(encoded)))
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => bytes.is_empty(),
+            PayloadRepr::InvalidBase64(raw) => raw.is_empty(),
+        }
+    }
+
+    /// Canonical base64 byte length (`ceil(raw_len / 3) * 4`) in `O(1)`.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => bytes.len().div_ceil(3) * 4,
+            PayloadRepr::InvalidBase64(raw) => raw.len(),
+        }
+    }
+
+    /// Exact decoded byte length when valid canonical bytes are held in memory.
+    #[must_use]
+    pub fn decoded_len(&self) -> Option<usize> {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => Some(bytes.len()),
+            PayloadRepr::InvalidBase64(_) => None,
+        }
+    }
+
+    /// Shared `Arc<[u8]>` backing buffer when canonical bytes are held in memory.
+    #[must_use]
+    pub fn shared_bytes(&self) -> Option<&Arc<[u8]>> {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => Some(bytes),
+            PayloadRepr::InvalidBase64(_) => None,
+        }
+    }
+
+    /// Zero-copy slice of the decoded resource bytes when valid.
+    pub fn as_decoded_slice(&self) -> Result<&[u8], ResourceError> {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => Ok(bytes.as_ref()),
+            PayloadRepr::InvalidBase64(raw) => {
+                let Err(error) = STANDARD.decode(raw.as_bytes()) else {
+                    return Err(ResourceError(
+                        "encoded resource exceeds the 128 MiB decoded limit".into(),
+                    ));
+                };
+                Err(ResourceError(format!(
+                    "data_base64 must be canonical standard base64: {error}"
+                )))
+            }
+        }
+    }
+
+    /// Pointer-identity comparison on the underlying `Arc` allocation (`O(1)`).
+    #[must_use]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        match (&a.0, &b.0) {
+            (PayloadRepr::Bytes(x), PayloadRepr::Bytes(y)) => Arc::ptr_eq(x, y),
+            (PayloadRepr::InvalidBase64(x), PayloadRepr::InvalidBase64(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        }
+    }
+
+    /// Stable data pointer of the underlying `Arc` allocation for fast cache keys.
+    #[must_use]
+    pub fn as_ptr(&self) -> *const u8 {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => Arc::as_ptr(bytes).cast::<u8>(),
+            PayloadRepr::InvalidBase64(raw) => Arc::as_ptr(raw).cast::<u8>(),
+        }
+    }
+
+    /// Materialize the canonical standard base64 string on demand.
+    #[must_use]
+    pub fn to_base64_string(&self) -> String {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) if bytes.is_empty() => String::new(),
+            PayloadRepr::Bytes(bytes) => STANDARD.encode(bytes.as_ref()),
+            PayloadRepr::InvalidBase64(raw) => raw.to_string(),
+        }
+    }
+}
+
+impl Default for ResourcePayload {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for ResourcePayload {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (PayloadRepr::Bytes(a), PayloadRepr::Bytes(b)) => Arc::ptr_eq(a, b) || **a == **b,
+            (PayloadRepr::InvalidBase64(a), PayloadRepr::InvalidBase64(b)) => {
+                Arc::ptr_eq(a, b) || **a == **b
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ResourcePayload {}
+
+impl std::hash::Hash for ResourcePayload {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => {
+                0u8.hash(state);
+                bytes.as_ref().hash(state);
+            }
+            PayloadRepr::InvalidBase64(raw) => {
+                1u8.hash(state);
+                raw.as_ref().hash(state);
+            }
+        }
+    }
+}
+
+impl PartialOrd for ResourcePayload {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ResourcePayload {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (&self.0, &other.0) {
+            (PayloadRepr::Bytes(a), PayloadRepr::Bytes(b)) => a.as_ref().cmp(b.as_ref()),
+            (PayloadRepr::InvalidBase64(a), PayloadRepr::InvalidBase64(b)) => {
+                a.as_ref().cmp(b.as_ref())
+            }
+            (PayloadRepr::Bytes(_), PayloadRepr::InvalidBase64(_)) => std::cmp::Ordering::Less,
+            (PayloadRepr::InvalidBase64(_), PayloadRepr::Bytes(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+impl std::fmt::Display for ResourcePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) => std::fmt::Display::fmt(
+                &base64::display::Base64Display::new(bytes.as_ref(), &STANDARD),
+                f,
+            ),
+            PayloadRepr::InvalidBase64(raw) => f.write_str(raw),
+        }
+    }
+}
+
+impl Serialize for ResourcePayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            PayloadRepr::Bytes(bytes) if bytes.is_empty() => serializer.serialize_str(""),
+            PayloadRepr::Bytes(_) => serializer.collect_str(self),
+            PayloadRepr::InvalidBase64(raw) => serializer.serialize_str(raw),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResourcePayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PayloadVisitor;
+
+        impl serde::de::Visitor<'_> for PayloadVisitor {
+            type Value = ResourcePayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a standard base64 string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ResourcePayload::from_base64(v))
+            }
+        }
+
+        deserializer.deserialize_str(PayloadVisitor)
+    }
+}
+
+impl From<&[u8]> for ResourcePayload {
+    fn from(bytes: &[u8]) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for ResourcePayload {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<Arc<[u8]>> for ResourcePayload {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<&str> for ResourcePayload {
+    fn from(encoded: &str) -> Self {
+        Self::from_base64(encoded)
+    }
+}
+
+impl From<String> for ResourcePayload {
+    fn from(encoded: String) -> Self {
+        Self::from_base64(&encoded)
+    }
+}
+
+impl From<&String> for ResourcePayload {
+    fn from(encoded: &String) -> Self {
+        Self::from_base64(encoded)
+    }
+}
+
+impl From<Arc<str>> for ResourcePayload {
+    fn from(encoded: Arc<str>) -> Self {
+        if encoded.is_empty() {
+            return Self::empty();
+        }
+        if encoded.len() <= MAX_ENCODED_BUNDLE_RESOURCE_BYTES
+            && let Ok(decoded) = STANDARD.decode(encoded.as_bytes())
+        {
+            return Self::from_bytes(decoded);
+        }
+        Self(PayloadRepr::InvalidBase64(encoded))
+    }
+}
+
 #[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct ResourceUnit {
     pub id: Id,
     pub path: String,
     pub media_type: String,
-    /// Shared by document/history clones; serialized as an ordinary JSON string.
-    pub data_base64: Arc<str>,
+    /// Shared zero-copy raw bytes (`Arc<[u8]>`) in memory; serialized as canonical JSON base64.
+    pub data_base64: ResourcePayload,
     /// Optional per-resource publish audio compression settings (document version 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_export: Option<SoundExportSettings>,
@@ -237,8 +514,7 @@ impl PartialEq for ResourceUnit {
             && self.audio_export == other.audio_export
             && self.bitmap_export == other.bitmap_export
             && self.video_source == other.video_source
-            && (Arc::ptr_eq(&self.data_base64, &other.data_base64)
-                || *self.data_base64 == *other.data_base64)
+            && self.data_base64 == other.data_base64
     }
 }
 
@@ -260,13 +536,13 @@ impl ResourceUnit {
             id: id.into(),
             path: path.into(),
             media_type: media_type.into(),
-            data_base64: Arc::from(""),
+            data_base64: ResourcePayload::empty(),
             audio_export: None,
             bitmap_export: None,
             video_source: None,
         };
         result.validate_metadata()?;
-        result.data_base64 = STANDARD.encode(bytes).into();
+        result.data_base64 = ResourcePayload::from_bytes(bytes);
         Ok(result)
     }
 
@@ -287,13 +563,13 @@ impl ResourceUnit {
             id: id.into(),
             path: path.into(),
             media_type: media_type.into(),
-            data_base64: Arc::from(""),
+            data_base64: ResourcePayload::empty(),
             audio_export: None,
             bitmap_export: None,
             video_source: None,
         };
         result.validate_metadata()?;
-        result.data_base64 = STANDARD.encode(bytes).into();
+        result.data_base64 = ResourcePayload::from_bytes(bytes);
         Ok(result)
     }
 
@@ -310,7 +586,7 @@ impl ResourceUnit {
             id: id.into(),
             path: path.into(),
             media_type: media_type.into(),
-            data_base64: Arc::from(""),
+            data_base64: ResourcePayload::empty(),
             audio_export: None,
             bitmap_export: None,
             video_source: Some(ResourceVideoSource {
@@ -344,56 +620,58 @@ impl ResourceUnit {
     }
 
     /// O(1) decoded length for canonical data in a validated document. This is
-    /// not a validator; use decoded_bytes() when handling untrusted resource data.
+    /// not a validator; use decoded_slice() / decoded_bytes() when handling untrusted data.
     pub fn byte_len(&self) -> usize {
-        let padding = usize::from(self.data_base64.ends_with('='))
-            + usize::from(self.data_base64.ends_with("=="));
-        (self.data_base64.len() / 4 * 3).saturating_sub(padding)
+        match &self.data_base64.0 {
+            PayloadRepr::Bytes(bytes) => bytes.len(),
+            PayloadRepr::InvalidBase64(raw) => {
+                let padding = usize::from(raw.ends_with('=')) + usize::from(raw.ends_with("=="));
+                (raw.len() / 4 * 3).saturating_sub(padding)
+            }
+        }
     }
 
-    /// Strict standard alphabet, required canonical padding and zero trailing bits.
-    /// Preflight encoded size bounds the allocation even for untrusted JSON data.
-    pub fn decoded_bytes(&self) -> Result<Vec<u8>, ResourceError> {
+    /// Zero-copy slice of canonical resource bytes bounded by `MAX_RESOURCE_BYTES` (`16 MiB`).
+    pub fn decoded_slice(&self) -> Result<&[u8], ResourceError> {
         if self.data_base64.len() > MAX_ENCODED_RESOURCE_BYTES {
             return Err(ResourceError(
                 "encoded resource exceeds the 16 MiB decoded limit".into(),
             ));
         }
-        let bytes = STANDARD
-            .decode(self.data_base64.as_bytes())
-            .map_err(|error| {
-                ResourceError(format!(
-                    "data_base64 must be canonical standard base64: {error}"
-                ))
-            })?;
+        let bytes = self.data_base64.as_decoded_slice()?;
         if bytes.len() > MAX_RESOURCE_BYTES {
             return Err(ResourceError("decoded resource exceeds 16 MiB".into()));
         }
         Ok(bytes)
     }
 
-    /// Decode a bundle-backed resource up to `MAX_BUNDLE_RESOURCE_BYTES` (`128 MiB`).
-    pub fn decoded_bundle_bytes(&self) -> Result<Vec<u8>, ResourceError> {
+    /// Zero-copy slice of canonical bundle resource bytes bounded by `MAX_BUNDLE_RESOURCE_BYTES` (`128 MiB`).
+    pub fn decoded_bundle_slice(&self) -> Result<&[u8], ResourceError> {
         if self.data_base64.len() > MAX_ENCODED_BUNDLE_RESOURCE_BYTES {
             return Err(ResourceError(
                 "encoded resource exceeds the 128 MiB decoded limit".into(),
             ));
         }
-        let bytes = STANDARD
-            .decode(self.data_base64.as_bytes())
-            .map_err(|error| {
-                ResourceError(format!(
-                    "data_base64 must be canonical standard base64: {error}"
-                ))
-            })?;
+        let bytes = self.data_base64.as_decoded_slice()?;
         if bytes.len() > MAX_BUNDLE_RESOURCE_BYTES {
             return Err(ResourceError("decoded resource exceeds 128 MiB".into()));
         }
         Ok(bytes)
     }
 
-    /// Validate canonical standard base64 and return the exact decoded byte count without
-    /// allocating an intermediate heap buffer (`[u8; 49_152]` stack scratch).
+    /// Strict standard alphabet, required canonical padding and zero trailing bits.
+    /// Preflight encoded size bounds the allocation even for untrusted JSON data.
+    pub fn decoded_bytes(&self) -> Result<Vec<u8>, ResourceError> {
+        self.decoded_slice().map(<[u8]>::to_vec)
+    }
+
+    /// Decode a bundle-backed resource up to `MAX_BUNDLE_RESOURCE_BYTES` (`128 MiB`).
+    pub fn decoded_bundle_bytes(&self) -> Result<Vec<u8>, ResourceError> {
+        self.decoded_bundle_slice().map(<[u8]>::to_vec)
+    }
+
+    /// Validate canonical standard base64 and return the exact decoded byte count in `O(1)`
+    /// for in-memory `Bytes` payloads (falling back to bounded chunk verification for raw input).
     pub(crate) fn decoded_len_checked(
         &self,
         max_decoded_bytes: usize,
@@ -405,45 +683,57 @@ impl ResourceUnit {
                 "encoded resource exceeds the {limit_mib} MiB decoded limit"
             )));
         }
-        let raw = self.data_base64.as_bytes();
-        if raw.is_empty() {
-            return Ok(0);
-        }
-        const CHUNK_ENC: usize = 65_536;
-        let mut scratch = [0u8; CHUNK_ENC / 4 * 3];
-        let mut total = 0usize;
-        let mut offset = 0usize;
-        while offset + CHUNK_ENC < raw.len() {
-            let chunk = &raw[offset..offset + CHUNK_ENC];
-            if chunk.contains(&b'=') {
-                return Err(ResourceError(
-                    "data_base64 must be canonical standard base64: padding before final quantum"
-                        .into(),
-                ));
+        match &self.data_base64.0 {
+            PayloadRepr::Bytes(bytes) => {
+                if bytes.len() > max_decoded_bytes {
+                    return Err(ResourceError(format!(
+                        "decoded resource exceeds {limit_mib} MiB"
+                    )));
+                }
+                Ok(bytes.len())
             }
-            let n = STANDARD
-                .decode_slice(chunk, &mut scratch)
-                .map_err(|error| {
+            PayloadRepr::InvalidBase64(raw_str) => {
+                let raw = raw_str.as_bytes();
+                if raw.is_empty() {
+                    return Ok(0);
+                }
+                const CHUNK_ENC: usize = 65_536;
+                let mut scratch = [0u8; CHUNK_ENC / 4 * 3];
+                let mut total = 0usize;
+                let mut offset = 0usize;
+                while offset + CHUNK_ENC < raw.len() {
+                    let chunk = &raw[offset..offset + CHUNK_ENC];
+                    if chunk.contains(&b'=') {
+                        return Err(ResourceError(
+                            "data_base64 must be canonical standard base64: padding before final quantum"
+                                .into(),
+                        ));
+                    }
+                    let n = STANDARD
+                        .decode_slice(chunk, &mut scratch)
+                        .map_err(|error| {
+                            ResourceError(format!(
+                                "data_base64 must be canonical standard base64: {error}"
+                            ))
+                        })?;
+                    total = total.saturating_add(n);
+                    offset += CHUNK_ENC;
+                }
+                let tail = &raw[offset..];
+                let n = STANDARD.decode_slice(tail, &mut scratch).map_err(|error| {
                     ResourceError(format!(
                         "data_base64 must be canonical standard base64: {error}"
                     ))
                 })?;
-            total = total.saturating_add(n);
-            offset += CHUNK_ENC;
+                total = total.saturating_add(n);
+                if total > max_decoded_bytes {
+                    return Err(ResourceError(format!(
+                        "decoded resource exceeds {limit_mib} MiB"
+                    )));
+                }
+                Ok(total)
+            }
         }
-        let tail = &raw[offset..];
-        let n = STANDARD.decode_slice(tail, &mut scratch).map_err(|error| {
-            ResourceError(format!(
-                "data_base64 must be canonical standard base64: {error}"
-            ))
-        })?;
-        total = total.saturating_add(n);
-        if total > max_decoded_bytes {
-            return Err(ResourceError(format!(
-                "decoded resource exceeds {limit_mib} MiB"
-            )));
-        }
-        Ok(total)
     }
 
     pub(crate) fn validate_metadata(&self) -> Result<(), ResourceError> {
@@ -489,13 +779,19 @@ mod tests {
         let unit_a =
             ResourceUnit::from_bytes("res-hero", "images/hero.png", "image/png", &payload).unwrap();
         let unit_clone = unit_a.clone();
-        assert!(Arc::ptr_eq(&unit_a.data_base64, &unit_clone.data_base64));
+        assert!(ResourcePayload::ptr_eq(
+            &unit_a.data_base64,
+            &unit_clone.data_base64
+        ));
         assert_eq!(unit_a, unit_clone);
 
-        // Distinct Arc allocation with identical base64 string must still compare equal.
+        // Distinct Arc<[u8]> allocation with identical raw bytes must still compare equal.
         let mut distinct_arc = unit_a.clone();
-        distinct_arc.data_base64 = Arc::from(unit_a.data_base64.as_ref());
-        assert!(!Arc::ptr_eq(&unit_a.data_base64, &distinct_arc.data_base64));
+        distinct_arc.data_base64 = ResourcePayload::from_bytes(payload.clone());
+        assert!(!ResourcePayload::ptr_eq(
+            &unit_a.data_base64,
+            &distinct_arc.data_base64
+        ));
         assert_eq!(unit_a, distinct_arc);
 
         // Mutations to metadata, export settings, or payload bytes must compare unequal.
@@ -523,5 +819,40 @@ mod tests {
             ResourceUnit::from_bytes("res-hero", "images/hero.png", "image/png", &[0xCD; 64])
                 .unwrap();
         assert_ne!(unit_a, unit_diff_bytes);
+    }
+
+    #[test]
+    fn resource_payload_stores_canonical_raw_bytes_and_streams_json_base64() {
+        for raw_len in [0usize, 1, 2, 3, 4, 5, 4097] {
+            let raw: Vec<u8> = (0..raw_len).map(|i| (i * 37 + 11) as u8).collect();
+            let unit = ResourceUnit::from_bytes(
+                "res-bin",
+                "data/blob.bin",
+                "application/octet-stream",
+                &raw,
+            )
+            .unwrap();
+            assert_eq!(unit.byte_len(), raw_len);
+            assert_eq!(unit.data_base64.decoded_len(), Some(raw_len));
+            assert_eq!(unit.data_base64.len(), raw_len.div_ceil(3) * 4);
+            assert_eq!(unit.decoded_slice().unwrap(), raw.as_slice());
+
+            let expected_b64 = STANDARD.encode(&raw);
+            assert_eq!(unit.data_base64.to_string(), expected_b64);
+            assert_eq!(unit.data_base64.to_base64_string(), expected_b64);
+
+            let json = serde_json::to_string(&unit).unwrap();
+            let restored: ResourceUnit = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored, unit);
+            assert_eq!(restored.decoded_slice().unwrap(), raw.as_slice());
+            assert_eq!(restored.data_base64.decoded_len(), Some(raw_len));
+        }
+
+        // Empty payloads share a single static Arc<[u8]> allocation.
+        let empty_a = ResourcePayload::empty();
+        let empty_b: ResourcePayload = "".into();
+        let empty_c = ResourcePayload::from_bytes(&[][..]);
+        assert!(ResourcePayload::ptr_eq(&empty_a, &empty_b));
+        assert!(ResourcePayload::ptr_eq(&empty_a, &empty_c));
     }
 }
