@@ -109,6 +109,24 @@
   function fromSpecs(values){if(!Array.isArray(values))throw new TypeError('Invalid runtime filter array.');return values.map(fromSpec);}
   function toSpecs(values){if(values===null)return [];if(!Array.isArray(values)||values.length>8||Array.from({length:values.length},(_,i)=>!Object.hasOwn(values,i)).some(Boolean))throw new TypeError('DisplayObject.filters requires null or a dense Array of at most eight filters.');return values.map(spec);}
   const union=(a,b)=>!a?b:!b?a:{left:Math.min(a.left,b.left),top:Math.min(a.top,b.top),right:Math.max(a.right,b.right),bottom:Math.max(a.bottom,b.bottom)};
+  const snapCoord=v=>Math.round(v*20480)/20480;
+  const shiftTransform=(m,dx,dy)=>Array.isArray(m)&&m.length>=6?[m[0],m[1],m[2],m[3],snapCoord(m[4]-dx),snapCoord(m[5]-dy)]:m;
+  function compactCacheKey(raw,maxInline){
+    if(raw.length<=maxInline)return raw;
+    let h1=0xdeadbeef^raw.length,h2=0x41c6ce57^raw.length;
+    for(let i=0;i<raw.length;i++){
+      const ch=raw.charCodeAt(i);
+      h1=Math.imul(h1^ch,2654435761);
+      h2=Math.imul(h2^ch,1597334677);
+    }
+    h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);
+    h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);
+    return `#${raw.length}:${(h1>>>0).toString(36)}:${(h2>>>0).toString(36)}`;
+  }
+  function isIdentityFilterStack(filters){
+    if(!Array.isArray(filters)||filters.length===0)return true;
+    return filters.every(f=>f?.type==='blur'&&(f.quality===0||(f.blur_x<=0&&f.blur_y<=0)));
+  }
   function rectangle(value){if(!value)return null;if(!['left','top','right','bottom'].every(key=>typeof value[key]==='number'&&Number.isFinite(value[key])))throw new RangeError('Filter geometry bounds must be finite.');return value.right>value.left&&value.bottom>value.top?value:null;}
   class Renderer {
     constructor({player,createCanvas,maxSurfacePixels=4*MIB,maxPoolPixels=8*MIB,maxFramePixels=16*MIB,maxSurfaces=16}={}){
@@ -116,7 +134,7 @@
       for(const value of [maxSurfacePixels,maxPoolPixels,maxFramePixels,maxSurfaces])if(!Number.isSafeInteger(value)||value<1)throw new RangeError('Filter raster budgets must be positive safe integers.');
       Object.assign(this,{player,maxSurfacePixels,maxPoolPixels,maxFramePixels,maxSurfaces});
       this.createCanvas=createCanvas||(()=>typeof OffscreenCanvas==='function'?new OffscreenCanvas(1,1):global.document.createElement('canvas'));
-      this.pool=[];this.records=new Map();this.clips=new Map();this.sequence=0;this.version=0;this.framePixels=0;
+      this.pool=[];this.records=new Map();this.clips=new Map();this.paddings=new Map();this.sequence=0;this.version=0;this.framePixels=0;
     }
     discard(surface){for(const record of this.records.values())if(record.surface===surface)record.surface=null;surface.owner=null;}
     acquire(width,height){
@@ -128,13 +146,16 @@
           const oldest=this.pool.filter(item=>!item.busy).sort((a,b)=>a.used-b.used)[0];if(!oldest)throw new RangeError('Nested filter surfaces exceed the shared 8 Mi-pixel pool budget.');
           this.discard(oldest);this.pool.splice(this.pool.indexOf(oldest),1);oldest.canvas.width=oldest.canvas.height=1;
         }
-        const canvas=this.createCanvas();canvas.width=width;canvas.height=height;const context=canvas.getContext('2d');if(!context)throw new Error('Canvas 2D filter surface is unavailable.');
+        const canvas=this.createCanvas();canvas.width=width;canvas.height=height;
+        let context=null;try{context=canvas.getContext('2d',{willReadFrequently:true});}catch(_){}
+        if(!context)context=canvas.getContext('2d');
+        if(!context)throw new Error('Canvas 2D filter surface is unavailable.');
         surface={canvas,context,width,height,owner:null,busy:false,used:0};this.pool.push(surface);
       }
       surface.busy=true;surface.used=++this.sequence;
       const context=surface.context;context.setTransform(1,0,0,1,0,0);context.globalAlpha=1;context.globalCompositeOperation='source-over';context.clearRect(0,0,width,height);return surface;
     }
-    clear(){for(const surface of this.pool)surface.canvas.width=surface.canvas.height=1;this.pool=[];this.records.clear();this.clips.clear();this.framePixels=0;}
+    clear(){for(const surface of this.pool)surface.canvas.width=surface.canvas.height=1;this.pool=[];this.records.clear();this.clips.clear();this.paddings.clear();this.framePixels=0;}
     stats(){return {surfaces:this.pool.length,pixels:this.pool.reduce((sum,item)=>sum+item.width*item.height,0),cached:[...this.records.values()].filter(item=>item.surface).length,keyBytes:[...this.records.values(),...this.clips.values()].reduce((sum,item)=>sum+(item.key?.length||0)*2,0),framePixels:this.framePixels};}
     clipVersions(snapshot){
       const clips=new Map((snapshot.clips||[]).map(clip=>[clip.id,clip])),live=new Set(),visiting=new Set();
@@ -143,14 +164,14 @@
         if(visiting.has(id)||visiting.size>=32)throw new Error('Runtime mask dependencies are cyclic or exceed 32 levels.');
         const clip=clips.get(id);if(!clip)throw new Error('Missing nested runtime mask.');visiting.add(id);
         const dependencies=[...new Set([...(clip.components||[]),...(clip.alpha_components||[])].flatMap(component=>component.clip_ids||[]))].map(child=>[child,visit(child)]);
-        const key=JSON.stringify([clip,dependencies]),previous=this.clips.get(id);
-        if(!previous||previous.key!==key)this.clips.set(id,{key:key.length<=16384?key:null,version:++this.version});
+        const key=compactCacheKey(JSON.stringify([clip,dependencies]),16384),previous=this.clips.get(id);
+        if(!previous||previous.key!==key)this.clips.set(id,{key,version:++this.version});
         visiting.delete(id);live.add(id);return this.clips.get(id).version;
       };
       for(const id of clips.keys())visit(id);
       for(const id of this.clips.keys())if(!live.has(id))this.clips.delete(id);
     }
-    draw(context,snapshot,{bounds,paint,composite}={}){
+    draw(context,snapshot,{bounds,paint,composite,viewport=null}={}){
       if(typeof bounds!=='function'||typeof paint!=='function'||typeof composite!=='function')throw new TypeError('Filter renderer requires geometry, leaf paint and clipped composite callbacks.');
       this.framePixels=0;this.clipVersions(snapshot);
       const nodes=new Map(),root={id:null,entries:[],clip_ids:[]},live=new Set();
@@ -164,33 +185,62 @@
         (chain.at(-1)||root).entries.push({item,bounds:chain.length?rectangle(bounds(item)):null});previous=chain;
       }
       const clipKeys=(ids,deferred=[])=>ids.filter(id=>!deferred.includes(id)).map(id=>{const version=this.clips.get(id)?.version;if(version===undefined)throw new Error('Missing clip in filter source.');return[id,version];});
+      const paddingFor=filters=>{let pad=this.paddings.get(filters);if(!pad){pad=JSON.parse(this.player.filter_padding(filters));if(this.paddings.size>=256)this.paddings.clear();this.paddings.set(filters,pad);}return pad;};
       const prepare=node=>{
         let area=null;for(const entry of node.entries){if(entry.group){prepare(entry.group);area=union(area,entry.group.bounds);}else area=union(area,entry.bounds);}
         if(node===root)return;
-        const filters=JSON.stringify(node.filters),pad=JSON.parse(this.player.filter_padding(filters));
-        node.bounds=area?{left:Math.floor(area.left-pad.left),top:Math.floor(area.top-pad.top),right:Math.ceil(area.right+pad.right),bottom:Math.ceil(area.bottom+pad.bottom)}:null;
+        const filters=JSON.stringify(node.filters),pad=paddingFor(filters);
+        const entryClips=node.entries.map(entry=>entry.group?clipKeys(entry.group.clip_ids,node.clip_ids):clipKeys(entry.item.clip_ids||[],node.clip_ids));
+        const canTranslateInvariantly=Boolean(area)&&node.cache_as_bitmap!==false&&!node.filters.some(f=>f.type==='displacement'||f.type==='shader')&&entryClips.every(list=>list.length===0);
+        let keyBounds=null;
+        if(!area){
+          node.bounds=null;node.surfaceWidth=0;node.surfaceHeight=0;
+        }else if(canTranslateInvariantly){
+          const spanW=snapCoord(area.right-area.left),spanH=snapCoord(area.bottom-area.top);
+          const localLeft=-Math.ceil(pad.left),localTop=-Math.ceil(pad.top);
+          const localRight=Math.ceil(spanW+pad.right),localBottom=Math.ceil(spanH+pad.bottom);
+          node.surfaceWidth=localRight-localLeft;node.surfaceHeight=localBottom-localTop;
+          node.bounds={left:area.left+localLeft,top:area.top+localTop,right:area.left+localRight,bottom:area.top+localBottom};
+          keyBounds={left:localLeft,top:localTop,right:localRight,bottom:localBottom};
+        }else{
+          const b={left:Math.floor(area.left-pad.left),top:Math.floor(area.top-pad.top),right:Math.ceil(area.right+pad.right),bottom:Math.ceil(area.bottom+pad.bottom)};
+          node.surfaceWidth=b.right-b.left;node.surfaceHeight=b.bottom-b.top;
+          node.bounds=b;keyBounds=b;
+        }
         node.sourceBounds=area;
+        node.isIdentityFilters=isIdentityFilterStack(node.filters);
         const displacements=node.filters.filter(f=>f.type==='displacement'&&f.map_bitmap&&typeof this.player.bitmap_info==='function').map(f=>{try{const info=JSON.parse(this.player.bitmap_info(JSON.stringify(f.map_bitmap)));return [f.map_bitmap.id,f.map_bitmap.generation,info.revision,info.disposed];}catch(_){return [f.map_bitmap.id,f.map_bitmap.generation,0,true];}});
-        const key=JSON.stringify({filters,displacements,operation:node.composite_operation,background:node.opaque_background,cache:node.cache_as_bitmap,bounds:node.bounds,entries:node.entries.map(entry=>entry.group?{group:entry.group.id,version:entry.group.record.version,clips:clipKeys(entry.group.clip_ids,node.clip_ids)}:{item:entry.item,clips:clipKeys(entry.item.clip_ids||[],node.clip_ids)})});
-        let record=this.records.get(node.id);if(!record||record.key!==key){if(record?.surface)this.discard(record.surface);record={key:key.length<=32768?key:null,version:++this.version,surface:null};this.records.set(node.id,record);}node.record=record;node.filtersJSON=filters;
+        const ax=canTranslateInvariantly?area.left:0,ay=canTranslateInvariantly?area.top:0;
+        const rawKey=JSON.stringify({
+          filters,displacements,operation:node.composite_operation,background:node.opaque_background,cache:node.cache_as_bitmap,bounds:keyBounds,
+          entries:node.entries.map((entry,idx)=>entry.group
+            ?{group:entry.group.id,version:entry.group.record.version,rel:canTranslateInvariantly&&entry.group.bounds?[snapCoord(entry.group.bounds.left-ax),snapCoord(entry.group.bounds.top-ay)]:null,clips:entryClips[idx]}
+            :{item:canTranslateInvariantly?{...entry.item,transform:shiftTransform(entry.item.transform,ax,ay)}:entry.item,clips:entryClips[idx]})
+        });
+        const key=compactCacheKey(rawKey,32768);
+        let record=this.records.get(node.id);if(!record||record.key!==key){if(record?.surface)this.discard(record.surface);record={key,version:++this.version,surface:null};this.records.set(node.id,record);}node.record=record;node.filtersJSON=filters;
       };
       prepare(root);
+      const intersectsViewport=b=>!viewport||!(b.right<=viewport.left||b.left>=viewport.right||b.bottom<=viewport.top||b.top>=viewport.bottom);
       const raster=node=>{
         if(!node.bounds)return null;const record=node.record;if(record.surface){record.surface.used=++this.sequence;return record.surface;}
-        const width=node.bounds.right-node.bounds.left,height=node.bounds.bottom-node.bounds.top;
+        const width=node.surfaceWidth,height=node.surfaceHeight;
         if(this.framePixels+width*height>this.maxFramePixels)throw new RangeError('Filter raster work exceeds the per-frame 16 Mi-pixel budget.');
         const surface=this.acquire(width,height);let success=false;
         try{
           const target=surface.context;target.setTransform(1,0,0,1,-node.bounds.left,-node.bounds.top);
           if(node.opaque_background&&node.sourceBounds){const [r,g,b,a]=node.opaque_background,area=node.sourceBounds;target.fillStyle=`rgba(${r},${g},${b},${a/255})`;target.fillRect(area.left,area.top,area.right-area.left,area.bottom-area.top);}
           entries(target,node);
-          const source=target.getImageData(0,0,width,height),bytes=this.player.filter_rgba(width,height,source.data,node.filtersJSON);this.framePixels+=width*height;
-          if(bytes.length!==width*height*4)throw new Error('Rust filter kernel returned an invalid RGBA length.');
-          const result=target.createImageData(width,height);result.data.set(bytes);target.setTransform(1,0,0,1,0,0);target.putImageData(result,0,0);success=true;
+          if(!node.isIdentityFilters){
+            const source=target.getImageData(0,0,width,height),bytes=this.player.filter_rgba(width,height,source.data,node.filtersJSON);this.framePixels+=width*height;
+            if(bytes.length!==width*height*4)throw new Error('Rust filter kernel returned an invalid RGBA length.');
+            const result=target.createImageData(width,height);result.data.set(bytes);target.setTransform(1,0,0,1,0,0);target.putImageData(result,0,0);
+          }
+          success=true;
           if(record.key!==null&&node.cache_as_bitmap!==false){record.surface=surface;surface.owner=node.id;}return surface;
         }finally{surface.busy=false;if(!success)this.discard(surface);}
       };
-      const entries=(target,node)=>{for(const entry of node.entries){if(entry.item)paint(target,entry.item,node.clip_ids);else{const child=entry.group,surface=raster(child),op=child.composite_operation||'source-over';if(surface)composite(target,surface.canvas,child.bounds,child.clip_ids.filter(id=>!node.clip_ids.includes(id)),op);else if(op==='destination-in'){target.save();try{target.setTransform(1,0,0,1,0,0);target.clearRect(0,0,target.canvas.width,target.canvas.height);}finally{target.restore();}}}}};
+      const entries=(target,node)=>{for(const entry of node.entries){if(entry.item)paint(target,entry.item,node.clip_ids);else{const child=entry.group,op=child.composite_operation||'source-over';if(node===root&&op!=='destination-in'&&child.bounds&&!intersectsViewport(child.bounds))continue;const surface=raster(child);if(surface)composite(target,surface.canvas,child.bounds,child.clip_ids.filter(id=>!node.clip_ids.includes(id)),op);else if(op==='destination-in'){target.save();try{target.setTransform(1,0,0,1,0,0);target.clearRect(0,0,target.canvas.width,target.canvas.height);}finally{target.restore();}}}}};
       entries(context,root);
     }
     coverage(bounds,draw){

@@ -226,3 +226,73 @@ test('GradientRenderer renders clipped bicubic patch and Gouraud triangle vector
   assert.equal(putPixels.data[centerIdx + 3], 255, 'opaque base + 50% overlay keeps alpha 255');
   assert.ok(putPixels.data[centerIdx] > 100 && putPixels.data[centerIdx + 2] > 100, 'red base and blue translucent overlay blend into purple');
 });
+
+test('Filter Renderer caches translation-invariant and oversized subtrees, skips identity kernels and culls offscreen groups', () => {
+  const { Renderer } = require('../filters.js');
+  let filterCalls = 0;
+  const ctxHints = [];
+  const createCanvas = (w = 1, h = 1) => {
+    const c = { width: w, height: h };
+    c.getContext = (_kind, opts) => {
+      ctxHints.push(opts || null);
+      return {
+        canvas: c,
+        globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
+        fillStyle: '#000',
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+        fillRect() {},
+        getImageData(_x, _y, iw, ih) { return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) }; },
+        createImageData(iw, ih) { return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) }; },
+        putImageData() {},
+        drawImage() {},
+      };
+    };
+    return c;
+  };
+  const renderer = new Renderer({
+    createCanvas,
+    player: {
+      filter_padding() { return JSON.stringify({ left: 8, top: 8, right: 8, bottom: 8 }); },
+      filter_rgba(w, h) { filterCalls++; return new Uint8Array(w * h * 4); },
+    },
+  });
+  const dest = createCanvas(200, 200).getContext('2d');
+  const hugeTag = 'v'.repeat(40000);
+  const composites = [];
+  const runAt = (tx, ty, filters, viewport = null) => renderer.draw(dest, {
+    filter_groups: [{ id: 'cloud', parent_id: null, filters, composite_operation: 'source-over', cache_as_bitmap: true, clip_ids: [] }],
+    draws: [{ filter_id: 'cloud', transform: [1, 0, 0, 1, tx, ty], tag: hugeTag, clip_ids: [] }],
+    clips: [],
+  }, {
+    bounds: item => ({ left: item.transform[4], top: item.transform[5], right: item.transform[4] + 40, bottom: item.transform[5] + 30 }),
+    paint() {},
+    composite(_target, _surface, b) { composites.push({ ...b }); },
+    viewport,
+  });
+
+  // 1. First blurred draw rasterizes once with `{ willReadFrequently: true }` and caches a compact hashed key.
+  runAt(10.5, 20.25, [{ type: 'blur', blur_x: 8, blur_y: 8, quality: 1 }]);
+  assert.equal(filterCalls, 1);
+  assert.ok(ctxHints.some(h => h && h.willReadFrequently === true), 'filter surface requests willReadFrequently');
+  assert.equal(renderer.stats().cached, 1, 'oversized >32KB key hashes instead of disabling surface cache');
+  assert.ok(renderer.stats().keyBytes < 512, 'hashed cache key stays compact');
+
+  // 2. Translating across fractional coordinates reuses cached surface with zero WASM filter_rgba calls.
+  runAt(55.75, -12.5, [{ type: 'blur', blur_x: 8, blur_y: 8, quality: 1 }]);
+  assert.equal(filterCalls, 1, 'translation-invariant group hits cached surface during pan');
+  assert.deepEqual(composites.at(-1), { left: 47.75, top: -20.5, right: 103.75, bottom: 25.5 });
+
+  // 3. Offscreen top-level source-over group outside viewport skips rasterization & compositing.
+  const beforeComposites = composites.length;
+  runAt(500, 500, [{ type: 'blur', blur_x: 12, blur_y: 12, quality: 1 }], { left: 0, top: 0, right: 200, bottom: 200 });
+  assert.equal(filterCalls, 1, 'offscreen group skipped before rasterization');
+  assert.equal(composites.length, beforeComposites);
+
+  // 4. Identity filter stack (`filters: []` or `BlurFilter(0, 0)`) skips WASM filter_rgba.
+  runAt(0, 0, [{ type: 'blur', blur_x: 0, blur_y: 0, quality: 1 }]);
+  assert.equal(filterCalls, 1, 'zero-radius blur skips WASM filter_rgba');
+});

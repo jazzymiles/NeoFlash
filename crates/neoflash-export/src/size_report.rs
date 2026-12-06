@@ -122,7 +122,43 @@ pub fn format_bytes(bytes: usize) -> String {
     }
 }
 
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: Serialize>(value: &T) -> Result<usize, serde_json::Error> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 pub(crate) fn decoded_base64_len(encoded: &str) -> usize {
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    if bytes.len().is_multiple_of(4)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        let pad = bytes
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'=')
+            .count()
+            .min(2);
+        return (bytes.len() / 4) * 3 - pad;
+    }
     STANDARD.decode(encoded).map_or_else(
         |_| {
             let trimmed = encoded.trim();
@@ -230,7 +266,7 @@ pub(crate) fn size_report_from(
     let (published, flattened_ranges) = neoflash_core::flatten_scenes_with_ranges(project);
     let mut published = publishable(&published).unwrap_or(published);
     published.apply_publish_layer_visibility();
-    let published_project_bytes = serde_json::to_string(&published)?.len();
+    let published_project_bytes = json_serialized_len(&published)?;
 
     let scene_ids: Vec<&str> = if project.scenes.is_empty() {
         vec![project.root.as_str()]
@@ -265,7 +301,7 @@ pub(crate) fn size_report_from(
             .flat_map(|l| &l.keyframes)
             .map(|k| k.elements.len())
             .sum();
-        let bytes = serde_json::to_string(sym)?.len();
+        let bytes = json_serialized_len(sym)?;
         symbol_total += bytes;
         let kind = match sym.kind {
             neoflash_core::SymbolKind::MovieClip => {
@@ -319,8 +355,8 @@ pub(crate) fn size_report_from(
     let (mut audio_count, mut bitmap_count, mut data_count) = (0usize, 0usize, 0usize);
     let (mut audio_raw, mut bitmap_raw, mut other_raw, mut total_b64) =
         (0usize, 0usize, 0usize, 0usize);
-    let mut resource_items = Vec::with_capacity(project.resources.len());
-    for res in &project.resources {
+    let mut resource_items = Vec::with_capacity(published.resources.len());
+    for res in &published.resources {
         let raw = decoded_base64_len(&res.data_base64);
         let b64 = res.data_base64.len();
         total_b64 += b64;
@@ -396,7 +432,7 @@ pub(crate) fn size_report_from(
         graphics_count,
         buttons_count,
         symbols_bytes: symbol_total,
-        resources_count: project.resources.len(),
+        resources_count: published.resources.len(),
         audio_count,
         audio_bytes: audio_raw,
         bitmap_count,
@@ -439,7 +475,7 @@ pub(crate) fn size_report_from(
         out,
         "Library / Assets: {} library symbol(s), {} resource(s), {} source file(s), {} handler script(s)",
         library_symbols.len(),
-        project.resources.len(),
+        published.resources.len(),
         project.sources.len(),
         compiled_scripts.len()
     );
@@ -478,7 +514,7 @@ pub(crate) fn size_report_from(
         let Some(scene) = project.symbol(scene_id) else {
             continue;
         };
-        let scene_bytes = serde_json::to_string(scene)?.len();
+        let scene_bytes = json_serialized_len(scene)?;
         let _ = writeln!(
             out,
             "[{}] ({} frames, {} layers, {} B total)",
@@ -506,7 +542,7 @@ pub(crate) fn size_report_from(
                     if key.sound.is_some() {
                         sound_count += 1;
                     }
-                    frame_bytes += serde_json::to_string(key)?.len();
+                    frame_bytes += json_serialized_len(key)?;
                 }
             }
             let mut script_count = 0usize;
@@ -517,7 +553,7 @@ pub(crate) fn size_report_from(
                 .filter(|fs| fs.frame == frame_idx)
             {
                 script_count += 1;
-                frame_bytes += serde_json::to_string(fs)?.len();
+                frame_bytes += json_serialized_len(fs)?;
             }
             cumulative_frame_bytes += frame_bytes;
             let label = format!("  Frame {}", frame_idx + 1);

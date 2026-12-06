@@ -60,7 +60,17 @@ impl RuntimeGraph {
                 }
                 continue;
             }
-            match self.pixels.import_authored(resource, placed) {
+            let imported = self
+                .pixels
+                .import_authored(resource, placed)
+                .or_else(|err| {
+                    if placed {
+                        self.pixels.import_authored(resource, false)
+                    } else {
+                        Err(err)
+                    }
+                });
+            match imported {
                 Ok(reference) => {
                     self.resource_pixels.insert(id.into(), reference);
                 }

@@ -378,9 +378,9 @@ struct Bundle<'a> {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     resource_aliases: std::collections::BTreeMap<String, String>,
     publish: PublishInfo,
-    warnings: Vec<String>,
-    load_summary: LoadSummary,
-    size_report: String,
+    warnings: &'a [String],
+    load_summary: &'a LoadSummary,
+    size_report: &'a str,
     fonts: &'a FontBundle,
 }
 
@@ -548,7 +548,10 @@ pub fn export_warnings_without_foreign_scripts(project: &Project) -> Vec<String>
     if !script_corpus.trim().is_empty() {
         let script_literals = extract_script_string_literals(&script_corpus);
         for res in &project.resources {
-            if is_font_resource(res) || Project::is_internal_metadata_resource(res) {
+            if is_font_resource(res)
+                || Project::is_internal_metadata_resource(res)
+                || crate::fla_preflight::is_internal_provenance_resource(res)
+            {
                 continue;
             }
             let normalized = res
@@ -585,6 +588,7 @@ pub fn export_warnings_without_foreign_scripts(project: &Project) -> Vec<String>
         .filter(|res| {
             !is_font_resource(res)
                 && !Project::is_internal_metadata_resource(res)
+                && !crate::fla_preflight::is_internal_provenance_resource(res)
                 && !placed_or_linked_resources.contains(&res.id)
         })
         .count();
@@ -984,15 +988,20 @@ pub(crate) fn compile_scripts(
     }
 }
 
-/// Authoring-only data that never reaches the published bundle: ruler guides and foreign scripts
-/// skipped by `R-102` policy. Returns a stripped copy only when there is something to strip.
+/// Authoring-only data that never reaches the published bundle: ruler guides, internal
+/// FLA/SWF/SWC import provenance chunks, and foreign scripts skipped by `R-102` policy.
+/// Returns a stripped copy only when there is something to strip.
 pub(crate) fn publishable(project: &Project) -> Option<Project> {
     let has_guides = project
         .symbols
         .iter()
         .any(|symbol| !symbol.timeline.guides.is_empty());
+    let has_provenance = project
+        .resources
+        .iter()
+        .any(crate::fla_preflight::is_internal_provenance_resource);
     let stripped = strip_skipped_foreign_scripts(project);
-    if !has_guides && matches!(stripped, std::borrow::Cow::Borrowed(_)) {
+    if !has_guides && !has_provenance && matches!(stripped, std::borrow::Cow::Borrowed(_)) {
         return None;
     }
     let mut copy = stripped.into_owned();
@@ -1000,6 +1009,10 @@ pub(crate) fn publishable(project: &Project) -> Option<Project> {
         for symbol in &mut copy.symbols {
             symbol.timeline.guides.clear();
         }
+    }
+    if has_provenance {
+        copy.resources
+            .retain(|res| !crate::fla_preflight::is_internal_provenance_resource(res));
     }
     Some(copy)
 }
@@ -1090,6 +1103,16 @@ pub fn export_html_with_options(
     )
 }
 
+/// Result of a single-pass HTML5 package export including precomputed size/load reports and
+/// publish diagnostics so editor `Test Movie` and `Publish` avoid recompiling scripts multiple times.
+#[derive(Debug, Clone)]
+pub struct HtmlPublishOutcome {
+    pub index_path: PathBuf,
+    pub load_summary: LoadSummary,
+    pub size_report: String,
+    pub warnings: Vec<String>,
+}
+
 /// Export an HTML5 package with explicit [`PublishOptions`] and [`HtmlPublishConfig`]
 /// (Clean publish vs. Preview chrome, HTML wrapper template, playback flags, source maps,
 /// JPEG quality, sprite sheets, and script minification).
@@ -1101,6 +1124,40 @@ pub fn export_project_with_config(
     config: &HtmlPublishConfig,
 ) -> Result<PathBuf, ExportError> {
     export_project_with_config_and_wrapper(project, output_dir, runtime_dir, options, config, None)
+}
+
+/// Export an HTML5 package and return its [`HtmlPublishOutcome`] (`index_path`, `load_summary`,
+/// `size_report`, and `warnings`) from a single compilation and serialization pass.
+pub fn export_project_with_config_and_report(
+    project: &Project,
+    output_dir: &Path,
+    runtime_dir: &Path,
+    options: &PublishOptions,
+    config: &HtmlPublishConfig,
+) -> Result<HtmlPublishOutcome, ExportError> {
+    let options = options.validated().map_err(ExportError::Options)?;
+    let effective_cfg = resolve_effective_html_config(project, config);
+    let prepared = prepare_with_config(
+        project,
+        runtime_dir,
+        options.fonts,
+        options.audio,
+        Some(effective_cfg.as_ref()),
+    )?;
+    let package = assemble_with_config(
+        project,
+        &prepared,
+        &options.size,
+        Some(effective_cfg.as_ref()),
+        None,
+    )?;
+    let index_path = write_package(output_dir, &package.files, &project.name, "project")?;
+    Ok(HtmlPublishOutcome {
+        index_path,
+        load_summary: package.load_summary,
+        size_report: package.size_report,
+        warnings: package.warnings,
+    })
 }
 
 fn resolve_effective_html_config<'a>(
@@ -1347,12 +1404,13 @@ pub fn estimate_publish_options_cancellable_with_config(
     } else {
         None
     };
-    let package = assemble_with_config(
+    let package = assemble_with_config_inner(
         project,
         &prepared,
         &options.size,
         Some(effective_cfg.as_ref()),
         None,
+        true,
     )?;
     measure(
         options.size,
@@ -1445,7 +1503,7 @@ pub fn estimate_publish_levels_with_audio_cancellable(
         } else {
             None
         };
-        let package = assemble(project, &prepared, &level)?;
+        let package = assemble_with_config_inner(project, &prepared, &level, None, None, true)?;
         let Some(estimate) = measure(level, &package, &project.name, shared, &mut cancelled)?
         else {
             return Ok(None);
@@ -1494,6 +1552,9 @@ pub(crate) struct Package {
     pub(crate) runtime_js_bytes: usize,
     /// Scripts, content, resources and fonts inside `bundle.js`, each compressed on its own.
     pub(crate) embedded: Vec<SizePart>,
+    pub(crate) load_summary: LoadSummary,
+    pub(crate) size_report: String,
+    pub(crate) warnings: Vec<String>,
 }
 
 fn reserved_publish_path(path: &str) -> bool {
@@ -1939,6 +2000,17 @@ pub(crate) fn assemble_with_config(
     level: &SizeLevel,
     config: Option<&HtmlPublishConfig>,
     wrapper: Option<&str>,
+) -> Result<Package, ExportError> {
+    assemble_with_config_inner(project, prepared, level, config, wrapper, false)
+}
+
+fn assemble_with_config_inner(
+    project: &Project,
+    prepared: &Prepared,
+    level: &SizeLevel,
+    config: Option<&HtmlPublishConfig>,
+    wrapper: Option<&str>,
+    compute_embedded_parts: bool,
 ) -> Result<Package, ExportError> {
     let shared_url = match level {
         SizeLevel::Shared(url) => {
@@ -2459,9 +2531,9 @@ pub(crate) fn assemble_with_config(
             render_mode: is_dom_mode.then_some("dom"),
             omit_file_fallback: config.is_some_and(|c| c.omit_file_fallback),
         },
-        warnings: warnings.clone(),
-        load_summary,
-        size_report,
+        warnings: &warnings,
+        load_summary: &load_summary,
+        size_report: &size_report,
         fonts: &prepared.fonts,
     };
     let serialized_bundle = if config.is_some_and(|c| !c.minify) {
@@ -2609,14 +2681,18 @@ pub(crate) fn assemble_with_config(
         &module_runtime_files,
         config.is_some_and(|c| !c.minify),
     )?;
-    let project_json = serde_json::to_string(&effective_published)?;
+    let project_json = if (include_html && wrapper.is_some()) || compute_embedded_parts {
+        Some(serde_json::to_string(&effective_published)?)
+    } else {
+        None
+    };
     if include_html {
         let html = if let Some(template) = wrapper {
             render_custom_html_wrapper(
                 template,
                 project,
                 &scripts,
-                &project_json,
+                project_json.as_deref().unwrap_or_default(),
                 &prepared.fonts.css_rules,
             )?
         } else {
@@ -2646,42 +2722,47 @@ pub(crate) fn assemble_with_config(
     }
     validate_package_file_names(&files)?;
 
-    let resources: String = effective_published
-        .resources
-        .iter()
-        .map(|resource| resource.data_base64.as_ref())
-        .collect();
-    let content_bytes = project_json.len().saturating_sub(resources.len());
-    let script_text: String = bundle_as_prelude
-        .as_deref()
-        .into_iter()
-        .chain(ships_program.then_some(effective_program_code.as_str()))
-        .chain(effective_scripts.iter().map(|script| script.code.as_str()))
-        .collect();
-    let fonts_json = serde_json::to_string(&prepared.fonts)?;
-    let embedded = vec![
-        SizePart {
-            kind: "scripts",
-            bytes: script_text.len(),
-            gzip_bytes: gzip_len(script_text.as_bytes()),
-        },
-        SizePart {
-            kind: "content",
-            bytes: content_bytes,
-            gzip_bytes: gzip_len(project_json.as_bytes())
-                .saturating_sub(gzip_len(resources.as_bytes())),
-        },
-        SizePart {
-            kind: "resources",
-            bytes: resources.len(),
-            gzip_bytes: gzip_len(resources.as_bytes()),
-        },
-        SizePart {
-            kind: "fonts",
-            bytes: fonts_json.len(),
-            gzip_bytes: gzip_len(fonts_json.as_bytes()),
-        },
-    ];
+    let embedded = if compute_embedded_parts {
+        let project_json_str = project_json.as_deref().unwrap_or_default();
+        let resources: String = effective_published
+            .resources
+            .iter()
+            .map(|resource| resource.data_base64.as_ref())
+            .collect();
+        let resources_gzip = gzip_len(resources.as_bytes());
+        let content_bytes = project_json_str.len().saturating_sub(resources.len());
+        let script_text: String = bundle_as_prelude
+            .as_deref()
+            .into_iter()
+            .chain(ships_program.then_some(effective_program_code.as_str()))
+            .chain(effective_scripts.iter().map(|script| script.code.as_str()))
+            .collect();
+        let fonts_json = serde_json::to_string(&prepared.fonts)?;
+        vec![
+            SizePart {
+                kind: "scripts",
+                bytes: script_text.len(),
+                gzip_bytes: gzip_len(script_text.as_bytes()),
+            },
+            SizePart {
+                kind: "content",
+                bytes: content_bytes,
+                gzip_bytes: gzip_len(project_json_str.as_bytes()).saturating_sub(resources_gzip),
+            },
+            SizePart {
+                kind: "resources",
+                bytes: resources.len(),
+                gzip_bytes: resources_gzip,
+            },
+            SizePart {
+                kind: "fonts",
+                bytes: fonts_json.len(),
+                gzip_bytes: gzip_len(fonts_json.as_bytes()),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
     Ok(Package {
         files,
         level: level.clone(),
@@ -2695,6 +2776,9 @@ pub(crate) fn assemble_with_config(
         },
         runtime_js_bytes,
         embedded,
+        load_summary,
+        size_report,
+        warnings,
     })
 }
 

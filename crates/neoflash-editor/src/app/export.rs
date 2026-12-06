@@ -20,25 +20,43 @@ fn normalize_aep_target_path(path: &Path) -> PathBuf {
 }
 
 impl Editor {
-    fn log_export_report(&mut self, project: &Project) {
-        if let Ok(summary) = neoflash_export::compute_load_summary(project) {
-            self.push_output_coalesced(crate::output_pipeline::OutputEvent::new(
-                crate::output_pipeline::OutputSeverity::Info,
-                crate::output_pipeline::OutputSource::Publish,
-                summary.summary_line(),
-            ));
+    pub(crate) fn log_precomputed_export_report(
+        &mut self,
+        summary: &neoflash_export::LoadSummary,
+        report: &str,
+    ) {
+        self.push_output_coalesced(crate::output_pipeline::OutputEvent::new(
+            crate::output_pipeline::OutputSeverity::Info,
+            crate::output_pipeline::OutputSource::Publish,
+            summary.summary_line(),
+        ));
+        for line in report.lines() {
+            if !line.trim().is_empty() {
+                self.push_output_coalesced(crate::output_pipeline::OutputEvent::new(
+                    crate::output_pipeline::OutputSeverity::Info,
+                    crate::output_pipeline::OutputSource::Publish,
+                    line.to_string(),
+                ));
+            }
         }
-        if let Ok(report) = neoflash_export::format_size_report(project) {
-            for line in report.lines() {
-                if !line.trim().is_empty() {
-                    self.push_output_coalesced(crate::output_pipeline::OutputEvent::new(
-                        crate::output_pipeline::OutputSeverity::Info,
-                        crate::output_pipeline::OutputSource::Publish,
-                        line.to_string(),
-                    ));
+    }
+
+    pub(crate) fn preview_sidecar_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for doc_path in [&self.path, &self.import_source] {
+            if let Some(parent) = doc_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let normalized =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                if !dirs.contains(&normalized) {
+                    dirs.push(normalized);
                 }
             }
         }
+        dirs
     }
 
     fn emit_export_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
@@ -503,14 +521,15 @@ impl Editor {
                 .ok()
                 .filter(|opts| !matches!(opts.size, neoflash_export::SizeLevel::Shared(_)))
                 .unwrap_or_default();
-            match neoflash_export::export_project_with_config(
+            match neoflash_export::export_project_with_config_and_report(
                 &resolved_project,
                 &output,
                 &Self::runtime_dir(),
                 &preview_options,
                 &preview_config,
             ) {
-                Ok(index) => {
+                Ok(outcome) => {
+                    let index = outcome.index_path;
                     self.begin_preview_output_session(format!(
                         "Test Movie: {}",
                         resolved_project.name
@@ -521,14 +540,17 @@ impl Editor {
                         format!("HTML5 exported: {}", index.display()),
                         Some(OutputLocation::for_file(index.clone())),
                     );
-                    self.log_export_report(&resolved_project);
-                    let warnings = neoflash_export::export_warnings(&resolved_project);
-                    self.emit_export_warnings(warnings);
+                    self.log_precomputed_export_report(&outcome.load_summary, &outcome.size_report);
+                    self.emit_export_warnings(outcome.warnings);
                     self.show_panel(PanelId::Output);
+                    let sidecar_dirs = self.preview_sidecar_dirs();
                     if !cfg!(test)
-                        && let Err(e) = crate::preview::open_preview_in_browser(&index)
-                            .map(|_| ())
-                            .or_else(|_| crate::platform_open::open_file(&index))
+                        && let Err(e) = crate::preview::open_preview_in_browser_with_fallbacks(
+                            &index,
+                            &sidecar_dirs,
+                        )
+                        .map(|_| ())
+                        .or_else(|_| crate::platform_open::open_file(&index))
                     {
                         let _ = self.message_event(
                             OutputSeverity::Warning,
@@ -1228,14 +1250,15 @@ impl Editor {
             .ok()
             .filter(|opts| !matches!(opts.size, neoflash_export::SizeLevel::Shared(_)))
             .unwrap_or_default();
-        match neoflash_export::export_project_with_config(
+        match neoflash_export::export_project_with_config_and_report(
             &project,
             &output,
             &Self::runtime_dir(),
             &preview_options,
             &preview_config,
         ) {
-            Ok(index) => {
+            Ok(outcome) => {
+                let index = outcome.index_path;
                 let scene_name = self
                     .project
                     .symbol(self.current_scene())
@@ -1255,14 +1278,17 @@ impl Editor {
                         index.clone(),
                     )),
                 );
-                self.log_export_report(&project);
-                let warnings = neoflash_export::export_warnings(&project);
-                self.emit_export_warnings(warnings);
+                self.log_precomputed_export_report(&outcome.load_summary, &outcome.size_report);
+                self.emit_export_warnings(outcome.warnings);
                 self.show_panel(PanelId::Output);
+                let sidecar_dirs = self.preview_sidecar_dirs();
                 if !cfg!(test)
-                    && let Err(e) = crate::preview::open_preview_in_browser(&index)
-                        .map(|_| ())
-                        .or_else(|_| crate::platform_open::open_file(&index))
+                    && let Err(e) = crate::preview::open_preview_in_browser_with_fallbacks(
+                        &index,
+                        &sidecar_dirs,
+                    )
+                    .map(|_| ())
+                    .or_else(|_| crate::platform_open::open_file(&index))
                 {
                     let _ = self.message_event(
                         crate::output_pipeline::OutputSeverity::Warning,

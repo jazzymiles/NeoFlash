@@ -131,8 +131,13 @@ test('AS2 call bridge preserves user methods and getter/argument evaluation orde
   assert.equal(as2Frame('SomeFrame', 7, () => 2), 2);
   assert.equal(as2Frame('3', 7, () => 5), 2, 'numeric strings take precedence over labels');
   assert.equal(as2Frame('3.0', 7, () => 5), 2);
-  for (const value of [0, -1, 8, 1.5, Infinity, '0', '8', '4294967299', '1.5']) {
-    assert.throws(() => as2Frame(value, 7, () => 5), /legacy clamping, wrapping/);
+  assert.equal(as2Frame(1.5, 7, () => 5), 0, 'AVM1 truncates fractional frame numbers');
+  assert.equal(as2Frame('1.5', 7, () => 5), 0);
+  assert.equal(as2Frame(8, 7, () => 5), 6, 'AVM1 clamps frame numbers above totalFrames');
+  assert.equal(as2Frame('8', 7, () => 5), 6);
+  assert.equal(as2Frame('4294967299', 7, () => 5), 6);
+  for (const value of [0, -1, Infinity, NaN, '0', '-1', 'Infinity', 'NaN', null, undefined, false, '']) {
+    assert.equal(as2Frame(value, 7, () => 5), null, `AVM1 invalid/non-positive goto (${String(value)}) is a no-op`);
   }
   h.dispatch(11);
   assert.deepEqual(h.traceCalls, [['END']], 'a local parameter shadows the built-in without acquiring timeline behavior');

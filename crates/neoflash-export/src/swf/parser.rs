@@ -518,7 +518,7 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -664,6 +664,7 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
             ("==", SwfToken::Eq),
             ("=>", SwfToken::FatArrow),
             ("!=", SwfToken::Ne),
+            ("<>", SwfToken::Ne),
             ("<=", SwfToken::Le),
             (">=", SwfToken::Ge),
             ("&&", SwfToken::And),
@@ -738,6 +739,11 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
             if ch == '\n' {
                 line += 1;
                 col = 1;
+            } else if ch == '\r' {
+                if chars.peek().is_none_or(|&(_, next_ch)| next_ch != '\n') {
+                    line += 1;
+                    col = 1;
+                }
             } else {
                 col += 1;
             }
@@ -851,7 +857,7 @@ fn scan_balanced_braces_expr(source: &str, brace_pos: usize) -> Result<(String, 
         }
         if b == b'/' && p + 1 < len && bytes[p + 1] == b'/' {
             p += 2;
-            while p < len && bytes[p] != b'\n' {
+            while p < len && bytes[p] != b'\n' && bytes[p] != b'\r' {
                 p += 1;
             }
             continue;

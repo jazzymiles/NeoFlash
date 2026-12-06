@@ -643,7 +643,7 @@
       if(!simpleReceiver){
         simpleReceiver=new MovieClipLoader();
         simpleReceiver.onLoadInit=target=>{if(display.alive(target))display.notifyData?.(target);};
-        simpleReceiver.onLoadError=(target,message)=>report(new TypeError('MovieClip.loadMovie failed: '+message));
+        simpleReceiver.onLoadError=(_target,message)=>{global.console?.warn?.('NeoFlash MovieClip.loadMovie failed:',message);};
       }
       return simpleReceiver;
     }
@@ -664,13 +664,17 @@
     }
     function as2MovieMethods(target){return {
       loadMovie(url,method){
-        if(typeof url!=='string')throw new TypeError('MovieClip.loadMovie URL requires String.');
-        const request=new net.URLRequest(url);
-        if(method!==undefined&&method!==null){
-          if(!['GET','POST'].includes(method))throw new TypeError('MovieClip.loadMovie method requires GET or POST.');
-          if(typeof options.legacyVariables!=='function')throw new Error('MovieClip form variables require the publication variable adapter.');
-          const variables=new net.URLVariables();for(const[name,value]of Object.entries(options.legacyVariables(target)))Object.defineProperty(variables,name,{value,enumerable:true,writable:true,configurable:true});
-          request.method=method;request.data=variables;
+        if(url===undefined||url===null)return;
+        const normalizedUrl=String(url).trim();
+        if(!normalizedUrl)return;
+        const request=new net.URLRequest(normalizedUrl);
+        if(typeof method==='string'){
+          const upper=method.trim().toUpperCase();
+          if(upper==='GET'||upper==='POST'){
+            if(typeof options.legacyVariables!=='function')throw new Error('MovieClip form variables require the publication variable adapter.');
+            const variables=new net.URLVariables();for(const[name,value]of Object.entries(options.legacyVariables(target)))Object.defineProperty(variables,name,{value,enumerable:true,writable:true,configurable:true});
+            request.method=upper;request.data=variables;
+          }
         }
         load(targetRecord(simpleLoader(),target,true),request);
       },

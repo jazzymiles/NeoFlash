@@ -415,7 +415,7 @@ fn scene_suffix(scene: &SceneRange) -> String {
 }
 
 /// AVM1 parses numeric strings before consulting labels.
-fn as2_number(text: &str) -> Option<f64> {
+pub(crate) fn as2_number(text: &str) -> Option<f64> {
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     match unsigned {
         "Infinity" => Some(if text.starts_with('-') {
@@ -494,20 +494,20 @@ pub fn resolve_goto(
             .then(|| target.start + value as u32 - 1)
     };
     if let Some(value) = number {
-        return in_range(value).map(Some).ok_or_else(|| {
-            if as2 {
-                format!(
-                    "AS2 numeric goto currently supports integer frames 1 through {}{}; legacy clamping, wrapping and other numeric coercions are not supported.",
-                    target.frames,
-                    scene_suffix(target)
-                )
-            } else {
-                format!(
-                    "Frame must be between 1 and {}{}.",
-                    target.frames,
-                    scene_suffix(target)
-                )
+        if as2 {
+            if !value.is_finite() || value < 1.0 {
+                return Ok(None);
             }
+            let max_offset = u64::from(target.frames.saturating_sub(1));
+            let offset = ((value.trunc() as u64).saturating_sub(1)).min(max_offset) as u32;
+            return Ok(Some(target.start + offset));
+        }
+        return in_range(value).map(Some).ok_or_else(|| {
+            format!(
+                "Frame must be between 1 and {}{}.",
+                target.frames,
+                scene_suffix(target)
+            )
         });
     }
     let GotoFrame::Label(label) = &request.frame else {
@@ -816,6 +816,21 @@ mod tests {
         assert!(
             go(Number(1.), Some("Outro"), true, 0).is_err(),
             "AS2 unknown scenes fail too"
+        );
+        assert_eq!(
+            go(Number(0.), None, true, 0),
+            Ok(None),
+            "AS2 non-positive numeric goto is a no-op"
+        );
+        assert_eq!(
+            go(Number(99.), Some("Main"), true, 0),
+            Ok(Some(7)),
+            "AS2 numeric goto clamps to the end of the target range"
+        );
+        assert_eq!(
+            go(Number(2.9), None, true, 0),
+            Ok(Some(1)),
+            "AS2 fractional numeric goto truncates toward zero"
         );
         assert_eq!(scene_step(&ranges, 2, 1), Some(5));
         assert_eq!(scene_step(&ranges, 6, 1), None);

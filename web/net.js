@@ -337,12 +337,37 @@
     }
     function navigateToURL(request,target=null){navigatePrepared(prepareNavigation(request,target));}
     function getURL(owner,url,target='_self',method=null){
-      open();const request=new URLRequest(url);
+      open();
+      if(url===null||url===undefined)return;
+      const rawUrl=String(url).trim();
+      if(!rawUrl)return;
+      const schemeProbe=rawUrl.replace(/[\x00-\x20]+/g,'');
+      if(/^asfunction:/i.test(schemeProbe)){
+        const colonIdx=rawUrl.indexOf(':');
+        const spec=colonIdx>=0?rawUrl.slice(colonIdx+1):rawUrl.slice(11);
+        options.asfunction?.(owner,spec);
+        return;
+      }
+      if(/^fscommand:/i.test(schemeProbe)){
+        const colonIdx=rawUrl.indexOf(':');
+        const cmd=(colonIdx>=0?rawUrl.slice(colonIdx+1):rawUrl.slice(10)).trim();
+        const param=target===undefined||target===null?'':String(target);
+        try{options.fscommand?.(cmd,param);}catch(_){}
+        return;
+      }
+      if(/^(?:javascript|vbscript|data|blob|file|about):/i.test(schemeProbe)){
+        global.console?.warn?.('NeoFlash blocked non-HTTP(S) getURL scheme:',rawUrl.slice(0,Math.min(rawUrl.length,64)));
+        return;
+      }
+      const request=new URLRequest(rawUrl);
       if(method!==null&&method!==undefined&&method!==''){
-        request.method=method;
-        const values=typeof options.legacyVariables==='function'?options.legacyVariables(owner):owner;
-        if(values===null||typeof values!=='object')throw new TypeError('getURL with a method requires an enumerable source-variable object.');
-        request.data=formString(values);
+        const normalizedMethod=typeof method==='string'?method.trim().toUpperCase():'';
+        if(normalizedMethod==='GET'||normalizedMethod==='POST'){
+          request.method=normalizedMethod;
+          const values=typeof options.legacyVariables==='function'?options.legacyVariables(owner):owner;
+          if(values===null||typeof values!=='object')throw new TypeError('getURL with a method requires an enumerable source-variable object.');
+          request.data=formString(values);
+        }
       }
       navigatePrepared(prepareNavigation(request,target===null||target===undefined||target===''?'_self':target));
     }

@@ -114,7 +114,24 @@
     }
     return bounds && Object.values(bounds).every(Number.isFinite) ? bounds : null;
   }
-  const referenceKey=reference=>'ref:'+JSON.stringify(reference);
+  const refKeyMemo=new WeakMap();
+  const referenceKey=reference=>{
+    if(reference===null||typeof reference!=='object')return 'ref:'+JSON.stringify(reference);
+    let cached=refKeyMemo.get(reference);
+    if(cached!==undefined)return cached;
+    if(!Array.isArray(reference)&&typeof reference.id==='string'&&typeof reference.generation==='string'){
+      let count=0,std=true;
+      for(const k in reference){if((count===0&&k!=='id')||(count===1&&k!=='generation')||count>=2){std=false;break;}count++;}
+      if(std&&count===2&&!/["\\\x00-\x1f]/.test(reference.id)&&!/["\\\x00-\x1f]/.test(reference.generation)){
+        cached=`ref:{"id":"${reference.id}","generation":"${reference.generation}"}`;
+        refKeyMemo.set(reference,cached);
+        return cached;
+      }
+    }
+    cached='ref:'+JSON.stringify(reference);
+    refKeyMemo.set(reference,cached);
+    return cached;
+  };
   function sceneBoundsByPath(scene, width, height, measureText, origin = null) {
     const ox = Number(origin?.x) || 0, oy = Number(origin?.y) || 0;
     const minX = -ox, minY = -oy, maxX = width - ox, maxY = height - oy;

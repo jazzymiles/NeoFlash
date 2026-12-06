@@ -2180,10 +2180,18 @@ impl PreviewOutputSink {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Default)]
+struct PreviewMountEntry {
+    root: std::path::PathBuf,
+    fallback_dirs: Vec<std::path::PathBuf>,
+}
+
+#[allow(dead_code)]
 #[derive(Default)]
 struct PreviewMountTable {
     default_root: Option<std::path::PathBuf>,
-    mounts: HashMap<String, std::path::PathBuf>,
+    default_fallbacks: Vec<std::path::PathBuf>,
+    mounts: HashMap<String, PreviewMountEntry>,
     by_root: HashMap<std::path::PathBuf, String>,
     next_id: u64,
 }
@@ -2286,6 +2294,18 @@ impl PreviewHttpServer {
 
     /// Register or reuse a mount for `index_file`'s parent directory and return its loopback URL.
     pub(crate) fn mount_index_file(&self, index_file: &std::path::Path) -> Result<String, String> {
+        self.mount_index_file_with_fallbacks(index_file, &[])
+    }
+
+    /// Register or reuse a mount for `index_file`'s parent directory with optional read-only
+    /// sidecar fallback directories (such as an imported `.fla`/`.nflash` document's parent folder
+    /// so relative `loadMovie("houses.swf")` or external `.flv`/`.xml` assets resolve during
+    /// `Test Movie`).
+    pub(crate) fn mount_index_file_with_fallbacks(
+        &self,
+        index_file: &std::path::Path,
+        fallback_dirs: &[std::path::PathBuf],
+    ) -> Result<String, String> {
         let canonical_file = std::fs::canonicalize(index_file).map_err(|e| {
             format!(
                 "Preview file '{}' is unavailable: {e}",
@@ -2307,18 +2327,39 @@ impl PreviewHttpServer {
             .and_then(|n| n.to_str())
             .ok_or_else(|| "Preview file name is not valid UTF-8.".to_owned())?;
 
+        let mut canonical_fallbacks = Vec::new();
+        for dir in fallback_dirs {
+            if let Ok(canon) = std::fs::canonicalize(dir)
+                && canon.is_dir()
+                && canon != parent
+                && !canonical_fallbacks.contains(&canon)
+            {
+                canonical_fallbacks.push(canon);
+            }
+        }
+
         let slug = {
             let mut guard = self
                 .table
                 .write()
                 .map_err(|_| "Preview server lock poisoned.".to_owned())?;
             guard.default_root = Some(parent.clone());
-            if let Some(existing) = guard.by_root.get(&parent) {
-                existing.clone()
+            guard.default_fallbacks = canonical_fallbacks.clone();
+            if let Some(existing) = guard.by_root.get(&parent).cloned() {
+                if let Some(entry) = guard.mounts.get_mut(&existing) {
+                    entry.fallback_dirs = canonical_fallbacks;
+                }
+                existing
             } else {
                 guard.next_id += 1;
                 let slug = format!("m{}", guard.next_id);
-                guard.mounts.insert(slug.clone(), parent.clone());
+                guard.mounts.insert(
+                    slug.clone(),
+                    PreviewMountEntry {
+                        root: parent.clone(),
+                        fallback_dirs: canonical_fallbacks,
+                    },
+                );
                 guard.by_root.insert(parent, slug.clone());
                 slug
             }
@@ -2469,7 +2510,15 @@ pub(crate) fn drain_shared_preview_output() -> (Option<String>, Vec<PreviewOutpu
 
 /// Ensure the process-wide `PreviewHttpServer` is running, mount `index_file`, and return its
 /// `http://127.0.0.1:<port>/...` URL (reusing the same server and mount across repeated `⌘Return` runs).
+#[cfg(test)]
 pub(crate) fn serve_preview_index(index_file: &std::path::Path) -> Result<String, String> {
+    serve_preview_index_with_fallbacks(index_file, &[])
+}
+
+pub(crate) fn serve_preview_index_with_fallbacks(
+    index_file: &std::path::Path,
+    fallback_dirs: &[std::path::PathBuf],
+) -> Result<String, String> {
     with_shared_preview_state(|state| {
         let saved_ctx = state.repaint_ctx.clone();
         let saved_run_id = state.active_run_id.clone();
@@ -2492,15 +2541,23 @@ pub(crate) fn serve_preview_index(index_file: &std::path::Path) -> Result<String
             .server
             .as_ref()
             .expect("preview server initialized")
-            .mount_index_file(index_file)
+            .mount_index_file_with_fallbacks(index_file, fallback_dirs)
     })?
 }
 
 /// Serve `index_file` on the reusable loopback HTTP server (with `Cache-Control: no-store`) and
 /// launch it in the user's default browser tagged with `?nf_run=<run_id>` so stale tabs from
 /// earlier runs are cleanly isolated (`T-379`).
+#[allow(dead_code)]
 pub(crate) fn open_preview_in_browser(index_file: &std::path::Path) -> Result<String, String> {
-    let base_url = serve_preview_index(index_file)?;
+    open_preview_in_browser_with_fallbacks(index_file, &[])
+}
+
+pub(crate) fn open_preview_in_browser_with_fallbacks(
+    index_file: &std::path::Path,
+    fallback_dirs: &[std::path::PathBuf],
+) -> Result<String, String> {
+    let base_url = serve_preview_index_with_fallbacks(index_file, fallback_dirs)?;
     let launch_url = if let Some(run_id) = current_shared_preview_run_id() {
         let sep = if base_url.contains('?') { '&' } else { '?' };
         format!(
@@ -2778,16 +2835,28 @@ fn handle_preview_http_connection(
         }
     };
 
-    let (root_dir, rel_segments): (std::path::PathBuf, &[String]) = {
+    let (root_dir, fallback_dirs, rel_segments): (
+        std::path::PathBuf,
+        Vec<std::path::PathBuf>,
+        &[String],
+    ) = {
         let Ok(guard) = table.read() else {
             return write_preview_error(&mut stream, 500, "Internal Server Error", send_body, &[]);
         };
         if let Some(first) = decoded_segments.first()
-            && let Some(mounted_root) = guard.mounts.get(first)
+            && let Some(mounted) = guard.mounts.get(first)
         {
-            (mounted_root.clone(), &decoded_segments[1..])
+            (
+                mounted.root.clone(),
+                mounted.fallback_dirs.clone(),
+                &decoded_segments[1..],
+            )
         } else if let Some(default_root) = &guard.default_root {
-            (default_root.clone(), &decoded_segments[..])
+            (
+                default_root.clone(),
+                guard.default_fallbacks.clone(),
+                &decoded_segments[..],
+            )
         } else {
             return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
         }
@@ -2804,18 +2873,53 @@ fn handle_preview_http_connection(
     if candidate.is_dir() {
         candidate.push("index.html");
     }
-    if !candidate.exists() {
-        return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
-    }
-    let Ok(canonical_target) = std::fs::canonicalize(&candidate) else {
+    let canonical_target = if candidate.exists() {
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
+        };
+        if !canon.starts_with(&root_dir) {
+            return write_preview_error(&mut stream, 403, "Forbidden", send_body, &[]);
+        }
+        if !canon.is_file() {
+            return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
+        }
+        canon
+    } else if !rel_segments.is_empty()
+        && !rel_segments.iter().any(|seg| seg.starts_with('.'))
+        && !fallback_dirs.is_empty()
+    {
+        let mut resolved_fallback = None;
+        let mut forbidden = false;
+        for fb_root in &fallback_dirs {
+            let mut fb_candidate = fb_root.clone();
+            for seg in rel_segments {
+                fb_candidate.push(seg);
+            }
+            if !fb_candidate.exists() {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&fb_candidate) else {
+                continue;
+            };
+            if !canon.starts_with(fb_root) {
+                forbidden = true;
+                break;
+            }
+            if canon.is_file() {
+                resolved_fallback = Some(canon);
+                break;
+            }
+        }
+        if forbidden {
+            return write_preview_error(&mut stream, 403, "Forbidden", send_body, &[]);
+        }
+        let Some(canon) = resolved_fallback else {
+            return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
+        };
+        canon
+    } else {
         return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
     };
-    if !canonical_target.starts_with(&root_dir) {
-        return write_preview_error(&mut stream, 403, "Forbidden", send_body, &[]);
-    }
-    if !canonical_target.is_file() {
-        return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]);
-    }
 
     let mut file = match std::fs::File::open(&canonical_target) {
         Ok(file) => file,
@@ -3047,6 +3151,8 @@ pub(crate) fn preview_mime_type(path: &std::path::Path) -> &'static str {
         Some("webm") => "video/webm",
         Some("ogv") => "video/ogg",
         Some("mov") => "video/quicktime",
+        Some("flv") => "video/x-flv",
+        Some("avi") => "video/x-msvideo",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
@@ -3697,14 +3803,44 @@ mod timeline_video_preview_tests {
         );
         assert_eq!(explicit_m2_body, br#"{"source":"scene"}"#);
 
-        // Re-mounting `Test Movie` switches `default_root` back to `movie` while keeping `m1` slug!
-        let remount_movie_url = serve_preview_index(&index_path).expect("remount movie preview");
+        // Re-mounting `Test Movie` with a document sidecar fallback directory serves relative
+        // `.swf` assets read-only while blocking dotfiles (`.env`) and preferring generated files.
+        let sidecar_dir = root.parent().unwrap().join(format!(
+            "neoflash-preview-sidecar-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&sidecar_dir).unwrap();
+        std::fs::write(sidecar_dir.join("houses.swf"), b"FWS\x08SIDECAR").unwrap();
+        std::fs::write(sidecar_dir.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(sidecar_dir.join("data.json"), br#"{"source":"sidecar"}"#).unwrap();
+
+        let remount_movie_url =
+            serve_preview_index_with_fallbacks(&index_path, std::slice::from_ref(&sidecar_dir))
+                .expect("remount movie preview with sidecars");
         assert_eq!(remount_movie_url, url_1);
         let (_, root_back_to_movie) = raw_http_request(
             addr,
             &format!("GET /data.json HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
         );
-        assert_eq!(root_back_to_movie, br#"{"source":"movie"}"#);
+        assert_eq!(
+            root_back_to_movie, br#"{"source":"movie"}"#,
+            "generated preview files always take precedence over sidecar fallback files"
+        );
+        let (swf_hdr, swf_body) = raw_http_request(
+            addr,
+            &format!("GET /{mount_slug}/houses.swf HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+        );
+        assert!(swf_hdr.starts_with("HTTP/1.1 200 OK"), "{swf_hdr}");
+        assert!(swf_hdr.contains("Content-Type: application/x-shockwave-flash"));
+        assert_eq!(swf_body, b"FWS\x08SIDECAR");
+        let (dot_hdr, _) = raw_http_request(
+            addr,
+            &format!("GET /{mount_slug}/.env HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+        );
+        assert!(
+            dot_hdr.starts_with("HTTP/1.1 404 Not Found"),
+            "hidden dotfiles in sidecar fallback directories must never be served: {dot_hdr}"
+        );
 
         // 7. Graceful shutdown and clean restart on next `serve_preview_index`.
         shutdown_shared_preview_server();
@@ -3712,6 +3848,7 @@ mod timeline_video_preview_tests {
         assert!(url_restarted.starts_with("http://127.0.0.1:"));
         shutdown_shared_preview_server();
 
+        let _ = std::fs::remove_dir_all(&sidecar_dir);
         let _ = std::fs::remove_file(&outside_secret);
         let _ = std::fs::remove_dir_all(&scene_root);
         let _ = std::fs::remove_dir_all(&root);

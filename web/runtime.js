@@ -42,20 +42,25 @@
   }
   // AS2 label lookup is separate from the strict JavaScript/AS3 bridge.
   function as2Frame(value, total, resolveLabel) {
-    // AVM1 parses numeric strings before consulting labels. Keep the numeric
-    // compatibility boundary explicit instead of guessing clamping/wrapping.
-    if (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$|^[+-]?(?:Infinity|NaN)$/.test(value)) value = Number(value);
-    if (typeof value === 'number') {
-      if (!Number.isInteger(value) || value < 1 || value > total) {
-        throw new Error(`AS2 numeric goto currently supports integer frames 1 through ${total}; legacy clamping, wrapping and other numeric coercions are not supported.`);
-      }
-      return value - 1;
-    }
+    if (value === undefined || value === null || typeof value === 'boolean') return null;
+    // AVM1 parses numeric strings before consulting labels, truncates finite
+    // numbers >= 1, clamps past `total` to `total`, and treats < 1 / NaN as a no-op.
     if (typeof value === 'string') {
-      const frame = resolveLabel(value);
-      return frame >= 0 ? frame : null;
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$|^[+-]?(?:Infinity|NaN)$/.test(trimmed)) {
+        value = Number(trimmed);
+      } else {
+        const frame = resolveLabel(value);
+        return frame >= 0 ? frame : null;
+      }
     }
-    throw new Error('AS2 goto requires a frame label or integer frame; other argument coercions are not supported.');
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || value < 1) return null;
+      const clamped = Math.min(Math.trunc(value), Math.max(1, total));
+      return clamped - 1;
+    }
+    return null;
   }
   function createAs2Methods() {
     const variants = new WeakMap();
@@ -418,6 +423,27 @@
   }
   // The Stage and BitmapData.draw share this exact painter. Rust supplies
   // the authoritative snapshot; this adapter never reconstructs a scene graph.
+  const fastRefKeyMemo = new WeakMap();
+  function fastRefKey(ref) {
+    if (ref === null || typeof ref !== 'object') return JSON.stringify(ref);
+    let cached = fastRefKeyMemo.get(ref);
+    if (cached !== undefined) return cached;
+    if (!Array.isArray(ref) && typeof ref.id === 'string' && typeof ref.generation === 'string') {
+      let count = 0, std = true;
+      for (const k in ref) {
+        if ((count === 0 && k !== 'id') || (count === 1 && k !== 'generation') || count >= 2) { std = false; break; }
+        count++;
+      }
+      if (std && count === 2 && !/["\\\x00-\x1f]/.test(ref.id) && !/["\\\x00-\x1f]/.test(ref.generation)) {
+        cached = `{"id":"${ref.id}","generation":"${ref.generation}"}`;
+        fastRefKeyMemo.set(ref, cached);
+        return cached;
+      }
+    }
+    cached = JSON.stringify(ref);
+    fastRefKeyMemo.set(ref, cached);
+    return cached;
+  }
   function createScenePainter({global,paths,gradients,clippings,bitmapHost,textHost,filterHost,videoHost,fte3dHost,context,matrix=item=>item.transform,hidden=()=>false,snapBitmaps=true}) {
     const bitmapMatrix=matrix;
     let blendScratch=null;
@@ -497,12 +523,12 @@
       }
       return bounded;
     }
-    function draw(context,snapshot,{minX=0,minY=0,width=context.canvas.width,height=context.canvas.height,semantic=true}={}) {
+    function draw(context,snapshot,{minX=0,minY=0,width=context.canvas.width,height=context.canvas.height,semantic=true,viewport=null}={}) {
       const scene=snapshot.draws;
       clippings.beginFrame();
-      const clips=global.NeoFlashPaths.clipTable(snapshot?.clips||[],snapshot?.filter_groups||[]),objects=snapshot?(snapshot.objects?.__byKey||new Map((snapshot.objects||[]).map(node=>[JSON.stringify(node.object_ref),node]))):null;
-      const semanticOwners=new Set((semantic?snapshot?.semantics||[]:[]).map(node=>JSON.stringify(node.owner_ref))),needsCoverage=new Map(),clippedBounds=new Map();
-      const semanticCoverage=item=>{const key=JSON.stringify(item.owner_ref);if(needsCoverage.has(key))return needsCoverage.get(key);let needed=false;for(let node=objects?.get(key);node;node=objects.get(JSON.stringify(node.parent_ref)))if(semanticOwners.has(JSON.stringify(node.object_ref))){needed=true;break;}needsCoverage.set(key,needed);return needed;};
+      const clips=global.NeoFlashPaths.clipTable(snapshot?.clips||[],snapshot?.filter_groups||[]),objects=snapshot?(snapshot.objects?.__byKey||new Map((snapshot.objects||[]).map(node=>[fastRefKey(node.object_ref),node]))):null;
+      const semanticOwners=new Set((semantic?snapshot?.semantics||[]:[]).map(node=>fastRefKey(node.owner_ref))),needsCoverage=new Map(),clippedBounds=new Map();
+      const semanticCoverage=item=>{const key=fastRefKey(item.owner_ref);if(needsCoverage.has(key))return needsCoverage.get(key);let needed=false;for(let node=objects?.get(key);node;node=objects.get(fastRefKey(node.parent_ref)))if(semanticOwners.has(fastRefKey(node.object_ref))){needed=true;break;}needsCoverage.set(key,needed);return needed;};
       const paintBoundsCache=new Map(),geometryBoundsCache=new Map();
       const bounded=(item,geometry=false)=>{const cache=geometry?geometryBoundsCache:paintBoundsCache;if(!cache.has(item))cache.set(item,paintBounds(item,geometry));return cache.get(item);};
       const paintLeaf=(target,item,deferred=[])=>{
@@ -653,7 +679,7 @@
       };
       if(snapshot?.filter_groups?.length){
         if(!filterHost)throw new Error('Display filters require the shared filter runtime. Re-export this project.');
-        filterHost.renderer.draw(context,snapshot,{bounds:item=>bounded(item,true),paint:paintLeaf,composite});
+        filterHost.renderer.draw(context,snapshot,{bounds:item=>bounded(item,true),paint:paintLeaf,composite,viewport});
         // Filter effects are not new interaction geometry. Read the original
         // fully clipped source only for semantic ancestors, even on cache hits.
         for(const item of scene)if(item.filter_id&&item.clip_ids?.length&&semanticCoverage(item)){
@@ -2579,14 +2605,20 @@
       button.setAttribute('aria-pressed',String(state.muted));
       label.textContent=state.state==='awaiting_gesture'?`Audio waiting for a gesture · ${state.pending} pending`:state.error?`Audio: ${state.error}`:state.state==='loading'?`Loading audio · ${state.loading}`:state.muted?'Audio muted':state.active?`Audio playing · ${state.active}`:'Audio ready';
     }
-    function assertUnfilteredEditing(target,addingTo=null){
-      if(!target||target===stageHost?.stage||!display?.alive(target))return;
-      const nodes=display.nodes(),node=display.descriptor(target,nodes);if(node.owner!=='text'||(node.text?.field_type!=='input'&&node.text?.selectable===false))return;
-      const addedKey=addingTo?references.get(addingTo)?.key:null,byRef=new Map(nodes.map(node=>[JSON.stringify(node.object_ref),node]));
-      const rasterRefs=new Set(graphMode?(JSON.parse(player.runtime_snapshot_json()).filter_groups||[]).map(group=>JSON.stringify(group.owner_ref)):[]);
-      for(let current=node;current;current=byRef.get(JSON.stringify(current.parent_ref))){
-        if(current.filters?.length||rasterRefs.has(JSON.stringify(current.object_ref))||JSON.stringify(current.object_ref)===addedKey)throw new TypeError('Native TextField editing inside a filtered, cached or blended subtree is not supported. Clear its raster effects or move focus before editing.');
+    function isFilteredEditingTarget(target,addingTo=null){
+      if(!target||target===stageHost?.stage||!display?.alive(target))return false;
+      const nodes=display.nodes(),node=display.descriptor(target,nodes);if(node.owner!=='text'||(node.text?.field_type!=='input'&&node.text?.selectable===false))return false;
+      const keyOf=typeof fastRefKey==='function'?fastRefKey:ref=>JSON.stringify(ref);
+      const addedKey=addingTo?references.get(addingTo)?.key:null,byRef=nodes.__byKey||new Map(nodes.map(n=>[keyOf(n.object_ref),n]));
+      const rasterRefs=new Set(graphMode?(display.snapshot()?.filter_groups||[]).map(group=>keyOf(group.owner_ref)):[]);
+      for(let current=node;current;current=byRef.get(keyOf(current.parent_ref))){
+        const curKey=keyOf(current.object_ref);
+        if(current.filters?.length||rasterRefs.has(curKey)||curKey===addedKey)return true;
       }
+      return false;
+    }
+    function assertUnfilteredEditing(target,addingTo=null){
+      if(isFilteredEditingTarget(target,addingTo))throw new TypeError('Native TextField editing inside a filtered, cached or blended subtree is not supported. Clear its raster effects or move focus before editing.');
     }
     function legacyNavigationVariables(owner){
       const ref=references.get(owner);if(!ref)return owner;
@@ -2678,7 +2710,7 @@
           onQualityChanged:()=>{if(!inDispatch&&typeof context!=='undefined')render();},
           onColorCorrectionChanged:()=>{if(!inDispatch&&typeof context!=='undefined')render();},
           onInvalidate:requestTimerRender,
-          onFocusChanged:(next,previous)=>{if(familyDisposed)return;fte3dHost?.handleFocusChange?.(next,previous);const handled=(domStageHost||textInputHost)?.focusChanged(next,previous);return syncSemanticFocus(next,previous,handled)||handled;},ownsTextInput:node=>(domStageHost||textInputHost)?.owns(node),canFocus:value=>{const ih=domStageHost||textInputHost;if(ih&&!ih.canFocus(value))return false;assertUnfilteredEditing(value);return true;},
+          onFocusChanged:(next,previous)=>{if(familyDisposed)return;fte3dHost?.handleFocusChange?.(next,previous);const handled=(domStageHost||textInputHost)?.focusChanged(next,previous);return syncSemanticFocus(next,previous,handled)||handled;},ownsTextInput:node=>(domStageHost||textInputHost)?.owns(node),canFocus:(value,reason)=>{const ih=domStageHost||textInputHost;if(ih&&!ih.canFocus(value))return false;if(reason==='mouse'||reason==='key')return !isFilteredEditingTarget(value);assertUnfilteredEditing(value);return true;},
           hitTest:event=>{const p=stagePointFromEvent(event);return p&&p.inside?display.pick(p.x,p.y):null;},
           coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:null;},
           isInputEnabled:()=>!familyDisposed&&(typeof failed==='undefined'||(!failed&&!preview.panMode&&!preview.suppressClick)),
@@ -2994,7 +3026,7 @@
         legacyGlobals=Object.freeze({...legacyGlobals,ExternalInterface:externalHost.LegacyExternalInterface});
       }
       if(global.NeoFlashNet&&binaryHost&&global.NeoFlashEvents){
-        netHost=global.NeoFlashNet.create({events:{...global.NeoFlashEvents,...eventFamilies},binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],assetUrls:typeof bundleAssetUrls==='undefined'?null:bundleAssetUrls,resourceAliases:typeof bundleResourceAliases==='undefined'?null:bundleResourceAliases,getResourcePrefix:currentMountResourcePrefix,onError:netFailure,onAfterDispatch:afterTimerEvent,navigate:prepared=>{if(!externalHost)throw new Error('Browser navigation adapter is unavailable. Re-export this publication.');externalHost.navigate(prepared);},legacyVariables:legacyNavigationVariables});
+        netHost=global.NeoFlashNet.create({events:{...global.NeoFlashEvents,...eventFamilies},binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],assetUrls:typeof bundleAssetUrls==='undefined'?null:bundleAssetUrls,resourceAliases:typeof bundleResourceAliases==='undefined'?null:bundleResourceAliases,getResourcePrefix:currentMountResourcePrefix,onError:netFailure,onAfterDispatch:afterTimerEvent,navigate:prepared=>{if(!externalHost)throw new Error('Browser navigation adapter is unavailable. Re-export this publication.');externalHost.navigate(prepared);},fscommand:(cmd,param)=>externalHost?.fscommand?.(cmd,param),asfunction:(owner,spec)=>invokeAsfunction(references.has(owner)&&display.alive(owner)?owner:proxyFor([]),spec),legacyVariables:legacyNavigationVariables});
         legacyGlobals=Object.freeze({...legacyGlobals,LoadVars:netHost.LoadVars,getURL:function(url,target,method){const ctx=legacyContext(this);if(typeof url==='string'&&/^asfunction:/i.test(url)){invokeAsfunction(ctx.base,url.slice(11));return;}const owner=ctx.raw!==null&&typeof ctx.raw==='object'?ctx.raw:proxyFor([]);return netHost.getURL(owner,url,target,method);}});
       }
       if(global.NeoFlashAS2Network&&netHost){
@@ -4906,7 +4938,15 @@
         if (scene != null || sceneCount() > 1) {
           // Rust resolves scene names, scene-relative numbers and labels.
           if (typeof value !== 'number' && typeof value !== 'string') {
-            throw new Error(legacy ? 'AS2 goto requires a frame label or integer frame; other argument coercions are not supported.' : 'Frame must be a frame number or a frame label.');
+            if (legacy) return;
+            throw new Error('Frame must be a frame number or a frame label.');
+          }
+          if (legacy && typeof value === 'number' && (!Number.isFinite(value) || value < 1)) {
+            if (scene == null) return;
+            // Still validate explicit scene existence via frame 1 probe before no-oping.
+            const probe = JSON.stringify({frame: 1, scene: String(scene), as2: true});
+            try { call('resolve_goto', probe); } catch (error) { throw new Error(describeThrown(error), {cause: error}); }
+            return;
           }
           const request = JSON.stringify({frame: typeof value === 'number' && !Number.isFinite(value) ? String(value) : value, scene: scene == null ? null : String(scene), as2: legacy});
           try { frame = call('resolve_goto', request); } catch (error) { throw new Error(describeThrown(error), {cause: error}); }
@@ -5418,7 +5458,16 @@
       lastTickNow = null;
       fpsIntervals.length = 0;
     }
+    let renderDirty = true;
+    let stagePainter = null;
+    if (player && typeof player === 'object') {
+      if (!player.__nfInvalidators) player.__nfInvalidators = [];
+      player.__nfInvalidators.push((_visualOnly, _isReset, _methodName, _args, _result, noopStep) => {
+        if (!noopStep) renderDirty = true;
+      });
+    }
     function render() {
+      renderDirty = false;
       flushStageRender();
       let snapshot=graphMode?(display?.snapshot?display.snapshot():JSON.parse(player.runtime_snapshot_json())):null;
       if(snapshot&&typeof videoHost!=='undefined'&&videoHost)snapshot=videoHost.prepareSnapshot(snapshot);
@@ -5469,8 +5518,20 @@
       as3MediaEventsHost?.paintStageVideos?.(context, width, height);
       fte3dHost?.paintStage3Ds?.(context);
       bitmapHost?.cache.beginFrame();
-      const painter=createScenePainter({global,paths,gradients,clippings,bitmapHost,textHost,filterHost,videoHost,context,matrix:bitmapMatrix,hidden:ref=>Boolean(textInputHost?.hidden(ref))});
-      const {clippedBounds,objects}=painter.draw(context,snapshot||{draws:scene,objects:[],semantics:[],clips:[],filter_groups:[]},{minX:-originX,minY:-originY,width:width-originX,height:height-originY});
+      if(stagePainter&&(stagePainter._filterHost!==filterHost||stagePainter._bitmapHost!==bitmapHost||stagePainter._videoHost!==videoHost||stagePainter._textHost!==textHost)){
+        stagePainter.clear();
+        stagePainter=null;
+      }
+      if(!stagePainter){
+        stagePainter=createScenePainter({global,paths,gradients,clippings,bitmapHost,textHost,filterHost,videoHost,fte3dHost,context,matrix:bitmapMatrix,hidden:ref=>Boolean(textInputHost?.hidden(ref))});
+        stagePainter._filterHost=filterHost;
+        stagePainter._bitmapHost=bitmapHost;
+        stagePainter._videoHost=videoHost;
+        stagePainter._textHost=textHost;
+      }
+      const painter=stagePainter;
+      const stageViewport={left:-originX,top:-originY,right:width-originX,bottom:height-originY};
+      const {clippedBounds,objects}=painter.draw(context,snapshot||{draws:scene,objects:[],semantics:[],clips:[],filter_groups:[]},{minX:-originX,minY:-originY,width:width-originX,height:height-originY,viewport:stageViewport});
       if(redrawCfg?.enabled){
         const rects=computeRedrawRegions(scene,item=>painter.paintBounds(item),redrawFrame);
         const hex=formatRedrawHex(redrawCfg.color);
@@ -5486,7 +5547,7 @@
         clearRedrawRegions();
       }
       const focusBounds=display?.as2FocusBounds?.();if(focusBounds){context.save();context.strokeStyle='#ffcc00';context.lineWidth=2;context.strokeRect(focusBounds.x,focusBounds.y,focusBounds.width,focusBounds.height);context.restore();}
-      const semanticScene=enrichedSemNodes.length || preparedAccessibility.fallback.length?(snapshot?scene.map(item=>{const ancestry_refs=[];for(let node=objects.get(JSON.stringify(item.owner_ref));node;node=objects.get(JSON.stringify(node.parent_ref)))ancestry_refs.push(node.object_ref);return {...item,...(clippedBounds.has(item)?{clipped_bounds:clippedBounds.get(item)}:{}),transform:bitmapMatrix(item),ancestry_refs,kind:item.kind.type==='bitmap_pixels'?{...item.kind,alpha_bounds:bitmapHost.cache.bounds(item.kind)}:item.kind.type==='text_field'?{...item.kind,text_bounds:textHost.bounds(item.kind.field,true)}:item.kind};}):scene):[];
+      const semanticScene=enrichedSemNodes.length || preparedAccessibility.fallback.length?(snapshot?scene.map(item=>{const ancestry_refs=[];for(let node=objects.get(fastRefKey(item.owner_ref));node;node=objects.get(fastRefKey(node.parent_ref)))ancestry_refs.push(node.object_ref);return {...item,...(clippedBounds.has(item)?{clipped_bounds:clippedBounds.get(item)}:{}),transform:bitmapMatrix(item),ancestry_refs,kind:item.kind.type==='bitmap_pixels'?{...item.kind,alpha_bounds:bitmapHost.cache.bounds(item.kind)}:item.kind.type==='text_field'?{...item.kind,text_bounds:textHost.bounds(item.kind.field,true)}:item.kind};}):scene):[];
       const targetCount = semanticLayer.update(enrichedSemNodes, semanticScene, {...project,width,height}, {x:preview.view.scale,y:preview.view.scaleY||preview.view.scale}, (line, kind) => { context.font = font(kind); return context.measureText(line).width; }, {x:originX,y:originY});
       syncSemanticFocus(stageHost?.stage?.focus,null,textInputHost?.owns?.(instanceDoc?.activeElement));
       const fallbackTargetCount=syncStageAccessibilityOverlay(preparedAccessibility.fallback,semanticScene);
@@ -5869,11 +5930,21 @@
       resizeObserver.observe(viewport);
     }
     if (loadingElement?.style) loadingElement.style.display = 'none';
+    function hasActiveAsyncVisuals() {
+      if (videoHost?._as3Hook?.streamRecords?.size) {
+        for (const r of videoHost._as3Hook.streamRecords) {
+          if (r.playing || (r.media && r.media.currentTime !== r.lastTime)) return true;
+        }
+      }
+      if (as3MediaEventsHost?.getStageVideos?.()?.some(sv => sv?._activeStream)) return true;
+      return false;
+    }
     function animate(now) {
       rafId = 0;
       if (runtimeDisposed) return;
       if (!failed && !instanceDoc?.hidden) {
         try {
+          let advanced = false;
           if (lastTime !== null && player.is_playing()) {
             accumulated += Math.min(now - lastTime, 250);
             const interval = 1000 / runtimeFrameRate;
@@ -5882,6 +5953,7 @@
               accumulated -= interval;
               if ((loopTimeline === false || playerConfig.loop_timeline === false) && player.total_frames() > 1 && player.current_frame() + 1 >= player.total_frames()) {
                 player.set_playing(false);
+                advanced = true;
                 break;
               }
               if (lastTickNow !== null && now > lastTickNow) {
@@ -5891,18 +5963,21 @@
                 if (avgMs > 0) measuredFps = 1000 / avgMs;
               }
               lastTickNow = now;
+              advanced = true;
               broadcastFrame();
               player.tick();
               dispatchScripts();
             }
             // Avoid a runaway catch-up after a suspended browser tab.
             if (ticks >= 12) accumulated = 0;
-            if (ticks > 0) {
+            if (advanced) {
               syncTimelineStreams(player.is_playing() ? accumulated / 1000 : 0);
             }
           }
           lastTime = now;
-          render();
+          if (!graphMode || advanced || renderDirty || hasActiveAsyncVisuals()) {
+            render();
+          }
         } catch (error) { fail(error); }
       }
       if (!runtimeDisposed) {

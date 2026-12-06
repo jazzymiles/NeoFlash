@@ -901,6 +901,37 @@ fn size_report_breaks_down_scenes_frames_symbols_fonts_resources_and_scripts() {
     assert_eq!(summary.bitmap_count, 1);
     assert!(summary.summary_line().contains("Project weight:"));
     assert!(summary.summary_line().contains("Loads:"));
+
+    // Internal `.fla` provenance archive chunks never ship in published HTML5 `bundle.js` or
+    // inflate `LoadSummary` / `Size Report` resource counts (`T-516`).
+    project.resources.push(
+        neoflash_core::ResourceUnit::from_bytes(
+            "fla-original-0",
+            "legacy/source.fla.part0",
+            "application/x-neoflash-fla-source",
+            b"D0CF11E0A1B11AE1-PROVENANCE-BLOB",
+        )
+        .unwrap(),
+    );
+    let summary_with_prov = compute_load_summary(&project).expect("load summary strips provenance");
+    assert_eq!(summary_with_prov.resources_count, 2);
+    let dir = temp();
+    let rt = dir.join("runtime");
+    runtime(&rt);
+    let out = dir.join("out");
+    let outcome = export_project_with_config_and_report(
+        &project,
+        &out,
+        &rt,
+        &PublishOptions::default(),
+        &HtmlPublishConfig::default(),
+    )
+    .expect("single-pass export + report");
+    assert_eq!(outcome.load_summary.resources_count, 2);
+    let bundle_js = fs::read_to_string(out.join("bundle.js")).unwrap();
+    assert!(!bundle_js.contains("fla-original-0"));
+    assert!(!bundle_js.contains("x-neoflash-fla-source"));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

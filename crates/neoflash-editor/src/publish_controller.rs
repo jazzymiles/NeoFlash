@@ -636,7 +636,6 @@ impl Editor {
             };
         }
 
-        let warnings = neoflash_export::export_warnings(&resolved_project);
         let options = match settings.export_options(&resolved_project) {
             Ok(options) => options,
             Err(error) => {
@@ -655,40 +654,23 @@ impl Editor {
             }
         };
 
-        match neoflash_export::export_project_with_config(
+        match neoflash_export::export_project_with_config_and_report(
             &resolved_project,
             output,
             runtime_dir,
             &options,
             &settings.publish_html_config(),
         ) {
-            Ok(index) => {
+            Ok(outcome) => {
                 let _ = self.message_event(
                     OutputSeverity::Info,
                     OutputSource::Publish,
-                    format!("HTML5 exported: {}", index.display()),
-                    Some(OutputLocation::for_file(index)),
+                    format!("HTML5 exported: {}", outcome.index_path.display()),
+                    Some(OutputLocation::for_file(outcome.index_path)),
                 );
-                if let Ok(summary) = neoflash_export::compute_load_summary(&resolved_project) {
-                    self.push_output_coalesced(OutputEvent::new(
-                        OutputSeverity::Info,
-                        OutputSource::Publish,
-                        summary.summary_line(),
-                    ));
-                }
-                if let Ok(report) = neoflash_export::format_size_report(&resolved_project) {
-                    for line in report.lines() {
-                        if !line.trim().is_empty() {
-                            self.push_output_coalesced(OutputEvent::new(
-                                OutputSeverity::Info,
-                                OutputSource::Publish,
-                                line.to_string(),
-                            ));
-                        }
-                    }
-                }
+                self.log_precomputed_export_report(&outcome.load_summary, &outcome.size_report);
                 let mut seen = std::collections::HashSet::new();
-                for warning in warnings {
+                for warning in outcome.warnings {
                     self.status = warning.clone();
                     if seen.insert(warning.clone()) {
                         let _ = self.push_output_unique(OutputEvent::new(

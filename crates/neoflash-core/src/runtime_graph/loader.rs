@@ -967,7 +967,18 @@ impl Player {
                 && res.is_image()
                 && !res.data_base64.is_empty()
             {
-                match self.graph.pixels.import_authored(res, placed) {
+                let imported = self
+                    .graph
+                    .pixels
+                    .import_authored(res, placed)
+                    .or_else(|err| {
+                        if placed {
+                            self.graph.pixels.import_authored(res, false)
+                        } else {
+                            Err(err)
+                        }
+                    });
+                match imported {
                     Ok(pref) => imported_child_pixels.push((res_id.to_owned(), pref)),
                     Err(e) => {
                         for (_, pref) in imported_child_pixels {

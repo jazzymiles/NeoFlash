@@ -160,7 +160,24 @@
       if (typeof factories.dataVector === 'function') graphicsVectors.dataVector = factories.dataVector;
     }
     const graph=typeof player.runtime_snapshot_json==='function';
-    const refKey=ref=>JSON.stringify(ref);
+    const refKeyMemo=new WeakMap();
+    const refKey=ref=>{
+      if(ref===null||typeof ref!=='object')return JSON.stringify(ref);
+      let cached=refKeyMemo.get(ref);
+      if(cached!==undefined)return cached;
+      if(!Array.isArray(ref)&&typeof ref.id==='string'&&typeof ref.generation==='string'){
+        let count=0,std=true;
+        for(const k in ref){if((count===0&&k!=='id')||(count===1&&k!=='generation')||count>=2){std=false;break;}count++;}
+        if(std&&count===2&&!/["\\\x00-\x1f]/.test(ref.id)&&!/["\\\x00-\x1f]/.test(ref.generation)){
+          cached=`{"id":"${ref.id}","generation":"${ref.generation}"}`;
+          refKeyMemo.set(ref,cached);
+          return cached;
+        }
+      }
+      cached=JSON.stringify(ref);
+      refKeyMemo.set(ref,cached);
+      return cached;
+    };
     const nodeKey=node=>graph?refKey(node.object_ref):JSON.stringify(node.path);
     const nodeProxy=node=>graph?proxyForRef(node.object_ref):proxyFor(node.path);
     const invoke=(target,name,...args)=>player[(graph?'object_':'')+name](referenceOf(target).key,...args);
@@ -245,8 +262,9 @@
       'bitmap_draw_rgba','bitmap_draw_rgba_blended','bitmap_draw_rgba_shader','bitmap_set_pixel','bitmap_set_pixel_u32','bitmap_fill_rect','bitmap_fill_rect_u32',
       'bitmap_copy_pixels','bitmap_copy_pixels_u32','bitmap_clone','bitmap_scroll','bitmap_scroll_u32','bitmap_lock_u32','bitmap_unlock_u32','bitmap_dispose','pixel_decode','pixel_release',
     ]);
-    if(!player.__nfInvalidators){
-      player.__nfInvalidators=[];
+    if(!player.__nfInvalidators)player.__nfInvalidators=[];
+    if(!player.__nfWrapped){
+      player.__nfWrapped=true;
       player.__nfGraphicsFlushers=[];
       player.__nfRawSnapshot=null;
       const methodNames=new Set();
@@ -2494,7 +2512,9 @@
       }
     }
     function setLegacyCallback(target,name,value) {
+      if(target===null||target===undefined||(typeof target!=='object'&&typeof target!=='function'))return value;
       if(!referenceOf(target)){target[name]=value;return value;}
+      if(!alive(target))return value;
       const node=descriptor(target);
       if(node.owner==='text'&&['onSetFocus','onKillFocus','onChanged'].includes(name)){target[name]=value;return value;}
       if(!['movie_clip','button'].includes(node.owner))throw new TypeError('AS2 callbacks require a MovieClip or Button instance.');

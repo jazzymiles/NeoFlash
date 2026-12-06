@@ -861,7 +861,8 @@ impl Player {
             scene: None,
             as2: true,
         };
-        let Ok(Some(frame)) = self.object_resolve_goto(project, &target, &request) else {
+        let Ok(Some(frame)) = self.object_resolve_as2_exact_frame(project, &target, &request)
+        else {
             return Ok(None);
         };
         Ok(Some((
@@ -885,9 +886,48 @@ impl Player {
         let mut req = request.clone();
         req.as2 = true;
         Ok(matches!(
-            self.object_resolve_goto(project, relative, &req),
+            self.object_resolve_as2_exact_frame(project, relative, &req),
             Ok(Some(_))
         ))
+    }
+
+    /// Unlike `gotoAndPlay`/`gotoAndStop` (which clamp numeric frames `> totalFrames` in AVM1),
+    /// `ActionCall` (`call()`) and `ActionWaitForFrame` (`ifFrameLoaded`) require the numeric frame
+    /// to exist within `1..=target_frames`.
+    fn object_resolve_as2_exact_frame(
+        &self,
+        project: &Project,
+        target: &ObjectRef,
+        request: &crate::GotoRequest,
+    ) -> Result<Option<u32>, String> {
+        let numeric = match &request.frame {
+            crate::GotoFrame::Number(value) => Some(*value),
+            crate::GotoFrame::Label(text) => crate::scenes::as2_number(text),
+        };
+        let resolved = self.object_resolve_goto(project, target, request)?;
+        if let Some(num) = numeric {
+            if !num.is_finite() || num < 1.0 {
+                return Ok(None);
+            }
+            let max_frames = if let Some(scene_name) = &request.scene {
+                if self.graph.paths.get(target).is_some_and(Vec::is_empty)
+                    && !self.scenes().is_empty()
+                {
+                    self.scenes()
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(scene_name))
+                        .map_or(1, |s| s.frames)
+                } else {
+                    1
+                }
+            } else {
+                self.object_frame_count(project, target).unwrap_or(1)
+            };
+            if (num.trunc() as u64) > u64::from(max_frames) {
+                return Ok(None);
+            }
+        }
+        Ok(resolved)
     }
 
     pub fn as2_accessibility_update(
