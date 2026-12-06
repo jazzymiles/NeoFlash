@@ -22,8 +22,8 @@ import sys
 from typing import Any
 
 
-# Published v0.1.0-beta.1 release tag baseline (build 605).
-BASELINE_REVISION = "d1d529a1e72983917e8ce318ec842ca531954033"
+# Published v0.1.0-beta.2 release tag baseline (build 666).
+BASELINE_REVISION = "98aaa6378a0c27752a62408005700f74696ed08b"
 EXPECTED_NODE = "v22.23.5"
 PERF_TEST = "exported_games_and_stress_suites_meet_html5_frame_time_budgets"
 PAIR_COUNT = 6
