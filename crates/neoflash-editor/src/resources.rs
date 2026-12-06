@@ -477,6 +477,8 @@ fn is_placeable_image(media_type: &str) -> bool {
             | "image/webp"
             | "image/bmp"
             | "image/tiff"
+            | "image/jxr"
+            | "image/vnd.ms-photo"
             | "image/svg+xml"
     )
 }
@@ -1083,6 +1085,7 @@ fn media_type(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
+        "jxr" | "wdp" | "hdp" => "image/jxr",
         "svg" => "image/svg+xml",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",

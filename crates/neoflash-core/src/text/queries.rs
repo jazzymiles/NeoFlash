@@ -207,7 +207,6 @@ where
         },
     }
 
-    let split_tabs = !field.format.tab_stops.is_empty();
     let has_runs = !field.format_runs.is_empty();
     let mut segments: Vec<Segment> = Vec::new();
     let mut cur_offset = line.start;
@@ -219,7 +218,7 @@ where
             field.format.clone()
         };
         let eff_fmt = effective_run_format(&base_fmt, field);
-        if split_tabs && ch == '\t' {
+        if !eff_fmt.tab_stops.is_empty() && ch == '\t' {
             segments.push(Segment::Tab {
                 utf16_offset: cur_offset,
                 format: eff_fmt,
@@ -282,14 +281,13 @@ where
                 utf16_offset,
                 format,
             } => {
-                let next_stop = field
-                    .format
+                let next_stop = format
                     .tab_stops
                     .iter()
                     .copied()
                     .find(|stop| *stop > x)
                     .unwrap_or_else(|| {
-                        let origin = field.format.tab_stops.last().copied().unwrap_or(0.);
+                        let origin = format.tab_stops.last().copied().unwrap_or(0.);
                         let step = format.size * 4.;
                         origin + ((x - origin) / step).floor().max(0.) * step + step
                     });

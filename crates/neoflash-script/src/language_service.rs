@@ -281,12 +281,7 @@ pub fn project_classes(project: &Project, language: ScriptLanguage) -> Vec<Proje
         .sources
         .iter()
         .filter(|unit| is_as3(unit.language) == is_as3(language))
-        .filter(|unit| {
-            matches!(
-                unit.language,
-                ScriptLanguage::ActionScript2 | ScriptLanguage::ActionScript3
-            )
-        })
+        .filter(|unit| unit.language.is_actionscript())
         .filter_map(scan_class)
         .collect()
 }

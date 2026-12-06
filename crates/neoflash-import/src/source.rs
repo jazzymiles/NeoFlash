@@ -273,7 +273,7 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                 .ok_or_else(|| ImportError::Container("ZIP size overflow".into()))?;
             if entry.size() > MAX_FILE || total > MAX_TOTAL {
                 return Err(ImportError::Container(
-                    "ZIP exceeds 8 MiB per entry or 64 MiB total uncompressed limit".into(),
+                    "ZIP exceeds 16 MiB per entry or 128 MiB total uncompressed limit".into(),
                 ));
             }
             if !entry.is_dir() {
@@ -487,7 +487,7 @@ fn read_directory(
             *total = total.saturating_add(size);
             if size > MAX_FILE || *total > MAX_TOTAL {
                 return Err(ImportError::Container(
-                    "directory exceeds 8 MiB per file or 64 MiB total limit".into(),
+                    "directory exceeds 16 MiB per file or 128 MiB total limit".into(),
                 ));
             }
             // XFL/SWC container names always use `/`, including when the

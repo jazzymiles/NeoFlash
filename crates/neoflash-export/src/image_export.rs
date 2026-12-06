@@ -1964,7 +1964,7 @@ fn ps_raster_fallback(
     Ok(out.into_bytes())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn build_ai_bytes(
     project: &Project,
     frame: u32,

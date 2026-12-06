@@ -1483,6 +1483,9 @@ impl<'a, 'b> FigmaBuildCtx<'a, 'b> {
                                 stroke_width: cur_stroke_w,
                             },
                             visible: node.visible,
+                            cache_as_bitmap: !filters.is_empty(),
+                            blend_mode,
+                            filters: filters.to_vec(),
                             ..Element::default()
                         });
                         self.authored_elements += 1;
@@ -1979,6 +1982,13 @@ impl<'a, 'b> FigmaBuildCtx<'a, 'b> {
                 self.authored_elements += added;
                 self.report.statistics.elements += added;
                 out.extend(borders);
+            }
+            if node.fills.is_empty()
+                && !filters.is_empty()
+                && let Some(last) = out.last_mut()
+            {
+                last.filters = filters.to_vec();
+                last.cache_as_bitmap = true;
             }
         }
 
@@ -5284,16 +5294,6 @@ fn auto_layout_should_reflow(node: &FigmaNode, any_child_changed: bool, force: b
         }
     }
     false
-}
-
-/// Reflow a [`FigmaNode`] hierarchy's nested Auto Layout (`HORIZONTAL` / `VERTICAL` / `WRAP` /
-/// `HUG` / `FILL` / `SPACE_BETWEEN` / `BASELINE` / `ABSOLUTE` constraints / `min`/`max` bounds).
-#[allow(dead_code)]
-pub(super) fn reflow_figma_auto_layout(node: &mut FigmaNode) {
-    let empty_masters: HashMap<String, FigmaNode> = HashMap::new();
-    let mut ctx = ReflowCtx::new();
-    let _ = reflow_figma_node_inner(node, &empty_masters, &mut ctx, false, 0);
-    apply_reverse_z_order_recursive(node, 0);
 }
 
 fn collect_owned_masters(node: &FigmaNode, out: &mut HashMap<String, FigmaNode>, depth: usize) {

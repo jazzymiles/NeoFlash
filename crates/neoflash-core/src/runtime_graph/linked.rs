@@ -497,6 +497,9 @@ impl Player {
         self.graph.retire_filters(&retired);
         self.graph.retire_clipping(&retired);
         self.graph
+            .fte_draws
+            .retain(|reference, _| !retired.contains(reference));
+        self.graph
             .affines
             .retain(|reference, _| !retired.contains(reference));
         self.graph

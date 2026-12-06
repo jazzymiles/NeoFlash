@@ -701,31 +701,6 @@ impl Editor {
         });
         self.end_property_interaction(ui.ctx());
     }
-
-    #[allow(dead_code)]
-    fn transform_commands(&mut self, ui: &mut egui::Ui) {
-        for (label, matrix) in TRANSFORM_COMMANDS {
-            let response = if egui::containers::menu::is_in_menu(ui) {
-                crate::ui_icons::menu_item(ui, label, "")
-            } else {
-                ui.add(neoflash_ui::components::Button::new(label).width(ui.available_width()))
-            };
-            if response.clicked() {
-                self.affine_selection(ui.ctx(), matrix);
-            }
-        }
-        let reset = if egui::containers::menu::is_in_menu(ui) {
-            crate::ui_icons::menu_item(ui, "Remove Transform", "")
-        } else {
-            ui.add(
-                neoflash_ui::components::Button::new("Remove Transform")
-                    .width(ui.available_width()),
-            )
-        };
-        if reset.clicked() {
-            self.reset_selection_transform(ui.ctx());
-        }
-    }
 }
 
 /// Rotate / flip commands in the order of the Transform panel icon group.

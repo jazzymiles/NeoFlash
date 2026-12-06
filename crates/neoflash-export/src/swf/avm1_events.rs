@@ -221,7 +221,7 @@ pub(super) fn parse_clip_event_key_code(raw: &str) -> Option<u8> {
 }
 
 pub(super) fn parse_clip_event_header_override(source: &str) -> Option<(u32, Option<u8>)> {
-    let first_line = source.lines().next()?.trim();
+    let first_line = super::split_script_lines(source).next()?.trim();
     let inner = first_line
         .strip_prefix("// onClipEvent(")?
         .strip_suffix(')')?

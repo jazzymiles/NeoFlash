@@ -1397,9 +1397,8 @@ fn build_offset_clip_mask(
     ids: &[String],
     clips: &HashMap<&str, &neoflash_core::RuntimeClip>,
 ) -> Option<SkiaMask> {
-    if let Some(rect) = IntRect::from_xywh(left, top, out_w, out_h) {
-        return build_clip_mask(project, rect, step, transform, ids, clips);
-    }
+    // Alpha and nested masks use the shared coverage sampler. Only their reachable
+    // components count against its work budget, irrespective of other artboards.
     let simple = ids.iter().all(|id| {
         clips.get(id.as_str()).is_some_and(|c| {
             c.alpha_components.is_none()
@@ -1657,69 +1656,17 @@ fn build_clip_mask(
     ids: &[String],
     clips: &HashMap<&str, &neoflash_core::RuntimeClip>,
 ) -> Option<SkiaMask> {
-    let out_w = rect.width();
-    let out_h = rect.height();
-    // Alpha and nested masks use the shared coverage sampler. Only their reachable
-    // components count against its work budget, irrespective of other artboards.
-    let simple = ids.iter().all(|id| {
-        clips.get(id.as_str()).is_some_and(|c| {
-            c.alpha_components.is_none()
-                && !c.invert
-                && c.components.iter().all(|part| part.clip_ids.is_empty())
-        })
-    });
-    if !simple {
-        let mut subset = Vec::new();
-        let mut seen = HashSet::new();
-        let mut pending: Vec<_> = ids.iter().map(String::as_str).collect();
-        while let Some(id) = pending.pop() {
-            if seen.insert(id) {
-                let clip = *clips.get(id)?;
-                if let Some(alpha) = &clip.alpha_components {
-                    pending.extend(
-                        alpha
-                            .iter()
-                            .flat_map(|c| c.clip_ids.iter().map(String::as_str)),
-                    );
-                } else {
-                    pending.extend(
-                        clip.components
-                            .iter()
-                            .flat_map(|c| c.clip_ids.iter().map(String::as_str)),
-                    );
-                }
-                subset.push(clip.clone());
-            }
-        }
-        if let Ok(coverage) = MaskCoverage::new(project, &subset) {
-            let origin = [f64::from(rect.x()) * step[0], f64::from(rect.y()) * step[1]];
-            if let Ok(bytes) = coverage.raster(ids, origin, step, out_w as usize, out_h as usize) {
-                return SkiaMask::from_vec(bytes, IntSize::from_wh(out_w, out_h)?);
-            }
-        }
-    }
-    let mut combined: Option<SkiaMask> = None;
-    for id in ids {
-        let clip = clips.get(id.as_str())?;
-        let mut mask = SkiaMask::new(out_w, out_h)?;
-        for comp in &clip.components {
-            if let Some(path) = build_skia_path(&comp.commands) {
-                let xf = transform.pre_concat(affine_to_skia(comp.matrix));
-                mask.fill_path(&path, to_skia_fill_rule(comp.fill_rule), true, xf);
-            }
-        }
-        if clip.invert {
-            mask.invert();
-        }
-        if let Some(existing) = &mut combined {
-            for (dst, src) in existing.data_mut().iter_mut().zip(mask.data().iter()) {
-                *dst = ((u16::from(*dst) * u16::from(*src) + 127) / 255) as u8;
-            }
-        } else {
-            combined = Some(mask);
-        }
-    }
-    combined
+    build_offset_clip_mask(
+        project,
+        rect.x(),
+        rect.y(),
+        rect.width(),
+        rect.height(),
+        step,
+        transform,
+        ids,
+        clips,
+    )
 }
 
 fn affine_to_skia(m: [f64; 6]) -> SkiaTransform {
@@ -2199,11 +2146,8 @@ fn draw_vector_mesh_clipped(
     let Some(mut sub_mask) = SkiaMask::new(sub_w, sub_h) else {
         return;
     };
-    let shifted_xf = SkiaTransform::from_translate(-(left as f32), -(top as f32)).post_concat(xf);
-    // Note: `post_concat` vs `pre_concat`: we want `p_sub = xf(p_local) - (left, top)`.
-    // In tiny_skia, `a.post_concat(b)` applies `a` then `b`; `translate.pre_concat(xf)` applies `xf` then `translate`.
+    // In tiny_skia, `translate.pre_concat(xf)` applies `xf` then `translate`: `p_sub = xf(p_local) - (left, top)`.
     let local_to_sub = SkiaTransform::from_translate(-(left as f32), -(top as f32)).pre_concat(xf);
-    let _ = shifted_xf;
     sub_mask.fill_path(path, to_skia_fill_rule(fill_rule), true, local_to_sub);
     let mask_bytes = sub_mask.data();
     if mask_bytes.iter().all(|&b| b == 0) {

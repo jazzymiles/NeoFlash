@@ -240,6 +240,7 @@ fn run_request(
         return Ok(None);
     }
     let source = request.resource.decode_image().map_err(|e| e.to_string())?;
+    let source_width = source.width;
     let image = if request.full || source.width.max(source.height) <= 384 {
         source
     } else {
@@ -264,8 +265,7 @@ fn run_request(
         options.method = TraceMethod::Abutting;
     }
     if !request.full {
-        let source = request.resource.decode_image().map_err(|e| e.to_string())?;
-        let scale = image.width as f64 / source.width as f64;
+        let scale = image.width as f64 / source_width as f64;
         options.noise = (f64::from(options.noise) * scale * scale)
             .round()
             .clamp(1., 100.) as u32;

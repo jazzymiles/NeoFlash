@@ -69,65 +69,6 @@ impl Editor {
             .map(|(id, _)| id)
     }
 
-    /// Re-evaluate the mesh deformation of `element_id` from its undeformed base shape and
-    /// active `WarpPin`s (`T-271`).
-    #[allow(dead_code)]
-    pub fn deform_shape_with_warp_pins(&mut self, element_id: &str) -> bool {
-        if !self.layer_editable() {
-            return false;
-        }
-        let symbol_id = self.symbol_id().to_owned();
-        let layer_idx = self.layer;
-        let frame = self.frame;
-        let rig = self
-            .symbol()
-            .timeline
-            .layers
-            .get(layer_idx)
-            .and_then(|l| l.key_at(frame))
-            .and_then(|k| k.asset_warp(element_id))
-            .cloned();
-
-        let current_el = self
-            .symbol()
-            .timeline
-            .layers
-            .get(layer_idx)
-            .and_then(|l| l.key_at(frame))
-            .and_then(|k| k.elements.iter().find(|e| e.id == element_id))
-            .cloned();
-        let Some(current_el) = current_el else {
-            return false;
-        };
-        let base_key = (symbol_id, frame, element_id.to_owned());
-        let base_el = self
-            .vector
-            .asset_warp_base_elements
-            .entry(base_key)
-            .or_insert_with(|| current_el.clone())
-            .clone();
-
-        let warped_el = match rig {
-            Some(ref r) if !r.pins.is_empty() => apply_asset_warp_to_element(&base_el, r),
-            _ => base_el,
-        };
-
-        self.ensure_key(false);
-        let symbol = self.symbol_mut();
-        let Some(layer) = symbol.timeline.layers.get_mut(layer_idx) else {
-            return false;
-        };
-        let key_frame = layer.key_at(frame).map(|k| k.frame).unwrap_or(frame);
-        let Some(key) = layer.keyframes.iter_mut().find(|k| k.frame == key_frame) else {
-            return false;
-        };
-        if let Some(slot) = key.elements.iter_mut().find(|e| e.id == element_id) {
-            *slot = warped_el;
-            return true;
-        }
-        false
-    }
-
     pub(crate) fn add_asset_warp_pin_in_place(&mut self, stage_pt: [f64; 2]) -> Option<Id> {
         if !stage_pt[0].is_finite() || !stage_pt[1].is_finite() || !self.layer_editable() {
             return None;

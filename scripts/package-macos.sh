@@ -236,6 +236,9 @@ mkdir -p \
   "$app_dir/Contents/Resources/licenses/neoflash"
 cp "$app_binary" "$app_dir/Contents/MacOS/neoflash-editor"
 cp "$project_root/target/web-runtime/neoflash_web.js" "$project_root/target/web-runtime/neoflash_web_bg.wasm" "$app_dir/Contents/Resources/runtime/"
+if [ -f "$project_root/target/web-runtime/as-intrinsics.js" ]; then
+  cp "$project_root/target/web-runtime/as-intrinsics.js" "$app_dir/Contents/Resources/runtime/"
+fi
 cp THIRD_PARTY_NOTICES.txt "$app_dir/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 cp LICENSE-MIT LICENSE-APACHE "$app_dir/Contents/Resources/licenses/neoflash/"
 install_app_icon "$app_dir/Contents/Resources"

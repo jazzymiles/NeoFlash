@@ -993,8 +993,14 @@ pub fn simulate_network_startup(
     let mut per_frame_asset_bytes: Vec<usize> = vec![0; total_frames as usize];
     let mut cumulative_asset_stream_ms = initial_html_js_wasm_ms;
 
-    // 1. Evaluate resources
-    for (res, item) in project.resources.iter().zip(load_summary.resources.iter()) {
+    // 1. Evaluate resources (iterate `publishable(project)` in lockstep with `load_summary.resources`)
+    let published_opt = crate::publishable(project);
+    let published = published_opt.as_ref().unwrap_or(project);
+    for (res, item) in published
+        .resources
+        .iter()
+        .zip(load_summary.resources.iter())
+    {
         let first_f0 = resource_first_frame.get(&res.id).copied();
         let is_delayed = delayed_set.contains(&res.id.to_ascii_lowercase())
             || delayed_set.contains(&res.path.to_ascii_lowercase());

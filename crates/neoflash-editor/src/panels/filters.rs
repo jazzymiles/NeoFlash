@@ -335,28 +335,6 @@ pub(crate) fn apply_stage_filters_cached(
     Some((out_w, out_h, rgba, padding))
 }
 
-/// Uploads a filtered element/layer RGBA raster to an `egui::TextureHandle` with bounded caching
-/// so Stage rendering can composite live filters in a single call.
-#[allow(dead_code)]
-pub(crate) fn render_filtered_element_texture(
-    ctx: &egui::Context,
-    cache_key: u64,
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-    filters: &[FilterSpec],
-) -> Option<(egui::TextureHandle, FilterPadding)> {
-    let (out_w, out_h, rgba, padding) =
-        apply_stage_filters_cached(cache_key, width, height, pixels, filters)?;
-    let image = egui::ColorImage::from_rgba_unmultiplied([out_w as usize, out_h as usize], &rgba);
-    let tex = ctx.load_texture(
-        format!("nf2-stage-filter-{cache_key}"),
-        image,
-        egui::TextureOptions::LINEAR,
-    );
-    Some((tex, padding))
-}
-
 fn quality_label(quality: u8) -> &'static str {
     match quality {
         0 | 1 => "Low",

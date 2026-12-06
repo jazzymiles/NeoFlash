@@ -491,19 +491,7 @@ fn can_pair_filters(a: &FilterSpec, b: &FilterSpec) -> bool {
                 matrix_y: by,
                 ..
             },
-        ) => {
-            let ax_clean = a.clone().with_enabled(true);
-            let bx_clean = b.clone().with_enabled(true);
-            if let (
-                FilterSpec::Convolution { matrix_x: mx_a, .. },
-                FilterSpec::Convolution { matrix_x: mx_b, .. },
-            ) = (ax_clean, bx_clean)
-            {
-                mx_a == mx_b && ay == by
-            } else {
-                ax == bx && ay == by
-            }
-        }
+        ) => (*ax & 0x7f) == (*bx & 0x7f) && ay == by,
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }

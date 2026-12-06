@@ -10,7 +10,7 @@
  * element. Ambiguous list writes diagnose before commit. Namespace names and
  * declarations survive serialization, with generated prefixes when required.
  * Per publication: 50000 allocated nodes/declarations, 8MiB owned text/name data,
- * 1M list references, depth128; parser input1MiB, serialized output4MiB.
+ * 1M list references, depth 128; parser input 1MiB, serialized output 4MiB.
  * Detached nodes count until Restart, so held wrappers retain coherent identity.
  */
 (function(global){

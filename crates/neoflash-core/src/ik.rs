@@ -457,22 +457,12 @@ mod tests {
     use super::*;
 
     fn test_element(id: &str, name: &str, kind: ElementKind) -> Element {
-        let mut el = generate_deco_elements(
-            DecoEffectKind::FlowerBrush,
-            [0.0, 0.0],
-            100.0,
-            20.0,
-            [0, 0, 0, 255],
-            [0, 0, 0, 255],
-        )
-        .into_iter()
-        .next()
-        .expect("template element");
-        el.id = id.into();
-        el.name = name.into();
-        el.transform = Transform::default();
-        el.kind = kind;
-        el
+        Element {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            ..Element::default()
+        }
     }
 
     #[test]

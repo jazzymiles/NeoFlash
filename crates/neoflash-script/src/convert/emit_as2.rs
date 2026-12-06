@@ -1184,12 +1184,7 @@ impl<'a> As2Emitter<'a> {
                 }
                 None => format!("{pad}return;"),
             },
-            Stmt::With(target, body, _) => {
-                let t = self.emit_expr_with_offset(target, offset);
-                let b = self.emit_block_body(body);
-                format!("{pad}with ({t}) {b}")
-            }
-            Stmt::TellTarget(target, body, _) => {
+            Stmt::With(target, body, _) | Stmt::TellTarget(target, body, _) => {
                 let t = self.emit_expr_with_offset(target, offset);
                 let b = self.emit_block_body(body);
                 format!("{pad}with ({t}) {b}")
@@ -2930,11 +2925,7 @@ impl<'a> As2Emitter<'a> {
                 format!("{at}{}", self.approx_source_expr(local).trim_matches('"'))
             }
             Expr::XmlLiteral(encoded, _) => {
-                let clean: String = serde_json::from_str::<serde_json::Value>(encoded)
-                    .ok()
-                    .and_then(|v| v.get("source")?.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "<xml/>".into());
-                clean.replace("*/", "* /")
+                super::escape_block_comment_body(&super::reconstruct_xml_literal_source(encoded))
             }
             _ => "expr".into(),
         }

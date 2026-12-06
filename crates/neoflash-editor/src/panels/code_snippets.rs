@@ -592,7 +592,7 @@ pub(crate) const CODE_SNIPPETS: [CodeSnippetDef; 80] = [
     CodeSnippetDef {
         category: 7,
         title: "Smooth follow mouse with easing",
-        description: " smoothly glides the selected movie clip towards the mouse cursor using proportional easing.",
+        description: "Smoothly glides the selected movie clip towards the mouse cursor using proportional easing.",
         uses_target: true,
         as3_imports: &["flash.events.Event"],
         as3: "var easeFactor:Number = 0.15;\n{target}.addEventListener(Event.ENTER_FRAME, onEaseToMouse);\nfunction onEaseToMouse(e:Event):void {\n  {target}.x += (stage.mouseX - {target}.x) * easeFactor;\n  {target}.y += (stage.mouseY - {target}.y) * easeFactor;\n}",

@@ -123,6 +123,7 @@ impl RuntimeGraph {
         self.retire_input(retired);
         self.retire_filters(retired);
         self.retire_clipping(retired);
+        self.fte_draws.retain(|id, _| !retired.contains(id));
         self.events
             .retain(|event| !retired.contains(&event.target_ref));
         (sound_commands, video_commands)

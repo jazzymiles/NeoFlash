@@ -1006,6 +1006,35 @@ fn swf_parse_include_line_requested(
     Some(requested)
 }
 
+pub(super) fn split_script_lines(source: &str) -> impl Iterator<Item = &str> {
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
+    let mut done = source.is_empty();
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let line = &source[start..pos];
+        if pos >= bytes.len() {
+            done = true;
+        } else {
+            if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                done = true;
+            }
+        }
+        Some(line)
+    })
+}
+
 pub(super) fn expand_swf_includes_recursive(
     source: &str,
     language: ScriptLanguage,
@@ -1017,7 +1046,7 @@ pub(super) fn expand_swf_includes_recursive(
     let is_as3 = language == ScriptLanguage::ActionScript3;
     let mut block = false;
     let clean_source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    for raw_line in clean_source.lines() {
+    for raw_line in split_script_lines(clean_source) {
         let directive_req = if !block {
             swf_parse_include_line_requested(raw_line, is_as3)
         } else {
@@ -1125,7 +1154,7 @@ fn collect_included_paths_from_script(
     }
     let is_as3 = language == ScriptLanguage::ActionScript3;
     let mut block = false;
-    for raw_line in clean_source.lines() {
+    for raw_line in split_script_lines(clean_source) {
         if !block
             && let Some(Ok(requested)) = swf_parse_include_line_requested(raw_line, is_as3)
             && let Ok((included, included_lower)) =
@@ -1150,12 +1179,6 @@ fn collect_included_paths_from_script(
         }
         swf_scan_comments(raw_line, &mut block);
     }
-}
-
-#[allow(dead_code)]
-pub(super) fn swf_collect_included_source_paths(project: &Project) -> BTreeSet<String> {
-    let files = swf_collect_include_map(project);
-    swf_collect_included_source_paths_with_map(project, &files)
 }
 
 pub(super) fn swf_collect_included_source_paths_with_map(

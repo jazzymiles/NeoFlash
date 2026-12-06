@@ -154,13 +154,12 @@ impl WorkspacePrefs {
     }
 
     /// Create a complete layout preset; an existing name is never overwritten implicitly.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn save_named_preset(&mut self, name: &str) -> bool {
         self.store_named_preset(name, false).is_ok()
     }
 
     /// `overwrite` must come from an explicit replacement choice in the naming UI.
-    #[allow(dead_code)]
     pub fn store_named_preset(
         &mut self,
         name: &str,
@@ -183,7 +182,6 @@ impl WorkspacePrefs {
     }
 
     /// Apply a previously saved named workspace layout preset.
-    #[allow(dead_code)]
     pub fn apply_named_preset(&mut self, name: &str) -> bool {
         let name = name.trim();
         let Some(preset) = self.named_presets.get(name).cloned() else {
@@ -196,7 +194,6 @@ impl WorkspacePrefs {
     }
 
     /// Rename atomically, preserving the saved arrangement rather than capturing the current one.
-    #[allow(dead_code)]
     pub fn rename_named_preset(
         &mut self,
         old_name: &str,
@@ -227,7 +224,6 @@ impl WorkspacePrefs {
     }
 
     /// Delete a user-saved workspace layout preset.
-    #[allow(dead_code)]
     pub fn delete_named_preset(&mut self, name: &str) -> bool {
         let name = name.trim();
         if self.named_presets.remove(name).is_none() {

@@ -220,6 +220,7 @@ pub(super) struct SqlConnState {
     pub(super) last_insert_rowid: i64,
     pub(super) total_changes: u64,
     pub(super) in_transaction: bool,
+    pub(super) tx_explicit: bool,
     pub(super) tx_base: Option<BTreeMap<String, SqlDatabase>>,
     pub(super) savepoints: Vec<SavepointSnap>,
     pub(super) sp_counter: u64,
@@ -240,6 +241,7 @@ pub(super) enum Tok {
     Ident(String), // quoted identifier
     Str(String),
     Int(i64),
+    I64MinAbs, // 9223372036854775808 (folds to i64::MIN under unary `-`, else Real)
     Real(f64),
     Param(String), // ":id", "@id", "$id" or "?"
     LParen,
@@ -281,7 +283,7 @@ pub(super) fn tokenize_sql(sql: &str) -> Result<Vec<Tok>, AirSqlError> {
         }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -497,11 +499,18 @@ pub(super) fn tokenize_sql(sql: &str) -> Result<Vec<Tok>, AirSqlError> {
                         AirSqlError::new("execute", format!("Invalid number '{raw}'."), 3115)
                     })?;
                     out.push(Tok::Real(v));
-                } else {
-                    let v = raw.parse::<i64>().map_err(|_| {
-                        AirSqlError::new("execute", format!("Invalid integer '{raw}'."), 3115)
-                    })?;
+                } else if let Ok(v) = raw.parse::<i64>() {
                     out.push(Tok::Int(v));
+                } else if raw.parse::<u64>() == Ok(9_223_372_036_854_775_808) {
+                    out.push(Tok::I64MinAbs);
+                } else if let Ok(v) = raw.parse::<f64>() {
+                    out.push(Tok::Real(v));
+                } else {
+                    return Err(AirSqlError::new(
+                        "execute",
+                        format!("Invalid integer '{raw}'."),
+                        3115,
+                    ));
                 }
             }
             _ if b.is_ascii_alphabetic() || b == b'_' => {
@@ -905,6 +914,13 @@ impl<'a> SqlParser<'a> {
             return self.unary_expr();
         }
         if self.eat(&Tok::Minus) {
+            if self.eat(&Tok::I64MinAbs) {
+                return Ok(SqlExpr::Lit(SqlValue::Int(i64::MIN)));
+            }
+            if let Some(&Tok::Int(n)) = self.peek() {
+                self.pos += 1;
+                return Ok(SqlExpr::Lit(SqlValue::Int(-n)));
+            }
             return Ok(SqlExpr::UnaryMinus(Box::new(self.unary_expr()?)));
         }
         self.primary_expr()
@@ -920,6 +936,10 @@ impl<'a> SqlParser<'a> {
             Some(Tok::Int(n)) => {
                 self.pos += 1;
                 Ok(SqlExpr::Lit(SqlValue::Int(n)))
+            }
+            Some(Tok::I64MinAbs) => {
+                self.pos += 1;
+                Ok(SqlExpr::Lit(SqlValue::Real(9_223_372_036_854_775_808.0)))
             }
             Some(Tok::Real(f)) => {
                 self.pos += 1;
@@ -1325,7 +1345,7 @@ pub(super) fn eval_const_expr(expr: &SqlExpr) -> Result<SqlValue, AirSqlError> {
     match expr {
         SqlExpr::Lit(v) => Ok(v.clone()),
         SqlExpr::UnaryMinus(inner) => match eval_const_expr(inner)? {
-            SqlValue::Int(n) => Ok(SqlValue::Int(-n)),
+            SqlValue::Int(n) => Ok(SqlValue::Int(n.saturating_neg())),
             SqlValue::Real(f) => Ok(SqlValue::Real(-f)),
             _ => Err(AirSqlError::new(
                 "execute",
@@ -1516,7 +1536,7 @@ pub(super) fn eval_sql_expr(
             let v = eval_sql_expr(inner, cols, row, group, params, extra_aliases)?;
             match v {
                 SqlValue::Null => Ok(SqlValue::Null),
-                SqlValue::Int(n) => Ok(SqlValue::Int(-n)),
+                SqlValue::Int(n) => Ok(SqlValue::Int(n.saturating_neg())),
                 SqlValue::Real(f) => Ok(SqlValue::Real(-f)),
                 other => Ok(SqlValue::Real(-other.as_f64().unwrap_or(0.0))),
             }
@@ -1649,12 +1669,14 @@ pub(super) fn eval_sql_expr(
                                 BinOp::Div => Ok(if *b == 0 {
                                     SqlValue::Null
                                 } else {
-                                    SqlValue::Int(a / b)
+                                    SqlValue::Int(
+                                        a.checked_div(*b).unwrap_or_else(|| a.saturating_neg()),
+                                    )
                                 }),
                                 BinOp::Rem => Ok(if *b == 0 {
                                     SqlValue::Null
                                 } else {
-                                    SqlValue::Int(a % b)
+                                    SqlValue::Int(a.checked_rem(*b).unwrap_or(0))
                                 }),
                                 _ => unreachable!(),
                             };
@@ -1802,7 +1824,7 @@ pub(super) fn eval_sql_expr(
                 }),
                 "ABS" => Ok(match evaluated.first() {
                     None | Some(SqlValue::Null) => SqlValue::Null,
-                    Some(SqlValue::Int(n)) => SqlValue::Int(n.abs()),
+                    Some(SqlValue::Int(n)) => SqlValue::Int(n.saturating_abs()),
                     Some(v) => SqlValue::Real(v.as_f64().unwrap_or(0.0).abs()),
                 }),
                 "ROUND" => match evaluated.first() {

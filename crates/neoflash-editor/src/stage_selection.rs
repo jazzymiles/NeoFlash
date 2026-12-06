@@ -199,18 +199,7 @@ fn position(point: geometry::Point) -> Pos2 {
     Pos2::new(point[0] as f32, point[1] as f32)
 }
 fn inverse_matrix(m: [f64; 6]) -> Option<[f64; 6]> {
-    let d = m[0] * m[3] - m[1] * m[2];
-    if !d.is_finite() || d.abs() < 1e-12 {
-        return None;
-    }
-    Some([
-        m[3] / d,
-        -m[1] / d,
-        -m[2] / d,
-        m[0] / d,
-        (m[2] * m[5] - m[3] * m[4]) / d,
-        (m[1] * m[4] - m[0] * m[5]) / d,
-    ])
+    neoflash_core::invert_affine_matrix(m)
 }
 fn transformed_rect(rect: Rect, m: [f64; 6]) -> Rect {
     if !rect.is_finite() {

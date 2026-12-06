@@ -1978,10 +1978,9 @@ pub fn transcode_unit_with_settings(
         kept.audio_export = None;
         return Ok(Some(kept));
     }
-    if compression == SoundCompression::Mp3
-        && !convert_to_mono
-        && settings.is_none()
-        && matches!(unit.media_type.as_str(), "audio/mpeg" | "audio/mp3")
+    let is_mp3_mime = unit.media_type.eq_ignore_ascii_case("audio/mpeg")
+        || unit.media_type.eq_ignore_ascii_case("audio/mp3");
+    if compression == SoundCompression::Mp3 && !convert_to_mono && settings.is_none() && is_mp3_mime
     {
         let mut kept = unit.clone();
         kept.audio_export = None;
@@ -2025,7 +2024,7 @@ pub fn transcode_unit_with_settings(
             encode_mp3(&frames, decoded.sample_rate, target_channels, kbps, quality)?,
         ),
         SoundCompression::Original | SoundCompression::Default => {
-            if unit.media_type == "audio/mpeg" {
+            if is_mp3_mime {
                 (
                     "audio/mpeg",
                     encode_mp3(&frames, decoded.sample_rate, target_channels, kbps, quality)?,

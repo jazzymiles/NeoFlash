@@ -1217,6 +1217,7 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_layer_duration(&mut self, end_frame: u32) -> bool {
         let base_layers = if self.timeline_edit.focused {
             self.frame_range().map(|r| r.layers)

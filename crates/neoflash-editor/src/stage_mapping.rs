@@ -118,7 +118,6 @@ impl StageMapping {
         a * d - b * c
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_reflected(self) -> bool {
         self.determinant() < 0.0
     }

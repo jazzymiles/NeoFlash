@@ -490,7 +490,7 @@ fn split_script_statements(src: &str) -> Vec<String> {
         }
         // Skip `//` line comments
         if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
                 i += 1;
             }
             continue;
@@ -508,7 +508,7 @@ fn split_script_statements(src: &str) -> Vec<String> {
                 depth = (depth - 1).max(0);
                 cur.push(ch);
             }
-            ';' | '\n' if depth == 0 => {
+            ';' | '\n' | '\r' if depth == 0 => {
                 let s = cur.trim();
                 if !s.is_empty() {
                     out.push(s.to_owned());

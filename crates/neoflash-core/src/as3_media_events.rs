@@ -785,7 +785,13 @@ impl As3MediaEventsRuntime {
         h: i32,
     ) -> Result<Vec<u32>, MediaEventsError> {
         let cam = self.camera_get(index)?;
-        if x < 0 || y < 0 || w < 0 || h < 0 || x + w > cam.width || y + h > cam.height {
+        if x < 0
+            || y < 0
+            || w < 0
+            || h < 0
+            || x.saturating_add(w) > cam.width
+            || y.saturating_add(h) > cam.height
+        {
             return Err(MediaEventsError::range(
                 2006,
                 format!(
@@ -1357,7 +1363,7 @@ impl As3MediaEventsRuntime {
             .saturating_mul(control_ids.len())
             .saturating_mul(4);
         if bytes_needed > GAME_INPUT_MAX_BUFFER_SIZE {
-            return Err(MediaEventsError::IllegalOperationError(
+            return Err(MediaEventsError::illegal(
                 2004,
                 "Requested GameInput sample cache exceeds MAX_BUFFER_SIZE.",
             ));
@@ -1523,13 +1529,6 @@ impl As3MediaEventsRuntime {
             ));
         }
         Ok(self.game_devices.remove(index))
-    }
-}
-
-impl MediaEventsError {
-    #[allow(non_snake_case)]
-    fn IllegalOperationError(code: u32, message: impl Into<String>) -> Self {
-        Self::illegal(code, message)
     }
 }
 

@@ -775,8 +775,10 @@ fn banner_diagnostic_to_locations(
 
     if let Some(rest) = loc.strip_prefix("Symbol '") {
         // Match against known project symbols longest-first in case a symbol name contains quotes/commas.
+        let mut syms_by_len: Vec<&neoflash_core::Symbol> = project.symbols.iter().collect();
+        syms_by_len.sort_by_key(|sym| std::cmp::Reverse(sym.name.len()));
         let mut matched_sym = None;
-        for sym in &project.symbols {
+        for sym in syms_by_len {
             let prefix = format!("{}', ", sym.name);
             if let Some(after_sym) = rest.strip_prefix(&prefix) {
                 matched_sym = Some((sym, after_sym));

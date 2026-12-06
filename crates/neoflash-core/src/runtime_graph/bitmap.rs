@@ -258,13 +258,6 @@ fn symbol_first_bitmap_resource<'a>(
     None
 }
 
-fn is_image_resource(resource: &crate::ResourceUnit) -> bool {
-    resource
-        .media_type
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-}
-
 fn strip_extension(name: &str) -> Option<&str> {
     let (stem, ext) = name.rsplit_once('.')?;
     (!stem.is_empty() && !ext.is_empty() && !ext.contains('/')).then_some(stem)
@@ -290,7 +283,7 @@ fn resolve_as2_bitmap_resource<'a>(
     if let Some(resource) = project
         .resources
         .iter()
-        .filter(|resource| is_image_resource(resource))
+        .filter(|resource| resource.is_image())
         .find(|resource| {
             let normalized = resource
                 .path

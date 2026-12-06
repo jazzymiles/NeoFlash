@@ -408,10 +408,17 @@ impl ScriptAS2Platform {
                     match parse_cross_domain_policy(xml_src) {
                         Ok((permitted, rules)) => {
                             let is_master = self.policy_files[idx].is_master;
+                            let target_host = self.policy_files[idx].target_host.clone();
                             if is_master {
                                 self.policy_files[idx].permitted_policies = permitted.clone();
+                                if permitted == "none" || permitted == "master-only" {
+                                    for rec in &mut self.policy_files {
+                                        if rec.target_host == target_host && !rec.is_master {
+                                            rec.rules.clear();
+                                        }
+                                    }
+                                }
                             }
-                            let target_host = self.policy_files[idx].target_host.clone();
                             let master_perm = self
                                 .policy_files
                                 .iter()
@@ -498,9 +505,15 @@ impl ScriptAS2Platform {
                                 && r.status == PolicyStatus::Loaded
                                 && r.permitted_policies == "none"
                         });
+                        let master_only = matching.iter().any(|r| {
+                            r.is_master
+                                && r.status == PolicyStatus::Loaded
+                                && r.permitted_policies == "master-only"
+                        });
                         let allowed = !master_blocks_all
                             && matching.iter().any(|rec| {
                                 rec.status == PolicyStatus::Loaded
+                                    && (!master_only || rec.is_master)
                                     && rec.rules.iter().any(|rule| {
                                         let dom_ok =
                                             domain_matches_pattern(&caller_domain, &rule.domain);
@@ -1072,6 +1085,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pol_bad_port["allowed"], false);
+
+        // Out-of-order sub-path policy loaded BEFORE master-only `/crossdomain.xml` must be revoked once master loads
+        assert_eq!(
+            platform
+                .execute(
+                    r#"{"op":"load_policy_file","url":"https://masterlock.example/sub/policy.xml"}"#
+                )
+                .unwrap(),
+            "true"
+        );
+        platform
+            .execute(
+                &json!({
+                    "op": "apply_policy_xml",
+                    "url": "https://masterlock.example/sub/policy.xml",
+                    "ok": true,
+                    "xml": r#"<cross-domain-policy><allow-access-from domain="*.client.test" secure="false"/></cross-domain-policy>"#,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            platform
+                .execute(r#"{"op":"load_policy_file","url":"https://masterlock.example/crossdomain.xml"}"#)
+                .unwrap(),
+            "true"
+        );
+        platform
+            .execute(
+                &json!({
+                    "op": "apply_policy_xml",
+                    "url": "https://masterlock.example/crossdomain.xml",
+                    "ok": true,
+                    "xml": r#"<cross-domain-policy><site-control permitted-cross-domain-policies="master-only"/></cross-domain-policy>"#,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let pol_master_only: Value = serde_json::from_str(
+            &platform
+                .execute(r#"{"op":"check_policy","target":"masterlock.example","targetSecure":true,"callerDomain":"app.client.test","callerSecure":false}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pol_master_only["allowed"], false);
 
         // Delegated xmlsocket:// policy record does not block check_policy when no socket policy transport exists
         assert_eq!(

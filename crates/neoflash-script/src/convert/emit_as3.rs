@@ -636,14 +636,7 @@ impl<'a> As3Emitter<'a> {
             Stmt::Empty => String::new(),
             Stmt::InitClip(_, body, _) => self.emit_stmt_list(body),
             Stmt::IfFrameLoaded(_, body) => self.emit_stmt(body),
-            Stmt::TellTarget(target, body, _) => {
-                let t = self.emit_expr(target);
-                self.indent += 1;
-                let inner = self.emit_stmt(body);
-                self.indent -= 1;
-                format!("{pad}with ({t}) {{\n{inner}\n{pad}}}")
-            }
-            Stmt::With(target, body, _) => {
+            Stmt::TellTarget(target, body, _) | Stmt::With(target, body, _) => {
                 let t = self.emit_expr(target);
                 self.indent += 1;
                 let inner = self.emit_stmt(body);
@@ -779,11 +772,11 @@ impl<'a> As3Emitter<'a> {
             Stmt::If(cond, yes, no) => self.emit_if(cond, yes, no.as_deref()),
             Stmt::While(cond, body) => {
                 let c = self.emit_expr(cond);
-                let b = self.emit_LoopOrBranchBody(body);
+                let b = self.emit_loop_or_branch_body(body);
                 format!("{pad}while ({c}) {b}")
             }
             Stmt::DoWhile(body, cond) => {
-                let b = self.emit_LoopOrBranchBody(body);
+                let b = self.emit_loop_or_branch_body(body);
                 let c = self.emit_expr(cond);
                 format!("{pad}do {b} while ({c});")
             }
@@ -796,7 +789,7 @@ impl<'a> As3Emitter<'a> {
                 };
                 let cond_str = cond.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
                 let upd_str = upd.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
-                let b = self.emit_LoopOrBranchBody(body);
+                let b = self.emit_loop_or_branch_body(body);
                 pre_lines.push(format!("{pad}for ({init_str}; {cond_str}; {upd_str}) {b}"));
                 pre_lines.join("\n")
             }
@@ -822,7 +815,7 @@ impl<'a> As3Emitter<'a> {
                     _ => "var _k:String".into(),
                 };
                 let coll_str = self.emit_expr(coll);
-                let b = self.emit_LoopOrBranchBody(body);
+                let b = self.emit_loop_or_branch_body(body);
                 format!("{pad}{kw} ({init_str} in {coll_str}) {b}")
             }
             Stmt::Switch(disc, cases) => {
@@ -925,8 +918,7 @@ impl<'a> As3Emitter<'a> {
         }
     }
 
-    #[allow(non_snake_case)]
-    fn emit_LoopOrBranchBody(&mut self, stmt: &Stmt) -> String {
+    fn emit_loop_or_branch_body(&mut self, stmt: &Stmt) -> String {
         let pad = self.pad();
         match stmt.unlocated() {
             Stmt::Block(stmts) => {
@@ -947,7 +939,7 @@ impl<'a> As3Emitter<'a> {
     fn emit_if(&mut self, cond: &Expr, yes: &Stmt, no: Option<&Stmt>) -> String {
         let pad = self.pad();
         let c = self.emit_expr(cond);
-        let yes_block = self.emit_LoopOrBranchBody(yes);
+        let yes_block = self.emit_loop_or_branch_body(yes);
         let mut out = format!("{pad}if ({c}) {yes_block}");
         if let Some(alt) = no {
             match alt.unlocated() {
@@ -957,7 +949,7 @@ impl<'a> As3Emitter<'a> {
                     out.push_str(rest.trim_start());
                 }
                 _ => {
-                    let no_block = self.emit_LoopOrBranchBody(alt);
+                    let no_block = self.emit_loop_or_branch_body(alt);
                     out.push_str(&format!(" else {no_block}"));
                 }
             }

@@ -200,6 +200,9 @@ for runtime_asset in neoflash_web.js neoflash_web_bg.wasm; do
   fi
   cp "$web_runtime_dir/$runtime_asset" "$app_dir/Contents/Resources/runtime/$runtime_asset"
 done
+if [ -f "$web_runtime_dir/as-intrinsics.js" ]; then
+  cp "$web_runtime_dir/as-intrinsics.js" "$app_dir/Contents/Resources/runtime/as-intrinsics.js"
+fi
 
 cp "$project_root/THIRD_PARTY_NOTICES.txt" "$app_dir/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 cp "$project_root/LICENSE-MIT" "$project_root/LICENSE-APACHE" "$app_dir/Contents/Resources/licenses/neoflash/"

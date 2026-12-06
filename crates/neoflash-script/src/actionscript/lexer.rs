@@ -175,7 +175,10 @@ impl<'a> Lexer<'a> {
                 let Some(operator) = OPERATORS.iter().find(|operator| {
                     self.rest().starts_with(**operator)
                         && (**operator != "<>"
-                            || self.script.language == ScriptLanguage::ActionScript2)
+                            || matches!(
+                                self.script.language,
+                                ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2
+                            ))
                 }) else {
                     return Err(self.error(
                         start,

@@ -396,14 +396,6 @@ impl Editor {
 
         let (fill, fill_grad, stroke, stroke_grad, width) = self.contextual_paints();
         let supports_stroke = values.iter().any(|value| value.supports_stroke);
-        let _mixed_fill = values
-            .iter()
-            .filter(|v| v.has_fill)
-            .any(|v| v.fill != fill || v.fill_gradient != fill_grad);
-        let _mixed_stroke = values
-            .iter()
-            .filter(|v| v.has_stroke)
-            .any(|v| v.stroke != stroke || v.stroke_gradient != stroke_grad);
         let mixed_width = values
             .iter()
             .filter(|v| v.has_stroke)

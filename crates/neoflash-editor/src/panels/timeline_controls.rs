@@ -1437,17 +1437,7 @@ impl Editor {
         }
         nf::menu_separator(ui);
         if ui.add(MenuItem::new("Add marker at playhead")).clicked() {
-            let f = self.frame;
-            let count = self.active_timeline_markers().len() + 1;
-            let _ = self.upsert_timeline_marker(TimelineMarker {
-                id: format!("marker-{f}-{count}"),
-                frame: f,
-                duration_frames: 1,
-                name: format!("Marker {count}"),
-                comment: String::new(),
-                color_tag: Some("#4296FA".into()),
-                cue_point_parameters: std::collections::BTreeMap::new(),
-            });
+            let _ = self.add_timeline_marker_at_playhead();
             ui.close();
         }
         let has_markers = !self.active_timeline_markers().is_empty();

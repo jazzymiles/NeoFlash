@@ -1062,7 +1062,7 @@ impl Timeline {
                 .push(crate::Keyframe::default());
             return (l_idx, 0);
         }
-        let mut occupied: std::collections::HashSet<&str> =
+        let occupied: std::collections::HashSet<&str> =
             self.layers.iter().map(|l| l.id.as_str()).collect();
         let mut n = self.layers.len() + 1;
         let layer_id = loop {
@@ -1072,7 +1072,6 @@ impl Timeline {
             }
             n += 1;
         };
-        let _ = &mut occupied;
         let l_idx = self.layers.len();
         self.layers.push(crate::Layer {
             id: layer_id,

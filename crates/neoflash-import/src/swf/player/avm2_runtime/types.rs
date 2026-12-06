@@ -871,18 +871,7 @@ impl SwfBytecodePlayer {
                     *x == avm2_string_to_number(y)
                 }
             }
-            (Avm1Value::Object(x), Avm1Value::Object(y)) => {
-                if x == y {
-                    return true;
-                }
-                if let (Some(ox), Some(oy)) = (self.avm1_objects.get(*x), self.avm1_objects.get(*y))
-                    && let (Some(xx), Some(xy)) = (&ox.avm2_xml, &oy.avm2_xml)
-                    && let (Avm2XmlKind::Xml(nx), Avm2XmlKind::Xml(ny)) = (&xx.kind, &xy.kind)
-                {
-                    return nx == ny && std::rc::Rc::ptr_eq(&xx.arena, &xy.arena);
-                }
-                false
-            }
+            (Avm1Value::Object(_), Avm1Value::Object(_)) => false,
             (
                 Avm1Value::MovieClip(x) | Avm1Value::MovieClipIdentity(x),
                 Avm1Value::MovieClip(y) | Avm1Value::MovieClipIdentity(y),

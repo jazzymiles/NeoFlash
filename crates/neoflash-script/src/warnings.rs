@@ -135,7 +135,6 @@ const COMMON_BUILTINS: &[&str] = &[
     "Mouse",
     "Selection",
     "System",
-    "Stage",
     "Matrix",
     "Point",
     "Rectangle",
@@ -1188,7 +1187,7 @@ pub fn scan_word_tokens(src: &str) -> Vec<(String, usize, usize)> {
         // Line comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -1544,8 +1543,26 @@ fn collect_e4x_warnings_in_expr(
     use crate::actionscript::ast::Expr;
     match expr {
         Expr::XmlLiteral(raw, _) => {
-            let start = src.find(raw.as_str()).unwrap_or(0);
-            let end = (start + raw.len()).min(src.len());
+            let first_frag = serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("parts")?.as_array()?.iter().find_map(|p| {
+                        p.get("text")?
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                });
+            let (start, len) = if let Some(frag) = first_frag.as_deref()
+                && let Some(pos) = src.find(frag)
+            {
+                (pos, frag.len())
+            } else if let Some(pos) = src.find('<') {
+                (pos, 1)
+            } else {
+                (0, raw.len().min(src.len()))
+            };
+            let end = (start + len).min(src.len());
             if reported_offsets.insert(start) {
                 let (line, column) = byte_offset_to_line_col(src, start);
                 out.push(CompilerWarning {

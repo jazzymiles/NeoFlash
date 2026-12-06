@@ -1008,13 +1008,7 @@ fn sha256_file_hex(path: &Path) -> Result<String, ExportError> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
+    Ok(hasher.finalize_hex())
 }
 
 pub(crate) fn ensure_directory_chain_tracked(dir: &Path) -> Result<Vec<PathBuf>, ExportError> {

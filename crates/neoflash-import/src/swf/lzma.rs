@@ -37,9 +37,6 @@ pub(crate) fn decompress_zws(
 
     let raw_dict = u32::from_le_bytes([props[1], props[2], props[3], props[4]]) as usize;
     let dict_limit = raw_dict.max(0x1000);
-    if dict_limit > max_output && expected_len > max_output {
-        return Err("ZWS LZMA dictionary exceeds limit".into());
-    }
 
     if compressed.len() < 5 {
         return Err("Truncated ZWS LZMA range-coder initialization header".into());

@@ -74,23 +74,7 @@ fn allocated_ids() -> &'static Mutex<HashSet<Id>> {
 /// Register imported identities so future editor allocations cannot collide.
 pub(crate) fn reserve_ids(project: &Project) {
     let mut used = allocated_ids().lock().unwrap_or_else(|e| e.into_inner());
-    for source in &project.sources {
-        used.insert(source.id.clone());
-    }
-    for resource in &project.resources {
-        used.insert(resource.id.clone());
-    }
-    for symbol in &project.symbols {
-        used.insert(symbol.id.clone());
-        for layer in &symbol.timeline.layers {
-            used.insert(layer.id.clone());
-            for key in &layer.keyframes {
-                for element in &key.elements {
-                    used.insert(element.id.clone());
-                }
-            }
-        }
-    }
+    used.extend(project.collect_all_ids());
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4710,6 +4694,13 @@ impl Project {
                             }
                         }
                     }
+                }
+            }
+            for script in &mut tl.scripts {
+                if let Some(lid) = &mut script.layer
+                    && let Some(mapped) = layer_map.get(lid)
+                {
+                    *lid = mapped.clone();
                 }
             }
             tl

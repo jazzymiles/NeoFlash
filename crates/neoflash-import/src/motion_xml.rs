@@ -2407,24 +2407,3 @@ pub(crate) fn sample_poses(
         filter_approximated: filter_approximated || filters.iter().any(|g| g.approximated),
     })
 }
-
-#[allow(dead_code)]
-pub(crate) fn poses(
-    root: Node<'_, '_>,
-    key: &Keyframe,
-    duration: u32,
-    pivot: Option<[f64; 2]>,
-    budget: &mut usize,
-) -> Result<Vec<Keyframe>, &'static str> {
-    sample_poses(
-        root,
-        key,
-        duration,
-        MotionContext {
-            pivot,
-            ..MotionContext::default()
-        },
-        budget,
-    )
-    .map(|res| res.poses)
-}

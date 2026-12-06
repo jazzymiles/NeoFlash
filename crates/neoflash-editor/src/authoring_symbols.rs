@@ -1103,7 +1103,7 @@ impl Editor {
         true
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn swap_selected_instance_to_symbol(&mut self, target_symbol_id: &str) -> bool {
         if !self.can_swap_instance_symbol(target_symbol_id) {
             return false;

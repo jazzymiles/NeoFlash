@@ -577,9 +577,6 @@ fn emit_watch_ast(ast: &WatchAst) -> String {
         WatchAst::TypeofIdent(name) => format!(
             "__nfWatchTypeof({name:?}, () => typeof {name} !== \"undefined\", () => {name})"
         ),
-        WatchAst::Binary(op, lhs, rhs) if *op == "in" || *op == "instanceof" => {
-            format!("({} {op} {})", emit_watch_ast(lhs), emit_watch_ast(rhs))
-        }
         WatchAst::Binary(op, lhs, rhs) => {
             format!("({} {op} {})", emit_watch_ast(lhs), emit_watch_ast(rhs))
         }

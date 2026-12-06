@@ -40,10 +40,11 @@ LANGUAGE_KINDS = {"operator", "statement", "directive", "keyword", "special_type
 
 
 def resolve_reference_dir():
-    """Find docs/actionscript-reference in this tree or the shared git common-dir root."""
-    local = ROOT / "docs/actionscript-reference"
-    if all((local / name).exists() for name in REFERENCE_FILES):
-        return local
+    """Find the ActionScript reference JSON directory in this tree, target/, or the shared git root."""
+    candidates = [
+        ROOT / "docs/actionscript-reference",
+        ROOT / "target/actionscript-reference/docs",
+    ]
     try:
         proc = subprocess.run(
             ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -52,12 +53,15 @@ def resolve_reference_dir():
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            shared = Path(proc.stdout.strip()).parent / "docs/actionscript-reference"
-            if all((shared / name).exists() for name in REFERENCE_FILES):
-                return shared
+            common_root = Path(proc.stdout.strip()).parent
+            candidates.append(common_root / "docs/actionscript-reference")
+            candidates.append(common_root / "target/actionscript-reference/docs")
     except OSError:
         pass
-    return local
+    for candidate in candidates:
+        if all((candidate / name).exists() for name in REFERENCE_FILES):
+            return candidate
+    return candidates[0]
 
 
 REFERENCE = resolve_reference_dir()
@@ -71,16 +75,25 @@ def qualified_class(ref, catalog_entry):
     """Qualified name of the class a class declaration defines."""
     if catalog_entry.get("owner"):
         return catalog_entry["owner"]
+    name = ref["name"]
     package = ref.get("package")
     if package and package != "Top Level":
-        return f"{package}.{ref['name']}"
-    return ref["name"]
+        if name == package or name.startswith(package + "."):
+            return name
+        return f"{package}.{name}"
+    return name
 
 
 def parents(ref, own):
     """Superclass chain, nearest first. AS3 lists it; AS2 is derived from inherited member pages."""
-    if ref.get("inheritance"):
-        return [name for name in ref["inheritance"] if name != own]
+    inh = ref.get("inheritance")
+    if inh:
+        short_own = own.rsplit(".", 1)[-1]
+        if isinstance(inh, str):
+            parts = [p.strip().removesuffix(" class").strip() for p in inh.split(">")]
+            # AS2 component strings write `Root > ... > Subclass`; reverse so nearest parent is first.
+            return [p for p in reversed(parts) if p and p != own and p != short_own]
+        return [name for name in inh if name and name != own]
     chain = []
     for url in ref.get("inherited_member_sources") or []:
         page = url.rsplit("/", 1)[-1].split("#", 1)[0]
@@ -91,15 +104,20 @@ def parents(ref, own):
     return chain
 
 
+def normalize_as_type(raw):
+    """Normalize Adobe ASDoc `pkg.path:TypeName` tokens to `pkg.path.TypeName`."""
+    return re.sub(r"(?<=[\w$]):(?=[\w$])", ".", raw)
+
+
 def value_type(ref, name):
     """Return/value type from the documented signature ('' when the reference gives none)."""
     signature = ref.get("signature") or ""
     kind = ref["kind"]
     if kind in ("method", "function", "constructor"):
-        match = re.search(r"\)\s*:\s*([\w.*<>]+)\s*$", signature)
-        return match.group(1) if match else ""
-    match = re.search(rf"(?<![\w.]){re.escape(name)}\s*:\s*([\w.*<>]+)", signature)
-    return match.group(1) if match else ""
+        match = re.search(r"\)\s*:\s*([\w.*<>:]+)\s*$", signature)
+        return normalize_as_type(match.group(1)) if match else ""
+    match = re.search(rf"(?<![\w.]){re.escape(name)}\s*:\s*([\w.*<>:]+)", signature)
+    return normalize_as_type(match.group(1)) if match else ""
 
 
 def parameters(ref):
@@ -109,7 +127,10 @@ def parameters(ref):
     signature = ref.get("signature") or ref.get("index_signature") or ""
     start = signature.find("(")
     end = signature.rfind(")")
-    return signature[start + 1 : end].strip() if 0 <= start < end else ""
+    if not (0 <= start < end):
+        return ""
+    raw = signature[start + 1 : end].strip()
+    return re.sub(r"([\w$]+\.[\w$.]+):([\w$]+)", r"\1.\2", raw)
 
 
 def constant_value(ref):
@@ -281,6 +302,22 @@ def build():
         sys.exit(f"{len(unjoined)} ready catalog entries have no reference signature, e.g. {unjoined[:5]}")
     for language in languages.values():
         language["members"].sort(key=lambda m: (m["owner"], m["name"], m["kind"]))
+        deduped = []
+        seen_members = set()
+        for m in language["members"]:
+            dedup_key = (
+                m["owner"],
+                m["name"],
+                m["kind"],
+                m.get("static", False),
+                m.get("params"),
+                m.get("type", ""),
+            )
+            if dedup_key in seen_members:
+                continue
+            seen_members.add(dedup_key)
+            deduped.append(m)
+        language["members"] = deduped
     missing, missing_unjoined = missing_members(catalog, references, languages)
     for name, language in languages.items():
         language["missing"] = missing[name]

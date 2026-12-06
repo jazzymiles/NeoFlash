@@ -792,6 +792,24 @@ impl Player {
                 item.color_transform = ColorTransform::default();
                 if let RuntimeDrawKind::Element(kind) = &mut item.kind {
                     item_ct.transform_kind(kind);
+                    if let Some(mesh) = &mut item.mesh_fill {
+                        for patch in &mut mesh.patches {
+                            for col in &mut patch.colors {
+                                *col = item_ct.apply(*col);
+                            }
+                        }
+                        for tri in &mut mesh.triangles {
+                            for col in &mut tri.colors {
+                                *col = item_ct.apply(*col);
+                            }
+                        }
+                    }
+                    if let Some(paint) = &item.bitmap_fill
+                        && let Some(painted) =
+                            self.graph.authored_bitmap_shape(kind, paint, item_ct)
+                    {
+                        item.kind = painted;
+                    }
                 }
                 draws.push(RuntimeDrawItem {
                     owner_ref: reference.clone(),

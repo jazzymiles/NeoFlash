@@ -128,7 +128,7 @@ pub struct As3NetSysKernel {
     samples: VecDeque<SamplerEntry>,
     invocation_counts: HashMap<String, u64>,
     telemetry_commands: HashSet<String>,
-    telemetry_metrics: Vec<(String, Value)>,
+    telemetry_metrics: VecDeque<(String, Value)>,
     profiler_active: bool,
     redraw_regions_shown: bool,
     redraw_regions_color: u32,
@@ -175,7 +175,7 @@ impl As3NetSysKernel {
             samples: VecDeque::new(),
             invocation_counts: HashMap::new(),
             telemetry_commands: HashSet::new(),
-            telemetry_metrics: Vec::new(),
+            telemetry_metrics: VecDeque::new(),
             profiler_active: false,
             redraw_regions_shown: false,
             redraw_regions_color: 0xff0000,
@@ -1989,9 +1989,9 @@ impl As3NetSysKernel {
                         let metric = req.get("metric").and_then(Value::as_str).unwrap_or("");
                         let val = req.get("value").cloned().unwrap_or(Value::Null);
                         if self.telemetry_metrics.len() >= 1024 {
-                            self.telemetry_metrics.remove(0);
+                            self.telemetry_metrics.pop_front();
                         }
-                        self.telemetry_metrics.push((metric.to_owned(), val));
+                        self.telemetry_metrics.push_back((metric.to_owned(), val));
                         Ok(json!({ "recorded": self.telemetry_metrics.len() }))
                     }
                     "span_metric" => {
@@ -2016,9 +2016,9 @@ impl As3NetSysKernel {
                             "value": val,
                         });
                         if self.telemetry_metrics.len() >= 1024 {
-                            self.telemetry_metrics.remove(0);
+                            self.telemetry_metrics.pop_front();
                         }
-                        self.telemetry_metrics.push((metric.to_owned(), entry));
+                        self.telemetry_metrics.push_back((metric.to_owned(), entry));
                         Ok(
                             json!({ "recorded": self.telemetry_metrics.len(), "durationMs": span_ms }),
                         )

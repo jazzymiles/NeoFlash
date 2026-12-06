@@ -2918,36 +2918,6 @@ impl PreparedSwfProjectScripts {
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn try_compile_avm2_source(
-    source: &str,
-    external_source: bool,
-) -> Result<AbcClassSpec, String> {
-    try_compile_avm2_source_in_project(None, source, external_source)
-}
-
-pub(super) fn try_compile_avm2_source_in_project(
-    project: Option<&Project>,
-    source: &str,
-    external_source: bool,
-) -> Result<AbcClassSpec, String> {
-    let spec = parse_as3_source_to_spec_strict(source, "Main", external_source)?;
-    let mut all_specs = Vec::new();
-    if let Some(proj) = project {
-        let prepared = PreparedSwfProjectScripts::prepare(proj);
-        for other_spec in &prepared.ordered_known {
-            if !external_source || spec_qname(other_spec) != spec_qname(&spec) {
-                all_specs.push(other_spec.clone());
-            }
-        }
-    }
-    all_specs.push(spec.clone());
-    let ordered_known = order_and_resolve_abc_classes(&all_specs);
-    let const_table = build_abc_const_table(&ordered_known);
-    let static_field_types = collect_static_field_types(&ordered_known);
-    validate_avm2_spec_against_graph(spec, &ordered_known, &const_table, &static_field_types)
-}
-
 fn validate_avm2_spec_against_graph(
     mut spec: AbcClassSpec,
     ordered_known: &[AbcClassSpec],

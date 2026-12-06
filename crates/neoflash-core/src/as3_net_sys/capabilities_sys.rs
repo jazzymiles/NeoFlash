@@ -702,29 +702,31 @@ impl CurrencyFormatterState {
         } else {
             format!("{}-{}", parsed.language, parsed.region)
         };
-        let (mut iso, mut sym, frac, pos, neg, dec, grp, pat, digits) =
+        let (iso_def, sym_def, frac, pos, neg, dec, grp, pat, digits) =
             default_currency_for_locale(&parsed.language, &parsed.region);
+        let mut currency_iso_code = String::from(iso_def);
+        let mut currency_symbol = String::from(sym_def);
         if let Some(custom_cur) = parsed.keys.get("currency") {
             let up = custom_cur.to_ascii_uppercase();
             if up.len() == 3 && up.chars().all(|c| c.is_ascii_uppercase()) {
-                iso = Box::leak(up.clone().into_boxed_str());
-                sym = match up.as_str() {
-                    "USD" => "$",
-                    "EUR" => "€",
-                    "GBP" => "£",
-                    "JPY" | "CNY" => "¥",
-                    "RUB" => "₽",
-                    "INR" => "₹",
-                    "KRW" => "₩",
-                    _ => iso,
+                currency_symbol = match up.as_str() {
+                    "USD" => "$".into(),
+                    "EUR" => "€".into(),
+                    "GBP" => "£".into(),
+                    "JPY" | "CNY" => "¥".into(),
+                    "RUB" => "₽".into(),
+                    "INR" => "₹".into(),
+                    "KRW" => "₩".into(),
+                    _ => up.clone(),
                 };
+                currency_iso_code = up;
             }
         }
         Self {
             requested_locale_id_name: requested.to_owned(),
             actual_locale_id_name: actual,
-            currency_iso_code: iso.into(),
-            currency_symbol: sym.into(),
+            currency_iso_code,
+            currency_symbol,
             decimal_separator: dec.into(),
             grouping_separator: grp.into(),
             grouping_pattern: pat.into(),

@@ -354,7 +354,7 @@
       for (const cand of labelCandidates) {
         if (!cand || typeof cand.text !== 'string' || !cand.text.trim()) continue;
         try {
-          const rect = stageAdapters.makeRectangle(Number(cand.x) || 0, Number(cand.y) || 0, Number(cand.width) || 0, Number(cand.height) || 0);
+          const rect = makeRectangle(Number(cand.x) || 0, Number(cand.y) || 0, Number(cand.width) || 0, Number(cand.height) || 0);
           if (impl.isLabeledBy(rect)) {
             name = cand.text.trim();
             break;

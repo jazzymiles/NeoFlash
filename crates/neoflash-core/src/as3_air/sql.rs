@@ -356,6 +356,7 @@ impl AirRuntime {
                 last_insert_rowid: 0,
                 total_changes: 0,
                 in_transaction: false,
+                tx_explicit: false,
                 tx_base: None,
                 savepoints: Vec::new(),
                 sp_counter: 0,
@@ -413,6 +414,7 @@ impl AirRuntime {
         let conn = self.conn_mut(conn_id, "close")?;
         conn.connected = false;
         conn.in_transaction = false;
+        conn.tx_explicit = false;
         conn.tx_base = None;
         conn.savepoints.clear();
         self.conns.remove(&conn_id);
@@ -540,13 +542,14 @@ impl AirRuntime {
             .map(|(k, v)| (k.clone(), v.db.clone()))
             .collect();
         conn.in_transaction = true;
+        conn.tx_explicit = true;
         conn.tx_base = Some(snap);
         conn.savepoints.clear();
         Ok(())
     }
 
     pub fn sql_commit(&mut self, conn_id: u32, now_ms: f64) -> Result<(), AirSqlError> {
-        let prev_base = {
+        let (prev_base, prev_explicit) = {
             let conn = self.conn_mut(conn_id, "commit")?;
             if !conn.in_transaction {
                 return Err(AirSqlError::new(
@@ -555,8 +558,10 @@ impl AirRuntime {
                     3107,
                 ));
             }
+            let was_explicit = conn.tx_explicit;
             conn.in_transaction = false;
-            conn.tx_base.take()
+            conn.tx_explicit = false;
+            (conn.tx_base.take(), was_explicit)
         };
         match self.persist_conn(conn_id, "commit", now_ms) {
             Ok(()) => {
@@ -568,6 +573,7 @@ impl AirRuntime {
             Err(e) => {
                 if let Some(conn) = self.conns.get_mut(&conn_id) {
                     conn.in_transaction = true;
+                    conn.tx_explicit = prev_explicit;
                     conn.tx_base = prev_base;
                 }
                 Err(e)
@@ -593,6 +599,7 @@ impl AirRuntime {
                 }
             }
             conn.in_transaction = false;
+            conn.tx_explicit = false;
             conn.savepoints.clear();
         }
         self.release_conn_write_locks(conn_id);
@@ -622,6 +629,7 @@ impl AirRuntime {
             .collect();
         if !conn.in_transaction {
             conn.in_transaction = true;
+            conn.tx_explicit = false;
             conn.tx_base = Some(snap.clone());
         }
         conn.savepoints.push(SavepointSnap {
@@ -654,9 +662,9 @@ impl AirRuntime {
                 )
             })?;
             conn.savepoints.truncate(idx);
-            if conn.savepoints.is_empty() && conn.tx_base.is_some() {
-                // Savepoint-started implicit transaction remains active only if explicit begin ran;
-                // SQLite RELEASE of outermost implicit savepoint commits.
+            if conn.savepoints.is_empty() && !conn.tx_explicit {
+                conn.in_transaction = false;
+                conn.tx_base = None;
             }
         }
         self.persist_conn(conn_id, "releaseSavepoint", now_ms)
@@ -1190,14 +1198,24 @@ impl AirRuntime {
                     };
                     let (db_opt, view_name) = p.qualified_name()?;
                     p.expect_kw("AS")?;
-                    let upper_src = sql_text.to_ascii_uppercase();
-                    let select_sql = if let Some(as_idx) = upper_src.find(" AS ") {
-                        sql_text[as_idx + 4..]
-                            .trim()
-                            .trim_end_matches(';')
-                            .to_owned()
-                    } else {
-                        "SELECT 1".to_owned()
+                    let select_sql = {
+                        let bytes = sql_text.as_bytes();
+                        let mut found = None;
+                        let mut i = 0;
+                        while i + 2 <= bytes.len() {
+                            let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                            let next_ws = i + 2 < bytes.len()
+                                && (bytes[i + 2].is_ascii_whitespace() || bytes[i + 2] == b'(');
+                            if prev_ws && next_ws && bytes[i..i + 2].eq_ignore_ascii_case(b"AS") {
+                                found = Some(&sql_text[i + 2..]);
+                                break;
+                            }
+                            i += 1;
+                        }
+                        found
+                            .map(|s| s.trim().trim_end_matches(';').to_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "SELECT 1".to_owned())
                     };
                     let _ = p.parse_select()?;
                     let att = self.att_mut(conn_id, db_opt.as_deref(), true)?;
@@ -1327,8 +1345,19 @@ impl AirRuntime {
                     let mut tbl = att.db.tables.remove(&old_key).ok_or_else(|| {
                         AirSqlError::new("execute", format!("No such table '{tbl_name}'."), 3115)
                     })?;
-                    tbl.name = new_name;
+                    let old_table_name = tbl.name.clone();
+                    tbl.name = new_name.clone();
                     att.db.tables.insert(new_key, tbl);
+                    for idx in att.db.indices.values_mut() {
+                        if idx.table.eq_ignore_ascii_case(&old_table_name) {
+                            idx.table = new_name.clone();
+                        }
+                    }
+                    for tr in att.db.triggers.values_mut() {
+                        if tr.table.eq_ignore_ascii_case(&old_table_name) {
+                            tr.table = new_name.clone();
+                        }
+                    }
                     mutated = true;
                 } else if p.eat_kw("ADD") {
                     p.eat_kw("COLUMN");
@@ -2135,8 +2164,12 @@ impl AirRuntime {
                 let mut keys = Vec::with_capacity(plan.order_by.len());
                 for ob in &plan.order_by {
                     let kv = if let SqlExpr::Lit(SqlValue::Int(pos_1)) = &ob.expr {
-                        let idx = (*pos_1 - 1) as usize;
-                        pvals.get(idx).cloned().unwrap_or(SqlValue::Null)
+                        usize::try_from(*pos_1)
+                            .ok()
+                            .and_then(|p| p.checked_sub(1))
+                            .and_then(|idx| pvals.get(idx))
+                            .cloned()
+                            .unwrap_or(SqlValue::Null)
                     } else {
                         eval_sql_expr(
                             &ob.expr,

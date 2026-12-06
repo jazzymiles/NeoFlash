@@ -292,7 +292,7 @@ struct CachedFrameTexture {
 }
 
 /// Alias for [`VideoTextures`] representing the native Stage video frame cache (`T-274`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub type VideoFrameCache = VideoTextures;
 
 #[derive(Default)]

@@ -1777,6 +1777,22 @@ impl<'a> JsEmitter<'a> {
                     let d = self.emit_subexpr(rhs, 18, offset);
                     return format!("{d}.has({k})");
                 }
+                if op == "add" {
+                    let prec = op_prec("+");
+                    let lt = self.env.infer_expr(lhs, self.stage);
+                    let rt = self.env.infer_expr(rhs, self.stage);
+                    let l = if lt == HirType::String {
+                        self.emit_subexpr(lhs, prec, offset)
+                    } else {
+                        format!("String({})", self.emit_expr_with_offset(lhs, offset))
+                    };
+                    let r = if rt == HirType::String {
+                        self.emit_subexpr_right(rhs, prec, offset)
+                    } else {
+                        format!("String({})", self.emit_expr_with_offset(rhs, offset))
+                    };
+                    return format!("{l} + {r}");
+                }
                 let mapped_op = match op.as_str() {
                     "and" => "&&",
                     "or" => "||",
@@ -1891,7 +1907,8 @@ impl<'a> JsEmitter<'a> {
                     offset,
                     "E4X XML literal is not natively supported in ES6 JavaScript; manual DOMParser/XML migration required.",
                 );
-                let safe_raw = super::escape_block_comment_body(raw);
+                let safe_raw =
+                    super::escape_block_comment_body(&super::reconstruct_xml_literal_source(raw));
                 format!("/* FIXME [NeoFlash Convert]: E4X XML literal {safe_raw} */ null")
             }
             Expr::XmlSelect {

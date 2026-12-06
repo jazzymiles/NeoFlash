@@ -1693,8 +1693,47 @@ test('flash.text, flash.ui, flash.external, flash.display3D, flash.system & desk
     h.flushTasks();
     assert.equal(frefUploaded, true);
 
-    const resp = new B['flash.net.Responder'](() => {});
-    assert.ok(resp);
+    let openRespValue = null;
+    let stmtRespRows = null;
+    let errRespCode = null;
+    const respConn = new B['flash.data.SQLConnection']();
+    respConn.openAsync(
+      null,
+      B['flash.data.SQLMode'].CREATE,
+      new B['flash.net.Responder'](res => {
+        openRespValue = res;
+      })
+    );
+    h.flushTasks();
+    assert.equal(openRespValue?.type, 'open');
+
+    const respStmt = new B['flash.data.SQLStatement']();
+    respStmt.sqlConnection = respConn;
+    respStmt.text = 'SELECT 42 AS answer';
+    respStmt.execute(
+      -1,
+      new B['flash.net.Responder'](res => {
+        stmtRespRows = res.data;
+      })
+    );
+    h.flushTasks();
+    assert.deepEqual(stmtRespRows, [{ answer: 42 }]);
+
+    const badStmt = new B['flash.data.SQLStatement']();
+    badStmt.sqlConnection = respConn;
+    badStmt.text = 'SELECT * FROM missing_responder_table';
+    badStmt.execute(
+      -1,
+      new B['flash.net.Responder'](
+        () => {},
+        err => {
+          errRespCode = err.errorID;
+        }
+      )
+    );
+    h.flushTasks();
+    assert.equal(typeof errRespCode, 'number');
+    respConn.close();
   } finally {
     h.dispose();
   }

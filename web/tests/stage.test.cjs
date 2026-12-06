@@ -1129,6 +1129,27 @@ test('T-419: Stage ContextMenu, AS2 System.IME DOM composition, IIMEClient, and 
     assert.deepEqual(treeImpl.actions, [1]);
     assert.ok(treeImpl.selections.some(s => s[0] === 0x01 && s[1] === 1));
     assert.ok(treeImpl.selections.some(s => s[0] === 0x02 && s[1] === 1));
+    let receivedLabelRect = null;
+    class AutoLabeledAccImpl extends AccessibilityImplementation {
+      get_accRole() { return 0x2a; }
+      isLabeledBy(rect) {
+        receivedLabelRect = rect;
+        return rect.x === 4 && rect.y === 6 && rect.width === 120 && rect.height === 18;
+      }
+    }
+    const autoLabeled = stageCtrl.syncAccessibilityOverlay(dom.overlay, [
+      {
+        id: 'autoField',
+        x: 50,
+        y: 80,
+        width: 160,
+        height: 24,
+        accessibilityImplementation: new AutoLabeledAccImpl(),
+        labelCandidates: [{ text: 'Email Address', x: 4, y: 6, width: 120, height: 18 }],
+      },
+    ]);
+    assert.deepEqual(receivedLabelRect, { x: 4, y: 6, width: 120, height: 18 });
+    assert.equal(autoLabeled.elements[0].getAttribute('aria-label'), 'Email Address');
   } finally {
     stageCtrl.dispose();
     as2Platform.dispose();

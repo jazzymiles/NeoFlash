@@ -132,20 +132,6 @@ impl Shortcut {
         )
     }
 
-    #[allow(dead_code)]
-    pub const fn ctrl_cmd(key: Key) -> Self {
-        Self::new(
-            Modifiers {
-                alt: false,
-                ctrl: true,
-                shift: false,
-                mac_cmd: true,
-                command: true,
-            },
-            key,
-        )
-    }
-
     pub const fn shift(key: Key) -> Self {
         Self::new(Modifiers::SHIFT, key)
     }

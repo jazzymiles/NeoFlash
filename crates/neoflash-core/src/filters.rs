@@ -1455,7 +1455,7 @@ pub fn filter_rgba_resolved(
     filters: &[RuntimeFilter<'_>],
 ) -> Result<Vec<u8>, FilterError> {
     if filters.len() > MAX_OBJECT_FILTERS {
-        return Err(error("filter chain exceeds 64 filters"));
+        return Err(error("filter chain exceeds 8 filters"));
     }
     for f in filters {
         f.validate()?;

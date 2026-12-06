@@ -12,6 +12,17 @@ pub(crate) struct ScriptOrigin {
 }
 
 #[derive(Deserialize)]
+struct BundleScriptUnit {
+    language: ScriptLanguage,
+    source: String,
+    location: String,
+    code: String,
+    source_url: String,
+    #[serde(default)]
+    source_locations: Vec<neoflash_script::RuntimeSourceLocation>,
+}
+
+#[derive(Deserialize)]
 struct BundleUnit {
     code: String,
     source_url: String,
@@ -21,7 +32,7 @@ struct BundleUnit {
 
 #[derive(Deserialize)]
 struct DebugBundle {
-    scripts: Vec<BundleUnit>,
+    scripts: Vec<BundleScriptUnit>,
     program: Option<BundleUnit>,
     #[serde(default)]
     as_prelude: Option<String>,
@@ -62,24 +73,31 @@ pub(crate) fn read_export_sources(
         .and_then(|s| s.strip_suffix(";\n"))
         .ok_or("Unsupported Test Movie bundle format")?;
     let bundle: DebugBundle = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    #[derive(Deserialize)]
-    struct Origins {
-        scripts: Vec<ScriptOrigin>,
-    }
-    let origins: Origins = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let fallback_prelude = neoflash_script::as_runtime_prelude_js();
     let prelude = bundle.as_prelude.as_deref().unwrap_or(&fallback_prelude);
-    let sources = bundle
-        .scripts
-        .into_iter()
-        .chain(bundle.program)
-        .map(|unit| DebugSource {
+    let mut origins = Vec::with_capacity(bundle.scripts.len());
+    let mut sources =
+        Vec::with_capacity(bundle.scripts.len() + usize::from(bundle.program.is_some()));
+    for unit in bundle.scripts {
+        origins.push(ScriptOrigin {
+            language: unit.language,
+            source: unit.source,
+            location: unit.location,
+        });
+        sources.push(DebugSource {
             source_url: unit.source_url,
             code: hydrate_as_prelude(&unit.code, prelude),
             locations: unit.source_locations,
-        })
-        .collect();
-    Ok((sources, origins.scripts))
+        });
+    }
+    if let Some(prog) = bundle.program {
+        sources.push(DebugSource {
+            source_url: prog.source_url,
+            code: hydrate_as_prelude(&prog.code, prelude),
+            locations: prog.source_locations,
+        });
+    }
+    Ok((sources, origins))
 }
 
 #[cfg(test)]

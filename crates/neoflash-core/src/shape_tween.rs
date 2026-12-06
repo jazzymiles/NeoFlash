@@ -1353,7 +1353,6 @@ fn resolve_contour_hints(
         accepted.into_iter().map(|a| a.resolved).collect()
     } else {
         let m_a = ca.segs.len() as f64;
-        let m_b_raw = cb.segs.len() as f64;
         let reverse_cb = if candidates.len() >= 2 && allow_reverse {
             let (_, _, pt_b0, pos_a0) = candidates[0];
             let (_, _, pt_b1, pos_a1) = candidates[1];
@@ -1365,7 +1364,6 @@ fn resolve_contour_hints(
         };
         let cb_oriented = if reverse_cb { cb.reversed() } else { cb };
         let m_b = cb_oriented.segs.len().max(1) as f64;
-        let _ = m_b_raw;
 
         struct AcceptedOpen {
             resolved: ResolvedHint,

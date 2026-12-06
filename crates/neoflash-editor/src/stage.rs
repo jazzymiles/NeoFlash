@@ -2,10 +2,9 @@
 mod alpha_masks;
 #[path = "panels/appearance.rs"]
 pub(crate) mod appearance;
-#[path = "../../neoflash-core/src/deco_spray.rs"]
+#[path = "stage_deco_spray.rs"]
 pub(crate) mod deco_spray;
-#[path = "../../neoflash-core/src/ik.rs"]
-pub(crate) mod ik;
+pub(crate) use neoflash_core::ik;
 #[path = "panels/properties_movie_clip.rs"]
 pub(crate) mod properties_movie_clip;
 #[path = "panels/properties_tool.rs"]

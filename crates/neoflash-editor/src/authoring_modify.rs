@@ -910,7 +910,7 @@ impl Editor {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn skew_selection(
         &mut self,
         ctx: &egui::Context,

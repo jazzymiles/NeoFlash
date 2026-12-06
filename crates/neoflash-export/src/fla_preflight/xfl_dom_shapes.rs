@@ -443,7 +443,7 @@ pub(crate) fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(after_line_comment) = s.strip_prefix("//") {
-            match after_line_comment.find('\n') {
+            match after_line_comment.find(['\n', '\r']) {
                 Some(nl) => s = &after_line_comment[nl + 1..],
                 None => return "",
             }

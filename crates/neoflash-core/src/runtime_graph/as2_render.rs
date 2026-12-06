@@ -172,7 +172,7 @@ impl Player {
                 .filter(|id| *id != target)
                 .collect();
             if existing.len() + usize::from(state.isolated() || !node.filters.is_empty()) > 128 {
-                return Err(error("AS2 raster/filter groups exceed128 objects"));
+                return Err(error("AS2 raster/filter groups exceed 128 objects"));
             }
             // Cache state selects geometric versus alpha clipping. Do not
             // discard a live PNG mask when either cache flag is switched off.

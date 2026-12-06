@@ -8,7 +8,6 @@ use std::{
 
 use crate::ExportError;
 use color_quant::NeuQuant;
-use image::{RgbaImage, imageops::FilterType};
 use neoflash_core::{
     AuthoredPlayback, DrawItem, ElementKind, Project, SoundCommand, TimelineVideoTracker,
     evaluate_scene, resolve_scene_video_placements,
@@ -669,15 +668,7 @@ pub(super) fn encode_rgba_png_frame(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, ExportError> {
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| ExportError::Options("PNG sequence buffer size mismatch".into()))?;
-    let mut png_bytes = Vec::new();
-    img.write_to(
-        &mut std::io::Cursor::new(&mut png_bytes),
-        image::ImageFormat::Png,
-    )
-    .map_err(|e| ExportError::Options(format!("Could not encode PNG frame: {e}")))?;
-    Ok(png_bytes)
+    crate::bitmap_encode::encode_rgba_png(rgba, width, height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1122,8 +1113,6 @@ where
     crate::commit_staged_files_atomically(&[(staged_output.clone(), output_path.to_path_buf())])?;
 
     let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-    // Unused imageops import guard if resizing thumbnails is used by tests/callers.
-    let _ = FilterType::Triangle;
 
     let mut warnings = render_warnings;
     warnings.extend(pre_warnings);

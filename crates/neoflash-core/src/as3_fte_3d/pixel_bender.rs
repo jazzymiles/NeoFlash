@@ -1606,7 +1606,7 @@ pub fn evaluate_shader_filter_rgba(
             height,
             channels: first_in.channels,
             floats: Vec::new(),
-            rgba_base64: Some(src_b64),
+            rgba_base64: Some(src_b64.clone()),
         });
     }
     // Use pre-bound secondary ShaderInputs from __extra_inputs__ when provided, falling back to src.
@@ -1620,7 +1620,7 @@ pub fn evaluate_shader_filter_rgba(
                 height,
                 channels: extra.channels,
                 floats: Vec::new(),
-                rgba_base64: Some(BASE64.encode(src)),
+                rgba_base64: Some(src_b64.clone()),
             });
         }
     }

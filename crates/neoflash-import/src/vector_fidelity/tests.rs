@@ -1966,3 +1966,82 @@ stroke
         );
     }
 }
+
+#[test]
+fn t517_svg_hex4_rgb_percent_inherited_clip_rule_and_s_vs_t_curve_reflection() {
+    let svg = r##"<svg viewBox="0 0 120 80">
+        <defs>
+            <clipPath id="evenClip" clip-rule="evenodd">
+                <path d="M 0 0 H 40 V 40 H 0 Z M 10 10 H 30 V 30 H 10 Z"/>
+            </clipPath>
+        </defs>
+        <rect width="10" height="10" fill="#f088"/>
+        <rect x="12" width="10" height="10" fill="rgb(100%, 50%, 0%)"/>
+        <path d="M 10 40 Q 20 10 30 40 S 50 70 60 40" fill="none" stroke="#000" stroke-width="2"/>
+        <g font-family="Inter">
+            <text x="60" y="20" font-size="14">Inherited</text>
+        </g>
+        <rect width="40" height="40" fill="#00ff00" clip-path="url(#evenClip)"/>
+    </svg>"##;
+    let opts = VectorImportOptions {
+        mask_handling: VectorMaskHandling::FlattenClip,
+        ..VectorImportOptions::default()
+    };
+    let (project, _) = import_svg_with_options(svg, "spec.svg", &opts).unwrap();
+    project.validate().unwrap();
+    let els: Vec<&Element> = project
+        .symbol(&project.root)
+        .unwrap()
+        .timeline
+        .layers
+        .iter()
+        .flat_map(|l| &l.keyframes)
+        .flat_map(|k| &k.elements)
+        .collect();
+    assert!(matches!(
+        els[0].kind,
+        ElementKind::Path {
+            fill: [255, 0, 136, 136],
+            ..
+        }
+    ));
+    assert!(matches!(
+        els[1].kind,
+        ElementKind::Path {
+            fill: [255, 128, 0, 255],
+            ..
+        }
+    ));
+    // W3C SVG 1.1 §8.3.6: `S` after `Q` must NOT reflect the quadratic control point (20,10)->(40,70);
+    // its first cubic control point coincides with the current point (30,40), keeping Y <= 58.
+    let ElementKind::Path { ref commands, .. } = els[2].kind else {
+        panic!("expected Path");
+    };
+    let bounds = neoflash_core::path_bounds(commands).unwrap().unwrap();
+    assert!(
+        bounds.y_max < 58.0,
+        "cubic `S` after quadratic `Q` must use current point (30,40) as c1, not reflect Q control: {bounds:?}"
+    );
+    let ElementKind::Text {
+        ref font_family, ..
+    } = els[3].kind
+    else {
+        panic!("expected Text");
+    };
+    assert_eq!(font_family, "Inter");
+    let ElementKind::Path {
+        commands: ref clipped_cmds,
+        ..
+    } = els[4].kind
+    else {
+        panic!("expected clipped Path");
+    };
+    assert_eq!(
+        clipped_cmds
+            .iter()
+            .filter(|c| matches!(c, PathCommand::Close))
+            .count(),
+        2,
+        "inherited clip-rule=evenodd on <clipPath> must carve the inner 10..30 hole"
+    );
+}

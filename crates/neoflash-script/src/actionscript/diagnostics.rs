@@ -46,10 +46,21 @@ pub(crate) fn import_insertion(source: &str, language: ScriptLanguage) -> usize 
     0
 }
 
+fn normalize_as1(script: &Script) -> (Script, CompileContext) {
+    let mut normalized = script.clone();
+    let mut ctx = CompileContext::default();
+    if normalized.language == ScriptLanguage::ActionScript1 {
+        normalized.language = ScriptLanguage::ActionScript2;
+        ctx.legacy_case = true;
+    }
+    (normalized, ctx)
+}
+
 /// Identifiers after the parser has consumed opaque regexp/XML literals. Source-unit classes
 /// use the lexer fallback only when no context-sensitive literal could hide identifier text.
 pub(crate) fn word_tokens(script: &Script) -> Vec<(String, usize, usize)> {
-    let mut parser = frontend(script, TokenCursor::default(), 0, CompileContext::default());
+    let (normalized, ctx) = normalize_as1(script);
+    let mut parser = frontend(&normalized, TokenCursor::default(), 0, ctx);
     if parser.statements(false).is_ok() {
         return parser
             .tokens
@@ -65,7 +76,10 @@ pub(crate) fn word_tokens(script: &Script) -> Vec<(String, usize, usize)> {
             })
             .collect();
     }
-    let mut lexer = Lexer { script, offset: 0 };
+    let mut lexer = Lexer {
+        script: &normalized,
+        offset: 0,
+    };
     let mut words = Vec::new();
     for _ in 0..100_000 {
         let Ok(token) = lexer.next_token() else {
@@ -125,7 +139,8 @@ pub(crate) fn local_variable_names(script: &Script) -> BTreeSet<String> {
             _ => {}
         }
     }
-    let mut parser = frontend(script, TokenCursor::default(), 0, CompileContext::default());
+    let (normalized, ctx) = normalize_as1(script);
+    let mut parser = frontend(&normalized, TokenCursor::default(), 0, ctx);
     let mut names = BTreeSet::new();
     if let Ok(body) = parser.statements(false) {
         for statement in body {
@@ -141,7 +156,8 @@ pub(crate) fn collect_errors(script: &Script, first: Diagnostic) -> Vec<Diagnost
     if first.code.as_deref() != Some("syntax") {
         return vec![first];
     }
-    let mut parser = frontend(script, TokenCursor::default(), 0, CompileContext::default());
+    let (normalized, ctx) = normalize_as1(script);
+    let mut parser = frontend(&normalized, TokenCursor::default(), 0, ctx);
     let mut diagnostics = Vec::new();
     while parser.token().kind != Kind::End && diagnostics.len() < 32 {
         let start = parser.pos;

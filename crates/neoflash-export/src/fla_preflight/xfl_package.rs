@@ -265,11 +265,6 @@ pub(super) fn explicit_fla_media_linkage_id(res: &ResourceUnit) -> Option<&str> 
     Some(trimmed)
 }
 
-#[allow(dead_code)]
-pub(super) fn explicit_fla_sound_linkage_id(res: &ResourceUnit) -> Option<&str> {
-    explicit_fla_media_linkage_id(res)
-}
-
 fn project_has_authored_scripts(project: &Project) -> bool {
     !project.sources.is_empty()
         || project

@@ -223,7 +223,7 @@ impl ArchiveBuilder {
         let len = bytes.len() as u64;
         if len > MAX_ARCHIVE_ENTRY_BYTES {
             return Err(ImportError::Container(format!(
-                "exported FLA entry {name} exceeds 8 MiB limit"
+                "exported FLA entry {name} exceeds 16 MiB limit"
             )));
         }
         self.total_bytes = self
@@ -232,7 +232,7 @@ impl ArchiveBuilder {
             .ok_or_else(|| ImportError::Container("exported FLA archive size overflow".into()))?;
         if self.total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
             return Err(ImportError::Container(
-                "exported FLA archive exceeds 64 MiB uncompressed limit".into(),
+                "exported FLA archive exceeds 128 MiB uncompressed limit".into(),
             ));
         }
         let options = SimpleFileOptions::default().compression_method(method);

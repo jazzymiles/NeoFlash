@@ -835,47 +835,6 @@ pub(crate) fn strip_and_map_marked_project(
 }
 
 /// Map only positions supplied by the parser/emitter, never identifier similarity.
-/// Offsets in marker comments are byte offsets in the original source; v3 columns are UTF-16.
-#[allow(dead_code)]
-pub(crate) fn map_marked_source(name: &str, source: &str, code: &str, prefix: &str) -> SourceMap {
-    let src_index = crate::LogicalLineIndex::new(source);
-    let code_index = crate::LogicalLineIndex::new(code);
-    let mut segments = Vec::new();
-    for (line, b) in code_index.bounds().iter().enumerate() {
-        let text = &code[b.start..b.end];
-        for (start, _) in text.match_indices(prefix) {
-            let rest = &text[start + prefix.len()..];
-            let Some((offset, _)) = rest.split_once("*/") else {
-                continue;
-            };
-            let Ok(offset) = offset.parse::<usize>() else {
-                continue;
-            };
-            if offset > source.len() || !source.is_char_boundary(offset) {
-                continue;
-            }
-            let (original_line, original_column) =
-                src_index.offset_to_line_utf16_col(source, offset);
-            let end = start + prefix.len() + rest.find("*/").unwrap() + 2;
-            segments.push(SourceMappingSegment {
-                generated_line: line,
-                generated_column: text[..end].encode_utf16().count(),
-                source_index: 0,
-                original_line,
-                original_column,
-                name_index: None,
-            });
-        }
-    }
-    SourceMap::from_segments(
-        None,
-        vec![name.into()],
-        vec![source.into()],
-        vec![],
-        segments,
-    )
-}
-
 pub(crate) fn identity_source_map(name: &str, source: &str) -> SourceMap {
     let src_index = crate::LogicalLineIndex::new(source);
     let mut offsets: Vec<usize> = crate::warnings::scan_word_tokens(source)

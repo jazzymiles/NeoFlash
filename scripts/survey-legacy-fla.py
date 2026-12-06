@@ -17,7 +17,29 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT = ROOT / "examples/old flash files"
+
+
+def resolve_default_corpus() -> Path:
+    local = ROOT / "examples/old flash files"
+    if local.is_dir():
+        return local
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            shared = Path(proc.stdout.strip()).parent / "examples/old flash files"
+            if shared.is_dir():
+                return shared
+    except OSError:
+        pass
+    return local
+
+
+DEFAULT = resolve_default_corpus()
 
 
 def main():
@@ -31,7 +53,9 @@ def main():
         sys.exit(f"No such folder: {args.folder}")
     if not args.no_build:
         subprocess.run(
-            ["cargo", "build", "--release", "-q", "-p", "neoflash-import"], cwd=ROOT, check=True
+            ["cargo", "build", "--locked", "--release", "-q", "-p", "neoflash-import"],
+            cwd=ROOT,
+            check=True,
         )
     binary = ROOT / "target/release/neoflash-import"
     sources = sorted(args.folder.rglob("*.fla"), key=lambda p: str(p).lower())

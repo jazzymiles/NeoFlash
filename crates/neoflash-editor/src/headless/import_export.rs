@@ -3109,18 +3109,6 @@ fn import_inputs_into_project(
     Ok((final_report, last_swc_link))
 }
 
-/// Legacy helper kept `pub(crate)` for unit tests calling `import_paths_with_neoflash_import`.
-#[allow(dead_code)]
-pub(crate) fn import_paths_with_neoflash_import(
-    inputs: &[PathBuf],
-) -> Result<(Project, ImportReport), CliError> {
-    if inputs.is_empty() {
-        return Err(CliError::usage("missing_input", "Missing input path"));
-    }
-    let (project, report, _) = import_inputs_standalone(inputs, &ImportTargetOptions::default())?;
-    Ok((project, report))
-}
-
 pub(crate) fn cmd_export<W1: Write, W2: Write>(
     args: &[String],
     format: OutputFormat,

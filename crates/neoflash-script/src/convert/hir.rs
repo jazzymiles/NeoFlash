@@ -305,15 +305,11 @@ pub(crate) fn sanitize_as_class_ident(raw: &str) -> String {
 #[derive(Clone, Debug)]
 pub(crate) struct StageChildInfo {
     pub(crate) hir_type: HirType,
-    #[allow(dead_code)]
-    pub(crate) symbol_kind: Option<SymbolKind>,
 }
 
 /// Linkage entry for `attachMovie("linkage", ...)` resolution.
 #[derive(Clone, Debug)]
 pub(crate) struct LinkageSymbolInfo {
-    #[allow(dead_code)]
-    pub(crate) symbol_id: String,
     pub(crate) symbol_kind: SymbolKind,
     pub(crate) class_name: String,
 }
@@ -362,7 +358,6 @@ impl ProjectStageIndex {
                 index.linkages.insert(
                     linkage.clone(),
                     LinkageSymbolInfo {
-                        symbol_id: sym.id.clone(),
                         symbol_kind: sym.kind,
                         class_name: cls,
                     },
@@ -390,7 +385,6 @@ impl ProjectStageIndex {
                             ElementKind::Text { .. } | ElementKind::TextBox { .. } => {
                                 StageChildInfo {
                                     hir_type: HirType::TextField,
-                                    symbol_kind: None,
                                 }
                             }
                             ElementKind::Instance { symbol_id, .. } => {
@@ -406,14 +400,10 @@ impl ProjectStageIndex {
                                 } else {
                                     HirType::MovieClip
                                 };
-                                StageChildInfo {
-                                    hir_type,
-                                    symbol_kind: eff_kind,
-                                }
+                                StageChildInfo { hir_type }
                             }
                             _ => StageChildInfo {
                                 hir_type: HirType::Sprite,
-                                symbol_kind: None,
                             },
                         };
                         children.entry(el.name.clone()).or_insert(info);
@@ -1684,6 +1674,7 @@ impl TypeEnv {
                 "&" | "|" | "^" | "<<" | ">>" => HirType::Int,
                 ">>>" => HirType::UInt,
                 "/" => HirType::Float,
+                "add" => HirType::String,
                 "+" => {
                     let lt = self.infer_expr(lhs, stage);
                     let rt = self.infer_expr(rhs, stage);
@@ -2967,10 +2958,12 @@ impl As1Canonicalizer {
 
     fn rewrite_expr(&mut self, expr: &mut Expr) {
         match expr {
-            Expr::Literal(_)
-            | Expr::RegExpLiteral(_, _)
-            | Expr::XmlLiteral(_, _)
-            | Expr::TypeValue(_, _) => {}
+            Expr::Literal(_) | Expr::RegExpLiteral(_, _) | Expr::TypeValue(_, _) => {}
+            Expr::XmlLiteral(_, args) => {
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+            }
             Expr::Name(name) => {
                 if let Some(canon) = self.lookup(name) {
                     *name = canon;

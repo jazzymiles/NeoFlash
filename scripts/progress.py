@@ -425,7 +425,24 @@ def main():
         reports(ROOT, categories, features, write=args.write_reports)
         # The Actions editor toolbox/code hints follow the declaration statuses.
         index = [sys.executable, str(ROOT / "scripts/editor-api-index.py")]
-        if args.write_reports and (ROOT / "docs/actionscript-reference/as3.json").exists():
+        ref_candidates = [
+            ROOT / "docs/actionscript-reference/as3.json",
+            ROOT / "target/actionscript-reference/docs/as3.json",
+        ]
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                common_root = Path(proc.stdout.strip()).parent
+                ref_candidates.append(common_root / "docs/actionscript-reference/as3.json")
+                ref_candidates.append(common_root / "target/actionscript-reference/docs/as3.json")
+        except OSError:
+            pass
+        if args.write_reports and any(p.exists() for p in ref_candidates):
             subprocess.run(index, check=True)
         else:
             subprocess.run([*index, "--check"], check=True)

@@ -257,6 +257,15 @@ fn parse_svg_color(raw: &str, opacity: f64) -> Option<Color> {
                 let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
                 return Some([r, g, b, a]);
             }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let ha = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                let comb_a =
+                    ((f64::from(ha) / 255.0) * opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                return Some([r, g, b, comb_a]);
+            }
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
                 let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -282,12 +291,26 @@ fn parse_svg_color(raw: &str, opacity: f64) -> Option<Color> {
             .filter(|p| !p.is_empty())
             .collect();
         if parts.len() >= 3 {
-            let r = parts[0].parse::<f64>().ok()?.clamp(0.0, 255.0) as u8;
-            let g = parts[1].parse::<f64>().ok()?.clamp(0.0, 255.0) as u8;
-            let b = parts[2].parse::<f64>().ok()?.clamp(0.0, 255.0) as u8;
+            let parse_chan = |raw: &str| -> Option<u8> {
+                if let Some(pct) = raw.strip_suffix('%') {
+                    let v = pct.parse::<f64>().ok()?;
+                    Some(((v.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8)
+                } else {
+                    Some(raw.parse::<f64>().ok()?.round().clamp(0.0, 255.0) as u8)
+                }
+            };
+            let r = parse_chan(parts[0])?;
+            let g = parse_chan(parts[1])?;
+            let b = parse_chan(parts[2])?;
             let alpha_mul = parts
                 .get(3)
-                .and_then(|v| v.parse::<f64>().ok())
+                .and_then(|v| {
+                    if let Some(pct) = v.strip_suffix('%') {
+                        pct.parse::<f64>().ok().map(|p| p / 100.0)
+                    } else {
+                        v.parse::<f64>().ok()
+                    }
+                })
                 .unwrap_or(1.0);
             let comb_a =
                 (alpha_mul.clamp(0.0, 1.0) * opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -401,9 +424,16 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
     let mut commands = Vec::new();
     let mut idx = 0usize;
     let mut cur_cmd = 'M';
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrevCurve {
+        None,
+        Cubic,
+        Quad,
+    }
     let (mut cx, mut cy) = (0.0, 0.0);
     let (mut start_x, mut start_y) = (0.0, 0.0);
     let (mut last_ctrl_x, mut last_ctrl_y) = (0.0, 0.0);
+    let mut prev_curve = PrevCurve::None;
 
     let next_f64 = |tokens: &[String], idx: &mut usize| -> Option<f64> {
         let tok = tokens.get(*idx)?;
@@ -428,6 +458,9 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 commands.push(PathCommand::Close);
                 cx = start_x;
                 cy = start_y;
+                last_ctrl_x = cx;
+                last_ctrl_y = cy;
+                prev_curve = PrevCurve::None;
                 continue;
             }
         }
@@ -450,6 +483,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 commands.push(PathCommand::MoveTo { x: cx, y: cy });
                 last_ctrl_x = cx;
                 last_ctrl_y = cy;
+                prev_curve = PrevCurve::None;
                 cur_cmd = if cur_cmd == 'm' { 'l' } else { 'L' };
             }
             'L' | 'l' => {
@@ -467,6 +501,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 commands.push(PathCommand::LineTo { x: cx, y: cy });
                 last_ctrl_x = cx;
                 last_ctrl_y = cy;
+                prev_curve = PrevCurve::None;
             }
             'H' | 'h' => {
                 let Some(x) = next_f64(&tokens, &mut idx) else {
@@ -476,6 +511,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 commands.push(PathCommand::LineTo { x: cx, y: cy });
                 last_ctrl_x = cx;
                 last_ctrl_y = cy;
+                prev_curve = PrevCurve::None;
             }
             'V' | 'v' => {
                 let Some(y) = next_f64(&tokens, &mut idx) else {
@@ -485,6 +521,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 commands.push(PathCommand::LineTo { x: cx, y: cy });
                 last_ctrl_x = cx;
                 last_ctrl_y = cy;
+                prev_curve = PrevCurve::None;
             }
             'C' | 'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
@@ -512,6 +549,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 });
                 last_ctrl_x = cx2;
                 last_ctrl_y = cy2;
+                prev_curve = PrevCurve::Cubic;
                 cx = nx;
                 cy = ny;
             }
@@ -524,8 +562,11 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 ) else {
                     break;
                 };
-                let cx1 = 2.0 * cx - last_ctrl_x;
-                let cy1 = 2.0 * cy - last_ctrl_y;
+                let (cx1, cy1) = if prev_curve == PrevCurve::Cubic {
+                    (2.0 * cx - last_ctrl_x, 2.0 * cy - last_ctrl_y)
+                } else {
+                    (cx, cy)
+                };
                 let (cx2, cy2, nx, ny) = if cur_cmd == 's' {
                     (cx + x2, cy + y2, cx + x, cy + y)
                 } else {
@@ -541,6 +582,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 });
                 last_ctrl_x = cx2;
                 last_ctrl_y = cy2;
+                prev_curve = PrevCurve::Cubic;
                 cx = nx;
                 cy = ny;
             }
@@ -566,6 +608,7 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 });
                 last_ctrl_x = ncx;
                 last_ctrl_y = ncy;
+                prev_curve = PrevCurve::Quad;
                 cx = nx;
                 cy = ny;
             }
@@ -574,8 +617,11 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 else {
                     break;
                 };
-                let ncx = 2.0 * cx - last_ctrl_x;
-                let ncy = 2.0 * cy - last_ctrl_y;
+                let (ncx, ncy) = if prev_curve == PrevCurve::Quad {
+                    (2.0 * cx - last_ctrl_x, 2.0 * cy - last_ctrl_y)
+                } else {
+                    (cx, cy)
+                };
                 let (nx, ny) = if cur_cmd == 't' {
                     (cx + x, cy + y)
                 } else {
@@ -589,10 +635,12 @@ fn parse_svg_path_data_bounded(d: &str, max_commands: usize) -> Vec<PathCommand>
                 });
                 last_ctrl_x = ncx;
                 last_ctrl_y = ncy;
+                prev_curve = PrevCurve::Quad;
                 cx = nx;
                 cy = ny;
             }
             'A' | 'a' => {
+                prev_curve = PrevCurve::None;
                 let (Some(rx), Some(ry), Some(rot), Some(large), Some(sweep), Some(x), Some(y)) = (
                     next_f64(&tokens, &mut idx),
                     next_f64(&tokens, &mut idx),

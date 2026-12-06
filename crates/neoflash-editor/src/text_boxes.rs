@@ -427,7 +427,6 @@ impl crate::app::Editor {
         }
 
         // Row 3: Size (pt) + Letter spacing (px) in 2 columns.
-        let min_leading = (-format.size * 1.2 + 0.1).max(-10000.);
         let (size_response, spacing_response) = two_column_row(
             ui,
             |ui, width| {
@@ -457,7 +456,6 @@ impl crate::app::Editor {
         }
         changes.note(size_response);
         changes.note(spacing_response);
-        let _ = min_leading;
 
         // Row 4: Color swatch/hex/alpha + Highlight optional color swatch + Auto kern on 1 compact row.
         let mut rgba = [
@@ -2150,11 +2148,7 @@ impl crate::app::Editor {
                         .last()
                         .map(|l| l.y + l.height)
                         .unwrap_or(state.format.size);
-                    let target_w = if state.word_wrap && state.multiline {
-                        old_width.max(4.0)
-                    } else {
-                        (natural_w + 4.0).max(8.0)
-                    };
+                    let target_w = (natural_w + 4.0).max(8.0);
                     let target_h = (natural_h + 4.0).max(state.format.size + 4.0);
                     match normalized.as_str() {
                         "center" => {

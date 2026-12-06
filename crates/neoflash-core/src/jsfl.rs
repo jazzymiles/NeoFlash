@@ -1115,6 +1115,7 @@ impl<'a> JsflVm<'a> {
                 Err(diag) => {
                     // Fuel/step/heap/mutation limits are non-catchable sandbox traps!
                     if diag.message.contains("exceeded step limit")
+                        || diag.message.contains("exceeded call depth limit")
                         || diag.message.contains("exceeded heap allocation limit")
                         || diag.message.contains("exceeded mutation limit")
                         || diag.message.contains("exceeded maximum trace lines")
@@ -1551,16 +1552,53 @@ impl<'a> JsflVm<'a> {
                     .first()
                     .map(JsflValue::to_display_string)
                     .unwrap_or_default();
-                let radix = args
-                    .get(1)
-                    .and_then(JsflValue::as_number)
-                    .map(|n| n as u32)
-                    .unwrap_or(10)
-                    .clamp(2, 36);
-                let val = i64::from_str_radix(s.trim(), radix)
-                    .map(|v| v as f64)
-                    .unwrap_or(f64::NAN);
-                return Ok(JsflValue::Number(val));
+                let raw_radix = args.get(1).and_then(JsflValue::as_number).map(|n| n as i64);
+                if let Some(r) = raw_radix
+                    && r != 0
+                    && !(2..=36).contains(&r)
+                {
+                    return Ok(JsflValue::Number(f64::NAN));
+                }
+                let trimmed = s.trim_start();
+                let (sign, rest) = if let Some(after) = trimmed.strip_prefix('-') {
+                    (-1.0, after)
+                } else if let Some(after) = trimmed.strip_prefix('+') {
+                    (1.0, after)
+                } else {
+                    (1.0, trimmed)
+                };
+                let (radix, body) = match raw_radix.unwrap_or(0) {
+                    0 => {
+                        if let Some(hex) =
+                            rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"))
+                        {
+                            (16u32, hex)
+                        } else {
+                            (10u32, rest)
+                        }
+                    }
+                    16 => (
+                        16u32,
+                        rest.strip_prefix("0x")
+                            .or_else(|| rest.strip_prefix("0X"))
+                            .unwrap_or(rest),
+                    ),
+                    r => (r as u32, rest),
+                };
+                let prefix_len = body
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_digit(radix))
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if prefix_len == 0 {
+                    return Ok(JsflValue::Number(f64::NAN));
+                }
+                let mut acc = 0.0_f64;
+                for ch in body[..prefix_len].chars() {
+                    acc = acc * f64::from(radix) + f64::from(ch.to_digit(radix).unwrap_or(0));
+                }
+                return Ok(JsflValue::Number(sign * acc));
             }
             "parseFloat" => {
                 let s = args

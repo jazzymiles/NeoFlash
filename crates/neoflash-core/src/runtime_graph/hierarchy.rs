@@ -163,7 +163,7 @@ impl Player {
         if player.authored_snapshot(project).masks.iter().any(|mask| {
             mask.sources
                 .iter()
-                .chain(&mask.targets)
+                .chain(mask.target_groups.iter().flat_map(|(_, paths)| paths))
                 .any(|member| member.starts_with(path) || path.starts_with(member))
         }) {
             return Err(error(

@@ -611,8 +611,7 @@ function __nfBuildVariants(compiledInfo, nativeFlags) {
             const takeYes = ((mask >> (conditionals.length - 1 - i)) & 1) === 1;
             if (takeYes) {
                 const noDummy = __nfDummyCaptures(noBranch, __nfCollectNamedCaptures(yesBranch));
-                replacements[i] = noDummy ? '(?:' + yesBranch + '|(?!)(' + noDummy.slice(1) + ')' : '(?:' + yesBranch + ')';
-                if (noDummy) replacements[i] = '(?:' + yesBranch + '|(?!)' + noDummy + ')';
+                replacements[i] = noDummy ? '(?:' + yesBranch + '|(?!)' + noDummy + ')' : '(?:' + yesBranch + ')';
             } else {
                 const yesDummy = __nfDummyCaptures(yesBranch, __nfCollectNamedCaptures(noBranch));
                 replacements[i] = yesDummy ? '(?:(?!)' + yesDummy + '|' + noBranch + ')' : '(?:' + noBranch + ')';

@@ -679,3 +679,75 @@ fn t267_os_csprng_salt_nonce_uniqueness_distribution_and_custom_provider_injecti
     let (s2, n2) = generate_sql_salt_and_nonce(&key, 0, 64);
     assert_ne!((s1, n1), (s2, n2));
 }
+
+#[test]
+fn t517_sql_implicit_savepoint_flush_rename_metadata_multiline_view_and_i64_min_safety() {
+    let mut rt = AirRuntime::new("AIR SQL Edge Cases", 640, 480, &[], 1000.0).unwrap();
+    let cid = rt
+        .sql_open(Some("app-storage:/sp.db"), "create", false, 1024, 1000.0)
+        .unwrap();
+    rt.sql_execute_json(
+        cid,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER)",
+        "{}",
+        1001.0,
+    )
+    .unwrap();
+    rt.sql_execute_json(
+        cid,
+        "CREATE INDEX idx_items_val ON items(val)",
+        "{}",
+        1002.0,
+    )
+    .unwrap();
+
+    // 1. Savepoint without explicit BEGIN must flush committed changes to VFS on RELEASE.
+    rt.sql_set_savepoint(cid, Some("sp1")).unwrap();
+    rt.sql_execute_json(
+        cid,
+        "INSERT INTO items (id, val) VALUES (1, -9223372036854775808)",
+        "{}",
+        1003.0,
+    )
+    .unwrap();
+    rt.sql_release_savepoint(cid, Some("sp1"), 1004.0).unwrap();
+    rt.sql_execute_json(
+        cid,
+        "ALTER TABLE items RENAME TO renamed_items",
+        "{}",
+        1005.0,
+    )
+    .unwrap();
+    rt.sql_execute_json(
+        cid,
+        "CREATE VIEW v_items\nAS\nSELECT id, val FROM renamed_items",
+        "{}",
+        1006.0,
+    )
+    .unwrap();
+    rt.sql_close(cid).unwrap();
+
+    let ro = rt
+        .sql_open(Some("app-storage:/sp.db"), "read", false, 1024, 1010.0)
+        .unwrap();
+    let schema: serde_json::Value = serde_json::from_str(
+        &rt.sql_load_schema_json(ro, None, None, "main", false)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(schema["indices"][0]["table"], "renamed_items");
+
+    let res: serde_json::Value = serde_json::from_str(
+        &rt.sql_execute_json(
+            ro,
+            "SELECT -val AS neg_v, val / -1 AS div_v, val % -1 AS mod_v, ABS(val) AS abs_v FROM v_items ORDER BY -9223372036854775808",
+            "{}",
+            1011.0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(res["rows"][0][2]["v"], 0);
+    rt.sql_close(ro).unwrap();
+}

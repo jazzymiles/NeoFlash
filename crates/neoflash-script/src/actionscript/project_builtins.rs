@@ -495,7 +495,6 @@ pub(crate) const BUILTINS: &[&str] = &[
     "flash.display.ShaderJob",
     "flash.display.GraphicsShaderFill",
     "flash.display.Stage3D",
-    "flash.filters.ShaderFilter",
     "flash.display3D.Context3D",
     "flash.display3D.Context3DBlendFactor",
     "flash.display3D.Context3DBufferUsage",

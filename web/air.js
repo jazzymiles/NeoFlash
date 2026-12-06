@@ -2202,7 +2202,7 @@
 
     function notifyResponderResult(responder, payload) {
       if (!responder) return false;
-      const fn = responder.__nfResult || responder.result;
+      const fn = responder.__nfResult || responder._result || responder.result;
       if (typeof fn === 'function') {
         fn.call(responder, payload);
         return true;
@@ -2212,7 +2212,7 @@
 
     function notifyResponderStatus(responder, err) {
       if (!responder) return false;
-      const fn = responder.__nfStatus || responder.status;
+      const fn = responder.__nfStatus || responder._status || responder.status;
       if (typeof fn === 'function') {
         fn.call(responder, err);
         return true;

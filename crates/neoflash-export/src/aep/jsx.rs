@@ -100,6 +100,25 @@ pub(super) fn render_extendscript_jsx(
     js.push_str("      for (var i = 0; i < keys.length; i++) {\n");
     js.push_str("        prop.setValueAtTime(keys[i][0] / fps, vec(keys[i][1]));\n");
     js.push_str("      }\n");
+    js.push_str("      for (var j = 0; j < keys.length; j++) {\n");
+    js.push_str("        var idx = j + 1;\n");
+    js.push_str("        var ke = keys[j];\n");
+    js.push_str("        if (ke[4]) {\n");
+    js.push_str(
+        "          try { prop.setInterpolationTypeAtKey(idx, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.HOLD); } catch (_) {}\n",
+    );
+    js.push_str("        } else if (ke.length >= 4) {\n");
+    js.push_str(
+        "          var easeIn = new KeyframeEase(0, Math.max(0.1, Math.min(100, ke[2])));\n",
+    );
+    js.push_str(
+        "          var easeOut = new KeyframeEase(0, Math.max(0.1, Math.min(100, ke[3])));\n",
+    );
+    js.push_str(
+        "          try { prop.setTemporalEaseAtKey(idx, is3D ? [easeIn, easeIn, easeIn] : [easeIn, easeIn], is3D ? [easeOut, easeOut, easeOut] : [easeOut, easeOut]); } catch (_) {}\n",
+    );
+    js.push_str("        }\n");
+    js.push_str("      }\n");
     js.push_str("    }\n");
     js.push_str("    function makeShape(verts, ins, outs, closed) {\n");
     js.push_str("      var s = new Shape();\n");
@@ -160,12 +179,6 @@ pub(super) fn render_extendscript_jsx(
             );
         }
         for g in &comp.guides {
-            let ori = if g.horizontal {
-                " Horizontal "
-            } else {
-                " Vertical "
-            };
-            let _ = ori;
             let _ = writeln!(
                 js,
                 "      try {{ comp.addGuide({}, {:.3}); }} catch (_) {{}}",

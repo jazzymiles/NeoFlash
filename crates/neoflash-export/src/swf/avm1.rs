@@ -2012,7 +2012,6 @@ fn avm1_compile_stmt_with_flow(
                     get_parent(out)?;
                     avm1_push_string(out, segs[depth])?;
                     out.push(0x4e); // GetMember (_global...pkg)
-                    out.push(0x12); // Not
                     let mut init_pkg = Vec::new();
                     get_parent(&mut init_pkg)?;
                     avm1_push_string(&mut init_pkg, segs[depth])?;
@@ -2021,11 +2020,6 @@ fn avm1_compile_stmt_with_flow(
                     init_pkg.push(0x4f); // SetMember
                     let skip_len = i16::try_from(init_pkg.len())
                         .map_err(|_| "AVM1 package init jump overflow".to_owned())?;
-                    out.push(0x9d); // If (!exists) -> execute init_pkg, so invert: Not again!
-                    // Wait: If jumps when top of stack is truthy! We want to SKIP init_pkg when pkg EXISTS!
-                    // Above we pushed `!pkg`; let's remove `0x12` (Not) so `If (pkg)` skips `init_pkg`!
-                    out.pop(); // pop the 0x9d
-                    out.pop(); // pop the 0x12 (Not) -> top of stack is `Boolean(pkg)`!
                     out.push(0x9d); // ActionIf: jump over `init_pkg` if `pkg` already exists!
                     out.extend_from_slice(&2u16.to_le_bytes());
                     out.extend_from_slice(&skip_len.to_le_bytes());

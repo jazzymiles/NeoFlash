@@ -15,11 +15,39 @@ Signatures come from docs/actionscript-reference/*.json when that local snapshot
 import argparse
 import collections
 import json
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / "docs/progress/actionscript-catalog.json"
-REFERENCE = ROOT / "docs/actionscript-reference"
+REFERENCE_FILES = ["as2.json", "as2-components.json", "as2-components-supplement.json", "as3.json"]
+
+
+def resolve_reference_dir():
+    candidates = [
+        ROOT / "docs/actionscript-reference",
+        ROOT / "target/actionscript-reference/docs",
+    ]
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common_root = Path(proc.stdout.strip()).parent
+            candidates.append(common_root / "docs/actionscript-reference")
+            candidates.append(common_root / "target/actionscript-reference/docs")
+    except OSError:
+        pass
+    for candidate in candidates:
+        if all((candidate / name).exists() for name in REFERENCE_FILES):
+            return candidate
+    return candidates[0]
+
+
+REFERENCE = resolve_reference_dir()
 PRIORITIES = ROOT / "docs/progress/as3-priorities.json"
 ORDER = {"missing": 0, "needs_review": 1, "partial": 2, "implemented_subset": 3}
 SHORT = {"missing": "MISS", "needs_review": "REVW", "partial": "PART", "implemented_subset": "SUBS"}

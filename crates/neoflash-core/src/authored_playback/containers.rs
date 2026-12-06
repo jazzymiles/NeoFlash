@@ -683,11 +683,8 @@ pub(super) fn mutate_preview_container(
 }
 
 pub(super) fn split_top_level_colon(entry: &str) -> Option<(&str, &str)> {
-    let parts = split_top_level_op(entry, ":");
-    if parts.len() >= 2 {
-        let colon_pos = entry.find(':')?;
-        let _ = colon_pos;
-        // Rejoin rhs in case value contains ternary `:` by splitting only at the first top-level `:`
+    // Split at the first top-level `:` so ternary `:` inside rhs values stays intact.
+    {
         let bytes = entry.as_bytes();
         let mut i = 0;
         let mut in_s = false;

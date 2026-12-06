@@ -1480,6 +1480,7 @@ impl Stage3dArena {
             depth_compare,
             fill_mode,
             scissor,
+            stencil_face,
             stencil_compare,
             stencil_both_pass,
             stencil_depth_fail,
@@ -1618,124 +1619,143 @@ impl Stage3dArena {
             };
 
             let mut shaded_fragments = 0usize;
-            let mut commit_fragment =
-                |idx: usize, src_raw: [f32; 4], pz: f32| -> Result<(), Fte3dError> {
-                    shaded_fragments += 1;
-                    if shaded_fragments > MAX_STAGE3D_SHADED_FRAGMENTS {
-                        return Err(Fte3dError::Range(
-                            "Stage3D drawTriangles exceeded per-draw fragment budget.".into(),
-                        ));
-                    }
-                    let src = [
-                        src_raw[0].clamp(0.0, 1.0),
-                        src_raw[1].clamp(0.0, 1.0),
-                        src_raw[2].clamp(0.0, 1.0),
-                        src_raw[3].clamp(0.0, 1.0),
-                    ];
-                    if let Some((_, _, has_ds, _, _)) = active_rtt {
-                        if has_ds
-                            && let Some(rtt_state) = rtt.as_mut()
-                            && idx < rtt_state.depth.len()
-                        {
-                            let st_cur = rtt_state.stencil[idx];
-                            let st_pass = compare_stencil(
+            let mut commit_fragment = |idx: usize,
+                                       src_raw: [f32; 4],
+                                       pz: f32,
+                                       is_front: bool|
+             -> Result<(), Fte3dError> {
+                shaded_fragments += 1;
+                if shaded_fragments > MAX_STAGE3D_SHADED_FRAGMENTS {
+                    return Err(Fte3dError::Range(
+                        "Stage3D drawTriangles exceeded per-draw fragment budget.".into(),
+                    ));
+                }
+                let stencil_active = match stencil_face.as_str() {
+                    "none" => false,
+                    "front" => is_front,
+                    "back" => !is_front,
+                    _ => true,
+                };
+                let src = [
+                    src_raw[0].clamp(0.0, 1.0),
+                    src_raw[1].clamp(0.0, 1.0),
+                    src_raw[2].clamp(0.0, 1.0),
+                    src_raw[3].clamp(0.0, 1.0),
+                ];
+                if let Some((_, _, has_ds, _, _)) = active_rtt {
+                    if has_ds
+                        && let Some(rtt_state) = rtt.as_mut()
+                        && idx < rtt_state.depth.len()
+                    {
+                        let st_cur = rtt_state.stencil[idx];
+                        let st_pass = !stencil_active
+                            || compare_stencil(
                                 stencil_compare,
                                 stencil_ref_val,
                                 st_cur,
                                 stencil_read_mask_val,
                             );
-                            let dp_pass = compare_pass(depth_compare, pz, rtt_state.depth[idx]);
-                            if !st_pass {
-                                rtt_state.stencil[idx] = apply_stencil_op(
-                                    stencil_pass_fail,
-                                    st_cur,
-                                    stencil_ref_val,
-                                    stencil_write_mask_val,
-                                );
-                                return Ok(());
-                            }
-                            if !dp_pass {
+                        let dp_pass = compare_pass(depth_compare, pz, rtt_state.depth[idx]);
+                        if !st_pass {
+                            rtt_state.stencil[idx] = apply_stencil_op(
+                                stencil_pass_fail,
+                                st_cur,
+                                stencil_ref_val,
+                                stencil_write_mask_val,
+                            );
+                            return Ok(());
+                        }
+                        if !dp_pass {
+                            if stencil_active {
                                 rtt_state.stencil[idx] = apply_stencil_op(
                                     stencil_depth_fail,
                                     st_cur,
                                     stencil_ref_val,
                                     stencil_write_mask_val,
                                 );
-                                return Ok(());
                             }
+                            return Ok(());
+                        }
+                        if stencil_active {
                             rtt_state.stencil[idx] = apply_stencil_op(
                                 stencil_both_pass,
                                 st_cur,
                                 stencil_ref_val,
                                 stencil_write_mask_val,
                             );
-                            if depth_mask_val {
-                                rtt_state.depth[idx] = pz;
-                            }
                         }
-                        let off = idx * 4;
-                        if let Some(buf) = rtt_color_buf.as_mut()
-                            && off + 4 <= buf.len()
-                        {
-                            blend_pixel(
-                                &mut buf[off..off + 4],
-                                src,
-                                blend_src,
-                                blend_dst,
-                                color_mask_val,
-                            );
+                        if depth_mask_val {
+                            rtt_state.depth[idx] = pz;
                         }
-                    } else {
-                        if enable_ds && idx < depth_buffer.len() {
-                            let st_cur = stencil_buffer[idx];
-                            let st_pass = compare_stencil(
+                    }
+                    let off = idx * 4;
+                    if let Some(buf) = rtt_color_buf.as_mut()
+                        && off + 4 <= buf.len()
+                    {
+                        blend_pixel(
+                            &mut buf[off..off + 4],
+                            src,
+                            blend_src,
+                            blend_dst,
+                            color_mask_val,
+                        );
+                    }
+                } else {
+                    if enable_ds && idx < depth_buffer.len() {
+                        let st_cur = stencil_buffer[idx];
+                        let st_pass = !stencil_active
+                            || compare_stencil(
                                 stencil_compare,
                                 stencil_ref_val,
                                 st_cur,
                                 stencil_read_mask_val,
                             );
-                            let dp_pass = compare_pass(depth_compare, pz, depth_buffer[idx]);
-                            if !st_pass {
-                                stencil_buffer[idx] = apply_stencil_op(
-                                    stencil_pass_fail,
-                                    st_cur,
-                                    stencil_ref_val,
-                                    stencil_write_mask_val,
-                                );
-                                return Ok(());
-                            }
-                            if !dp_pass {
+                        let dp_pass = compare_pass(depth_compare, pz, depth_buffer[idx]);
+                        if !st_pass {
+                            stencil_buffer[idx] = apply_stencil_op(
+                                stencil_pass_fail,
+                                st_cur,
+                                stencil_ref_val,
+                                stencil_write_mask_val,
+                            );
+                            return Ok(());
+                        }
+                        if !dp_pass {
+                            if stencil_active {
                                 stencil_buffer[idx] = apply_stencil_op(
                                     stencil_depth_fail,
                                     st_cur,
                                     stencil_ref_val,
                                     stencil_write_mask_val,
                                 );
-                                return Ok(());
                             }
+                            return Ok(());
+                        }
+                        if stencil_active {
                             stencil_buffer[idx] = apply_stencil_op(
                                 stencil_both_pass,
                                 st_cur,
                                 stencil_ref_val,
                                 stencil_write_mask_val,
                             );
-                            if depth_mask_val {
-                                depth_buffer[idx] = pz;
-                            }
                         }
-                        let off = idx * 4;
-                        if off + 4 <= color_buffer.len() {
-                            blend_pixel(
-                                &mut color_buffer[off..off + 4],
-                                src,
-                                blend_src,
-                                blend_dst,
-                                color_mask_val,
-                            );
+                        if depth_mask_val {
+                            depth_buffer[idx] = pz;
                         }
                     }
-                    Ok(())
-                };
+                    let off = idx * 4;
+                    if off + 4 <= color_buffer.len() {
+                        blend_pixel(
+                            &mut color_buffer[off..off + 4],
+                            src,
+                            blend_src,
+                            blend_dst,
+                            color_mask_val,
+                        );
+                    }
+                }
+                Ok(())
+            };
 
             for tri in indices.chunks_exact(3) {
                 let a0 = fetch_vertex_attrs(tri[0] as usize);
@@ -1794,7 +1814,7 @@ impl Stage3dArena {
                             }
                             if let Some(col) = eval_frag(&mut vars) {
                                 let idx = (py as usize) * (target_w as usize) + (px as usize);
-                                commit_fragment(idx, col, pz)?;
+                                commit_fragment(idx, col, pz, is_front)?;
                             }
                         }
                     }
@@ -1840,7 +1860,7 @@ impl Stage3dArena {
                         }
                         if let Some(col) = eval_frag(&mut vars) {
                             let idx = (py as usize) * (target_w as usize) + (px as usize);
-                            commit_fragment(idx, col, pz)?;
+                            commit_fragment(idx, col, pz, is_front)?;
                         }
                     }
                 }

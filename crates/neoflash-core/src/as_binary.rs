@@ -541,9 +541,7 @@ fn lzma_compress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, BinaryError> {
                     while l < max_len && bytes[pos + l] == bytes[pos - d + l] {
                         l += 1;
                     }
-                    if (rep_idx == 0 && l >= 1 && best_rep_len == 0 && l >= 2)
-                        || (l >= 2 && l > best_rep_len)
-                    {
+                    if l >= 2 && l > best_rep_len {
                         best_rep_len = l;
                         best_rep = Some(rep_idx);
                     }

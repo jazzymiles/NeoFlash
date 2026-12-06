@@ -69,17 +69,9 @@ impl NativeDockWindow {
     }
 }
 
-/// Frontmost native content rectangle under a desktop point. `None` means the
-/// platform cannot answer; `Some(None)` means desktop or another application.
-/// This prevents a drop from going through a floating window into the root.
-#[allow(dead_code)]
-pub fn front_window_at(position: eframe::egui::Pos2) -> Option<Option<eframe::egui::Rect>> {
-    front_dock_window_at(position, None, &[], false).map(|window| window.map(|found| found.rect()))
-}
-
-/// Like [`front_window_at`], but distinguishes the root NeoFlash window from floating panels and
-/// skips a floating panel window that is currently being dragged in its entirety so the receiving
-/// window underneath it can accept dock drops.
+/// Frontmost NeoFlash window under a desktop point, distinguishing the root window from floating
+/// panels and skipping a floating panel window that is currently being dragged in its entirety so
+/// the receiving window underneath it can accept dock drops.
 #[cfg(all(target_os = "macos", not(test)))]
 pub fn front_dock_window_at(
     position: eframe::egui::Pos2,

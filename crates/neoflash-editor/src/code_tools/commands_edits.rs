@@ -20,7 +20,6 @@ pub(crate) enum CodeCommand {
         import: Option<String>,
     },
     /// Apply a compiler `QuickFix` replacement at its byte span.
-    #[allow(dead_code)]
     ApplyQuickFix(neoflash_script::QuickFix),
 }
 

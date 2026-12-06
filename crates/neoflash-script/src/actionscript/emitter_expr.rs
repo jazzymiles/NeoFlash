@@ -633,12 +633,7 @@ impl Emitter<'_> {
                     && !self.analysis.context.types.contains_key(name)
                     && (matches!(
                         name.as_str(),
-                        "duplicateMovieClip"
-                            | "removeMovieClip"
-                            | "startDrag"
-                            | "stopDrag"
-                            | "loadVariables"
-                            | "loadVariablesNum"
+                        "duplicateMovieClip" | "removeMovieClip" | "startDrag" | "stopDrag"
                     ) || is_as2_frame_global(name))
                     && match name.as_str() {
                         "duplicateMovieClip" => args.len() >= 3 || self.with_targets.is_empty(),
@@ -668,34 +663,6 @@ impl Emitter<'_> {
                             .map(|arg| self.expression(arg))
                             .collect::<Vec<_>>()
                             .join(",")
-                    );
-                }
-                if !self.as3
-                    && let Expr::Name(name) = callee.as_ref()
-                    && matches!(name.as_str(), "loadVariables" | "loadVariablesNum")
-                    && self.analysis.resolve(self.scope, name).is_none()
-                {
-                    return format!(
-                        "__nfLegacy.{name}.call({}, {})",
-                        self.legacy_receiver(),
-                        args.iter()
-                            .map(|arg| self.expression(arg))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-                if !self.as3
-                    && let Expr::Name(name) = callee.as_ref()
-                    && is_as2_frame_global(name)
-                    && self.analysis.resolve(self.scope, name).is_none()
-                    && !self.analysis.context.types.contains_key(name)
-                {
-                    return format!(
-                        "__nfLegacy.{name}.call({}{})",
-                        self.legacy_receiver(),
-                        args.iter()
-                            .map(|arg| format!(", {}", self.expression(arg)))
-                            .collect::<String>()
                     );
                 }
                 if let Some(name) = ast::qualified_expr_name(callee)

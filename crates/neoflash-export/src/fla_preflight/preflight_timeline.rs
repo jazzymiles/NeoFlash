@@ -13,13 +13,10 @@ pub(super) fn classify_script_language(
 ) {
     match lang {
         ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
+            let _ = profile;
             *has_avm1 = true;
-            let disp = if matches!(profile, FlaTargetProfile::AnimateCC) {
-                // Animate CC can still open XFL with AS2 frame/object scripts (with PublishSettings ActionScriptVersion=2)
-                FlaFeatureDisposition::Exact
-            } else {
-                FlaFeatureDisposition::Exact
-            };
+            // Animate CC can still open XFL with AS2 frame/object scripts (with PublishSettings ActionScriptVersion=2)
+            let disp = FlaFeatureDisposition::Exact;
             report.push(
                 "script_avm1",
                 FlaFeatureCategory::Scripts,

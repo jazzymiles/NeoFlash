@@ -74,13 +74,22 @@ pub(super) fn tokenize(file: &str, src: &str) -> Result<Vec<Token>, JsflDiagnost
             i += 1;
             continue;
         }
+        if c == '\r' {
+            line += 1;
+            col = 1;
+            i += 1;
+            if i < chars.len() && chars[i] == '\n' {
+                i += 1;
+            }
+            continue;
+        }
         if c.is_whitespace() {
             col += 1;
             i += 1;
             continue;
         }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
                 i += 1;
                 col += 1;
             }
@@ -100,6 +109,12 @@ pub(super) fn tokenize(file: &str, src: &str) -> Result<Vec<Token>, JsflDiagnost
                 if chars[i] == '\n' {
                     line += 1;
                     col = 1;
+                } else if chars[i] == '\r' {
+                    line += 1;
+                    col = 1;
+                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                        i += 1;
+                    }
                 } else {
                     col += 1;
                 }

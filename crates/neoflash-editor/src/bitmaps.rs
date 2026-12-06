@@ -372,12 +372,7 @@ pub(crate) fn has_bitmap_properties_dialog(ctx: &egui::Context) -> bool {
         .is_some()
 }
 
-#[allow(dead_code)]
-pub(crate) fn bitmap_properties_draft(ctx: &egui::Context) -> Option<BitmapPropertiesDraft> {
-    ctx.data(|d| d.get_temp::<BitmapPropertiesDraft>(bitmap_draft_id()))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn update_bitmap_properties_draft(
     ctx: &egui::Context,
     f: impl FnOnce(&mut BitmapPropertiesDraft),

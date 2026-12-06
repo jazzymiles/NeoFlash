@@ -113,39 +113,6 @@ impl Editor {
             .cloned()
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn set_extended_accessibility(&mut self, mut ext: ExtendedAccessibility) {
-        if !self.selected_editable() {
-            return;
-        }
-        let Some(target) = self.selection.single().cloned() else {
-            return;
-        };
-        ext.element_id = target.element.clone();
-        self.finish_edits();
-        self.select_single_id(target.element.clone());
-        self.set_playing(false);
-        let frame = self.frame;
-        self.transact(|editor| {
-            editor.ensure_selected_key();
-            if let Some(layer) = editor
-                .symbol_mut()
-                .timeline
-                .layers
-                .iter_mut()
-                .find(|l| l.id == target.layer)
-                && let Some(key_idx) = layer.keyframes.iter().rposition(|k| k.frame <= frame)
-            {
-                let list = &mut layer.keyframes[key_idx].extended_accessibility;
-                list.retain(|item| item.element_id != target.element);
-                if !ext.is_default() {
-                    list.push(ext.clone());
-                }
-            }
-            editor.project.upgrade_format_for_features();
-        });
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_accessibility_aria_bindings(
         &mut self,

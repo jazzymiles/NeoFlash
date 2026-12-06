@@ -321,6 +321,7 @@ impl<'a> JsflVm<'a> {
                                     stroke_width: *stroke_width,
                                 };
                                 broken.merge = true;
+                                broken.transform.primitive = None;
                                 new_selection.push(broken.id.clone());
                                 new_elements.push(broken);
                             }
@@ -345,6 +346,7 @@ impl<'a> JsflVm<'a> {
                                     stroke_width: *stroke_width,
                                 };
                                 broken.merge = true;
+                                broken.transform.primitive = None;
                                 new_selection.push(broken.id.clone());
                                 new_elements.push(broken);
                             }

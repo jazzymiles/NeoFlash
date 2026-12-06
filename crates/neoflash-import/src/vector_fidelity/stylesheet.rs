@@ -76,6 +76,10 @@ impl<'a> SvgStyles<'a> {
                 | "stroke-opacity"
                 | "font-size"
                 | "font-family"
+                | "font-weight"
+                | "font-style"
+                | "text-anchor"
+                | "clip-rule"
         );
         for n in node.ancestors().filter(Node::is_element) {
             if let Some(s) = self

@@ -36,7 +36,7 @@ use neoflash_import::{
 };
 use std::io::{Cursor, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FUZZ_SEED: u64 = 0x4E46_3437_3200;
@@ -1764,6 +1764,3 @@ showpage
         "expected >= 450 cases in family 6, got {cases}"
     );
 }
-
-#[allow(dead_code)]
-fn _keep_path_import_check(_: &Path) {}

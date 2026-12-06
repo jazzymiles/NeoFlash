@@ -40,19 +40,11 @@ pub(super) fn detect_raster_magic(bytes: &[u8]) -> DetectedRaster {
 }
 
 fn encode_png_rgba(img: &neoflash_core::DecodedImage) -> Result<Vec<u8>, ExportError> {
-    let mut buf = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut buf)
-        .write_image(&img.rgba, img.width, img.height, ExtendedColorType::Rgba8)
-        .map_err(|e| ExportError::Options(format!("Failed to encode PNG bitmap: {e}")))?;
-    Ok(buf)
+    crate::bitmap_encode::encode_rgba_png(&img.rgba, img.width, img.height)
 }
 
 fn encode_webp_rgba(img: &neoflash_core::DecodedImage) -> Result<Vec<u8>, ExportError> {
-    let mut buf = Vec::new();
-    image::codecs::webp::WebPEncoder::new_lossless(&mut buf)
-        .encode(&img.rgba, img.width, img.height, ExtendedColorType::Rgba8)
-        .map_err(|e| ExportError::Options(format!("Failed to encode WebP bitmap: {e}")))?;
-    Ok(buf)
+    crate::bitmap_encode::encode_rgba_webp_lossless(&img.rgba, img.width, img.height)
 }
 
 fn encode_jpeg_composited(
@@ -221,16 +213,25 @@ impl<'a> LottieBuilder<'a> {
             return None;
         }
         let unit = self.project.resource(&sound.resource)?;
-        if !matches!(unit.media_type.as_str(), "audio/wav" | "audio/mpeg")
-            || unit.data_base64.is_empty()
-        {
+        if unit.data_base64.is_empty() {
             return None;
         }
+        let canonical_mime = if unit.media_type.eq_ignore_ascii_case("audio/wav")
+            || unit.media_type.eq_ignore_ascii_case("audio/x-wav")
+        {
+            "audio/wav"
+        } else if unit.media_type.eq_ignore_ascii_case("audio/mpeg")
+            || unit.media_type.eq_ignore_ascii_case("audio/mp3")
+        {
+            "audio/mpeg"
+        } else {
+            return None;
+        };
         let id = if let Some(id) = self.audio_ids.get(&unit.id) {
             id.clone()
         } else {
             let id = self.alloc_unique_asset_id("audio_", &unit.id);
-            self.assets.push(json!({"id":id,"t":2,"e":1,"u":"","p":format!("data:{};base64,{}",unit.media_type,unit.data_base64)}));
+            self.assets.push(json!({"id":id,"t":2,"e":1,"u":"","p":format!("data:{canonical_mime};base64,{}",unit.data_base64)}));
             self.audio_ids.insert(unit.id.clone(), id.clone());
             id
         };

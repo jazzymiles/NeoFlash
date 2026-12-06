@@ -415,16 +415,7 @@ pub fn decode_jxr_to_rgba(bytes: &[u8]) -> Result<DecodedImage, BitmapError> {
 
     if container.is_premultiplied {
         for px in decoded.rgba.as_chunks_mut::<4>().0 {
-            let a = u32::from(px[3]);
-            if a == 0 {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-            } else if a < 255 {
-                px[0] = ((u32::from(px[0]) * 255 + a / 2) / a).min(255) as u8;
-                px[1] = ((u32::from(px[1]) * 255 + a / 2) / a).min(255) as u8;
-                px[2] = ((u32::from(px[2]) * 255 + a / 2) / a).min(255) as u8;
-            }
+            *px = super::super::straight(px);
         }
     }
 

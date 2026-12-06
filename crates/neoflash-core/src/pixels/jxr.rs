@@ -234,7 +234,6 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub use self::container::{
-    decode_jxr_to_rgba, encode_jxr_argb, encode_jxr_with_alpha_mode, jxr_dimensions,
-};
+#[cfg(test)]
+pub use self::container::encode_jxr_with_alpha_mode;
+pub use self::container::{decode_jxr_to_rgba, encode_jxr_argb, jxr_dimensions};

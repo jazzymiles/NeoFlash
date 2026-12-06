@@ -115,7 +115,7 @@ impl Editor {
             })
             .collect();
         let standalone_session = self.is_standalone_script_session();
-        let mut breakpoint_lines: Vec<usize> = if standalone_session {
+        let breakpoint_lines: Vec<usize> = if standalone_session {
             Vec::new()
         } else {
             let mut bps: Vec<usize> = self
@@ -138,7 +138,6 @@ impl Editor {
             }
             bps
         };
-        let _ = &mut breakpoint_lines;
         let fold_key = self.active_fold_tab_key();
         let mut active_folds = self.folded_lines_for(&fold_key);
         let folds_before_editor = active_folds.clone();

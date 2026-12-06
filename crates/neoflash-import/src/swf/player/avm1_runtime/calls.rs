@@ -838,7 +838,7 @@ impl SwfBytecodePlayer {
                             } else {
                                 let mut acc = f64::INFINITY;
                                 for v in &args {
-                                    let n = v.to_number();
+                                    let n = to_num(v);
                                     if n.is_nan() {
                                         return Avm1Value::Number(f64::NAN);
                                     }
@@ -853,7 +853,7 @@ impl SwfBytecodePlayer {
                             } else {
                                 let mut acc = f64::NEG_INFINITY;
                                 for v in &args {
-                                    let n = v.to_number();
+                                    let n = to_num(v);
                                     if n.is_nan() {
                                         return Avm1Value::Number(f64::NAN);
                                     }
@@ -907,6 +907,7 @@ impl SwfBytecodePlayer {
                             && radix != 10
                             && n.is_finite()
                             && n.fract() == 0.0
+                            && n.abs() < 340_282_366_920_938_463_463_374_607_431_768_211_456.0
                         {
                             let neg = *n < 0.0;
                             let mut mag = n.abs() as u128;

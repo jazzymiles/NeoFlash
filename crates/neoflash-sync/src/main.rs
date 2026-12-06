@@ -686,9 +686,9 @@ async fn session(stream: TcpStream, id: u64, relay: Arc<Relay>, origins: Arc<Vec
                 .and_then(|s| s.to_str().ok())
                 .and_then(request_origin);
             let allowed = origin.as_deref().is_some_and(|req_orig| {
-                origins
-                    .iter()
-                    .any(|o| publication_origin(o).ok().as_deref() == Some(req_orig))
+                origins.iter().any(|o| {
+                    o == req_orig || publication_origin(o).ok().as_deref() == Some(req_orig)
+                })
             });
             if !allowed || req.uri().query().is_some() || req.uri().path().len() > 1024 {
                 return Err(tokio_tungstenite::tungstenite::http::Response::builder()

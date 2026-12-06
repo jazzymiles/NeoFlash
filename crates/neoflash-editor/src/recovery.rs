@@ -594,11 +594,6 @@ impl RecoveryManager {
         self.external_prompt_open = false;
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn disk_stamp(&self) -> Option<&DiskFileStamp> {
-        self.disk_stamp.as_ref()
-    }
-
     /// Adopt a restored recovery candidate so its file stays protected until saved or discarded.
     pub(crate) fn adopt_restored(&mut self, candidate_id: &str, path: Option<&Path>) {
         self.tracked_ids.clear();
@@ -1028,7 +1023,7 @@ impl Editor {
         self.restore_recovery_document(ctx);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn restore_recovery_in_session(&mut self, ctx: &egui::Context) {
         self.restore_recovery_document(ctx);
     }

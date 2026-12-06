@@ -1379,7 +1379,7 @@
       call(method,responder=null,...args){state(this,connections);const remote=options.getRemoting?.();if(!remote)unsupported('AS2 HTTP remoting service unavailable');return remote.call(this,method,responder,args);}
       get isConnected(){const r=state(this,connections);if(r.ws)return r.connected;return options.getRemoting?.()?.isConnected(this,r.local)??r.local;}
       get uri(){const r=state(this,connections);if(r.ws)return r.uriValue;return options.getRemoting?.()?.uri(this);}
-      get protocol(){const r=state(this,connections),uri=this.uri;if(typeof uri==='string'&&uri){try{return new URL(uri).protocol.replace(/:$/,'');}catch(_){}}return r.local?'':'';}
+      get protocol(){const r=state(this,connections),uri=this.uri;if(typeof uri==='string'&&uri){try{return new URL(uri).protocol.replace(/:$/,'');}catch(_){}}return '';}
     }
     let onStreamCreated=null;
     class NetStream extends events.EventDispatcher{

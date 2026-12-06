@@ -1064,7 +1064,6 @@ pub(super) fn tokenize_pdf_content(stream: &str) -> Result<Vec<String>, ImportEr
     Ok(tokens)
 }
 
-#[allow(dead_code)]
 pub(super) fn resolve_color_in_cs(
     scope: &PdfResourceScope,
     cs_name: Option<&str>,

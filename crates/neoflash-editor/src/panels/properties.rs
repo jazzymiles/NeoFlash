@@ -77,7 +77,6 @@ impl Editor {
     }
 
     pub(crate) fn properties(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let _ = Self::set_layer_duration;
         self.properties_contents(ui, ctx);
         self.show_active_color_popover(ui);
     }

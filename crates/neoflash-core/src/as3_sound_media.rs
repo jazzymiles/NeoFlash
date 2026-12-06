@@ -1609,7 +1609,7 @@ fn inspect_mp4_boxes(bytes: &[u8]) -> MediaContainerProbe {
             } else {
                 (8usize, sz32)
             };
-            if box_len < hdr || pos + box_len > buf.len() {
+            if box_len < hdr || pos.checked_add(box_len).is_none_or(|end| end > buf.len()) {
                 break;
             }
             let payload = &buf[pos + hdr..pos + box_len];

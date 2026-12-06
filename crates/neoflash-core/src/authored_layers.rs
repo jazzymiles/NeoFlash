@@ -8,7 +8,6 @@ pub(crate) struct LayerMaskPlan {
     pub mode: MaskMode,
     pub invert: bool,
     pub sources: Vec<Vec<Id>>,
-    pub targets: Vec<Vec<Id>>,
     pub target_groups: Vec<(String, Vec<Vec<Id>>)>,
 }
 #[derive(Clone, Debug)]
@@ -630,12 +629,6 @@ pub(crate) fn layer_mask_plans(
                 mode: layer.properties.mask_mode,
                 invert: layer.properties.mask_invert,
                 sources: paths(layer),
-                targets: timeline
-                    .layers
-                    .iter()
-                    .filter(|target| target.properties.mask.as_ref() == Some(&layer.id))
-                    .flat_map(paths)
-                    .collect(),
             }
         })
         .collect()

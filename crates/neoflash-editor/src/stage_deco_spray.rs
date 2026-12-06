@@ -19,11 +19,6 @@ pub enum StageDecoEffect {
 }
 
 impl StageDecoEffect {
-    #[allow(dead_code)]
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
     pub fn from_index(index: usize) -> Self {
         match index {
             0 => Self::VineFill,
@@ -37,6 +32,23 @@ impl StageDecoEffect {
             8 => Self::Walls3D,
             9 => Self::BuildingBrush,
             _ => Self::ParticleSystem,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn index(self) -> usize {
+        match self {
+            Self::VineFill => 0,
+            Self::GridFill => 1,
+            Self::SymmetryBrush => 2,
+            Self::DecoratedBrush => 3,
+            Self::FlameBrush => 4,
+            Self::FlowerBrush => 5,
+            Self::LightningBrush => 6,
+            Self::TreeBrush => 7,
+            Self::Walls3D => 8,
+            Self::BuildingBrush => 9,
+            Self::ParticleSystem => 10,
         }
     }
 
@@ -126,23 +138,12 @@ fn rotate_point_around(pt: [f64; 2], origin: [f64; 2], angle_rad: f64) -> [f64; 
 }
 
 fn make_deco_element(id: Id, name: impl Into<String>, kind: ElementKind) -> Element {
-    let mut template = generate_deco_elements(
-        DecoEffectKind::FlowerBrush,
-        [0.0, 0.0],
-        100.0,
-        20.0,
-        [0, 0, 0, 255],
-        [0, 0, 0, 255],
-    )
-    .into_iter()
-    .next()
-    .expect("flower brush template element");
-    template.id = id;
-    template.name = name.into();
-    template.transform = Transform::default();
-    template.merge = false;
-    template.kind = kind;
-    template
+    Element {
+        id,
+        name: name.into(),
+        kind,
+        ..Element::default()
+    }
 }
 
 fn rotate_element_around(el: &mut Element, origin: [f64; 2], angle_deg: f64) {

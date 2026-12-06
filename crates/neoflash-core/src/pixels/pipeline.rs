@@ -575,7 +575,6 @@ fn blend_pixel(d: &mut [u8], sp: [u8; 4], s_raw: &[u8], mode: &str, transparent:
                     "lighten" => cb.max(cs),
                     "darken" => cb.min(cs),
                     "difference" => (cb - cs).abs(),
-                    "invert" => 1.0 - cb,
                     "overlay" => {
                         if cb <= 0.5 {
                             2.0 * cb * cs
@@ -650,19 +649,7 @@ fn operation_to_blend_mode(op: &str) -> &'static str {
 }
 
 fn invert_affine(m: [f64; 6]) -> Option<[f64; 6]> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if !det.is_finite() || det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    Some([
-        m[3] * inv,
-        -m[1] * inv,
-        -m[2] * inv,
-        m[0] * inv,
-        (m[2] * m[5] - m[3] * m[4]) * inv,
-        (m[1] * m[4] - m[0] * m[5]) * inv,
-    ])
+    crate::geometry::invert_affine_matrix(m)
 }
 
 const MAX_RASTER_WORKING_BYTES: usize = 128 * 1024 * 1024;

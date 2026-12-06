@@ -819,7 +819,13 @@ impl SwfBytecodePlayer {
                     return Avm1Value::Number(parse_avm_int_radix(&s, radix));
                 }
                 "getTimer" => {
-                    return Avm1Value::Number(0.0);
+                    let fps = if self.frame_rate > 0.0 {
+                        self.frame_rate
+                    } else {
+                        24.0
+                    };
+                    let ms = (f64::from(self.executed_frames) * (1000.0 / fps)).floor();
+                    return Avm1Value::Number(ms);
                 }
                 "parseFloat" => {
                     let Some(first) = args.first() else {

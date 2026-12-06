@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sys
 
-metadata = json.loads(Path(sys.argv[1]).read_text())
+metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 version = metadata["version"]
 if metadata["target"] != "x86_64-unknown-linux-gnu" or not re.fullmatch(
     r"[0-9]+(?:\.[0-9]+)+(?:-(?:alpha|beta|rc)\.[0-9]+)?", version

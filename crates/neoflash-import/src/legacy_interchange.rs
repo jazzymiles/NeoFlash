@@ -1551,7 +1551,7 @@ fn parse_fxg_node_into_elements(
                 instance_behavior: None,
             });
         }
-        "RichText" | "SimpleText" | "BitmapGraphic" if tag != "BitmapGraphic" => {
+        "RichText" | "SimpleText" => {
             let text = collect_fxg_text(node);
             let (transform, blend_mode, visible, filters) =
                 extract_fxg_transform_and_filters(node, doc, source_name, report);

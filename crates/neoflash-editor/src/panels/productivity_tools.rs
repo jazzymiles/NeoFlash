@@ -239,18 +239,6 @@ impl UnusedLibraryReport {
     }
 }
 
-/// Reserved result shape for a future portable per-resource linkage model. The current document
-/// model does not persist these records, so batch linkage must never report one as applied.
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceLinkageEntry {
-    pub resource_id: Id,
-    pub export_for_actionscript: bool,
-    pub export_in_first_frame: bool,
-    pub identifier: String,
-    pub class_name: String,
-}
-
 /// Configuration for `Batch Set Linkage / Export for ActionScript…`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryBatchLinkageConfig {
@@ -481,7 +469,7 @@ fn collect_project_script_references(project: &Project) -> ScriptReferenceAnalys
             if b == b'/' && i + 1 < bytes.len() {
                 if bytes[i + 1] == b'/' {
                     i += 2;
-                    while i < bytes.len() && bytes[i] != b'\n' {
+                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                         i += 1;
                     }
                     code_no_comments.push('\n');

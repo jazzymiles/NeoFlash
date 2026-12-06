@@ -1892,7 +1892,7 @@ fn strip_script_comments(src: &str) -> String {
         if b == b'/' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'/' {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
                 continue;

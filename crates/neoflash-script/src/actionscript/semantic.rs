@@ -267,6 +267,11 @@ fn compiler_context(context: &HintContext<'_>, source: &str) -> CompileContext {
 fn parse(script: &Script, context: &HintContext<'_>) -> Option<(Vec<Stmt>, Vec<Token>)> {
     let declarations = context.analyze(&script.source);
     let mut masked = script.clone();
+    let mut ctx = compiler_context(context, &script.source);
+    if masked.language == ScriptLanguage::ActionScript1 {
+        masked.language = ScriptLanguage::ActionScript2;
+        ctx.legacy_case = true;
+    }
     let mut bytes = masked.source.into_bytes();
     for (_, range) in declarations.import_statements() {
         for byte in &mut bytes[range] {
@@ -276,7 +281,7 @@ fn parse(script: &Script, context: &HintContext<'_>) -> Option<(Vec<Stmt>, Vec<T
         }
     }
     masked.source = String::from_utf8(bytes).expect("masking preserves UTF-8");
-    let mut parser = frontend(&masked, compiler_context(context, &script.source));
+    let mut parser = frontend(&masked, ctx);
     let mut body = Vec::new();
     // Source classes use the compiler's member/function parser. Their surrounding package/class
     // envelope is not itself executable; fields and methods keep their original source offsets.

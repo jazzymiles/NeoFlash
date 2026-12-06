@@ -586,12 +586,6 @@ pub(super) fn collect_local_functions_from_statements(
     map
 }
 
-#[allow(dead_code)]
-pub(super) fn collect_local_functions(source: &str) -> HashMap<String, (usize, String)> {
-    let stmts = split_script_statements(source);
-    collect_local_functions_from_statements(&stmts)
-}
-
 pub(super) fn parse_named_function_decl(stmt: &str) -> Option<(&str, &str)> {
     let rest = stmt.strip_prefix("function")?.trim_start();
     if rest.starts_with('(') {

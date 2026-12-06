@@ -946,7 +946,7 @@ pub(super) fn compute_symbol_precomp_bounds(
         }
         for kf in &layer.keyframes {
             for el in &kf.elements {
-                let (lx0, ly0, lx1, ly1) = local_element_bounds(project, el);
+                let (lx0, ly0, lx1, ly1) = local_element_bounds(el);
                 let sx = if el.transform.scale_x.is_finite() {
                     el.transform.scale_x.abs().max(0.01)
                 } else {
@@ -997,7 +997,7 @@ pub(super) fn compute_symbol_precomp_bounds(
     ([ox, oy], [w, h])
 }
 
-pub(super) fn local_element_bounds(project: &Project, el: &Element) -> (f64, f64, f64, f64) {
+fn local_element_bounds(el: &Element) -> (f64, f64, f64, f64) {
     let finite_nonneg = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
     match &el.kind {
         ElementKind::Rectangle { width, height, .. }
@@ -1064,13 +1064,6 @@ pub(super) fn local_element_bounds(project: &Project, el: &Element) -> (f64, f64
             }
             (x0, y0, x1, y1)
         }
-        ElementKind::Instance { symbol_id, .. } => {
-            if let Some(child) = project.symbol(symbol_id)
-                && child.id != symbol_id.as_str()
-            {
-                let _ = child;
-            }
-            (-128.0, -128.0, 256.0, 256.0)
-        }
+        ElementKind::Instance { .. } => (-128.0, -128.0, 256.0, 256.0),
     }
 }

@@ -208,7 +208,6 @@ fn parse_avi_structure(
                     } else if hid == b"LIST" && hlen >= 4 && &bytes[hstart..hstart + 4] == b"strl" {
                         let mut spos = hstart + 4;
                         let mut current_fcc_type = [0u8; 4];
-                        let mut strh_handler = [0u8; 4];
                         while spos + 8 <= hend {
                             let sid = &bytes[spos..spos + 4];
                             let slen = read_u32_le(bytes, spos + 4).ok_or("Truncated strl chunk")?
@@ -220,7 +219,6 @@ fn parse_avi_structure(
                             }
                             if sid == b"strh" && slen >= 36 {
                                 current_fcc_type.copy_from_slice(&bytes[sstart..sstart + 4]);
-                                strh_handler.copy_from_slice(&bytes[sstart + 4..sstart + 8]);
                                 if &current_fcc_type == b"vids" && !found_video {
                                     video_scale = read_u32_le(bytes, sstart + 20).unwrap_or(0);
                                     video_rate = read_u32_le(bytes, sstart + 24).unwrap_or(0);
@@ -253,12 +251,6 @@ fn parse_avi_structure(
                                     bottom_up = h_raw >= 0;
                                     bit_count = read_u16_le(bytes, sstart + 14).unwrap_or(24);
                                     video_fourcc.copy_from_slice(&bytes[sstart + 16..sstart + 20]);
-                                    if video_fourcc == [0, 0, 0, 0]
-                                        && strh_handler != [0, 0, 0, 0]
-                                        && &strh_handler != b"DIB "
-                                    {
-                                        // Keep BI_RGB (`[0,0,0,0]`) when strf compression is 0.
-                                    }
                                     if bit_count == 8 && slen > bi_size && sstart + bi_size <= send
                                     {
                                         let pal_bytes = &bytes[sstart + bi_size..send];

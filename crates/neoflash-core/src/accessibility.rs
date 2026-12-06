@@ -515,7 +515,7 @@ fn resolve_tree_recursive(
                 description,
                 shortcut,
                 tab_index,
-                reading_order: 0,
+                reading_order: explicit_ro.unwrap_or(0),
                 focus_group,
                 live,
                 bounds: Some(bounds),
@@ -552,7 +552,9 @@ fn resolve_tree_recursive(
         .into_iter()
         .enumerate()
         .map(|(idx, (_, _, _, mut node))| {
-            node.reading_order = node.reading_order.max((idx + 1) as u32);
+            if node.reading_order == 0 {
+                node.reading_order = (idx + 1) as u32;
+            }
             node
         })
         .collect()

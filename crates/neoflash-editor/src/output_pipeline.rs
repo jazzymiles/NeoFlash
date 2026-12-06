@@ -703,11 +703,6 @@ pub struct OutputPipeline {
     head: usize,
 }
 
-#[allow(dead_code)]
-pub type OutputBuffer = OutputPipeline;
-#[allow(dead_code)]
-pub type OutputLog = OutputPipeline;
-
 impl Default for OutputPipeline {
     fn default() -> Self {
         Self::new()

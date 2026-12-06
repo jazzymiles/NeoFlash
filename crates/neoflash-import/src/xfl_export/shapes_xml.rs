@@ -880,7 +880,6 @@ pub(super) fn cubic_to_quadratics_with_params(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub(super) fn cubic_to_quadratics(
     p0: [f64; 2],
     p1: [f64; 2],

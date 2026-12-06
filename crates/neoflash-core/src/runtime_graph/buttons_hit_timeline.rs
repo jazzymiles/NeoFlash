@@ -426,21 +426,7 @@ impl Player {
 
     /// Native point hit-test against the live `RuntimeSnapshot` (matching HTML5 `pickDetails`).
     pub fn hit_test_snapshot_point(&self, project: &Project, x: f64, y: f64) -> Option<ObjectRef> {
-        fn invert(m: [f64; 6]) -> Option<[f64; 6]> {
-            let det = m[0] * m[3] - m[1] * m[2];
-            if !det.is_finite() || det.abs() < 1e-12 {
-                return None;
-            }
-            let inv = 1.0 / det;
-            Some([
-                m[3] * inv,
-                -m[1] * inv,
-                -m[2] * inv,
-                m[0] * inv,
-                (m[2] * m[5] - m[3] * m[4]) * inv,
-                (m[1] * m[4] - m[0] * m[5]) * inv,
-            ])
-        }
+        use crate::geometry::invert_affine_matrix as invert;
         fn effective_local_stroke(
             world: [f64; 6],
             width: f64,

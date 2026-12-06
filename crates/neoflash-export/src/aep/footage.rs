@@ -46,7 +46,8 @@ pub(super) fn extract_aep_footage(
         };
 
     for (idx, res) in project.resources.iter().enumerate() {
-        if res.data_base64.is_empty() {
+        if res.data_base64.is_empty() || crate::fla_preflight::is_internal_provenance_resource(res)
+        {
             continue;
         }
         let Ok(mut bytes) = STANDARD.decode(res.data_base64.as_ref()) else {

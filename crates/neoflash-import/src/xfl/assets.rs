@@ -562,6 +562,9 @@ impl Parser<'_> {
                     }
                     Err(err) => {
                         self.resources.pop();
+                        self.resource_bytes_total = self
+                            .resource_bytes_total
+                            .saturating_sub(effective_raw.len());
                         if !has_dat_href {
                             self.report.error(
                                 "xfl_media_invalid",
@@ -637,6 +640,8 @@ impl Parser<'_> {
                     }
                     Err(err) => {
                         self.resources.pop();
+                        self.resource_bytes_total =
+                            self.resource_bytes_total.saturating_sub(bytes_vec.len());
                         self.report.error(
                             "xfl_media_invalid",
                             &loc,

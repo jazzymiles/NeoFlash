@@ -630,8 +630,10 @@ function startStaticServer(rootDir) {
     const safeRel = path
       .normalize(decodeURIComponent(reqUrl.pathname))
       .replace(/^(\.\.(\/|\\|$))+/, '');
-    const filePath = path.join(rootDir, safeRel);
-    if (!filePath.startsWith(rootDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    const rootResolved = path.resolve(rootDir);
+    const filePath = path.resolve(rootResolved, safeRel);
+    const inRoot = filePath === rootResolved || filePath.startsWith(rootResolved + path.sep);
+    if (!inRoot || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       res.writeHead(404);
       res.end('Not found');
       return;
@@ -668,10 +670,18 @@ class CdpSession {
       this.ws.addEventListener('open', () => resolve(), { once: true });
       this.ws.addEventListener('error', (err) => reject(err), { once: true });
     });
+    this.ws.addEventListener('close', () => {
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('CDP WebSocket closed before response'));
+      }
+      this.pending.clear();
+    });
     this.ws.addEventListener('message', (event) => {
       const msg = JSON.parse(String(event.data));
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        clearTimeout(timer);
         this.pending.delete(msg.id);
         if (msg.error) {
           reject(new Error(msg.error.message || JSON.stringify(msg.error)));
@@ -682,10 +692,15 @@ class CdpSession {
     });
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 30000) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`CDP request timed out after ${timeoutMs}ms: ${method}`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -745,11 +760,27 @@ function fetchJson(url) {
   });
 }
 
-async function launchChromeCdp() {
-  const chromeBin = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  if (!fs.existsSync(chromeBin)) {
-    throw new Error(`Google Chrome binary not found at ${chromeBin}`);
+function findChromeBinary() {
+  const candidates = [
+    process.env.NEOFLASH_GATE_CHROME,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
   }
+  throw new Error(`Headless Chrome/Chromium binary not found (set NEOFLASH_GATE_CHROME)`);
+}
+
+async function launchChromeCdp() {
+  const chromeBin = findChromeBinary();
   const profileDir = path.join(OUT_ROOT, `chrome-profile-${process.pid}`);
   fs.rmSync(profileDir, { recursive: true, force: true });
   fs.mkdirSync(profileDir, { recursive: true });

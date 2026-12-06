@@ -212,13 +212,9 @@ pub fn source_type_for(
 
     match language {
         ScriptLanguage::TypeScript => {
-            let st = if ext.eq_ignore_ascii_case("ts") {
-                // Enable TSX everywhere so `<div />` or `<MovieClip />` works in frame/object handlers and `.ts`/`.tsx`
-                SourceType::tsx()
-            } else {
-                SourceType::tsx()
-            };
-            st.with_module(is_module)
+            let _ = ext;
+            // Enable TSX everywhere so `<div />` or `<MovieClip />` works in frame/object handlers and `.ts`/`.tsx`
+            SourceType::tsx().with_module(is_module)
         }
         ScriptLanguage::JavaScript => {
             let _ = ext;
@@ -2337,7 +2333,7 @@ const __nfJsx = (typeof __nfProgram === "object" && __nfProgram && typeof __nfPr
     textContent: innerText,
     innerHTML: innerHtml,
     outerHTML: "<" + tagName + attrStr + ">" + innerHtml + "</" + tagName + ">",
-    getAttribute: function(name) { return name === "className" ? this. attributes["class"] : (this.attributes[name] ?? null); },
+    getAttribute: function(name) { return name === "className" ? this.attributes["class"] : (this.attributes[name] ?? null); },
     setAttribute: function(name, value) { this.attributes[name] = String(value); if (name === "class") this.className = String(value); },
     appendChild: function(child) { this.children.push(child); return child; }
   };

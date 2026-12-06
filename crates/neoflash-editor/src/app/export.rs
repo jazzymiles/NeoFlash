@@ -606,8 +606,6 @@ impl Editor {
         }
         let output = if let Some(configured) = self.configured_publish_folder() {
             configured
-        } else if !needs_shared_output {
-            PathBuf::new()
         } else {
             let Some(base) = rfd::FileDialog::new()
                 .set_title("Choose publish output parent folder")

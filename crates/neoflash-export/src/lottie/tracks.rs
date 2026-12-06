@@ -1471,20 +1471,9 @@ fn compute_unwrapped_rotations(
         out.push((prev_unwrapped, first_hold));
         for idx in 1..keys.len() {
             let (curr_f, curr_t, _) = keys[idx];
-            let prev_f = keys[idx - 1].0;
             let prev_hold = out[idx - 1].1;
             let curr_unwrapped = if prev_hold {
                 curr_t.rotation
-            } else if motion_span(layer, prev_f).is_none()
-                && layer.keyframes.iter().any(|k| k.frame == curr_f)
-                && let Some(start_kf) = layer.key_at(prev_f)
-                && start_kf.tween.is_some()
-                && start_kf.tween_kind == TweenKind::Classic
-            {
-                // Exact end keyframe of a classic spin span: unwrap nearest to `prev_unwrapped`
-                // while respecting multi-turn direction if step >= 180 deg.
-                let k = ((prev_unwrapped - curr_t.rotation) / 360.0).round();
-                curr_t.rotation + k * 360.0
             } else {
                 let k = ((prev_unwrapped - curr_t.rotation) / 360.0).round();
                 curr_t.rotation + k * 360.0
@@ -1784,18 +1773,7 @@ fn effective_opacity_percent(t: Transform) -> f64 {
 }
 
 pub(super) fn invert_affine(m: [f64; 6]) -> Option<[f64; 6]> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let a = m[3] * inv_det;
-    let b = -m[1] * inv_det;
-    let c = -m[2] * inv_det;
-    let d = m[0] * inv_det;
-    let tx = -(a * m[4] + c * m[5]);
-    let ty = -(b * m[4] + d * m[5]);
-    Some([a, b, c, d, tx, ty])
+    neoflash_core::invert_affine_matrix(m)
 }
 
 pub(super) fn transforms_approx_eq(a: Transform, b: Transform) -> bool {

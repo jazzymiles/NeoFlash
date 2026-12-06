@@ -431,6 +431,12 @@ impl<'a> JsflVm<'a> {
                             .symbols
                             .retain(|s| !removed_ids.contains(&s.id));
                         self.purge_deleted_symbol_instances(&removed_ids);
+                        self.state
+                            .selected_library_items
+                            .retain(|id| !removed_ids.contains(id));
+                        if removed_ids.contains(&self.state.active_symbol) {
+                            self.state.active_symbol = self.project.root.clone();
+                        }
                         return Ok(JsflValue::Bool(true));
                     }
                 }
@@ -500,9 +506,13 @@ impl<'a> JsflVm<'a> {
         for sym in &mut self.project.symbols {
             for layer in &mut sym.timeline.layers {
                 for kf in &mut layer.keyframes {
+                    let before = kf.elements.len();
                     kf.elements.retain(|el| {
                         !matches!(&el.kind, ElementKind::Instance { symbol_id, .. } if removed_ids.contains(symbol_id))
                     });
+                    if kf.elements.len() != before {
+                        kf.prune_element_side_tables();
+                    }
                 }
             }
         }

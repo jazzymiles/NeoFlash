@@ -293,11 +293,6 @@ const RUNTIME_ID_FILE: &str = "runtime-id.js";
 const MODULE_FILE: &str = "module.mjs";
 pub(crate) const AS_PRELUDE_MARKER: &str = "/*__NF_AS_PRELUDE__*/";
 
-#[allow(dead_code)]
-pub(crate) fn replace_as_prelude_once(code: &str, prelude: &str) -> (String, bool) {
-    replace_as_prelude_once_with_newlines(code, prelude, true)
-}
-
 pub(crate) fn replace_as_prelude_once_with_newlines(
     code: &str,
     prelude: &str,
@@ -610,7 +605,7 @@ fn extract_script_string_literals(corpus: &str) -> BTreeSet<String> {
         if b == b'/' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'/' {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
                 continue;
@@ -3785,20 +3780,6 @@ pub(crate) fn html_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
-}
-
-#[allow(dead_code)]
-fn html_document(title: &str, font_css: &str, scripts: &[String]) -> String {
-    let default_overlay = html::render_accessibility_overlay_nodes_html(&[]);
-    html_document_with_config(
-        title,
-        800,
-        600,
-        font_css,
-        scripts,
-        default_overlay.trim(),
-        None,
-    )
 }
 
 fn html_document_with_config(

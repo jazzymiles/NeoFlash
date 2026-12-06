@@ -202,6 +202,31 @@ pub(crate) fn escape_block_comment_body(raw: &str) -> String {
     raw.replace("/*", "/ *").replace("*/", "* /")
 }
 
+/// Reconstruct readable E4X XML literal text from the `{list, parts}` JSON builder IR.
+pub(crate) fn reconstruct_xml_literal_source(encoded: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(encoded) {
+        if let Some(parts) = v.get("parts").and_then(|p| p.as_array()) {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(t);
+                } else if part.get("hole").is_some() {
+                    out.push_str("{expr}");
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if let Some(src) = v.get("source").and_then(|s| s.as_str())
+            && !src.is_empty()
+        {
+            return src.to_owned();
+        }
+    }
+    "<xml/>".into()
+}
+
 fn build_include_lookup(project: &Project) -> BTreeMap<String, ResourceUnit> {
     let mut map = BTreeMap::new();
     for res in &project.resources {

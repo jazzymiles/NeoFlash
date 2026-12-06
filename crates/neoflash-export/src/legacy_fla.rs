@@ -406,8 +406,6 @@ struct LegacyFolderEntry {
     id: u32,
     parent_id: Option<u32>,
     leaf_name: String,
-    #[allow(dead_code)]
-    full_path: String,
 }
 
 fn collect_legacy_folders(project: &Project) -> (Vec<LegacyFolderEntry>, BTreeMap<String, u32>) {
@@ -458,7 +456,6 @@ fn collect_legacy_folders(project: &Project) -> (Vec<LegacyFolderEntry>, BTreeMa
             id,
             parent_id,
             leaf_name,
-            full_path: path,
         });
     }
     (entries, path_to_id)
@@ -510,6 +507,12 @@ fn write_page_library_metadata(
 
 fn detect_project_as_version(project: &Project, profile: FlaTargetProfile) -> &'static str {
     let allow_as3 = profile.supports_as3();
+    match project.script_language {
+        Some(ScriptLanguage::ActionScript3) if allow_as3 => return "3",
+        Some(ScriptLanguage::ActionScript2) => return "2",
+        Some(ScriptLanguage::ActionScript1) => return "1",
+        _ => {}
+    }
     let mut found_avm1: Option<&'static str> = None;
 
     if allow_as3

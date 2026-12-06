@@ -7,7 +7,7 @@
 
 use crate::evaluate::{DrawItem, Node};
 use crate::{ElementKind, Id, Keyframe, Layer, LayerRole, Project};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// How an authored video resource or span is deployed at publish/runtime (`T-178`). Embedded
@@ -228,18 +228,8 @@ impl TimelineVideoSpan {
     }
 }
 
-fn serialize_static_code<S: Serializer>(
-    code: &&'static str,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(code)
-}
-
-fn deserialize_static_code<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<&'static str, D::Error> {
-    let s = String::deserialize(deserializer)?;
-    Ok(match s.as_str() {
+fn static_diagnostic_code(code: &str) -> &'static str {
+    match code {
         "video-cors-remote" => "video-cors-remote",
         "video-codec-hevc" => "video-codec-hevc",
         "video-empty-bytes" => "video-empty-bytes",
@@ -248,20 +238,37 @@ fn deserialize_static_code<'de, D: Deserializer<'de>>(
         "video-invalid-external-path" => "video-invalid-external-path",
         "video-invalid-progressive-url" => "video-invalid-progressive-url",
         "video-progressive-duplicate-bytes" => "video-progressive-duplicate-bytes",
+        "video-flv-transcode-on-publish" => "video-flv-transcode-on-publish",
+        "video-invalid-flv" => "video-invalid-flv",
+        "video-avi-transcode-on-publish" => "video-avi-transcode-on-publish",
+        "video-invalid-avi" => "video-invalid-avi",
         _ => "video-diagnostic",
-    })
+    }
 }
 
 /// Container, codec or CORS diagnostic produced when inspecting a video resource (`T-118`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VideoCodecDiagnostic {
-    #[serde(
-        serialize_with = "serialize_static_code",
-        deserialize_with = "deserialize_static_code"
-    )]
     pub code: &'static str,
     pub message: String,
     pub is_error: bool,
+}
+
+impl<'de> Deserialize<'de> for VideoCodecDiagnostic {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            code: String,
+            message: String,
+            is_error: bool,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            code: static_diagnostic_code(&raw.code),
+            message: raw.message,
+            is_error: raw.is_error,
+        })
+    }
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -3243,5 +3250,24 @@ mod tests {
         let event = tracker.channels.get("event").unwrap();
         assert!(event.playing);
         assert_eq!(event.time_ms, 125);
+    }
+
+    #[test]
+    fn flv_and_avi_codec_diagnostic_codes_roundtrip_through_serde() {
+        for code in [
+            "video-flv-transcode-on-publish",
+            "video-invalid-flv",
+            "video-avi-transcode-on-publish",
+            "video-invalid-avi",
+        ] {
+            let diag = VideoCodecDiagnostic {
+                code,
+                message: format!("test {code}"),
+                is_error: code.contains("invalid"),
+            };
+            let json = serde_json::to_string(&diag).unwrap();
+            let decoded: VideoCodecDiagnostic = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, diag);
+        }
     }
 }
