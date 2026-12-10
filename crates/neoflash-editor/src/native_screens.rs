@@ -46,6 +46,52 @@ pub fn pointer_state() -> Option<(eframe::egui::Pos2, bool)> {
     None
 }
 
+/// Returns `true` when the main/root NeoFlash window is the frontmost on-screen window at the
+/// current hardware mouse position and the pointer lies inside its content area (`T-525`).
+///
+/// On macOS AppKit, `NSApplication` delivers `mouseMoved:` to `keyWindow` even when a non-key
+/// floating panel (`Actions`, `Tools`, etc.) or another window sits under the cursor; checking
+/// WindowServer directly ensures the root Stage software cursor never paints or hides the OS
+/// cursor while another window owns the pointer.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn root_window_owns_pointer() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSWindow};
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return true;
+    };
+    let root_number = crate::native_windows::root_window_number();
+    if root_number <= 0 {
+        return true;
+    }
+    let point = NSEvent::mouseLocation();
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return false;
+    }
+    let top_number =
+        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, main_thread);
+    if top_number != root_number {
+        return false;
+    }
+    let app = NSApplication::sharedApplication(main_thread);
+    let Some(root_win) = app.windowWithWindowNumber(root_number) else {
+        return false;
+    };
+    if !root_win.isVisible() || root_win.isMiniaturized() {
+        return false;
+    }
+    let content = root_win.contentRectForFrameRect(root_win.frame());
+    point.x >= content.origin.x
+        && point.x <= content.origin.x + content.size.width
+        && point.y >= content.origin.y
+        && point.y <= content.origin.y + content.size.height
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub fn root_window_owns_pointer() -> bool {
+    true
+}
+
 /// Identity and content rectangle of the frontmost NeoFlash window under a desktop point.
 #[cfg_attr(
     any(test, not(any(target_os = "macos", target_os = "windows"))),

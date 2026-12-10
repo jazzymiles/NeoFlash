@@ -378,11 +378,59 @@ pub fn window_should_float_for_title(title: Option<&str>) -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+/// Pure routing decision for a macOS `WinitView::mouseMoved:` event (`T-525`).
+///
+/// On macOS AppKit, `NSApplication` dispatches `NSEventType::MouseMoved` to `keyWindow` even when
+/// a non-key floating panel (`Actions`, `Tools`, `Color`, etc.) or another application's window
+/// sits above `keyWindow` at the cursor position, while `event.locationInWindow` is expressed in
+/// `event.window` (or global screen) coordinates. Interpreting that event on `keyWindow` previously
+/// drew a shifted NF2 Stage cursor on the root canvas and hid or duplicated the OS cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MacosMouseMovePlan {
+    /// Window numbers (`> 0`) that must receive `mouseExited:` (`WindowEvent::CursorLeft`) before
+    /// delivering the move event to `target_window`.
+    pub exit_windows: [isize; 2],
+    /// Frontmost NeoFlash `WinitWindow` number whose `contentView` contains the pointer (`0` if none).
+    pub target_window: isize,
+    /// Whether `target_window` newly gained pointer hover and should receive `mouseEntered:`.
+    pub send_entered: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn plan_macos_mouse_move(
+    prev_hovered_window: isize,
+    dispatched_window: isize,
+    front_winit_window_in_content: Option<isize>,
+) -> MacosMouseMovePlan {
+    let target_window = front_winit_window_in_content
+        .filter(|&num| num > 0)
+        .unwrap_or(0);
+    let exit_prev = if prev_hovered_window > 0 && prev_hovered_window != target_window {
+        prev_hovered_window
+    } else {
+        0
+    };
+    let exit_dispatched = if prev_hovered_window <= 0
+        && dispatched_window > 0
+        && dispatched_window != target_window
+    {
+        dispatched_window
+    } else {
+        0
+    };
+    MacosMouseMovePlan {
+        exit_windows: [exit_prev, exit_dispatched],
+        target_window,
+        send_entered: target_window > 0 && target_window != prev_hovered_window,
+    }
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 mod imp {
     use super::{
         MAX_NATIVE_DRAG_FILE_URLS, NATIVE_MENU_TRACKING, NativeDragWindowTarget,
-        global_file_drag_queue, panel_window_levels, request_drag_repaint,
+        global_file_drag_queue, panel_window_levels, plan_macos_mouse_move, request_drag_repaint,
     };
     use objc2::{
         Encode, MainThreadMarker, ffi, msg_send,
@@ -391,11 +439,13 @@ mod imp {
         sel,
     };
     use objc2_app_kit::{
-        NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindow,
+        NSApplication, NSEvent, NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindow,
         NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTabbingMode,
         NSWindowTitleVisibility,
     };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
     use std::{
+        cell::Cell,
         collections::{HashMap, HashSet},
         ffi::{CStr, CString, c_char},
         path::PathBuf,
@@ -420,8 +470,39 @@ mod imp {
 
     static ROOT: AtomicIsize = AtomicIsize::new(0);
     static ROOT_DRAG_REGISTERED: AtomicIsize = AtomicIsize::new(0);
+    static LAST_HOVERED_WINIT_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static CONFIGURED_WINDOWS: OnceLock<Mutex<HashMap<isize, ConfiguredPanelWindow>>> =
         OnceLock::new();
+
+    type ViewMouseEventFn = unsafe extern "C-unwind" fn(&AnyObject, Sel, Option<&AnyObject>);
+
+    #[derive(Clone, Copy)]
+    struct WinitViewMouseHooks {
+        orig_moved: ViewMouseEventFn,
+        orig_entered: Option<ViewMouseEventFn>,
+        orig_exited: Option<ViewMouseEventFn>,
+    }
+
+    static WINIT_VIEW_MOUSE_HOOKS: OnceLock<Mutex<Option<WinitViewMouseHooks>>> = OnceLock::new();
+
+    thread_local! {
+        static IN_ROUTED_MOUSE_MOVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct RoutedMouseMoveGuard;
+    impl Drop for RoutedMouseMoveGuard {
+        fn drop(&mut self) {
+            IN_ROUTED_MOUSE_MOVED.with(|c| c.set(false));
+        }
+    }
+
+    fn winit_view_mouse_hooks() -> Option<WinitViewMouseHooks> {
+        WINIT_VIEW_MOUSE_HOOKS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
 
     #[derive(Clone, Copy)]
     enum OrigDragOpFn {
@@ -995,6 +1076,181 @@ mod imp {
         );
     }
 
+    fn synthesize_mouse_moved_event(
+        template: &NSEvent,
+        loc_in_win: NSPoint,
+        target_win_num: isize,
+    ) -> Option<Retained<NSEvent>> {
+        let cls = AnyClass::get(c"NSEvent")?;
+        let nil_ctx: Option<&AnyObject> = None;
+        let flags = template.modifierFlags();
+        let timestamp = template.timestamp();
+        let raw: *mut NSEvent = unsafe {
+            msg_send![
+                cls,
+                mouseEventWithType: NSEventType::MouseMoved,
+                location: loc_in_win,
+                modifierFlags: flags,
+                timestamp: timestamp,
+                windowNumber: target_win_num,
+                context: nil_ctx,
+                eventNumber: 0isize,
+                clickCount: 0isize,
+                pressure: 0.0_f32
+            ]
+        };
+        unsafe { Retained::retain(raw) }
+    }
+
+    unsafe extern "C-unwind" fn swizzled_winit_view_mouse_moved(
+        this: &AnyObject,
+        sel: Sel,
+        event_obj: Option<&AnyObject>,
+    ) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(hooks) = winit_view_mouse_hooks() else {
+            return;
+        };
+        let Some(event_obj) = event_obj else {
+            return;
+        };
+        if IN_ROUTED_MOUSE_MOVED.with(|c| c.replace(true)) {
+            unsafe { (hooks.orig_moved)(this, sel, Some(event_obj)) };
+            return;
+        }
+        let _guard = RoutedMouseMoveGuard;
+
+        if NSEvent::pressedMouseButtons() != 0 {
+            unsafe { (hooks.orig_moved)(this, sel, Some(event_obj)) };
+            return;
+        }
+
+        let screen_pt = NSEvent::mouseLocation();
+        if !screen_pt.x.is_finite() || !screen_pt.y.is_finite() {
+            return;
+        }
+
+        let app = NSApplication::sharedApplication(mtm);
+        let top_win_num =
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen_pt, 0, mtm);
+
+        let mut target = None;
+        if top_win_num > 0
+            && let Some(win) = app.windowWithWindowNumber(top_win_num)
+            && win.isVisible()
+            && !win.isMiniaturized()
+            && let Some(content_view) = win.contentView()
+            && content_view.class().name() == c"WinitView"
+        {
+            let loc_in_win = win
+                .convertRectFromScreen(NSRect::new(screen_pt, NSSize::ZERO))
+                .origin;
+            let view_pt = content_view.convertPoint_fromView(loc_in_win, None);
+            let bounds = content_view.bounds();
+            if bounds.size.width > 0.0
+                && bounds.size.height > 0.0
+                && view_pt.x >= bounds.origin.x
+                && view_pt.x <= bounds.origin.x + bounds.size.width
+                && view_pt.y >= bounds.origin.y
+                && view_pt.y <= bounds.origin.y + bounds.size.height
+            {
+                target = Some((content_view, top_win_num, loc_in_win));
+            }
+        }
+
+        let this_win_ptr: *const NSWindow = unsafe { msg_send![this, window] };
+        let dispatched_num = if this_win_ptr.is_null() {
+            0
+        } else {
+            unsafe { (&*this_win_ptr).windowNumber() }
+        };
+        let front_in_content = target.as_ref().map(|(_, num, _)| *num);
+        let prev_hovered = LAST_HOVERED_WINIT_WINDOW.load(Ordering::Relaxed);
+        let plan = plan_macos_mouse_move(prev_hovered, dispatched_num, front_in_content);
+        LAST_HOVERED_WINIT_WINDOW.store(plan.target_window, Ordering::Relaxed);
+
+        if let Some(orig_exited) = hooks.orig_exited {
+            for exit_num in plan.exit_windows {
+                if exit_num <= 0 {
+                    continue;
+                }
+                if exit_num == dispatched_num && this.class().name() == c"WinitView" {
+                    unsafe { orig_exited(this, sel!(mouseExited:), Some(event_obj)) };
+                } else if let Some(exit_win) = app.windowWithWindowNumber(exit_num)
+                    && let Some(exit_view) = exit_win.contentView()
+                    && exit_view.class().name() == c"WinitView"
+                {
+                    let exit_obj: &AnyObject = exit_view.as_ref();
+                    unsafe { orig_exited(exit_obj, sel!(mouseExited:), Some(event_obj)) };
+                }
+            }
+        }
+
+        let Some((target_view, target_win_num, loc_in_win)) = target else {
+            return;
+        };
+        let event: &NSEvent = unsafe { &*(event_obj as *const AnyObject).cast::<NSEvent>() };
+        let ev_loc = event.locationInWindow();
+        let event_matches_target = event.windowNumber() == target_win_num
+            && (ev_loc.x - loc_in_win.x).abs() <= 0.25
+            && (ev_loc.y - loc_in_win.y).abs() <= 0.25;
+        let synthesized = if event_matches_target {
+            None
+        } else {
+            synthesize_mouse_moved_event(event, loc_in_win, target_win_num)
+        };
+        let routed_obj: &AnyObject = match synthesized.as_deref() {
+            Some(ev) => ev.as_ref(),
+            None => {
+                if !event_matches_target {
+                    return;
+                }
+                event_obj
+            }
+        };
+        let target_obj: &AnyObject = target_view.as_ref();
+        if plan.send_entered
+            && let Some(orig_entered) = hooks.orig_entered
+        {
+            unsafe { orig_entered(target_obj, sel!(mouseEntered:), Some(routed_obj)) };
+        }
+        unsafe { (hooks.orig_moved)(target_obj, sel, Some(routed_obj)) };
+    }
+
+    fn ensure_winit_view_mouse_hooks(view_cls: &AnyClass) {
+        if view_cls.name() != c"WinitView" {
+            return;
+        }
+        let slot = WINIT_VIEW_MOUSE_HOOKS.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = slot.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let orig_entered = view_cls
+            .instance_method(sel!(mouseEntered:))
+            .map(|m| unsafe { std::mem::transmute::<Imp, ViewMouseEventFn>(m.implementation()) });
+        let orig_exited = view_cls
+            .instance_method(sel!(mouseExited:))
+            .map(|m| unsafe { std::mem::transmute::<Imp, ViewMouseEventFn>(m.implementation()) });
+        let moved_imp = unsafe {
+            std::mem::transmute::<ViewMouseEventFn, Imp>(swizzled_winit_view_mouse_moved)
+        };
+        if let Some((prev_moved, _)) =
+            install_or_replace_delegate_method(view_cls, sel!(mouseMoved:), moved_imp, c"v@:@")
+        {
+            let orig_moved = unsafe { std::mem::transmute::<Imp, ViewMouseEventFn>(prev_moved) };
+            *guard = Some(WinitViewMouseHooks {
+                orig_moved,
+                orig_entered,
+                orig_exited,
+            });
+        }
+    }
+
     fn ensure_window_file_drag_support(window: &NSWindow) {
         let Some(arr_cls) = AnyClass::get(c"NSArray") else {
             return;
@@ -1016,6 +1272,9 @@ mod imp {
             if !delegate.is_null() {
                 ensure_delegate_drag_hooks((&*delegate).class());
             }
+        }
+        if let Some(content_view) = window.contentView() {
+            ensure_winit_view_mouse_hooks(content_view.class());
         }
     }
 
@@ -1620,5 +1879,59 @@ mod tests {
             assert!(queue.drain_into_context(ctx, Some("Library")));
             assert_eq!(dropped_paths(ctx), std::slice::from_ref(&duplicate));
         });
+    }
+
+    #[test]
+    fn t525_macos_mouse_move_plan_routes_to_frontmost_window_and_exits_previous_and_key_windows() {
+        let root = 101;
+        let actions = 202;
+        let tools = 303;
+
+        // 1. User moves from right panel of keyWindow `root` into non-key floating `actions`:
+        //    `root` must receive `mouseExited:` (`CursorLeft`), and `actions` receives
+        //    `mouseEntered:` + `mouseMoved:` (never delivering `actions`-local coords to `root`).
+        let enter_actions = plan_macos_mouse_move(root, root, Some(actions));
+        assert_eq!(enter_actions.exit_windows, [root, 0]);
+        assert_eq!(enter_actions.target_window, actions);
+        assert!(enter_actions.send_entered);
+
+        // 2. Subsequent motion inside `actions` while `root` remains `keyWindow`:
+        //    keeps delivering to `actions` without redundant `mouseEntered:` or `CursorLeft` spam on `root`.
+        let stay_actions = plan_macos_mouse_move(actions, root, Some(actions));
+        assert_eq!(stay_actions.exit_windows, [0, 0]);
+        assert_eq!(stay_actions.target_window, actions);
+        assert!(!stay_actions.send_entered);
+
+        // 3. First observed move already inside `actions` before `prev_hovered_window` was seeded
+        //    (`prev == 0`, `dispatched == root`): still exits `root` so any prior Stage cursor clears.
+        let cold_actions = plan_macos_mouse_move(0, root, Some(actions));
+        assert_eq!(cold_actions.exit_windows, [0, root]);
+        assert_eq!(cold_actions.target_window, actions);
+        assert!(cold_actions.send_entered);
+
+        // 4. Crossing directly from floating `actions` into floating `tools` while `root` is key:
+        //    exits `actions` (without re-spamming `root`) and enters `tools`.
+        let actions_to_tools = plan_macos_mouse_move(actions, root, Some(tools));
+        assert_eq!(actions_to_tools.exit_windows, [actions, 0]);
+        assert_eq!(actions_to_tools.target_window, tools);
+        assert!(actions_to_tools.send_entered);
+
+        // 5. Exiting `actions` onto `root` Stage while `actions` is `keyWindow`:
+        //    exits `actions` and enters `root`.
+        let actions_to_root = plan_macos_mouse_move(actions, actions, Some(root));
+        assert_eq!(actions_to_root.exit_windows, [actions, 0]);
+        assert_eq!(actions_to_root.target_window, root);
+        assert!(actions_to_root.send_entered);
+
+        // 6. Moving outside all NeoFlash `WinitView` content (e.g. Desktop, native titlebar, or
+        //    another app's overlapping window): exits the previously hovered window, `target == 0`.
+        let leave_all = plan_macos_mouse_move(root, actions, None);
+        assert_eq!(leave_all.exit_windows, [root, 0]);
+        assert_eq!(leave_all.target_window, 0);
+        assert!(!leave_all.send_entered);
+        let cold_leave_all = plan_macos_mouse_move(0, actions, None);
+        assert_eq!(cold_leave_all.exit_windows, [0, actions]);
+        assert_eq!(cold_leave_all.target_window, 0);
+        assert!(!cold_leave_all.send_entered);
     }
 }

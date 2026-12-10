@@ -26,6 +26,11 @@ The patch is deliberately local to `src/lib.rs`:
    `egui::Context` data (`new_with_context`), skip eager X11 `arboard` initialization when running
    under a Wayland display handle, and register a Wayland clipboard reader callback so menu-invoked
    `Edit ▸ Paste` / `Paste in Place` read the same `wl_data_device` selection as `Ctrl+V` (`T-513`).
+5. Restore `window.set_cursor_visible(true)` whenever `WindowEvent::CursorLeft` (or `set_cursor_icon`
+   while `pointer_pos_in_points.is_none()`) clears a window that previously hid the OS cursor
+   (`egui::CursorIcon::None`), and on macOS reset non-default cursor rects to `CursorIcon::Default`
+   on pointer leave so `keyWindow` never keeps `invisible_cursor` or stale resize/text cursor rects
+   active over non-key floating child windows (`T-525`).
 
 The existing clipboard read, CRLF normalization, empty/error behavior, shortcut
 recognition, key-repeat policy and all other event translation remain unchanged.

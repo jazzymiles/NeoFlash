@@ -336,6 +336,7 @@ impl State {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.pointer_pos_in_points = None;
+                self.reset_cursor_on_pointer_leave(window);
                 self.egui_input.events.push(egui::Event::PointerGone);
                 EventResponse {
                     repaint: true,
@@ -980,26 +981,41 @@ impl State {
         }
     }
 
+    fn reset_cursor_on_pointer_leave(&mut self, window: &Window) {
+        let (restore_visible, reset_default_icon) = cursor_reset_on_pointer_leave(
+            self.current_cursor_icon.take(),
+            cfg!(target_os = "macos"),
+        );
+        if restore_visible {
+            window.set_cursor_visible(true);
+        }
+        if reset_default_icon {
+            window.set_cursor(winit::window::CursorIcon::Default);
+        }
+    }
+
     fn set_cursor_icon(&mut self, window: &Window, cursor_icon: egui::CursorIcon) {
+        let is_pointer_in_window = self.pointer_pos_in_points.is_some();
+        if !is_pointer_in_window {
+            // Remember to set the cursor again once the cursor returns to the screen,
+            // and never leave a hidden or non-default macOS cursor rect armed on a departed window.
+            self.reset_cursor_on_pointer_leave(window);
+            return;
+        }
+
         if self.current_cursor_icon == Some(cursor_icon) {
             // Prevent flickering near frame boundary when Windows OS tries to control cursor icon for window resizing.
             // On other platforms: just early-out to save CPU.
             return;
         }
 
-        let is_pointer_in_window = self.pointer_pos_in_points.is_some();
-        if is_pointer_in_window {
-            self.current_cursor_icon = Some(cursor_icon);
+        self.current_cursor_icon = Some(cursor_icon);
 
-            if let Some(winit_cursor_icon) = translate_cursor(cursor_icon) {
-                window.set_cursor_visible(true);
-                window.set_cursor(winit_cursor_icon);
-            } else {
-                window.set_cursor_visible(false);
-            }
+        if let Some(winit_cursor_icon) = translate_cursor(cursor_icon) {
+            window.set_cursor_visible(true);
+            window.set_cursor(winit_cursor_icon);
         } else {
-            // Remember to set the cursor again once the cursor returns to the screen:
-            self.current_cursor_icon = None;
+            window.set_cursor_visible(false);
         }
     }
 }
@@ -1137,6 +1153,21 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: egui::Key) -> bool {
         || (cfg!(target_os = "windows") && modifiers.shift && keycode == egui::Key::Insert)
 }
 
+/// Determine which cursor resets to apply when the pointer leaves a window (`T-525`).
+///
+/// Always restores cursor visibility if the window had hidden the OS cursor (`CursorIcon::None`),
+/// and on macOS resets non-default cursor rects so `keyWindow` never leaks an `invisible_cursor`
+/// or stale resize/I-beam cursor rect over non-key floating child windows.
+fn cursor_reset_on_pointer_leave(
+    previous_icon: Option<egui::CursorIcon>,
+    is_macos: bool,
+) -> (bool, bool) {
+    let restore_visible = previous_icon == Some(egui::CursorIcon::None);
+    let reset_default_icon =
+        is_macos && previous_icon.is_some_and(|icon| icon != egui::CursorIcon::Default);
+    (restore_visible, reset_default_icon)
+}
+
 /// Resolve the pointer position for a mouse button press/release event (`T-505`).
 ///
 /// When a drag crosses the native window border (`WindowEvent::CursorLeft`), `pointer_pos_in_points`
@@ -1185,7 +1216,9 @@ fn append_paste_events(
 
 #[cfg(test)]
 mod neoflash_paste_tests {
-    use super::{State, append_paste_events, resolve_mouse_button_event_pos};
+    use super::{
+        State, append_paste_events, cursor_reset_on_pointer_leave, resolve_mouse_button_event_pos,
+    };
     use egui::{Event, Key, Modifiers, Rect, ViewportId, pos2, vec2};
     use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
     use winit::{
@@ -1390,6 +1423,32 @@ mod neoflash_paste_tests {
                 Event::Paste("text".into())
             ]
         );
+    }
+
+    #[test]
+    fn t525_cursor_reset_on_pointer_leave_unhides_none_and_clears_macos_cursor_rect() {
+        assert_eq!(
+            cursor_reset_on_pointer_leave(Some(egui::CursorIcon::None), true),
+            (true, true)
+        );
+        assert_eq!(
+            cursor_reset_on_pointer_leave(Some(egui::CursorIcon::None), false),
+            (true, false)
+        );
+        assert_eq!(
+            cursor_reset_on_pointer_leave(Some(egui::CursorIcon::ResizeHorizontal), true),
+            (false, true)
+        );
+        // Non-macOS preserves Win32/X11 OS-driven non-client border resize cursors on CursorLeft.
+        assert_eq!(
+            cursor_reset_on_pointer_leave(Some(egui::CursorIcon::ResizeHorizontal), false),
+            (false, false)
+        );
+        assert_eq!(
+            cursor_reset_on_pointer_leave(Some(egui::CursorIcon::Default), true),
+            (false, false)
+        );
+        assert_eq!(cursor_reset_on_pointer_leave(None, true), (false, false));
     }
 }
 

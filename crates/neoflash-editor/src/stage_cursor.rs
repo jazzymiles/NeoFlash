@@ -91,22 +91,23 @@ pub(crate) fn resize_cursor(dir: egui::Vec2) -> Cursor {
 
 impl Editor {
     /// Returns true if any visible detached floating panel window covers `pos` (in root viewport
-    /// logical coordinates) or if a floating viewport currently owns the pointer.
+    /// logical coordinates).
     pub(crate) fn pointer_over_floating_panel(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
         if self.panels_hidden {
             return false;
         }
         let zoom = ctx.zoom_factor().max(0.1);
-        // `self.detached.root_inner` is already stored in OS logical points (`inner_rect * zoom`),
-        // whereas `viewport().inner_rect` and `pos` are in egui zoomed points (`os_pt / zoom`).
-        let root_origin_os = self
+        let root_dscale = crate::detached::viewport_desktop_scale(ctx).max(0.1);
+        // `self.detached.root_inner` is stored in desktop coordinates (`inner_rect * root_dscale`),
+        // whereas `viewport().inner_rect` and `pos` are in egui zoomed points (`desktop / root_dscale`).
+        let root_origin_desktop = self
             .detached
             .root_inner
             .map(|r| r.min)
-            .or_else(|| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min * zoom)))
+            .or_else(|| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min * root_dscale)))
             .unwrap_or(egui::Pos2::ZERO);
-        let global_os_pt = root_origin_os + pos.to_vec2() * zoom;
-        let collapsed_h_os = neoflash_ui::metrics::panel_tab() * zoom;
+        let global_desktop_pt = root_origin_desktop + pos.to_vec2() * root_dscale;
+        let collapsed_h_scaled = neoflash_ui::metrics::panel_tab() * zoom;
         for window in &self.workspace.floating {
             if !window
                 .panels()
@@ -121,16 +122,24 @@ impl Editor {
                     return true;
                 }
             } else if let Some(geom) = window.geometry {
-                let height_os = if self.workspace.collapsed_floating.contains(&window.id) {
-                    collapsed_h_os
+                let win_native_scale = crate::detached::native_desktop_scale_for_viewport(
+                    ctx,
+                    crate::detached::viewport(window.id),
+                )
+                .max(0.25);
+                let height_scaled = if self.workspace.collapsed_floating.contains(&window.id) {
+                    collapsed_h_scaled
                 } else {
                     geom.inner_size[1]
                 };
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(geom.outer_position[0], geom.outer_position[1]),
-                    egui::vec2(geom.inner_size[0], height_os),
+                    egui::vec2(
+                        geom.inner_size[0] * win_native_scale,
+                        height_scaled * win_native_scale,
+                    ),
                 );
-                if rect.contains(global_os_pt) {
+                if rect.contains(global_desktop_pt) {
                     return true;
                 }
             }
@@ -154,6 +163,11 @@ impl Editor {
         }
         #[cfg(not(test))]
         if !ctx.input(|i| i.focused) {
+            return;
+        }
+        if !ctx.input(|i| i.pointer.any_down())
+            && !crate::native_screens::root_window_owns_pointer()
+        {
             return;
         }
         // Motion path key points sit above every tool's hover target.
@@ -200,7 +214,10 @@ impl Editor {
         let top_layer_changed = ctx
             .layer_id_at(pos)
             .is_some_and(|layer| layer.order != egui::Order::Background && layer != cursor_layer);
+        let root_lost_pointer = !ctx.input(|i| i.pointer.any_down())
+            && !crate::native_screens::root_window_owns_pointer();
         if self.has_modal_dialog()
+            || root_lost_pointer
             || self.pointer_over_floating_panel(ctx, pos)
             || overlay_requested_system
             || top_layer_changed
@@ -418,5 +435,77 @@ mod tests {
             !editor.pointer_over_floating_panel(&ctx, egui::pos2(950.0, 200.0)),
             "old outer_position (900, 140) must not create a phantom Stage cursor dead-zone"
         );
+    }
+
+    #[test]
+    fn t525_pointer_gone_on_root_when_entering_floating_actions_clears_nf2_stage_cursor() {
+        use crate::workspace::{PanelId, WindowGeometry};
+
+        let ctx = egui::Context::default();
+        let mut editor = Editor::from_project(&ctx, neoflash_core::Project::blank());
+        editor.detached.root_inner = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1920.0, 1080.0),
+        ));
+        editor.workspace.float_panel(
+            PanelId::Actions,
+            Some(WindowGeometry {
+                outer_position: [950.0, 240.0],
+                inner_size: [680.0, 620.0],
+            }),
+        );
+        editor.workspace.panels.actions = true;
+        let canvas = egui::Rect::from_min_size(egui::pos2(42.0, 64.0), egui::vec2(1400.0, 760.0));
+        let cursor_layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("nf2-cursor"));
+
+        // Frame 1: pointer is over the Stage canvas -> NF2 Stage cursor is painted and OS cursor hidden.
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                focused: true,
+                events: vec![egui::Event::PointerMoved(egui::pos2(225.0, 380.0))],
+                ..Default::default()
+            },
+            |ctx| {
+                editor.stage_cursor = Some(nf::ARROW);
+                editor.show_stage_cursor(ctx, canvas, egui::LayerId::background());
+                editor.reconcile_stage_cursor_after_overlays(ctx);
+                assert_eq!(editor.shown_stage_cursor, Some(nf::ARROW));
+            },
+        );
+        assert_eq!(out1.platform_output.cursor_icon, egui::CursorIcon::None);
+
+        // Frame 2: pointer crosses onto floating `Actions` at `(1175, 620)` ->
+        // even if `ROOT` sees `(1175, 620)`, `pointer_over_floating_panel` blocks `nf2-cursor`;
+        // and when macOS routing emits `PointerGone` (`CursorLeft`) to `ROOT`, `shown_stage_cursor`
+        // is `None`, `nf2-cursor` layer is empty, and `ROOT` requests `CursorIcon::Default`.
+        assert!(editor.pointer_over_floating_panel(&ctx, egui::pos2(1175.0, 620.0)));
+        let out2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                focused: true,
+                events: vec![egui::Event::PointerGone],
+                ..Default::default()
+            },
+            |ctx| {
+                editor.stage_cursor = Some(nf::ARROW);
+                editor.show_stage_cursor(ctx, canvas, egui::LayerId::background());
+                editor.reconcile_stage_cursor_after_overlays(ctx);
+                assert!(editor.shown_stage_cursor.is_none());
+                let has_cursor_shapes =
+                    ctx.graphics(|g| g.get(cursor_layer).is_some_and(|list| !list.is_empty()));
+                assert!(
+                    !has_cursor_shapes,
+                    "nf2-cursor layer must be completely empty after PointerGone"
+                );
+            },
+        );
+        assert_eq!(out2.platform_output.cursor_icon, egui::CursorIcon::Default);
     }
 }

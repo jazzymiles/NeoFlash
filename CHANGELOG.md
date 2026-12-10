@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed macOS multi-window Stage cursor displacement and simultaneous dual-cursor rendering when moving the pointer across floating studio panels such as `Actions` or `Tools` while the main window holds focus (`T-525`): routed AppKit `WinitView::mouseMoved:` events strictly to the frontmost NeoFlash window at the global screen cursor coordinate (emitting `mouseExited:` / `CursorLeft` to departed windows instead of interpreting floating-window coordinates inside `keyWindow`), restored OS cursor visibility and reset non-default macOS cursor rects on `CursorLeft` in `egui-winit`, and verified frontmost root-window pointer ownership in `stage_cursor.rs`.
+
 ## 0.1.0-beta.2 — 6 December 2026
 
 Download build **666** for Apple Silicon (macOS 15+) or Intel (macOS 12+) as a Developer ID signed and notarized disk image or ZIP. Windows x64 and Ubuntu 24.04 x64 are available as Technical Previews. [Downloads and checksums](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2)

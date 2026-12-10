@@ -81,7 +81,7 @@ struct PanelDragPreview {
     shapes: Vec<egui::epaint::ClippedShape>,
 }
 
-fn viewport(panel: PanelId) -> egui::ViewportId {
+pub(crate) fn viewport(panel: PanelId) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(panel.viewport_key().expect("detachable panel"))
 }
 fn title(panel: PanelId) -> &'static str {
