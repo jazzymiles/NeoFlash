@@ -1654,3 +1654,195 @@ mod stage_tools_and_context_menu_tests {
         });
     }
 }
+
+#[test]
+fn nested_flv_helper_art_stays_in_the_component_and_visible_guide_video_scrubs() {
+    fn instance(id: &str, symbol: &str) -> Element {
+        Element {
+            id: id.into(),
+            kind: ElementKind::Instance {
+                symbol_id: symbol.into(),
+                playback: InstancePlayback::Independent,
+            },
+            ..Default::default()
+        }
+    }
+    fn clip(id: &str, frames: u32, artwork: Element) -> Symbol {
+        let mut sym = Project::blank().symbols.remove(0);
+        sym.id = id.into();
+        sym.name = id.into();
+        sym.timeline.frame_count = frames;
+        sym.timeline.layers[0].id = format!("{id}-layer");
+        sym.timeline.layers[0].keyframes[0].elements = vec![artwork];
+        sym
+    }
+    fn registration(class: &str) -> FrameScript {
+        FrameScript {
+            frame: 0,
+            layer: None,
+            script: Script {
+                language: ScriptLanguage::ActionScript2,
+                source: format!(r#"Object.registerClass("{class}", mx.video.{class}); stop();"#),
+            },
+        }
+    }
+
+    let mut project = Project::blank();
+    project.fps = 10;
+    let colors = [[55, 88, 122, 255], [183, 44, 55, 255]];
+    let frames = colors.map(|rgba| rgba.repeat(16));
+    let video_bytes =
+        neoflash_export::encode_deterministic_mp4_rgba_frames(4, 4, 10, &[&frames[0], &frames[1]]);
+    project
+        .resources
+        .push(ResourceUnit::from_bytes("ref", "ref.mp4", "video/mp4", &video_bytes).unwrap());
+
+    let mut video = Element {
+        id: "viewport".into(),
+        name: "_video".into(),
+        kind: ElementKind::Video {
+            width: 160.,
+            height: 120.,
+        },
+        ..Element::default()
+    };
+    let mut helper = clip("helper", 1, video.clone());
+    helper.timeline.scripts.push(registration("VideoPlayer"));
+    let mut shell = clip(
+        "shell",
+        2,
+        Element {
+            id: "bounds".into(),
+            name: "boundingBox_mc".into(),
+            kind: ElementKind::Rectangle {
+                width: 320.,
+                height: 180.,
+                fill: [0; 4],
+                stroke: [0; 4],
+                stroke_width: 0.,
+            },
+            ..Default::default()
+        },
+    );
+    shell.timeline.scripts.push(registration("FLVPlayback"));
+    shell.timeline.layers[0].keyframes.push(Keyframe {
+        frame: 1,
+        elements: vec![
+            instance("player", "helper"),
+            Element {
+                id: "icon".into(),
+                ..Element::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    video.id = "source".into();
+    video.name = "reference".into();
+    let mut reference = clip("reference", 2, video);
+    reference.timeline.layers[0].keyframes[0].video = Some(TimelineVideoSpan::embedded("ref"));
+    let root = &mut project.symbols[0].timeline;
+    root.frame_count = 2;
+    root.layers[0].keyframes[0].elements = vec![instance("nested", "shell")];
+    let mut guide = root.layers[0].clone();
+    guide.id = "guide".into();
+    guide.properties.role = LayerRole::Guide;
+    guide.keyframes[0].elements = vec![instance("guide-video", "reference")];
+    root.layers.push(guide);
+    project.symbols.extend([shell, helper, reference]);
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, project.clone());
+    editor.live_script_preview = false;
+    for frame in [0, 1, 0] {
+        editor.frame = frame;
+        let scene = editor.current_authored_scene(true);
+        assert!(
+            scene
+                .draws
+                .iter()
+                .all(|draw| !matches!(draw.item.element_id.as_str(), "viewport" | "icon"))
+        );
+        let item = &scene
+            .draws
+            .iter()
+            .find(|draw| draw.item.element_id == "source")
+            .unwrap()
+            .item;
+        assert!(
+            resolve_draw_item_video_placement(
+                &project,
+                &project.root,
+                frame,
+                &Default::default(),
+                item
+            )
+            .is_none()
+        );
+        let placement = editor.resolve_stage_video_placement(item).unwrap();
+        let (_, decoded) = editor
+            .video_textures
+            .frame_for_placement(&editor.project, None, &placement)
+            .unwrap();
+        assert_eq!(&decoded.image.rgba[..4], &colors[frame as usize]);
+    }
+    editor.playing = true;
+    editor.sync_authored_preview();
+    editor.tick_authored_preview();
+    let scene = editor.current_authored_scene(true);
+    assert!(
+        scene
+            .draws
+            .iter()
+            .all(|draw| !matches!(draw.item.element_id.as_str(), "viewport" | "icon"))
+    );
+    assert_eq!(editor.project, project);
+    editor.playing = false;
+    let parent_video = &scene
+        .draws
+        .iter()
+        .find(|draw| draw.item.element_id == "source")
+        .unwrap()
+        .item;
+    assert!(editor.enter_symbol_isolated("shell".into()));
+    assert!(editor.resolve_stage_video_placement(parent_video).is_none());
+    // A frozen parent or thumbnail uses its own playhead, independent of the child being edited.
+    for frame in [1, 0] {
+        let source = StageSceneSource::Frozen {
+            symbol: &project.root,
+            frame,
+            clips: &Default::default(),
+        };
+        let placement = source.video_placement(&editor, parent_video).unwrap();
+        assert_eq!(placement.time_ms, frame * 100);
+    }
+    editor.frame = 1;
+    let scene = editor.current_authored_scene(true);
+    assert!(
+        scene
+            .draws
+            .iter()
+            .any(|draw| draw.item.element_id == "viewport")
+    );
+    assert!(
+        scene
+            .draws
+            .iter()
+            .any(|draw| draw.item.element_id == "icon")
+    );
+
+    // Matching names and geometry alone must never freeze a user's own clip.
+    project.symbols[1].name = "FLVPlayback".into();
+    project.symbols[1].timeline.scripts.clear();
+    let mut editor = Editor::from_project(&ctx, project);
+    editor.frame = 1;
+    assert!(
+        editor
+            .current_authored_scene(true)
+            .draws
+            .iter()
+            .any(|draw| draw.item.element_id == "viewport")
+    );
+}

@@ -3,7 +3,8 @@
 //! Shapes (`Rectangle`, `Ellipse`, `Path`, `PaintedPath`) are converted to
 //! commands in their parent space and morphed into a `Path` (or `PaintedPath`
 //! when a gradient is involved) with a geometrically identity transform.
-//! Command lists with equal topology keep the plain per-command interpolation;
+//! Stationary closed outlines retain their start vertex during paint changes.
+//! Other command lists with equal topology keep per-command interpolation;
 //! everything else is morphed contour by contour after arc-length resampling to
 //! a common cubic segment count and a start-point/direction alignment.
 //!
@@ -952,6 +953,43 @@ impl Contour {
     fn bounds_centre(&self) -> P {
         bounds_centre(self.vertices().into_iter())
     }
+}
+
+/// A closed path can change its first vertex or winding between paint keys.
+/// Check a single outline only: reversing one contour in a compound path may
+/// change a nonzero fill. Open strokes also have meaningful endpoints.
+pub fn same_closed_outline(start: &[PathCommand], end: &[PathCommand]) -> bool {
+    same_closed_contour(&contours(start), &contours(end))
+}
+
+fn same_closed_contour(start: &[Contour], end: &[Contour]) -> bool {
+    let ([a], [b]) = (start, end) else {
+        return false;
+    };
+    let n = a.segs.len();
+    if !a.closed || !b.closed || n == 0 || n != b.segs.len() {
+        return false;
+    }
+    // A single candidate keeps the comparison linear even for repeated points.
+    // If correspondence is ambiguous, keep the authored morph.
+    let Some(anchor) = b.segs.iter().position(|seg| seg[2] == a.start) else {
+        return false;
+    };
+    if a.segs
+        .iter()
+        .enumerate()
+        .all(|(i, seg)| *seg == b.segs[(anchor + 1 + i) % n])
+    {
+        return true;
+    }
+    // Line-to-cubic conversion in the opposite direction can round its
+    // interior controls differently. Anchor coordinates must still be exact.
+    a.segs.iter().enumerate().all(|(i, &[c1, c2, p])| {
+        let j = (anchor + n - i) % n;
+        p == b.segs[(j + n - 1) % n][2]
+            && dist2(c1, b.segs[j][1]) <= 1e-20
+            && dist2(c2, b.segs[j][0]) <= 1e-20
+    })
 }
 
 fn bounds_centre(points: impl Iterator<Item = P>) -> P {
@@ -1938,7 +1976,12 @@ fn morph_pair_with_hints(
     let a_bounds = from_bounds.unwrap_or_else(|| shape_sampled_bounds(&sa));
     let b_bounds = to_bounds.unwrap_or_else(|| shape_sampled_bounds(&sb));
     let has_active_hints = shape_pair_has_active_hints(&sa, &sb, hints, a_bounds, b_bounds);
-    let commands = if !has_active_hints && paths_have_same_topology(&sa.commands, &sb.commands) {
+    let commands = if !has_active_hints
+        && transform_matrix(a.transform) == transform_matrix(b.transform)
+        && same_closed_contour(&sa.contours, &sb.contours)
+    {
+        sa.commands
+    } else if !has_active_hints && paths_have_same_topology(&sa.commands, &sb.commands) {
         interpolate_commands(&sa.commands, &sb.commands, t)
     } else {
         match morph_contours(&sa, &sb, hints, a_bounds, b_bounds, t) {
@@ -2123,6 +2166,73 @@ mod tests {
             shape_tween_elements(&from, &to, 0.37),
             shape_tween_elements(&from, &to, 0.37)
         );
+    }
+
+    #[test]
+    fn closed_paint_tweens_ignore_start_vertex_and_winding_but_keep_geometry_changes() {
+        let [a, b, c, d] = [[0., 0.], [80., 0.], [80., 30.], [0., 30.]];
+        let from = [element(
+            "a",
+            polygon(&[&[a, b, c, d]]),
+            Transform::default(),
+        )];
+        let sample = |points: &[P], rotation| {
+            let mut end = element("b", polygon(&[points]), Transform::default());
+            end.transform.rotation = rotation;
+            end.transform.alpha = 0.5;
+            let ElementKind::Path {
+                commands,
+                fill_rule,
+                ..
+            } = end.kind
+            else {
+                unreachable!()
+            };
+            end.kind = ElementKind::PaintedPath {
+                commands,
+                fill_rule,
+                fill: [0; 4],
+                stroke: [0; 4],
+                stroke_width: 0.,
+                stroke_gradient: None,
+                fill_gradient: Some(GradientPaint {
+                    kind: crate::GradientKind::Radial,
+                    stops: vec![
+                        GradientStop {
+                            ratio: 0,
+                            color: [0; 4],
+                        },
+                        GradientStop {
+                            ratio: 255,
+                            color: [0, 0, 0, 255],
+                        },
+                    ],
+                    matrix: [2., 0., 0., 3., 40., 15.],
+                    ..Default::default()
+                }),
+            };
+            shape_tween_elements(&from, &[end], 0.5).remove(0)
+        };
+        let reference = sample(&[a, b, c, d], 0.);
+        for points in [&[b, c, d, a][..], &[c, b, a, d], &[c, d, a, b, c]] {
+            assert_eq!(sample(points, 0.), reference);
+        }
+        assert_eq!(reference.transform.alpha, 0.75);
+        let ElementKind::PaintedPath {
+            fill_gradient: Some(paint),
+            ..
+        } = &reference.kind
+        else {
+            panic!()
+        };
+        assert_eq!(paint.matrix, [2., 0., 0., 3., 40., 15.]);
+        assert_eq!(paint.stops[0].color[3], 128);
+        assert_eq!(paint.stops[1].color[3], 255);
+        assert_ne!(
+            commands(&sample(&[b, c, [0., 30.0001], a], 0.)),
+            commands(&reference)
+        );
+        assert_ne!(commands(&sample(&[b, c, d, a], 90.)), commands(&reference));
     }
 
     #[test]

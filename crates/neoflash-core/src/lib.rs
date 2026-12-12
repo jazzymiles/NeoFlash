@@ -233,8 +233,8 @@ pub use scenes::{
 };
 pub use shape_tween::{
     DEFAULT_HINT_VERTEX_SNAP_RADIUS, MAX_SHAPE_TWEEN_SEGMENTS, ShapeHintContour, ShapeHintGeometry,
-    active_shape_hint_labels, default_shape_hint_uv, is_default_unplaced_uv, shape_tween_elements,
-    shape_tween_elements_with_hints, weld_merge_strokes_for_tween,
+    active_shape_hint_labels, default_shape_hint_uv, is_default_unplaced_uv, same_closed_outline,
+    shape_tween_elements, shape_tween_elements_with_hints, weld_merge_strokes_for_tween,
 };
 pub use swf_jpeg::{
     DecodedSwfBitmap, MAX_SWF_BITMAP_DIMENSION, MAX_SWF_BITMAP_RAW_BYTES,

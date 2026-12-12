@@ -150,7 +150,16 @@ impl Editor {
             .timeline_thumbnails
             .frames
             .entry(frame)
-            .or_insert_with(|| evaluate_scene(project, &symbol, frame, !context, true));
+            .or_insert_with(|| {
+                evaluate_scene_with_symbol_overrides(
+                    project,
+                    &Self::flv_symbol_overrides(project, &symbol).collect(),
+                    &symbol,
+                    frame,
+                    !context,
+                    true,
+                )
+            });
         let scene = if context {
             full.clone()
         } else {
@@ -247,7 +256,7 @@ impl Editor {
                     Color32::from_rgba_unmultiplied(r, g, b, a),
                 );
             }
-            self.paint_scene_at(&clipped, &thumbnail.scene, origin, zoom);
+            self.paint_scene_at(&clipped, &thumbnail.scene, origin, zoom, frame);
         }
         self.timeline_thumbnails.thumbnails.insert(id, thumbnail);
     }

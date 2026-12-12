@@ -1492,6 +1492,38 @@ pub fn resolve_draw_item_video_placement(
     clip_frames: &HashMap<Vec<Id>, u32>,
     item: &DrawItem,
 ) -> Option<ResolvedVideoPlacement> {
+    resolve_video_draw(
+        project,
+        root_symbol_id,
+        root_frame,
+        clip_frames,
+        item,
+        false,
+    )
+}
+
+/// Resolve a video drawn on the authoring Stage. A guide can contain a visible
+/// reference movie or a nested symbol with its own video timeline. Only this
+/// authoring lookup includes those nodes. Published video and audio stay silent
+/// on guides and the normal runtime scheduler never receives extra commands.
+pub fn resolve_stage_video_placement(
+    project: &Project,
+    root_symbol_id: &str,
+    root_frame: u32,
+    clip_frames: &HashMap<Vec<Id>, u32>,
+    item: &DrawItem,
+) -> Option<ResolvedVideoPlacement> {
+    resolve_video_draw(project, root_symbol_id, root_frame, clip_frames, item, true)
+}
+
+fn resolve_video_draw(
+    project: &Project,
+    root_symbol_id: &str,
+    root_frame: u32,
+    clip_frames: &HashMap<Vec<Id>, u32>,
+    item: &DrawItem,
+    include_guides: bool,
+) -> Option<ResolvedVideoPlacement> {
     if !matches!(item.kind, ElementKind::Video { .. }) {
         return None;
     }
@@ -1501,7 +1533,7 @@ pub fn resolve_draw_item_video_placement(
         root_frame,
         &|path| clip_frames.get(path).copied(),
         &|_| None,
-        false,
+        include_guides,
     );
     resolve_video_placement_from_nodes(project, &evaluation.nodes, item, false)
 }

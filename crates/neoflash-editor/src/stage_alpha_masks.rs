@@ -1,6 +1,6 @@
 //! Native soft masks composite existing painter meshes, then apply shared core coverage.
 //! This path changes artwork rendering only; the NF2 stage chrome is untouched.
-use super::{DrawStyle, draw_item};
+use super::{DrawStyle, StageSceneSource, draw_item};
 use crate::{app::Editor, stage_clipping::capture};
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
@@ -188,55 +188,12 @@ pub(super) fn paint(
     painter: &egui::Painter,
     scene: &AuthoredScene,
     style: DrawStyle,
-    use_library_source: bool,
+    source: StageSceneSource<'_>,
 ) -> Result<(), String> {
     let mut draws = Vec::with_capacity(scene.draws.len());
     let mut images = HashMap::new();
     for draw in &scene.draws {
-        let texture = if !use_library_source
-            && matches!(draw.item.kind, neoflash_core::ElementKind::Video { .. })
-        {
-            let base_dir = editor
-                .tracked_disk_path()
-                .and_then(std::path::Path::parent)
-                .map(std::path::Path::to_path_buf);
-            editor
-                .resolve_stage_video_placement(&draw.item)
-                .and_then(|placement| {
-                    editor.video_textures.texture_for_placement(
-                        painter.ctx(),
-                        &editor.project,
-                        base_dir.as_deref(),
-                        &placement,
-                        draw.item.color_transform,
-                    )
-                })
-        } else {
-            let source_project = if use_library_source {
-                match editor.library_panel.source {
-                    crate::panels::library::LibrarySource::Session(index)
-                        if index != editor.active_session =>
-                    {
-                        editor
-                            .sessions
-                            .get(index)
-                            .and_then(Option::as_ref)
-                            .map_or(&editor.project, |s| &s.project)
-                    }
-                    crate::panels::library::LibrarySource::External => editor
-                        .library_panel
-                        .external_library
-                        .as_ref()
-                        .map_or(&editor.project, |(_, p)| p),
-                    _ => &editor.project,
-                }
-            } else {
-                &editor.project
-            };
-            editor
-                .bitmap_textures
-                .texture_transformed(painter.ctx(), source_project, &draw.item)
-        };
+        let (texture, _) = source.texture(editor, painter.ctx(), &draw.item);
         if let Some(id) = texture
             && let Some(image) = editor.bitmap_textures.image(id).or_else(|| {
                 editor.video_textures.image(id).map(|(image, smooth)| {
@@ -329,7 +286,7 @@ pub(super) fn paint(
         group.clip_ids.hash(&mut hash);
         group.blend_mode.as_str().hash(&mut hash);
     }
-    let source_project = if use_library_source {
+    let source_project = if matches!(source, StageSceneSource::Library) {
         match editor.library_panel.source {
             crate::panels::library::LibrarySource::Session(index)
                 if index != editor.active_session =>
@@ -928,7 +885,7 @@ mod tests {
                     let painter = ctx
                         .layer_painter(egui::LayerId::background())
                         .with_clip_rect(bounds);
-                    editor.paint_scene_at(&painter, &scene, Pos2::ZERO, 1.);
+                    editor.paint_scene_at(&painter, &scene, Pos2::ZERO, 1., 0);
                 },
             );
             ctx.data(|data| {
@@ -1024,7 +981,7 @@ mod tests {
                     let painter = ctx
                         .layer_painter(egui::LayerId::background())
                         .with_clip_rect(Rect::from_min_size(Pos2::ZERO, egui::vec2(100., 100.)));
-                    editor.paint_scene_at(&painter, &scene, Pos2::ZERO, 1.);
+                    editor.paint_scene_at(&painter, &scene, Pos2::ZERO, 1., 0);
                 },
             );
             let handle = ctx.data(|data| {
@@ -1216,7 +1173,7 @@ mod tests {
                     let painter = ctx
                         .layer_painter(egui::LayerId::background())
                         .with_clip_rect(Rect::from_min_size(Pos2::ZERO, egui::vec2(100., 100.)));
-                    editor.paint_scene_at(&painter, &scene, Pos2::ZERO, 1.);
+                    editor.paint_scene_at(&painter, &scene, Pos2::ZERO, 1., 0);
                 },
             );
             let image = ctx.data(|data| {

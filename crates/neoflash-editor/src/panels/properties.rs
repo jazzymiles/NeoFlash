@@ -16,6 +16,67 @@ use neoflash_ui::{
     typography::rich,
 };
 
+/// Keep the filter stationary while a long system font catalogue scrolls
+/// inside the existing Select popup, independently of the inspector.
+pub(crate) fn font_family_select(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut String,
+    filter: &mut String,
+    families: &[String],
+    width: f32,
+) -> egui::Response {
+    use neoflash_ui::metrics;
+
+    let mut picked = None;
+    let (mut response, keep_open) = nf::Select::new(id_salt, value).width(width).show(ui, |ui| {
+        ui.set_min_width(metrics::menu_width());
+        let search = super::dialog_helpers::show_search_field(ui, filter, "Find font", None);
+        let query = filter.to_lowercase();
+        let matches: Vec<_> = families
+            .iter()
+            .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+            .collect();
+        // Even a select in the middle of a short viewport needs room on one
+        // side for the popup, its search field and the surrounding margins.
+        let available = (ui.ctx().content_rect().height() - metrics::control()) / 2.
+            - search.rect.height()
+            - space::s1() * 4.;
+        let rows = families.len().clamp(1, 10) as f32;
+        let height = (rows * metrics::row()).min(available.max(metrics::row()));
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt("font-families")
+            .auto_shrink([false, false])
+            .max_height(height)
+            .min_scrolled_height(metrics::row());
+        if search.changed() {
+            list = list.vertical_scroll_offset(0.);
+        }
+        list.show_rows(ui, metrics::row(), matches.len(), |ui, rows| {
+            for &family in &matches[rows] {
+                if ui
+                    .add(MenuItem::new(family).checked(family == value))
+                    .clicked()
+                {
+                    picked = Some(family);
+                }
+            }
+        });
+        // Select menus close on every click, including a click in Search or
+        // on the scrollbar. Preserve those interactions until a row is chosen.
+        ui.ui_contains_pointer() && ui.input(|input| input.pointer.any_click())
+    });
+    if let Some(family) = picked {
+        if value != family {
+            value.clone_from(family);
+            response.mark_changed();
+        }
+    } else if keep_open == Some(true) {
+        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
+    }
+    response
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PropertiesToolContextStamp {
     selection: crate::selection::Selection,
@@ -700,35 +761,14 @@ impl Editor {
                                     }
                                 }
                                 changes.note(text_resp);
-                                let before = font_family.clone();
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = space::s2();
                                     let btn_w = button_width(ui, "Use text box");
                                     let font_w = (ui.available_width() - btn_w - space::s2()).max(0.0);
-                                    let current = font_family.clone();
-                                    let (mut response, _) = nf::Select::new("font_family", &current)
-                                        .width(font_w)
-                                        .show(ui, |ui| {
-                                            super::dialog_helpers::show_search_field(
-                                                ui,
-                                                &mut self.font_filter,
-                                                "Find font",
-                                                Some(220.0),
-                                            );
-                                            for family in &self.fonts.families {
-                                                if (self.font_filter.is_empty()
-                                                    || family.to_lowercase().contains(&self.font_filter.to_lowercase()))
-                                                    && ui.add(MenuItem::new(family).checked(family == font_family)).clicked()
-                                                {
-                                                    *font_family = family.clone();
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    if *font_family != before {
-                                        response.mark_changed();
-                                    }
-                                    changes.note(response);
+                                    changes.note(font_family_select(
+                                        ui, "font_family", font_family, &mut self.font_filter,
+                                        &self.fonts.families, font_w,
+                                    ));
                                     let convert_resp = ui.add(nf::Button::new("Use text box").width(btn_w));
                                     if convert_resp.clicked() {
                                         convert_text = true;
@@ -1854,7 +1894,13 @@ impl Editor {
                             (ScriptLanguage::TypeScript, "TypeScript"),
                             (ScriptLanguage::JavaScript, "JavaScript"),
                         ];
-                        ui.add(Badge::new("HTML5 · Rust / WebAssembly", BadgeType::Accent));
+                        let publish = &self.workspace.publish;
+                        let target = match (publish.html5_enabled, publish.swf_enabled) {
+                            (true, true) => "HTML5 · Flash Movie (SWF)",
+                            (false, true) => "Flash Movie (SWF)",
+                            _ => "HTML5 · Rust / WebAssembly",
+                        };
+                        ui.add(Badge::new(target, BadgeType::Accent));
                         let mut current_lang = self.project.effective_script_language();
                         if select_row(
                             ui,

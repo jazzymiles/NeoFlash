@@ -402,14 +402,31 @@ pub fn resolve_project_font_bytes(
 }
 
 pub(super) fn fallback_font(family: &str, bold: bool) -> &'static [u8] {
+    match bundled_font_name(family, bold) {
+        "RobotoMono-Regular" => {
+            include_bytes!("../../neoflash-ui/assets/fonts/RobotoMono-Regular.ttf")
+        }
+        "Inter-SemiBold" => include_bytes!("../../neoflash-ui/assets/fonts/Inter-SemiBold.ttf"),
+        _ => include_bytes!("../../neoflash-ui/assets/fonts/Inter-Regular.ttf"),
+    }
+}
+
+pub(super) fn bundled_font_name(family: &str, bold: bool) -> &'static str {
     let lower = family.to_ascii_lowercase();
     if lower.contains("mono") || lower.contains("courier") || lower.contains("code") {
-        include_bytes!("../../neoflash-ui/assets/fonts/RobotoMono-Regular.ttf")
+        "RobotoMono-Regular"
     } else if bold {
-        include_bytes!("../../neoflash-ui/assets/fonts/Inter-SemiBold.ttf")
+        "Inter-SemiBold"
     } else {
-        include_bytes!("../../neoflash-ui/assets/fonts/Inter-Regular.ttf")
+        "Inter-Regular"
     }
+}
+
+pub(super) fn is_bundled_family(family: &str) -> bool {
+    matches!(
+        family.trim().to_ascii_lowercase().as_str(),
+        "inter" | "inter-regular" | "inter-semibold" | "roboto mono" | "robotomono-regular"
+    )
 }
 
 pub(super) fn system_font_db() -> &'static fontdb::Database {
@@ -419,6 +436,224 @@ pub(super) fn system_font_db() -> &'static fontdb::Database {
         db.load_system_fonts();
         db
     })
+}
+
+/// Exact installed family or PostScript name. A visually similar family is
+/// deliberately excluded, so the editor can ask about missing authored fonts.
+pub fn has_system_font_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && system_font_db().faces().any(|face| {
+            face.post_script_name.eq_ignore_ascii_case(name) || family_matches(face, name)
+        })
+}
+
+fn family_matches(face: &fontdb::FaceInfo, name: &str) -> bool {
+    face.families
+        .iter()
+        .any(|(family, _)| family.eq_ignore_ascii_case(name))
+}
+
+/// Font collections can expose a single set of style flags through a host
+/// family handle. Match the exact member used for drawing and publication.
+pub fn installed_postscript_style(name: &str) -> Option<(bool, bool)> {
+    let member = system_font_db()
+        .faces()
+        .find(|f| f.post_script_name.eq_ignore_ascii_case(name.trim()))?;
+    let (weight, italic) = face_style(member, &FontRequest::parse(&member.post_script_name));
+    Some((weight >= 600, italic))
+}
+
+fn face_style(face: &fontdb::FaceInfo, hints: &FontRequest) -> (u16, bool) {
+    (
+        hints.weight.unwrap_or(face.weight.0),
+        face.style != fontdb::Style::Normal || hints.italic,
+    )
+}
+
+/// A PostScript face can refer to an interior member of a TTC/OTC.
+/// Preserve the collection index together with the original bytes.
+pub fn installed_postscript_face(name: &str) -> Option<(Vec<u8>, u32)> {
+    let name = name.trim();
+    let db = system_font_db();
+    let face = db.faces().find(|face| {
+        face.post_script_name.eq_ignore_ascii_case(name) && !family_matches(face, name)
+    })?;
+    db.with_face_data(face.id, |bytes, index| (bytes.to_vec(), index))
+}
+
+/// Legacy Flash stores family names, PostScript names and unspaced variants
+/// of both. Keep the original name for output, using the stem only to rank
+/// related faces when the exact font or a required glyph is missing.
+struct FontRequest {
+    stem: String,
+    weight: Option<u16>,
+    italic: bool,
+}
+
+fn compact_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl FontRequest {
+    fn parse(name: &str) -> Self {
+        let mut stem = name.trim();
+        let mut weight = None;
+        let mut italic = false;
+        // Keep work linear even for untrusted names containing repeated tags.
+        for _ in 0..5 {
+            let lower = stem.to_ascii_lowercase();
+            let style = [
+                ("italic", 0),
+                ("oblique", 0),
+                ("regular", 400),
+                ("semibold", 600),
+                ("demibold", 600),
+                ("extrabold", 800),
+                ("ultrabold", 800),
+                ("bold", 700),
+                ("black", 900),
+                ("heavy", 900),
+                ("medium", 500),
+                ("extralight", 200),
+                ("light", 300),
+                ("thin", 100),
+            ]
+            .iter()
+            .find(|(suffix, _)| {
+                if lower.len() <= suffix.len() || !lower.ends_with(suffix) {
+                    return false;
+                }
+                let start = lower.len() - suffix.len();
+                stem.as_bytes()[start].is_ascii_uppercase()
+                    || matches!(stem.as_bytes()[start - 1], b' ' | b'-' | b'_')
+            });
+            let len = if let Some(&(suffix, value)) = style {
+                if value == 0 {
+                    italic = true;
+                } else {
+                    weight = Some(value);
+                }
+                stem.len() - suffix.len()
+            } else {
+                // Legacy foundry/encoding suffixes (e.g. BT, PS, ITC, TT).
+                // Require a camel-case boundary to keep an all-caps family intact.
+                let base = stem.trim_end_matches(|c: char| c.is_ascii_uppercase());
+                if base.is_empty() || !(1..=5).contains(&(stem.len() - base.len())) {
+                    break;
+                }
+                base.len()
+            };
+            stem = stem[..len].trim_end_matches([' ', '-', '_']);
+        }
+        Self {
+            stem: compact_name(stem),
+            weight,
+            italic,
+        }
+    }
+}
+
+pub(super) fn font_name_style(name: &str, bold: bool, italic: bool) -> (bool, bool) {
+    let hints = FontRequest::parse(name);
+    (
+        bold || hints.weight.is_some_and(|weight| weight >= 600),
+        italic || hints.italic,
+    )
+}
+
+/// Named faces take priority over family variants. A fallback must still
+/// pass the caller's full glyph-coverage test. The boolean denotes an actual
+/// name and style match, independent of any similarity used for ranking.
+pub(super) fn ranked_font_faces<'a>(
+    db: &'a fontdb::Database,
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Vec<(&'a fontdb::FaceInfo, bool)> {
+    let family = family.trim();
+    let name = compact_name(family);
+    let request = FontRequest::parse(family);
+    let weight = request.weight.unwrap_or(if bold { 700 } else { 400 });
+    let italic = italic || request.italic;
+    let preferred: &[&str] = if matches!(name.as_str(), "serif" | "times" | "timesnewroman") {
+        &["timesnewroman", "times", "liberationserif", "dejavuserif"]
+    } else if name.contains("mono") || name.contains("courier") || name == "typewriter" {
+        &["couriernew", "menlo", "liberationmono", "dejavusansmono"]
+    } else {
+        &["arial", "helvetica", "liberationsans", "dejavusans"]
+    };
+    let mut ranked = Vec::new();
+    for face in db.faces() {
+        let ps = &face.post_script_name;
+        let postscript = ps.eq_ignore_ascii_case(family);
+        let exact = family_matches(face, family);
+        let Some((primary, _)) = face.families.first() else {
+            continue;
+        };
+        let ps_hints = FontRequest::parse(ps);
+        let (face_weight, face_italic) = face_style(face, &ps_hints);
+        let primary_name = compact_name(primary);
+        let hidden = ps.starts_with('.') || primary.starts_with('.');
+        let rank = if postscript && !exact {
+            0
+        } else if exact {
+            1
+        } else if hidden {
+            6
+        } else if compact_name(ps) == name || primary_name == name {
+            2
+        } else if !request.stem.is_empty()
+            && (primary_name == request.stem
+                || ps_hints.stem == request.stem
+                || FontRequest::parse(primary).stem == request.stem)
+        {
+            3
+        } else if preferred.contains(&primary_name.as_str()) {
+            4
+        } else {
+            5
+        };
+        let style_match = face_italic == italic && face_weight == weight;
+        let matched = if postscript && !exact {
+            (!bold || face_weight >= 600) && (!italic || face_italic)
+        } else {
+            exact && style_match
+        };
+        let order = preferred
+            .iter()
+            .position(|&s| s == primary_name)
+            .unwrap_or(usize::MAX);
+        ranked.push((
+            (
+                rank,
+                face_italic != italic,
+                face_weight.abs_diff(weight),
+                order,
+                ps.as_str(),
+                face.index,
+            ),
+            face,
+            matched,
+        ));
+    }
+    ranked.sort_by_key(|(score, ..)| *score);
+    ranked
+        .into_iter()
+        .map(|(_, face, exact)| (face, exact))
+        .collect()
+}
+
+/// Suggest an installed family without applying the substitution.
+pub fn suggest_system_font_family(name: &str) -> Option<String> {
+    ranked_font_faces(system_font_db(), name, false, false)
+        .into_iter()
+        .filter_map(|(face, _)| face.families.first().map(|f| &f.0))
+        .find(|f| !f.starts_with('.') && !f.eq_ignore_ascii_case(name.trim()))
+        .cloned()
 }
 
 pub(super) fn matching_system_faces(

@@ -4,7 +4,8 @@ use neoflash_core::{
     AuthoredDraw, AuthoredPlayback, AuthoredScene, DrawItem, ElementKind, Id, Project,
     ResolvedVideoPlacement, SoundCommand, VideoCommand, VideoSyncMode, clamp_or_loop_video_time_ms,
     evaluate_scene, evaluate_scene_with_buttons, evaluate_scene_with_symbol_overrides,
-    path_commands_fingerprint, resolve_draw_item_video_placement, timeline_video::VideoSourceSpec,
+    path_commands_fingerprint,
+    timeline_video::{self, VideoSourceSpec},
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1716,7 +1717,7 @@ impl Editor {
                 // If Stop fired before any frame was presented for this video resource in the
                 // active preview session, check whether the static placement is stopped.
                 let clip_frames = self.presented_clip_frames();
-                let static_placement = resolve_draw_item_video_placement(
+                let static_placement = timeline_video::resolve_stage_video_placement(
                     &self.project,
                     self.symbol_id(),
                     self.frame,
@@ -1734,7 +1735,7 @@ impl Editor {
             }
         }
         let clip_frames = self.presented_clip_frames();
-        resolve_draw_item_video_placement(
+        timeline_video::resolve_stage_video_placement(
             &self.project,
             self.symbol_id(),
             self.frame,
@@ -1804,14 +1805,14 @@ impl Editor {
         frames.retain(|&f| f != self.frame);
         frames.sort_by_key(|&f| (f.abs_diff(self.frame), f));
         let symbol_id = self.symbol_id();
-        let solo_overrides = self.solo_symbol_overrides();
+        let overrides = self.stage_symbol_overrides();
         for f in frames {
-            let ghost = if solo_overrides.is_empty() {
+            let ghost = if overrides.is_empty() {
                 evaluate_scene(&self.project, symbol_id, f, true, show_masking)
             } else {
                 evaluate_scene_with_symbol_overrides(
                     &self.project,
-                    &solo_overrides,
+                    &overrides,
                     symbol_id,
                     f,
                     true,
@@ -1909,7 +1910,7 @@ impl Editor {
                 || self.hovered_simple_button.is_some()
                 || self.pressed_simple_button.is_some());
         if simple_buttons_active {
-            let eval_project = self.project_for_stage_eval();
+            let eval_project = self.stage_context_project(self.symbol_id());
             return evaluate_scene_with_buttons(
                 &eval_project,
                 self.symbol_id(),
@@ -1952,12 +1953,22 @@ impl Editor {
                         show_masking,
                     );
                 }
-                let eval_project = self.project_for_stage_eval();
-                preview.playback.scene(&eval_project, true, show_masking)
+                let overrides = if preview.playback.is_live_scripts() {
+                    // Let live scripts drive any explicit seeks on the component.
+                    self.solo_symbol_overrides()
+                } else {
+                    self.stage_symbol_overrides()
+                };
+                preview.playback.scene_with_symbol_overrides(
+                    &self.project,
+                    (!overrides.is_empty()).then_some(&overrides),
+                    true,
+                    show_masking,
+                )
             }
             None => {
-                let solo_overrides = self.solo_symbol_overrides();
-                if solo_overrides.is_empty() {
+                let overrides = self.stage_symbol_overrides();
+                if overrides.is_empty() {
                     evaluate_scene(
                         &self.project,
                         self.symbol_id(),
@@ -1968,7 +1979,7 @@ impl Editor {
                 } else {
                     evaluate_scene_with_symbol_overrides(
                         &self.project,
-                        &solo_overrides,
+                        &overrides,
                         self.symbol_id(),
                         self.frame,
                         true,

@@ -369,6 +369,15 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     let published_project_cow = crate::strip_skipped_foreign_scripts(project);
 
     // 1. Document settings & scenes
+    if let Err(message) = movie_settings::validate(&options.movie) {
+        report.push(
+            "swf_movie_settings_invalid",
+            FlaCompatibilityCategory::DocumentSettings,
+            FlaCompatibilityStatus::Blocking,
+            "SwfPublishOptions.movie",
+            message,
+        );
+    }
     let effective_swf_version = options.effective_swf_version();
     if effective_swf_version < options.profile.swf_version() {
         report.push(
@@ -497,6 +506,17 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             }
         }
     }
+    if let Some(quality) = options.movie.jpeg_quality
+        && !(1..=100).contains(&quality)
+    {
+        report.push(
+            "swf_jpeg_quality",
+            FlaCompatibilityCategory::DocumentSettings,
+            FlaCompatibilityStatus::Blocking,
+            "SwfPublishOptions.movie.jpeg_quality",
+            format!("Set movie JPEG quality between 1 and 100 (got {quality})."),
+        );
+    }
     for resource_id in used_bitmaps {
         let location = format!("resource:{resource_id}");
         let Some(resource) = project.resource(&resource_id) else {
@@ -511,24 +531,44 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         };
         match resource.decode_image() {
             Ok(_) => {
-                let jpeg = embeds_original_jpeg(resource);
+                let (code, status, encoding) = match jpeg::encoding(resource, &options.movie) {
+                    jpeg::Encoding::Lossless => (
+                        "swf_bitmap_lossless",
+                        FlaCompatibilityStatus::Exact,
+                        "DefineBitsLossless2".to_owned(),
+                    ),
+                    jpeg::Encoding::Original => (
+                        "swf_bitmap_jpeg",
+                        FlaCompatibilityStatus::Exact,
+                        "DefineBitsJPEG2".to_owned(),
+                    ),
+                    jpeg::Encoding::Quality(quality) if !(1..=100).contains(&quality) => {
+                        report.push(
+                            "swf_jpeg_quality",
+                            FlaCompatibilityCategory::MediaAndSound,
+                            FlaCompatibilityStatus::Blocking,
+                            location,
+                            format!(
+                                "Set JPEG quality for '{}' between 1 and 100 (got {quality}).",
+                                resource.path
+                            ),
+                        );
+                        continue;
+                    }
+                    jpeg::Encoding::Quality(quality) => (
+                        "swf_bitmap_jpeg_reencoded",
+                        FlaCompatibilityStatus::Converted,
+                        format!("DefineBitsJPEG2 (re-encoded at JPEG quality {quality})"),
+                    ),
+                };
                 report.push(
-                    if jpeg {
-                        "swf_bitmap_jpeg"
-                    } else {
-                        "swf_bitmap_lossless"
-                    },
+                    code,
                     FlaCompatibilityCategory::MediaAndSound,
-                    FlaCompatibilityStatus::Exact,
+                    status,
                     location,
                     format!(
-                        "Bitmap '{}' embeds as {}{}.",
+                        "Bitmap '{}' embeds as {encoding}{}.",
                         resource.path,
-                        if jpeg {
-                            "DefineBitsJPEG2"
-                        } else {
-                            "DefineBitsLossless2"
-                        },
                         if avm1_linked_resources.contains(&resource_id) {
                             format!(
                                 " and exports AVM1 aliases [{}] for BitmapData.loadBitmap",
@@ -551,7 +591,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     }
     let mut converted_pcm_bytes = 0u64;
     let mut pcm_sounds = BTreeSet::new();
-    for resource_id in used_sounds.into_keys() {
+    for (resource_id, usage) in used_sounds {
         let location = format!("resource:{resource_id}");
         let Some(resource) = project.resource(&resource_id) else {
             report.push(
@@ -594,10 +634,31 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             );
             continue;
         };
-        match analyze_swf_sound_resource(&resource.media_type, &raw) {
+        audio_settings::preflight(&mut report, &usage, &options.movie, &location, strict);
+        let all_transcoded = audio_settings::all_transcoded(&usage, &options.movie);
+        let analyzed = if all_transcoded {
+            audio_settings::inspect_source(&resource.media_type, &raw, true, |_| {})
+        } else {
+            analyze_swf_sound_resource(&resource.media_type, &raw)
+        };
+        match analyzed {
             Ok(info) => {
                 if !info.mp3 {
                     pcm_sounds.insert(resource_id.clone());
+                } else if usage.stream && options.movie.audio_stream != SwfAudioEncoding::Original {
+                    // Decoded streams stay live together until all timelines
+                    // are built. Event-only audio can be released immediately.
+                    converted_pcm_bytes = converted_pcm_bytes.saturating_add(audio_settings::decoded_mp3_bytes(&info));
+                    if converted_pcm_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
+                        report.push(
+                            "swf_sound_mp3_decode_limit",
+                            FlaCompatibilityCategory::MediaAndSound,
+                            FlaCompatibilityStatus::Blocking,
+                            location,
+                            "Decoded stream audio exceeds the 64 MiB SWF media budget. Shorten the sounds or select Original.",
+                        );
+                        continue;
+                    }
                 }
                 let aliases = if avm1_linked_resources.contains(&resource_id) {
                     format!(
@@ -627,7 +688,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             resource.path, source.rate, source.bits, info.sample_rate, info.sample_count,
                         ),
                     );
-                } else {
+                } else if !all_transcoded {
                     report.push(
                         "swf_sound_embedded",
                         FlaCompatibilityCategory::MediaAndSound,
@@ -872,7 +933,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     }
 
     let avm1_classes = if !options.profile.is_avm2() && !options.scriptless_mode {
-        match avm1_project_init(project, prepared_scripts) {
+        match avm1_project_init(project, prepared_scripts, false) {
             Ok(init) => init.movie_clips,
             Err(error) => {
                 if !report
@@ -1559,7 +1620,14 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             for f in kf.frame..span_end {
                                 timeline_stream_occupied.insert(f);
                             }
-                            let (status, message) = if pcm_sounds.contains(&snd.resource)
+                            let (status, message) = if options.movie.audio_stream
+                                != SwfAudioEncoding::Original
+                            {
+                                (
+                                    FlaCompatibilityStatus::Converted,
+                                    "Stream trim, repeats and volume are rendered before encoding MP3 SoundStreamBlocks.",
+                                )
+                            } else if pcm_sounds.contains(&snd.resource)
                                 && sound::mixes_envelope(snd)
                             {
                                 (
@@ -1768,11 +1836,11 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         })
                     {
                         let outcome = if is_button_host {
-                            compile_button_actions(project, &el.scripts)
+                            compile_button_actions(project, &el.scripts, false)
                                 .map(|_| "Button handlers compiled to BUTTONCONDACTION.")
                                 .map_err(ButtonActionError::diagnostic)
                         } else {
-                            encode_clip_actions(project, &el.scripts)
+                            encode_clip_actions(project, &el.scripts, false)
                                 .map(|_| "MovieClip handlers compiled to CLIPACTIONS.")
                                 .map_err(|issue| ("swf_avm1_clip_action_invalid", issue))
                         };

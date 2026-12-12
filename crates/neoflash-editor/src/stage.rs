@@ -58,6 +58,88 @@ pub(crate) fn paint_stage_error_plate(painter: &egui::Painter, origin: Pos2, mes
 /// Small enough to fit large imported documents into a laptop viewport.
 pub(crate) const MIN_STAGE_ZOOM: f32 = 0.001;
 
+/// A frozen parent, onion frame or thumbnail has its own video clock.
+/// Only the active Stage follows live commands and retained playback state.
+#[derive(Clone, Copy)]
+enum StageSceneSource<'a> {
+    Active,
+    Frozen {
+        symbol: &'a str,
+        frame: u32,
+        clips: &'a std::collections::HashMap<Vec<Id>, u32>,
+    },
+    Library,
+}
+
+impl StageSceneSource<'_> {
+    fn video_placement(self, editor: &Editor, item: &DrawItem) -> Option<ResolvedVideoPlacement> {
+        match self {
+            Self::Active => editor.resolve_stage_video_placement(item),
+            Self::Frozen {
+                symbol,
+                frame,
+                clips,
+            } => timeline_video::resolve_stage_video_placement(
+                &editor.project,
+                symbol,
+                frame,
+                clips,
+                item,
+            ),
+            Self::Library => None,
+        }
+    }
+
+    fn texture(
+        self,
+        editor: &mut Editor,
+        ctx: &egui::Context,
+        item: &DrawItem,
+    ) -> (Option<egui::TextureId>, Option<ResolvedVideoPlacement>) {
+        if let Some(placement) = self.video_placement(editor, item) {
+            let base_dir = editor
+                .tracked_disk_path()
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_path_buf);
+            let texture = editor.video_textures.texture_for_placement(
+                ctx,
+                &editor.project,
+                base_dir.as_deref(),
+                &placement,
+                item.color_transform,
+            );
+            return (texture, Some(placement));
+        }
+        let project = if matches!(self, Self::Library) {
+            match editor.library_panel.source {
+                crate::panels::library::LibrarySource::Session(index)
+                    if index != editor.active_session =>
+                {
+                    editor
+                        .sessions
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .map_or(&editor.project, |s| &s.project)
+                }
+                crate::panels::library::LibrarySource::External => editor
+                    .library_panel
+                    .external_library
+                    .as_ref()
+                    .map_or(&editor.project, |(_, p)| p),
+                _ => &editor.project,
+            }
+        } else {
+            &editor.project
+        };
+        (
+            editor
+                .bitmap_textures
+                .texture_transformed(ctx, project, item),
+            None,
+        )
+    }
+}
+
 #[derive(Clone, Default)]
 struct SymbolContextClips {
     ids: Vec<String>,
@@ -907,6 +989,47 @@ fn draw_item(p: &egui::Painter, item: &DrawItem, style: DrawStyle, retain_solid_
 }
 
 impl Editor {
+    // A placed, stopped mx.video component displays its first frame. The
+    // helper viewport and icon on the second frame remain directly editable
+    // when the user enters the component's own timeline.
+    fn nested_flv_components<'a>(
+        project: &'a Project,
+        root: &'a str,
+    ) -> impl Iterator<Item = &'a Symbol> {
+        project.symbols.iter().filter(move |s| {
+            s.id != root && neoflash_export::is_stopped_flv_playback_shell(project, s)
+        })
+    }
+
+    pub(crate) fn stage_symbol_overrides(&self) -> std::collections::HashMap<Id, Symbol> {
+        let mut overrides = self.solo_symbol_overrides();
+        overrides.extend(Self::flv_symbol_overrides(&self.project, self.symbol_id()));
+        overrides
+    }
+
+    pub(crate) fn flv_symbol_overrides<'a>(
+        project: &'a Project,
+        root: &'a str,
+    ) -> impl Iterator<Item = (Id, Symbol)> + 'a {
+        Self::nested_flv_components(project, root).map(|shell| {
+            let mut first = shell.clone();
+            first.timeline.frame_count = 1;
+            (first.id.clone(), first)
+        })
+    }
+
+    // The simple-button and frozen-parent evaluators take a project view.
+    // Avoid materialising a copy for documents without a component override.
+    pub(crate) fn stage_context_project(&self, root: &str) -> std::borrow::Cow<'_, Project> {
+        let mut view = self.project_for_symbol_stage_eval(root);
+        for shell in Self::nested_flv_components(&self.project, root) {
+            if let Some(symbol) = view.to_mut().symbol_mut(&shell.id) {
+                symbol.timeline.frame_count = 1;
+            }
+        }
+        view
+    }
+
     pub fn stage(&mut self, ctx: &egui::Context) {
         self.handle_stage_accesskit_actions(ctx);
         let palette = UiPalette::current(ctx);
@@ -1122,14 +1245,14 @@ impl Editor {
                     } else {
                         (start..=end.min(last)).collect()
                     };
-                    let eval_project = self.project_for_stage_eval();
+                    let overrides = self.stage_symbol_overrides();
                     let masking = self.show_layer_masking(ctx);
                     let raw_ghosts: Vec<(u32, AuthoredScene)> = frames
                         .into_iter()
                         .filter(|&frame| frame != self.frame)
                         .map(|frame| {
                             let mut scene =
-                                evaluate_scene(&eval_project, &id, frame, true, masking);
+                                evaluate_scene_with_symbol_overrides(&self.project, &overrides, &id, frame, true, masking);
                             crate::preview::prepare_stage_path_fingerprints(&mut scene);
                             (frame, scene)
                         })
@@ -1238,7 +1361,7 @@ impl Editor {
                         };
                         let mut ghost = mapping.map_scene(&ghost);
                         symbol_context_clips.attach(&mut ghost, &format!("onion-{frame}"));
-                        self.paint_authored_scene(
+                        self.paint_authored_scene_opts(
                             &content,
                             &ghost,
                             DrawStyle {
@@ -1249,6 +1372,8 @@ impl Editor {
                                 outlines,
                                 bitmap_texture: None,
                             },
+                            true,
+                            StageSceneSource::Frozen {symbol:&id, frame, clips:&Default::default()},
                         );
                     }
                     if !outlines {

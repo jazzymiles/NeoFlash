@@ -178,16 +178,12 @@ impl SwfBitWriter {
 
     pub(crate) fn cxform_with_alpha(&mut self, ct: &ColorTransform, alpha: f64) {
         self.align();
-        let eff_alpha_mul = if (ct.multipliers[3] - 1.0).abs() > 1e-5 {
-            ct.multipliers[3]
-        } else {
-            alpha
-        };
+        let ct = ct.with_alpha(alpha);
         let muls = [
             (ct.multipliers[0] * 256.0).round() as i32,
             (ct.multipliers[1] * 256.0).round() as i32,
             (ct.multipliers[2] * 256.0).round() as i32,
-            (eff_alpha_mul * 256.0).round() as i32,
+            (ct.multipliers[3] * 256.0).round() as i32,
         ];
         let adds = [
             ct.offsets[0].round() as i32,
@@ -534,6 +530,7 @@ pub(super) struct SwfSoundInfo {
     pub(super) data_start: usize,
     pub(super) data_end: usize,
     pub(super) mp3: bool,
+    pub(super) seek_samples: i16,
     pub(super) conversion: Option<sound::PcmSource>,
 }
 
@@ -656,10 +653,15 @@ pub(super) struct Mp3Frame {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) samples: u16,
+    pub(super) bitrate_kbps: u16,
     pub(super) end_sample: u32,
 }
 
-fn analyze_swf_mp3(raw: &[u8], mut on_frame: impl FnMut(Mp3Frame)) -> Result<SwfSoundInfo, String> {
+pub(super) fn analyze_swf_mp3(
+    raw: &[u8],
+    transcode: bool,
+    mut on_frame: impl FnMut(Mp3Frame),
+) -> Result<SwfSoundInfo, String> {
     const BITRATES_V1_L3: [u32; 16] = [
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
     ];
@@ -731,11 +733,11 @@ fn analyze_swf_mp3(raw: &[u8], mut on_frame: impl FnMut(Mp3Frame)) -> Result<Swf
                 ));
             }
         };
-        swf_sound_rate_code(rate).ok_or_else(|| {
-            format!(
-                "MP3 sample rate {rate} Hz is not one of the rates representable by SWF DefineSound and is not resampled"
-            )
-        })?;
+        if !transcode && swf_sound_rate_code(rate).is_none() {
+            return Err(format!(
+                "MP3 sample rate {rate} Hz is not representable by SWF. Select MP3 encoding for each use of this sound or supply a native-rate MP3."
+            ));
+        }
         let bitrate_kbps = if version_bits == 3 {
             BITRATES_V1_L3[bitrate_index]
         } else {
@@ -773,6 +775,7 @@ fn analyze_swf_mp3(raw: &[u8], mut on_frame: impl FnMut(Mp3Frame)) -> Result<Swf
             start: position - start,
             end: position - start + frame_len,
             samples: samples_in_frame,
+            bitrate_kbps: bitrate_kbps as u16,
             end_sample: sample_count,
         });
         frame_count += 1;
@@ -782,13 +785,15 @@ fn analyze_swf_mp3(raw: &[u8], mut on_frame: impl FnMut(Mp3Frame)) -> Result<Swf
     Ok(SwfSoundInfo {
         sound_format: 2,
         sample_rate,
-        rate_code: swf_sound_rate_code(sample_rate).expect("validated MP3 rate"),
+        // Non-native rates are permitted only on the decoder input path.
+        rate_code: swf_sound_rate_code(sample_rate).unwrap_or_default(),
         is_16_bit: true,
         stereo: stereo.unwrap_or(false),
         sample_count,
         data_start: start,
         data_end: end,
         mp3: true,
+        seek_samples: 0,
         conversion: None,
     })
 }
@@ -813,7 +818,7 @@ pub(super) fn inspect_swf_sound_resource(
     } else if media_type.eq_ignore_ascii_case("audio/mpeg")
         || media_type.eq_ignore_ascii_case("audio/mp3")
     {
-        analyze_swf_mp3(raw, on_mp3_frame)
+        analyze_swf_mp3(raw, false, on_mp3_frame)
     } else {
         Err(format!("audio codec '{media_type}' is not supported"))
     }
@@ -834,7 +839,7 @@ pub(super) fn build_define_sound_payload(
     writer.u8(flags);
     writer.u32(info.sample_count);
     if info.mp3 {
-        writer.i16(0); // seek_samples = 0; no encoder delay is introduced by this passthrough.
+        writer.i16(info.seek_samples);
     }
     writer.bytes(audio_bytes);
     writer.buf

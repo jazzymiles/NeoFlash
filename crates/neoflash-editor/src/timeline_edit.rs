@@ -1307,7 +1307,7 @@ impl Editor {
             self.paste_frames_from_system_clipboard(paste_payload);
         }
         if self.take_command_shortcut(ctx, CommandId::EditClear) {
-            self.clear_frame_range(false);
+            self.edit_clear();
         }
         if self.take_command_shortcut(ctx, CommandId::InsertFrame) {
             self.insert_frame_range();

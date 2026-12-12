@@ -188,7 +188,7 @@
         },
         {
           "id": "find-and-replace",
-          "title": "Find and Replace dialog (⌘F) for Text, Symbol, Video, Sound, Bitmap, Color and Font",
+          "title": "Find and replace text, symbols, video, sound, bitmaps, colours and fonts, including missing font review and face selection",
           "status": "working"
         },
         {
@@ -792,7 +792,7 @@
         },
         {
           "id": "installed-fonts",
-          "title": "Installed fonts with regular, bold and italic styles",
+          "title": "Search and scroll installed font families and select named faces, including collection members",
           "status": "working"
         },
         {
@@ -1694,7 +1694,7 @@
         },
         {
           "id": "shape-tween-command",
-          "title": "Create shape tweens from the timeline and menus",
+          "title": "Create shape tweens and fade stationary outlines without rotating their corners",
           "status": "working"
         }
       ],
@@ -1728,7 +1728,7 @@
         },
         {
           "id": "move-clear",
-          "title": "Move and clear frame ranges",
+          "title": "Move and clear frame ranges or delete all artwork in selected keyframe spans",
           "status": "working"
         },
         {
@@ -1891,7 +1891,7 @@
         },
         {
           "id": "timeline-video",
-          "title": "Timeline video with HTML5, native Embedded, local External and Progressive playback and bounded on-demand windowed decoding",
+          "title": "Preview nested video without duplicate FLVPlayback helpers and play embedded, external and progressive timeline video",
           "status": "working"
         },
         {
@@ -2025,7 +2025,7 @@
         },
         {
           "id": "publish-settings-all-targets-and-clean-preview",
-          "title": "Publish settings, Preferences ▸ Publish and export dialogs: persistent target routes, project-named default output folders, profiles and clean preview",
+          "title": "Save publish targets including Flash Movie (SWF), project-named output folders, profiles and clean preview",
           "status": "working"
         },
         {
@@ -3706,12 +3706,12 @@
         },
         {
           "id": "export-swf",
-          "title": "Publish SWF with class bindings, instance events, styled fields, rig animation, sound, video and linked data files",
+          "title": "Publish SWF with player settings, scripts, fields, rig animation, separate Stream and Event audio, video, linked data and size reports",
           "status": "working"
         },
         {
           "id": "open",
-          "title": "Open and validate JSON and binary .nflash projects",
+          "title": "Open and validate JSON and binary .nflash projects and open FLA documents from Finder",
           "status": "working"
         },
         {
@@ -3852,7 +3852,7 @@
         },
         {
           "id": "system-fonts",
-          "title": "System fonts",
+          "title": "Resolve system font family and PostScript names, including individual faces in collections",
           "status": "working"
         },
         {

@@ -31,10 +31,96 @@ pub(crate) struct TextOutlineFragment {
     pub fill: [u8; 4],
 }
 
+// Family, resource ID and custom embedding names can all refer to the
+// same face. Keep one copy of the validated bytes even for a collection.
+#[derive(Clone, PartialEq, Eq)]
+struct EmbeddedFace {
+    bytes: std::sync::Arc<[u8]>,
+    index: u32,
+}
+
+impl EmbeddedFace {
+    fn font_data(&self) -> FontData {
+        let mut data = FontData::from_owned(self.bytes.to_vec());
+        data.index = self.index;
+        data
+    }
+}
+
+/// Keep the face name as well as the style flags. A binary bold flag cannot
+/// distinguish e.g. Semibold, Bold and Black or members of a condensed family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplacementFace {
+    pub label: String,
+    pub name: String,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl ReplacementFace {
+    pub(crate) fn for_family(family: &str) -> Vec<Self> {
+        let family = family.trim();
+        if family.is_empty() {
+            return Vec::new();
+        }
+        let mut faces = Vec::new();
+        if family.eq_ignore_ascii_case("Inter") {
+            faces.push(Self {
+                label: "Regular".into(),
+                name: "Inter-Regular".into(),
+                bold: false,
+                italic: false,
+            });
+            faces.push(Self {
+                label: "SemiBold".into(),
+                name: "Inter-SemiBold".into(),
+                bold: true,
+                italic: false,
+            });
+        }
+        if let Ok(handles) = SystemSource::new().select_family_by_name(family) {
+            for handle in handles.fonts() {
+                let Ok(font) = handle.load() else {
+                    continue;
+                };
+                let Some(name) = font.postscript_name() else {
+                    continue;
+                };
+                if name.is_empty() || faces.iter().any(|f| f.name == name) {
+                    continue;
+                }
+                let full = font.full_name();
+                let label = full
+                    .strip_prefix(&font.family_name())
+                    .unwrap_or(&full)
+                    .trim();
+                let Some((bold, italic)) = neoflash_export::installed_postscript_style(&name)
+                else {
+                    continue;
+                };
+                faces.push(Self {
+                    label: if label.is_empty() {
+                        "Regular".into()
+                    } else {
+                        label.to_owned()
+                    },
+                    name,
+                    bold,
+                    italic,
+                });
+            }
+        }
+        faces.sort_by(|a, b| {
+            (a.bold, a.italic, a.label.as_str()).cmp(&(b.bold, b.italic, b.label.as_str()))
+        });
+        faces
+    }
+}
+
 pub struct Fonts {
     pub families: Vec<String>,
     definitions: FontDefinitions,
-    embedded: HashMap<(String, bool, bool), FontData>,
+    embedded: HashMap<(String, bool, bool), EmbeddedFace>,
     loaded: HashSet<(String, bool, bool)>,
     failed: HashSet<(String, bool, bool)>,
 }
@@ -137,6 +223,54 @@ pub(crate) fn styled_family(family: &str, bold: bool, italic: bool) -> FontFamil
 }
 
 impl Fonts {
+    /// Check the authored family or exact PostScript name. A missing style
+    /// on a real family can be synthesized and does not make it missing.
+    pub(crate) fn has_exact_face(&self, family: &str, bold: bool, italic: bool) -> bool {
+        let family = family.trim();
+        if family.is_empty() {
+            return false;
+        }
+        let key = family.to_ascii_lowercase();
+        !matches!(system_family_query(family), FamilyName::Title(_))
+            || matches!(
+                key.as_str(),
+                "inter" | "inter-regular" | "inter-semibold" | "roboto mono" | "robotomono-regular"
+            )
+            || self.embedded_face(family, bold, italic).is_some()
+            || self
+                .families
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(family))
+            || neoflash_export::has_system_font_name(family)
+    }
+
+    fn embedded_face(&self, family: &str, bold: bool, italic: bool) -> Option<&EmbeddedFace> {
+        let name = family.trim().to_ascii_lowercase();
+        [
+            (bold, italic),
+            (!bold, italic),
+            (bold, !italic),
+            (!bold, !italic),
+        ]
+        .into_iter()
+        .find_map(|(b, i)| self.embedded.get(&(name.clone(), b, i)))
+    }
+
+    pub(crate) fn suggest_substitute(&self, family: &str) -> Option<String> {
+        let suggested = neoflash_export::suggest_system_font_family(family);
+        suggested
+            .iter()
+            .map(String::as_str)
+            .chain(["Arial", "Helvetica", "DejaVu Sans"])
+            .filter(|s| !s.eq_ignore_ascii_case(family.trim()))
+            .find_map(|s| {
+                self.families
+                    .iter()
+                    .find(|f| f.eq_ignore_ascii_case(s))
+                    .cloned()
+            })
+    }
+
     pub fn new() -> Self {
         let mut families = SystemSource::new().all_families().unwrap_or_default();
         families.sort_by_key(|s| s.to_lowercase());
@@ -199,12 +333,9 @@ impl Fonts {
             _ => unreachable!(),
         };
         if !self.definitions.font_data.contains_key(&font_key) {
-            let fam_lower = trimmed.to_ascii_lowercase();
             if let Some(embed_data) = self
-                .embedded
-                .get(&(fam_lower.clone(), bold, italic))
-                .or_else(|| self.embedded.get(&(fam_lower, false, false)))
-                .cloned()
+                .embedded_face(trimmed, bold, italic)
+                .map(EmbeddedFace::font_data)
             {
                 self.definitions
                     .font_data
@@ -246,12 +377,9 @@ impl Fonts {
         };
         let key = (trimmed.to_owned(), bold, italic);
         if !self.definitions.font_data.contains_key(&font_key) && !self.failed.contains(&key) {
-            let fam_lower = trimmed.to_ascii_lowercase();
             if let Some(embed_data) = self
-                .embedded
-                .get(&(fam_lower.clone(), bold, italic))
-                .or_else(|| self.embedded.get(&(fam_lower, false, false)))
-                .cloned()
+                .embedded_face(trimmed, bold, italic)
+                .map(EmbeddedFace::font_data)
             {
                 self.definitions
                     .font_data
@@ -293,82 +421,73 @@ impl Fonts {
     /// bytes before falling back to OS system fonts (`ED-124`).
     pub(crate) fn sync_project_embedded_fonts(&mut self, project: &Project) {
         const MAX_EMBEDDED_FONT_BYTES: usize = 64 * 1024 * 1024;
-        let mut next_embedded: HashMap<(String, bool, bool), FontData> = HashMap::new();
+        let mut next_embedded = HashMap::new();
+        let descriptors = neoflash_core::enumerate_project_embedded_fonts(project);
         for res in &project.resources {
-            if (!neoflash_core::is_font_resource_unit(res)
-                && !neoflash_export::is_font_resource(res))
+            if !neoflash_export::is_font_resource(res)
                 || res.byte_len() == 0
                 || res.byte_len() > MAX_EMBEDDED_FONT_BYTES
             {
                 continue;
             }
-            let fam = neoflash_export::font_family_for_resource(res);
-            let fam_lower = fam.trim().to_ascii_lowercase();
-            let stem_lower = std::path::Path::new(&res.path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            let id_lower = res.id.trim().to_ascii_lowercase();
-            let direct_valid = res
+            let Some(bytes) = res
                 .decoded_bytes()
                 .ok()
-                .and_then(|bytes| validate_scalable_font_bytes(&bytes).ok());
-
-            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
-                let candidate_bytes =
-                    neoflash_export::resolve_project_font_bytes(project, &fam, bold, italic)
-                        .and_then(|raw| validate_scalable_font_bytes(&raw).ok())
-                        .or_else(|| direct_valid.clone());
-                if let Some(valid_bytes) = candidate_bytes {
-                    if !fam_lower.is_empty() {
-                        next_embedded.insert(
-                            (fam_lower.clone(), bold, italic),
-                            FontData::from_owned(valid_bytes.clone()),
-                        );
-                    }
-                    if !stem_lower.is_empty() {
-                        next_embedded.insert(
-                            (stem_lower.clone(), bold, italic),
-                            FontData::from_owned(valid_bytes.clone()),
-                        );
-                    }
-                    if !id_lower.is_empty() {
-                        next_embedded.insert(
-                            (id_lower.clone(), bold, italic),
-                            FontData::from_owned(valid_bytes),
-                        );
+                .and_then(|b| validate_scalable_font_bytes(&b).ok())
+            else {
+                continue;
+            };
+            let bytes: std::sync::Arc<[u8]> = bytes.into();
+            let family = neoflash_export::font_family_for_resource(res);
+            for descriptor in descriptors.iter().filter(|face| face.resource_id == res.id) {
+                let bold = descriptor.font_style.starts_with("bold");
+                let italic = descriptor
+                    .font_style
+                    .to_ascii_lowercase()
+                    .contains("italic");
+                let index = neoflash_core::select_best_sfnt_face_index(
+                    &bytes,
+                    &descriptor.font_name,
+                    bold,
+                    italic,
+                );
+                if ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).is_err() {
+                    continue;
+                }
+                for alias in [&family, &res.id, &descriptor.font_name] {
+                    let name = alias.trim().to_ascii_lowercase();
+                    if !name.is_empty() {
+                        next_embedded
+                            .entry((name, bold, italic))
+                            .or_insert_with(|| EmbeddedFace {
+                                bytes: bytes.clone(),
+                                index,
+                            });
                     }
                 }
             }
         }
-        // If embedded font bytes appeared or changed for any family/style, evict stale cached
-        // system failures or stale `definitions.font_data` entries so `load_style` registers them.
-        for ((fam_lower, bold, italic), new_data) in &next_embedded {
-            let changed = self
-                .embedded
-                .get(&(fam_lower.clone(), *bold, *italic))
-                .is_none_or(|old| old.font.as_ref() != new_data.font.as_ref());
-            if changed {
-                self.failed.retain(|(f, b, i)| {
-                    !(f.trim().eq_ignore_ascii_case(fam_lower) && b == bold && i == italic)
-                });
-                let stale_loaded: Vec<(String, bool, bool)> = self
-                    .loaded
-                    .iter()
-                    .filter(|(f, b, i)| {
-                        f.trim().eq_ignore_ascii_case(fam_lower) && b == bold && i == italic
-                    })
-                    .cloned()
-                    .collect();
-                for k in stale_loaded {
-                    let named = styled_family(&k.0, k.1, k.2);
-                    if let FontFamily::Name(n) = &named {
-                        self.definitions.font_data.remove(n.as_ref());
-                    }
-                    self.loaded.remove(&k);
+        // Invalidate all synthetic styles of a changed family, including
+        // fonts removed when switching to another project.
+        let changed: HashSet<_> = next_embedded
+            .keys()
+            .chain(self.embedded.keys())
+            .filter(|key| self.embedded.get(*key) != next_embedded.get(*key))
+            .map(|(family, ..)| family.clone())
+            .collect();
+        if !changed.is_empty() {
+            self.failed
+                .retain(|(f, ..)| !changed.contains(&f.trim().to_ascii_lowercase()));
+            self.loaded.retain(|(f, b, i)| {
+                if !changed.contains(&f.trim().to_ascii_lowercase()) {
+                    return true;
                 }
-            }
+                if let FontFamily::Name(name) = styled_family(f, *b, *i) {
+                    self.definitions.font_data.remove(name.as_ref());
+                    self.definitions.families.remove(&FontFamily::Name(name));
+                }
+                false
+            });
         }
         self.embedded = next_embedded;
     }
@@ -386,8 +505,13 @@ impl Fonts {
             self.failed.retain(|(f, b, i)| {
                 !(f.trim().eq_ignore_ascii_case(&fam_lower) && *b == bold && *i == italic)
             });
-            self.embedded
-                .insert((fam_lower, bold, italic), FontData::from_owned(unpacked));
+            self.embedded.insert(
+                (fam_lower, bold, italic),
+                EmbeddedFace {
+                    bytes: unpacked.into(),
+                    index: 0,
+                },
+            );
         }
     }
 
@@ -397,15 +521,7 @@ impl Fonts {
         bold: bool,
         italic: bool,
     ) -> Vec<(Vec<u8>, u32)> {
-        let fam_lower = family.trim().to_ascii_lowercase();
         let mut entries = Vec::new();
-        if let Some(embed) = self
-            .embedded
-            .get(&(fam_lower.clone(), bold, italic))
-            .or_else(|| self.embedded.get(&(fam_lower, false, false)))
-        {
-            entries.push((embed.font.to_vec(), embed.index));
-        }
         let keys = self.ensure_font_data(family, bold, italic);
         for key in keys {
             if let Some(data) = self.definitions.font_data.get(&key) {
@@ -1384,7 +1500,25 @@ fn format_font_selection_error(
 }
 
 fn load_system_font(family: &str, properties: &Properties) -> Result<FontData, String> {
+    let bundled = match family.trim().to_ascii_lowercase().as_str() {
+        "inter" if properties.weight.0 >= Weight::SEMIBOLD.0 => Some(BUNDLED_INTER_SEMIBOLD),
+        "inter" | "inter-regular" => Some(BUNDLED_INTER_REGULAR),
+        "inter-semibold" => Some(BUNDLED_INTER_SEMIBOLD),
+        "roboto mono" | "robotomono-regular" => Some(BUNDLED_ROBOTO_MONO),
+        _ => None,
+    };
+    if let Some(bytes) = bundled {
+        return Ok(FontData::from_static(bytes));
+    }
     let query = [system_family_query(family)];
+    if matches!(query[0], FamilyName::Title(_))
+        && let Some((bytes, index)) = neoflash_export::installed_postscript_face(family)
+        && ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).is_ok()
+    {
+        let mut data = FontData::from_owned(bytes);
+        data.index = index;
+        return Ok(data);
+    }
     let handle = SystemSource::new()
         .select_best_match(&query, properties)
         .map_err(|e| format_font_selection_error(family, None, &e))?;
@@ -1719,6 +1853,89 @@ mod tests {
             let relayout = crate::text_boxes::layout(&p, &kind).unwrap();
             assert!(!relayout.lines.is_empty());
         });
+    }
+
+    #[test]
+    fn embedded_font_aliases_share_validated_bytes_and_leave_with_the_document() {
+        let mut project = Project::blank();
+        project.resources.push(
+            neoflash_core::ResourceUnit::from_bytes(
+                "font-id",
+                "fonts/MyAlias.ttf",
+                "font/ttf",
+                BUNDLED_INTER_SEMIBOLD,
+            )
+            .unwrap(),
+        );
+        project.resources.push(
+            neoflash_core::ResourceUnit::from_bytes(
+                "font-metadata",
+                "fonts/embedding.json",
+                "application/json",
+                br#"[{"id":"font-id","family":"My Authored Family","style":"Bold"}]"#,
+            )
+            .unwrap(),
+        );
+        let mut fonts = Fonts::new();
+        fonts.sync_project_embedded_fonts(&project);
+        let a = fonts
+            .embedded_face("My Authored Family", true, false)
+            .unwrap();
+        let b = fonts.embedded_face("MyAlias", true, false).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a.bytes, &b.bytes));
+        let ctx = egui::Context::default();
+        fonts
+            .load_style(&ctx, "My Authored Family", true, false)
+            .unwrap();
+        fonts.sync_project_embedded_fonts(&Project::blank());
+        assert!(!fonts.has_exact_face("My Authored Family", true, false));
+        assert!(
+            !fonts
+                .loaded
+                .contains(&("My Authored Family".to_owned(), true, false))
+        );
+    }
+
+    #[test]
+    fn authored_font_availability_separates_exact_names_from_suggestions() {
+        let mut fonts = Fonts::new();
+        for generic in ["_sans", "_serif", "_typewriter", "Inter", "Roboto Mono"] {
+            assert!(fonts.has_exact_face(generic, true, true));
+        }
+        let absent = "NonexistentExampleTT-Italic";
+        assert!(!fonts.has_exact_face(absent, false, true));
+        if let Some(substitute) = fonts.suggest_substitute(absent) {
+            assert!(fonts.has_exact_face(&substitute, false, false));
+            assert!(fonts.families.contains(&substitute));
+        }
+        assert!(!fonts.has_exact_face(absent, false, true));
+        if cfg!(target_os = "macos") {
+            assert!(fonts.has_exact_face("Arial", true, true));
+            assert!(fonts.has_exact_face("Arial-BoldMT", false, false));
+            let variants = ReplacementFace::for_family("Arial");
+            assert!(
+                variants
+                    .iter()
+                    .any(|f| f.name == "Arial-BoldMT" && f.bold && !f.italic),
+                "{variants:?}"
+            );
+            assert!(variants.iter().any(|f| f.italic && !f.bold));
+            if fonts.families.iter().any(|f| f == "Charter") {
+                let variants = ReplacementFace::for_family("Charter");
+                for flags in [(false, false), (true, false), (false, true), (true, true)] {
+                    assert!(
+                        variants.iter().any(|f| (f.bold, f.italic) == flags),
+                        "{variants:?}"
+                    );
+                }
+            }
+            let face = load_system_font("Arial-BoldMT", &Properties::new()).unwrap();
+            assert!(ab_glyph::FontRef::try_from_slice_and_index(&face.font, face.index).is_ok());
+        }
+        fonts.register_embedded_font_bytes(absent, false, false, BUNDLED_INTER_REGULAR.to_vec());
+        assert!(fonts.has_exact_face(absent, true, true));
+        fonts.sync_project_embedded_fonts(&Project::blank());
+        assert!(!fonts.has_exact_face(absent, false, true));
     }
 
     #[test]

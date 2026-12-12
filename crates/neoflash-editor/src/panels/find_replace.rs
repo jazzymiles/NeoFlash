@@ -9,6 +9,7 @@
 use super::dialog_helpers::{FormDialog, PageArea, field_block, fixed_dialog_size, form_row};
 use super::planned::caption;
 use crate::app::Editor;
+use crate::fonts::ReplacementFace;
 use crate::panels::actions_sidebar::ScriptLocation;
 use crate::theme::ScrollTheme as _;
 use eframe::egui::{self, Ui};
@@ -88,6 +89,7 @@ pub(crate) enum MatchTarget {
         column: usize,
     },
     FontElement {
+        family: String,
         symbol: Id,
         layer_index: usize,
         frame: u32,
@@ -161,6 +163,13 @@ pub(crate) struct FindReplaceState {
     pub results: Vec<FindHit>,
     pub selected: usize,
     pub focus_find: bool,
+    /// Nonzero only when queued by a newly opened document.
+    pub missing_font_count: usize,
+    pub unavailable_replacement: bool,
+    pub replacement_face: Option<ReplacementFace>,
+    pub font_filter: String,
+    pub face_family: String,
+    pub available_faces: std::sync::Arc<[ReplacementFace]>,
 }
 
 impl Default for FindReplaceState {
@@ -181,6 +190,12 @@ impl Default for FindReplaceState {
             results: Vec::new(),
             selected: 0,
             focus_find: true,
+            missing_font_count: 0,
+            unavailable_replacement: false,
+            replacement_face: None,
+            font_filter: String::new(),
+            face_family: String::new(),
+            available_faces: Default::default(),
         }
     }
 }
@@ -1147,14 +1162,19 @@ pub(crate) fn collect_find_hits_for_session(
                 for (layer_idx, layer) in sym.timeline.layers.iter().enumerate() {
                     for key in &layer.keyframes {
                         for el in &key.elements {
-                            let font = match &el.kind {
-                                ElementKind::Text { font_family, .. } => Some(font_family.as_str()),
-                                ElementKind::TextBox { format, .. } => Some(format.font.as_str()),
-                                _ => None,
-                            };
-                            if let Some(font_name) = font
-                                && string_filter_matches(font_name, &state.find, state.match_case)
-                            {
+                            // A field may use several families. Treat repetitions of
+                            // the same family within one field as one replaceable hit.
+                            let mut seen = HashSet::new();
+                            let mut visit = |name: &str| {
+                                let font_name = name.trim();
+                                let matches = if state.missing_font_count > 0 {
+                                    font_name.eq_ignore_ascii_case(state.find.trim())
+                                } else {
+                                    string_filter_matches(font_name, &state.find, state.match_case)
+                                };
+                                if !matches || !seen.insert(font_name.to_string()) {
+                                    return;
+                                }
                                 hits.push(FindHit {
                                     place_key: format!("font:{}:{}", sym.id, el.id),
                                     location_label: format!(
@@ -1165,12 +1185,25 @@ pub(crate) fn collect_find_hits_for_session(
                                     ),
                                     found_preview: font_name.to_owned(),
                                     target: MatchTarget::FontElement {
+                                        family: font_name.to_owned(),
                                         symbol: sym.id.clone(),
                                         layer_index: layer_idx,
                                         frame: key.frame,
                                         element_id: el.id.clone(),
                                     },
                                 });
+                            };
+                            match &el.kind {
+                                ElementKind::Text { font_family, .. } => visit(font_family),
+                                ElementKind::TextBox { format, .. } => {
+                                    visit(&format.font);
+                                    if let Some(opts) = format.field_options() {
+                                        for run in opts.format_runs {
+                                            visit(&run.format.font);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1448,6 +1481,7 @@ fn apply_single_replacement(
     project: &mut Project,
     target: &MatchTarget,
     replacement: &str,
+    face: Option<&ReplacementFace>,
 ) -> bool {
     match target {
         MatchTarget::TextElement {
@@ -1583,36 +1617,61 @@ fn apply_single_replacement(
             replace_range(&mut unit.source, *range, replacement, false)
         }
         MatchTarget::FontElement {
+            family,
             symbol,
+            layer_index,
             frame,
             element_id,
-            ..
         } => {
-            let new_font = replacement.trim();
+            let new_font = face.map_or_else(|| replacement.trim(), |f| f.name.as_str());
             if new_font.is_empty() || new_font.chars().any(char::is_control) {
                 return false;
             }
-            let Some(sym) = project.symbol_mut(symbol) else {
+            let Some(el) = project
+                .symbol_mut(symbol)
+                .and_then(|sym| sym.timeline.layers.get_mut(*layer_index))
+                .and_then(|layer| layer.keyframes.iter_mut().find(|k| k.frame == *frame))
+                .and_then(|key| key.elements.iter_mut().find(|e| &e.id == element_id))
+            else {
                 return false;
             };
-            for layer in &mut sym.timeline.layers {
-                for key in layer.keyframes.iter_mut().filter(|k| k.frame == *frame) {
-                    if let Some(el) = key.elements.iter_mut().find(|e| &e.id == element_id) {
-                        return match &mut el.kind {
-                            ElementKind::Text { font_family, .. } if font_family != new_font => {
-                                *font_family = new_font.to_owned();
-                                true
-                            }
-                            ElementKind::TextBox { format, .. } if format.font != new_font => {
-                                format.font = new_font.to_owned();
-                                true
-                            }
-                            _ => false,
-                        };
-                    }
+            let change = |fmt: &mut neoflash_core::TextFormat| {
+                if fmt.font.trim() != family {
+                    return false;
                 }
+                let mut changed = fmt.font != new_font;
+                if let Some(face) = face {
+                    changed |= (fmt.bold, fmt.italic) != (face.bold, face.italic);
+                    fmt.bold = face.bold;
+                    fmt.italic = face.italic;
+                }
+                fmt.font = new_font.to_owned();
+                changed
+            };
+            match &mut el.kind {
+                ElementKind::Text { font_family, .. } => {
+                    if font_family.trim() != family || font_family == new_font {
+                        return false;
+                    }
+                    *font_family = new_font.to_owned();
+                    true
+                }
+                ElementKind::TextBox { format, .. } => {
+                    let mut changed = change(format);
+                    if let Some(mut opts) = format.field_options() {
+                        let mut runs_changed = false;
+                        for run in &mut opts.format_runs {
+                            runs_changed |= change(&mut run.format);
+                        }
+                        if runs_changed {
+                            format.set_field_options(Some(opts));
+                            changed = true;
+                        }
+                    }
+                    changed
+                }
+                _ => false,
             }
-            false
         }
         MatchTarget::ColourSlot {
             symbol,
@@ -1844,6 +1903,35 @@ fn count_distinct_places(hits: &[FindHit]) -> usize {
 }
 
 impl Editor {
+    /// Reuse the Font page and its normal Undo transaction. Opening and
+    /// dismissing it never changes the authored font or the saved baseline.
+    pub(crate) fn review_missing_fonts(&mut self) {
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for (family, bold, italic) in self.project_font_faces() {
+            if seen.insert(family.to_ascii_lowercase())
+                && !self.fonts.has_exact_face(&family, bold, italic)
+            {
+                missing.push(family);
+            }
+        }
+        let Some(first) = missing.first() else {
+            return;
+        };
+        let mut state = FindReplaceState {
+            kind: FindKind::Font,
+            find: first.clone(),
+            replace: self.fonts.suggest_substitute(first).unwrap_or_default(),
+            missing_font_count: missing.len(),
+            focus_find: false,
+            ..Default::default()
+        };
+        state.results =
+            collect_find_hits_for_session(&self.project, self.symbol_id(), &state, false);
+        self.set_playing(false);
+        self.find_replace = Some(state);
+    }
+
     pub fn open_find_replace(&mut self) {
         self.set_playing(false);
         let standalone = self.is_standalone_script_session();
@@ -1976,6 +2064,7 @@ impl Editor {
                 layer_index,
                 frame,
                 element_id,
+                ..
             }
             | MatchTarget::ColourSlot {
                 symbol,
@@ -2095,12 +2184,13 @@ impl Editor {
         }
         let is_source_target = matches!(hit.target, MatchTarget::SourceScript { .. });
         let replacement = state.replace.clone();
+        let face = state.replacement_face.clone();
         let selected_idx = state.selected;
         let mut changed = false;
         self.finish_edits();
         self.transact_named("Find and replace", |s| {
             let mut candidate = s.project.clone();
-            if apply_single_replacement(&mut candidate, &hit.target, &replacement)
+            if apply_single_replacement(&mut candidate, &hit.target, &replacement, face.as_ref())
                 && candidate.validate().is_ok()
             {
                 s.project = candidate;
@@ -2149,13 +2239,19 @@ impl Editor {
             .iter()
             .any(|h| matches!(h.target, MatchTarget::SourceScript { .. }));
         let replacement = state.replace.clone();
+        let face = state.replacement_face.clone();
         let mut count = 0usize;
         self.finish_edits();
         self.transact_named("Find and replace", |s| {
             let mut candidate = s.project.clone();
             // Apply in reverse order so byte offsets inside the same string remain valid!
             for hit in hits.iter().rev() {
-                if apply_single_replacement(&mut candidate, &hit.target, &replacement) {
+                if apply_single_replacement(
+                    &mut candidate,
+                    &hit.target,
+                    &replacement,
+                    face.as_ref(),
+                ) {
                     count += 1;
                 }
             }
@@ -2205,7 +2301,7 @@ impl Editor {
                         ui,
                         area,
                         &self.project,
-                        standalone,
+                        (!standalone).then_some(self.fonts.families.as_slice()),
                         &mut state,
                         &mut do_find_all,
                         &mut clicked_row,
@@ -2238,14 +2334,50 @@ impl Editor {
         if standalone {
             state.clamp_for_standalone_script();
         }
+        let original = self.find_replace.as_ref().unwrap();
+        if original.find != state.find || original.kind != state.kind {
+            state.results.clear();
+            state.selected = 0;
+            state.missing_font_count = 0;
+            state.unavailable_replacement = false;
+        }
+        if state.replace != original.replace {
+            state.unavailable_replacement = false;
+        }
+        let font_edit = state.kind == FindKind::Font && (do_replace_one || do_replace_all);
+        let review = state.missing_font_count > 0;
+        if review
+            && font_edit
+            && !self
+                .fonts
+                .has_exact_face(state.replace.trim(), false, false)
+        {
+            state.unavailable_replacement = true;
+            self.find_replace = Some(state);
+            return;
+        }
         self.find_replace = Some(state);
 
         if do_find_all {
             self.find_all_matches();
-        } else if do_replace_one {
-            self.replace_selected_match();
-        } else if do_replace_all {
-            self.replace_all_matches();
+        } else if do_replace_one || do_replace_all {
+            let changed = if do_replace_one {
+                self.replace_selected_match()
+            } else {
+                self.replace_all_matches() > 0
+            };
+            if changed && font_edit {
+                self.load_project_fonts(ctx);
+                if review
+                    && self
+                        .find_replace
+                        .as_ref()
+                        .is_some_and(|st| st.results.is_empty())
+                {
+                    self.find_replace = None;
+                    self.review_missing_fonts();
+                }
+            }
         } else if let Some(idx) = clicked_row {
             let target = self.find_replace.as_mut().and_then(|st| {
                 st.selected = idx;
@@ -2263,15 +2395,60 @@ pub(crate) fn find_replace_size(ctx: &egui::Context) -> egui::Vec2 {
     fixed_dialog_size(ctx, metrics::dialog_l(), metrics::dialog_l_height())
 }
 
+fn replacement_style(ui: &mut Ui, state: &mut FindReplaceState, width: f32) {
+    if state.face_family != state.replace {
+        state.face_family.clone_from(&state.replace);
+        state.available_faces = ReplacementFace::for_family(&state.replace).into();
+        state.replacement_face = None;
+    }
+    let keep = "Keep original";
+    let label = state
+        .replacement_face
+        .as_ref()
+        .map_or(keep, |f| f.label.as_str())
+        .to_owned();
+    c::Select::new("replace-font-style", &label)
+        .prefix("Style")
+        .width(width)
+        .show(ui, |ui| {
+            if ui
+                .add(c::MenuItem::new(keep).checked(state.replacement_face.is_none()))
+                .clicked()
+            {
+                state.replacement_face = None;
+                ui.close();
+            }
+            let height = metrics::row() * state.available_faces.len().clamp(1, 10) as f32;
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for face in state.available_faces.iter() {
+                        if ui
+                            .add(
+                                c::MenuItem::new(&face.label)
+                                    .checked(state.replacement_face.as_ref() == Some(face)),
+                            )
+                            .clicked()
+                        {
+                            state.replacement_face = Some(face.clone());
+                            ui.close();
+                        }
+                    }
+                });
+        });
+}
+
 fn find_replace_body(
     ui: &mut Ui,
     area: PageArea,
     project: &Project,
-    standalone_script: bool,
+    font_families: Option<&[String]>,
     state: &mut FindReplaceState,
     do_find_all: &mut bool,
     clicked_row: &mut Option<usize>,
 ) {
+    let standalone_script = font_families.is_none();
     let prev_kind = state.kind;
     ui.add_enabled_ui(!standalone_script, |ui| {
         c::Segmented::show(
@@ -2367,13 +2544,37 @@ fn find_replace_body(
     }
     let mut replace_resp = form_row(ui, "Replace", |ui| {
         let w = ui.available_width();
-        ui.add(
-            c::TextField::new(&mut state.replace, "Replace")
-                .hint(replace_hint)
-                .width(w),
-        )
+        let is_font = state.kind == FindKind::Font;
+        let style_width = metrics::field_l().min(w / 2.);
+        let width = if is_font {
+            w - style_width - ui.spacing().item_spacing.x
+        } else {
+            w
+        };
+        let response = if is_font && state.missing_font_count > 0 {
+            super::properties::font_family_select(
+                ui,
+                "replace-font-family",
+                &mut state.replace,
+                &mut state.font_filter,
+                font_families.unwrap_or_default(),
+                width,
+            )
+        } else {
+            ui.add(
+                c::TextField::new(&mut state.replace, "Replace")
+                    .hint(replace_hint)
+                    .width(width),
+            )
+        };
+        if is_font {
+            replacement_style(ui, state, style_width);
+        }
+        response
     });
-    replace_resp.id = c::TextField::edit_id(replace_resp.id);
+    if state.kind != FindKind::Font || state.missing_font_count == 0 {
+        replace_resp.id = c::TextField::edit_id(replace_resp.id);
+    }
     if (find_resp.has_focus()
         || find_resp.lost_focus()
         || replace_resp.has_focus()
@@ -2469,13 +2670,23 @@ fn find_replace_footer(
 ) {
     let is_text = state.kind == FindKind::Text;
     let places = count_distinct_places(&state.results);
-    let summary = format!(
-        "{} result{} in {} place{}",
-        state.results.len(),
-        if state.results.len() == 1 { "" } else { "s" },
-        places,
-        if places == 1 { "" } else { "s" }
-    );
+    let summary = if state.unavailable_replacement {
+        "Replacement font is unavailable".to_owned()
+    } else if state.missing_font_count > 0 {
+        format!(
+            "{} missing · {} matches",
+            state.missing_font_count,
+            state.results.len()
+        )
+    } else {
+        format!(
+            "{} result{} in {} place{}",
+            state.results.len(),
+            if state.results.len() == 1 { "" } else { "s" },
+            places,
+            if places == 1 { "" } else { "s" }
+        )
+    };
     let can_find = !is_text || !state.find.is_empty();
     let can_replace = match state.kind {
         FindKind::Text => !state.find.is_empty(),

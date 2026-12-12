@@ -936,17 +936,6 @@ impl NativeMenuSpec {
             cmd_item(editor, ctx, CommandId::FileExportTextureAtlas),
             cmd_item(editor, ctx, CommandId::FileExportSwf),
             NativeMenuItemSpec::Submenu {
-                label: "Export SWF Target".to_owned(),
-                enabled: has_authoring_doc,
-                role: None,
-                items: vec![
-                    cmd_item(editor, ctx, CommandId::FileExportSwfFp8),
-                    cmd_item(editor, ctx, CommandId::FileExportSwfFp9),
-                    cmd_item(editor, ctx, CommandId::FileExportSwfFp10),
-                    cmd_item(editor, ctx, CommandId::FileExportSwfFp10Scriptless),
-                ],
-            },
-            NativeMenuItemSpec::Submenu {
                 label: "Export FLA / XFL Target".to_owned(),
                 enabled: has_authoring_doc,
                 role: None,

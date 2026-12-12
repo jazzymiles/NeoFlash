@@ -46,6 +46,7 @@ impl PcmSource {
             data_start: data.start,
             data_end: data.end,
             mp3: false,
+            seek_samples: 0,
             conversion: converted.then_some(Self { rate, bits, frames }),
         };
         if info.converted_bytes() > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {

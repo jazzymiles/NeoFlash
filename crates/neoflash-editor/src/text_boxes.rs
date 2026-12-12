@@ -203,7 +203,6 @@ impl crate::app::Editor {
             });
 
         // Row 1: Text field type (Static / Dynamic / Input) + Orientation icon button (Flash CS5 header).
-        let before_font = format.font.clone();
         let current_type_idx = match (field_options.field_type, field_options.selectable) {
             (neoflash_core::TextFieldType::Input, _) => 2usize,
             (neoflash_core::TextFieldType::Dynamic, false) => 0usize,
@@ -290,34 +289,15 @@ impl crate::app::Editor {
         });
 
         // Row 2: Family selector (full width, matching Flash CS5).
-        let current_font = format.font.clone();
-        let (mut f_resp, _) = nf::Select::new("text_box_font", &current_font)
-            .width(ui.available_width())
-            .show(ui, |ui| {
-                crate::panels::dialog_helpers::show_search_field(
-                    ui,
-                    &mut self.font_filter,
-                    "Find font",
-                    Some(neoflash_ui::metrics::menu_width()),
-                );
-                for family in &self.fonts.families {
-                    if (self.font_filter.is_empty()
-                        || family
-                            .to_lowercase()
-                            .contains(&self.font_filter.to_lowercase()))
-                        && ui
-                            .add(nf::MenuItem::new(family).checked(family == &format.font))
-                            .clicked()
-                    {
-                        format.font = family.clone();
-                        ui.close();
-                    }
-                }
-            });
-        if format.font != before_font {
-            f_resp.mark_changed();
-        }
-        changes.note(f_resp);
+        let width = ui.available_width();
+        changes.note(crate::panels::properties::font_family_select(
+            ui,
+            "text_box_font",
+            &mut format.font,
+            &mut self.font_filter,
+            &self.fonts.families,
+            width,
+        ));
 
         // Row 2: Style (Regular / Bold / Italic / Bold Italic) + Embed font + Embedding… on 1 compact row.
         let current_style_idx = match (format.bold, format.italic) {

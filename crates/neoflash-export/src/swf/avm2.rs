@@ -1337,6 +1337,7 @@ pub(super) struct Avm2PostSuperInit {
 
 #[derive(Clone, Default)]
 pub(super) struct Avm2ImportCtx {
+    pub(super) trace: TraceBinding,
     pub(super) current_pkg: String,
     pub(super) current_class: String,
     pub(super) imported_classes: HashMap<String, String>,
@@ -2925,7 +2926,7 @@ impl PreparedSwfProjectScripts {
                     Ok(s) => s,
                     Err(err) => return Some(err),
                 };
-                compile_avm1_actions_mode(&expanded, is_object_script).err()
+                compile_avm1_actions_mode(&expanded, is_object_script, false).err()
             }
             ScriptLanguage::ActionScript3 => {
                 let expanded = match expand_swf_includes_with_map(
@@ -3018,6 +3019,7 @@ fn validate_avm2_spec_against_graph(
     }
     let instance_member_types = collect_instance_member_types(&spec, &chain, ordered_known);
     let static_imports = Avm2ImportCtx {
+        trace: TraceBinding::Builtin,
         current_pkg: spec.pkg.clone(),
         current_class: spec.class_name.clone(),
         imported_classes: spec.imported_classes.clone(),
@@ -3028,6 +3030,7 @@ fn validate_avm2_spec_against_graph(
         static_field_types: static_field_types.clone(),
     };
     let imports = Avm2ImportCtx {
+        trace: TraceBinding::Builtin,
         current_pkg: spec.pkg.clone(),
         current_class: spec.class_name.clone(),
         imported_classes: spec.imported_classes.clone(),

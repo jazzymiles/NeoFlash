@@ -313,11 +313,12 @@ impl WorkspacePrefs {
             .take()
             .map(|f| f.trim().to_owned())
             .filter(|f| !f.is_empty() && f.len() <= 4096);
-        p.svg_file = p
-            .svg_file
-            .take()
-            .map(|f| f.trim().to_owned())
-            .filter(|f| !f.is_empty() && f.len() <= 4096);
+        for path in [&mut p.svg_file, &mut p.swf_file] {
+            *path = path
+                .take()
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty() && f.len() <= 4096);
+        }
         p.video_file = p
             .video_file
             .take()

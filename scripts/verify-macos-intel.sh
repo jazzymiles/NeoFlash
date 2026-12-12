@@ -363,6 +363,15 @@ $icon_plist_keys
       <string>as</string>
     </array>
   </dict>
+  <!-- FLA may have only a dynamic UTI. LSItemContentTypes would override
+       the extension and legacy file type, so register this separately. -->
+  <dict>
+    <key>CFBundleTypeName</key><string>Flash Authoring Document</string>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>CFBundleTypeExtensions</key><array><string>fla</string></array>
+    <key>CFBundleTypeOSTypes</key><array><string>SPA </string></array>
+  </dict>
   <dict>
     <key>CFBundleTypeName</key><string>Flash &amp; Design Interchange Documents</string>
     <key>CFBundleTypeRole</key><string>Viewer</string>
@@ -387,7 +396,6 @@ $icon_plist_keys
     </array>
     <key>CFBundleTypeExtensions</key>
     <array>
-      <string>fla</string>
       <string>xfl</string>
       <string>as</string>
       <string>swf</string>

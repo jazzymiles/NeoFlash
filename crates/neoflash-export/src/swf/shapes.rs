@@ -1035,7 +1035,11 @@ pub(super) fn prepare_morph_keys<'a>(
         }
     }
     let start_cmds = bake_affine_into_commands(&raw_start_cmds, start_m);
-    let end_cmds = bake_affine_into_commands(&raw_end_cmds, end_m);
+    // SWF interpolates corresponding edges literally. Keep the start order
+    // for stationary outlines while encoding both paints and their matrices.
+    let stationary = start_m == end_m
+        && (raw_start_cmds == raw_end_cmds
+            || neoflash_core::same_closed_outline(&raw_start_cmds, &raw_end_cmds));
     let start_stroke_scale = (start_m[0] * start_m[3] - start_m[1] * start_m[2])
         .abs()
         .sqrt();
@@ -1084,9 +1088,15 @@ pub(super) fn prepare_morph_keys<'a>(
     let line_idx = u16::from(has_line);
 
     let mut start_edges = Vec::new();
-    let mut end_edges = Vec::new();
     convert_commands_to_swf_edges(&start_cmds, fill_idx, line_idx, has_fill, &mut start_edges);
-    convert_commands_to_swf_edges(&end_cmds, fill_idx, line_idx, has_fill, &mut end_edges);
+    let end_edges = if stationary {
+        start_edges.clone()
+    } else {
+        let end_cmds = bake_affine_into_commands(&raw_end_cmds, end_m);
+        let mut edges = Vec::new();
+        convert_commands_to_swf_edges(&end_cmds, fill_idx, line_idx, has_fill, &mut edges);
+        edges
+    };
     if start_edges.is_empty() || start_edges.len() != end_edges.len() {
         return None;
     }

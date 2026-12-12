@@ -226,7 +226,7 @@ impl Editor {
             }
             Ok("publish_settings") => {
                 s.open_publish_settings();
-                // `NEOFLASH_SCREENSHOT_PUBLISH_TARGET=html5|desktop|video|images|svg` picks the page.
+                // `NEOFLASH_SCREENSHOT_PUBLISH_TARGET=html5|desktop|video|images|svg|swf` picks the page.
                 if let (Some(draft), Ok(target)) = (
                     s.publish_settings.as_mut(),
                     std::env::var("NEOFLASH_SCREENSHOT_PUBLISH_TARGET"),

@@ -45,6 +45,14 @@ impl Editor {
     pub fn draw_dialogs(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         self.drain_converted_entry_triggers(ctx);
+        if self.pending_font_review && self.has_document() && !self.has_modal_dialog_in(ctx) {
+            self.pending_font_review = false;
+            if self.workspace.text_prefs.substitution_warning
+                && !self.is_standalone_script_session()
+            {
+                self.review_missing_fonts();
+            }
+        }
         self.document_settings_dialog(ctx);
         self.publish_settings_dialog(ctx);
         self.export_lottie_modal(ctx);

@@ -5903,6 +5903,122 @@ fn generated_actions_2_layer_owns_explorer_and_compiler_script_locations() {
 }
 
 #[test]
+fn opening_missing_fonts_offers_exact_family_and_run_replacement_once_per_tab() {
+    let mut d = Driver::new();
+    let mut project = Project::blank();
+    let family = "NFUnavailableFace-A";
+    let related = "NFUnavailableFace-A-Condensed";
+    let mut format = TextFormat {
+        font: family.into(),
+        ..Default::default()
+    };
+    format.set_field_options(Some(AuthoredTextFieldOptions {
+        format_runs: vec![
+            TextFormatRun {
+                start: 0,
+                end: 1,
+                format: TextFormat {
+                    font: family.into(),
+                    italic: true,
+                    ..Default::default()
+                },
+            },
+            TextFormatRun {
+                start: 1,
+                end: 2,
+                format: TextFormat {
+                    font: related.into(),
+                    bold: true,
+                    ..Default::default()
+                },
+            },
+        ],
+        ..Default::default()
+    }));
+    project.symbols[0].timeline.layers[0].keyframes[0]
+        .elements
+        .push(Element {
+            id: new_id("text"),
+            kind: ElementKind::TextBox {
+                text: "AB".into(),
+                width: 120.,
+                height: 50.,
+                word_wrap: false,
+                multiline: false,
+                format,
+            },
+            ..Default::default()
+        });
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+    let first = d.editor.open_new_session_tab(&d.ctx, project.clone(), None);
+    d.settle();
+    let review = d.editor.find_replace.as_mut().unwrap();
+    assert_eq!(review.find, family);
+    assert_eq!(review.missing_font_count, 2);
+    assert_eq!(review.results.len(), 1);
+    assert_eq!(d.editor.project, project);
+    review.replace = "AlsoUnavailable-53121".into();
+    d.click("Replace all");
+    assert_eq!(d.editor.project, project);
+    let review = d.editor.find_replace.as_mut().unwrap();
+    assert!(review.unavailable_replacement);
+    review.replace = "_sans".into();
+    d.click("Replace all");
+    let ElementKind::TextBox { format, .. } =
+        &d.editor.project.symbols[0].timeline.layers[0].keyframes[0].elements[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(format.font, "_sans");
+    let runs = format.field_options().unwrap().format_runs;
+    assert_eq!(runs[0].format.font, "_sans");
+    assert!(runs[0].format.italic && runs[1].format.bold);
+    assert_eq!(runs[1].format.font, related);
+    assert_eq!(d.editor.find_replace.as_ref().unwrap().find, related);
+    d.editor.find_replace.as_mut().unwrap().replace = "_serif".into();
+    d.click("Replace all");
+    assert!(d.editor.find_replace.is_none());
+    d.editor.undo();
+    d.editor.undo();
+    d.settle();
+    assert_eq!(d.editor.project, project);
+    assert!(d.editor.find_replace.is_none());
+    // Choose a named face in the modal. Both the base and only the
+    // matching run adopt the face and its flags, even on a fontless host.
+    d.editor.review_missing_fonts();
+    d.editor.find_replace.as_mut().unwrap().replace = "Inter".into();
+    d.settle();
+    d.click("Style, Keep original");
+    d.click("SemiBold");
+    d.click("Replace all");
+    let ElementKind::TextBox { format, .. } =
+        &d.editor.project.symbols[0].timeline.layers[0].keyframes[0].elements[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(format.font, "Inter-SemiBold");
+    assert!(format.bold && !format.italic);
+    let runs = format.field_options().unwrap().format_runs;
+    assert_eq!(runs[0].format.font, "Inter-SemiBold");
+    assert!(runs[0].format.bold && !runs[0].format.italic);
+    assert_eq!(runs[1].format.font, related);
+    d.editor.project.validate().unwrap();
+    d.editor.find_replace = None;
+    d.editor.undo();
+    assert_eq!(d.editor.project, project);
+    d.editor.workspace.text_prefs.substitution_warning = false;
+    d.editor.open_new_session_tab(&d.ctx, project.clone(), None);
+    d.settle();
+    assert!(d.editor.find_replace.is_none());
+    d.editor.workspace.text_prefs.substitution_warning = true;
+    d.editor.switch_session_tab(&d.ctx, first);
+    d.settle();
+    assert!(d.editor.find_replace.is_none());
+    assert_eq!(d.editor.project, project);
+}
+
+#[test]
 fn find_and_replace_covers_text_regex_font_colour_symbol_sound_and_undoes() {
     use crate::panels::find_replace::FindKind;
     let ctx = egui::Context::default();
@@ -16719,4 +16835,92 @@ fn t511_batch_a_expand_appearance_masked_break_apart_and_cross_layer_group() {
         1,
         "ED-74: cross-layer Group must transfer vector_effects onto destination keyframe"
     );
+}
+
+#[test]
+fn t535_font_picker_wheel_reaches_last_row_and_keeps_search_interactive() {
+    use neoflash_ui::metrics::{self, Density};
+    let families = (0..160)
+        .map(|i| format!("Fixture {i:03}"))
+        .collect::<Vec<_>>();
+    let previous = metrics::density();
+    for density in [
+        Density::Comfortable,
+        Density::Compact,
+        Density::ClassicFlash,
+    ] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _editor = Editor::from_project(&ctx, Project::blank());
+        metrics::set_density(density);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(480., 420.));
+        let mut value = String::from("Current");
+        let mut filter = String::new();
+        let mut tick = 0;
+        let mut changes = 0;
+        let mut paint = |events| {
+            tick += 1;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(tick) / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let response = crate::panels::properties::font_family_select(
+                                ui,
+                                "font-test",
+                                &mut value,
+                                &mut filter,
+                                &families,
+                                metrics::field_m(),
+                            );
+                            changes += usize::from(response.changed());
+                            ui.add_space(screen.height() * 2.);
+                        });
+                    });
+                },
+            )
+        };
+        let click = |point| {
+            vec![
+                Event::PointerMoved(point),
+                primary_button(point, true),
+                primary_button(point, false),
+            ]
+        };
+        let out = paint(vec![]);
+        let button = named_bounds(&out, "Current").unwrap();
+        paint(click(button.center()));
+        paint(vec![]);
+        let out = paint(vec![]);
+        let first = named_bounds(&out, "Fixture 000").expect("first row visible");
+        let search = named_bounds(&out, "Find font").expect("stationary search");
+        assert!(search.bottom() <= first.top());
+        assert!(named_bounds(&out, "Fixture 159").is_none());
+        paint(wheel(first.center(), Vec2::new(0., -10000.)));
+        for _ in 0..15 {
+            paint(vec![]);
+        }
+        let out = paint(vec![]);
+        let last = named_bounds(&out, "Fixture 159").expect("wheel reaches final family");
+        assert!(screen.contains_rect(last) && last.top() >= search.bottom());
+        assert_eq!(named_bounds(&out, "Current"), Some(button));
+        assert_eq!(named_bounds(&out, "Find font"), Some(search));
+        assert!(named_bounds(&out, "Fixture 000").is_none());
+        paint(click(search.center()));
+        paint(vec![Event::Text("FIXTURE 087".into())]);
+        let out = paint(vec![]);
+        let result = named_bounds(&out, "Fixture 087").expect("filter resets list offset");
+        assert!(named_bounds(&out, "Fixture 159").is_none());
+        paint(click(result.center()));
+        let out = paint(vec![]);
+        assert!(named_bounds(&out, "Find font").is_none());
+        assert_eq!(value, "Fixture 087");
+        assert_eq!(changes, 1);
+    }
+    metrics::set_density(previous);
 }

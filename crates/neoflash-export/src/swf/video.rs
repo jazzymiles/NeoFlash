@@ -3,6 +3,7 @@
 use super::*;
 mod component;
 pub(super) use component::Component;
+pub use component::is_stopped_flv_playback_shell;
 
 pub(super) fn preflight_component(
     project: &Project,

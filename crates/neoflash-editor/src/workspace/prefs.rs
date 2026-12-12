@@ -468,15 +468,17 @@ pub enum PublishTarget {
     VideoMp4,
     ImageSequence,
     SvgAnimation,
+    Swf,
 }
 
 impl PublishTarget {
-    pub const OPTIONS: [(Self, &'static str); 5] = [
+    pub const OPTIONS: [(Self, &'static str); 6] = [
         (Self::Html5, "HTML5 · Rust / WebAssembly"),
         (Self::DesktopApp, "Desktop app (macOS / Windows / Linux)"),
         (Self::VideoMp4, "Video (MP4)"),
         (Self::ImageSequence, "Image sequence / sprite sheet"),
         (Self::SvgAnimation, "SVG animation"),
+        (Self::Swf, "Flash Movie (SWF)"),
     ];
 }
 
@@ -607,6 +609,16 @@ pub struct PublishPrefs {
     /// Optional explicit output file for `SVG animation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_file: Option<String>,
+    #[serde(default)]
+    pub swf_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swf_file: Option<String>,
+    /// None selects a compatible Flash Player from the document language.
+    pub swf_profile: Option<neoflash_export::SwfPublishProfile>,
+    pub swf_movie: neoflash_export::SwfMovieOptions,
+    pub swf_compress: bool,
+    pub swf_outline_text: bool,
+    pub swf_scriptless: bool,
     /// HTML wrapper layout template (`Responsive`, `FixedStage`, `Centered`, `Fullscreen`).
     #[serde(default)]
     pub template: neoflash_export::HtmlTemplate,
@@ -697,6 +709,13 @@ impl Default for PublishPrefs {
             atlas_extrude: 0,
             svg_enabled: false,
             svg_file: None,
+            swf_enabled: false,
+            swf_file: None,
+            swf_profile: None,
+            swf_movie: Default::default(),
+            swf_compress: true,
+            swf_outline_text: true,
+            swf_scriptless: false,
             template: neoflash_export::HtmlTemplate::Responsive,
             scale_mode: neoflash_export::HtmlScaleMode::FitKeepRatio,
             stage_align: neoflash_export::HtmlStageAlign::Center,
@@ -724,6 +743,8 @@ impl PublishPrefs {
     /// Clamps persisted/edited numeric fields to valid ranges (`T-224`).
     pub fn sanitize(&mut self) {
         self.jpeg_quality = self.jpeg_quality.clamp(1, 100);
+        self.swf_movie.jpeg_quality = self.swf_movie.jpeg_quality.map(|q| q.clamp(1, 100));
+        self.swf_movie.script_timeout = self.swf_movie.script_timeout.map(|t| t.max(1));
         self.atlas_extrude = self.atlas_extrude.min(8);
         self.banner_max_gzip_kb = self.banner_max_gzip_kb.clamp(10, 5000);
         self.criteo_max_zip_kib = self.criteo_max_zip_kib.clamp(1, 5000);
@@ -750,6 +771,16 @@ impl PublishPrefs {
             || self.video_enabled
             || self.image_sequence_enabled
             || self.svg_enabled
+            || self.swf_enabled
+    }
+
+    /// SWF and video can use their own save dialogs when published alone.
+    pub(crate) fn needs_shared_output(&self) -> bool {
+        let missing = |opt: &Option<String>| opt.as_deref().is_none_or(|s| s.trim().is_empty());
+        self.html5_enabled
+            || (self.desktop_app_enabled && missing(&self.desktop_app_folder))
+            || (self.image_sequence_enabled && missing(&self.image_sequence_folder))
+            || (self.svg_enabled && missing(&self.svg_file))
     }
 
     /// Enables the checkbox corresponding to `target`.
@@ -760,6 +791,7 @@ impl PublishPrefs {
             PublishTarget::VideoMp4 => self.video_enabled = true,
             PublishTarget::ImageSequence => self.image_sequence_enabled = true,
             PublishTarget::SvgAnimation => self.svg_enabled = true,
+            PublishTarget::Swf => self.swf_enabled = true,
         }
     }
 

@@ -882,13 +882,7 @@ fn publish_settings_dialog_rect_is_identical_for_every_target_in_each_density() 
                 }
             }
         };
-        for target in [
-            PublishTarget::Html5,
-            PublishTarget::DesktopApp,
-            PublishTarget::VideoMp4,
-            PublishTarget::ImageSequence,
-            PublishTarget::SvgAnimation,
-        ] {
+        for (target, _) in PublishTarget::OPTIONS {
             d.editor.publish_settings.as_mut().unwrap().selected_target = target;
             d.settle();
             check(&d, &format!("{target:?}"));
@@ -949,7 +943,7 @@ fn t434_publish_criteo_menu_to_zip_and_portable_profile() {
 }
 
 #[test]
-fn publish_profiles_and_all_five_targets_desktop_image_sequence_svg_and_html5() {
+fn publish_profiles_and_all_registered_targets() {
     use crate::workspace::{PublishProfilePreset, PublishTarget};
     use neoflash_export::SizeLevel;
 
@@ -1024,19 +1018,114 @@ fn publish_profiles_and_all_five_targets_desktop_image_sequence_svg_and_html5() 
     assert!(d.editor.publish_svg_with_settings(None, &settings));
     assert!(svg_file.is_file());
 
-    // Verify switching between all 5 target tabs in Publish settings UI
+    // Verify switching between all targets in Publish settings UI.
     d.open();
-    for target in [
-        PublishTarget::Html5,
-        PublishTarget::DesktopApp,
-        PublishTarget::VideoMp4,
-        PublishTarget::ImageSequence,
-        PublishTarget::SvgAnimation,
-    ] {
+    for (target, _) in PublishTarget::OPTIONS {
         d.editor.publish_settings.as_mut().unwrap().selected_target = target;
         d.settle();
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn swf_target_publishes_from_dialog_and_menu_and_protects_open_sources() {
+    use neoflash_core::ScriptLanguage;
+    let mut d = Driver::new(ThemeMode::Light);
+    let dir = std::env::temp_dir().join(neoflash_core::new_id("publish-swf"));
+    let file = dir.join("custom.swf");
+    d.editor.project.script_language = Some(ScriptLanguage::ActionScript2);
+    d.editor.project.upgrade_format_for_features();
+    d.editor.workspace.publish.html5_enabled = false;
+    d.editor.workspace.publish.default_target = PublishTarget::Swf;
+    d.open();
+    let draft = d.editor.publish_settings.as_mut().unwrap();
+    assert_eq!(draft.selected_target, PublishTarget::Swf);
+    draft.settings.swf_file = Some(file.to_string_lossy().into_owned());
+    d.settle();
+    d.click("Publish");
+    assert!(d.editor.publish_settings.is_none(), "{}", d.editor.status);
+    let persisted = serde_json::to_string(&d.editor.workspace.publish).unwrap();
+    let mut saved: PublishPrefs = serde_json::from_str(&persisted).unwrap();
+    assert!(saved.swf_enabled && !saved.html5_enabled);
+    assert_eq!(saved.swf_file.as_deref(), file.to_str());
+    assert_eq!(&std::fs::read(&file).unwrap()[..4], b"CWS\x08");
+    assert!(!dir.join("index.html").exists());
+    d.editor.import_source = Some(file.clone());
+    let original = std::fs::read(&file).unwrap();
+    assert!(!d.editor.publish_swf_with_settings(None, &saved));
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    d.editor.import_source = None;
+    saved.swf_file = None;
+    saved.output_folder = Some(dir.to_string_lossy().into_owned());
+    d.editor.workspace.publish = saved;
+    d.editor.project.name = "Scene/One".into();
+    d.editor.project.script_language = Some(ScriptLanguage::ActionScript3);
+    d.editor
+        .publish_document_with_runtime(&dir.join("no-html-runtime"));
+    assert_eq!(
+        &std::fs::read(dir.join("Scene_One.swf")).unwrap()[..4],
+        b"CWS\x0a"
+    );
+    // Direct Export also uses the saved SWF page, even when no batch is running.
+    d.open();
+    d.click("Auto (document)");
+    d.click("Flash Player 9");
+    d.click("Original");
+    d.click("MP3");
+    let draft = d.editor.publish_settings.as_mut().unwrap();
+    assert!(matches!(
+        draft.settings.swf_movie.audio_stream,
+        neoflash_export::SwfAudioEncoding::Mp3 {
+            kbps: 16,
+            stereo: false
+        }
+    ));
+    assert_eq!(
+        draft.settings.swf_movie.audio_event,
+        neoflash_export::SwfAudioEncoding::Original
+    );
+    draft.settings.swf_movie.audio_event = neoflash_export::SwfAudioEncoding::Mp3 {
+        kbps: 80,
+        stereo: false,
+    };
+    draft.settings.swf_compress = false;
+    draft.settings.swf_movie.protect = true;
+    draft.settings.swf_movie.generate_size_report = true;
+    draft.settings.swf_movie.script_timeout = Some(15);
+    draft.swf_password.0 = "private-test-value".into();
+    assert!(!format!("{draft:?}").contains("private-test-value"));
+    d.click("OK");
+    let persisted = serde_json::to_string(&d.editor.workspace.publish).unwrap();
+    assert!(!persisted.contains("private-test-value"));
+    let saved: PublishPrefs = serde_json::from_str(&persisted).unwrap();
+    assert!(
+        saved
+            .swf_movie
+            .password_hash
+            .as_ref()
+            .is_some_and(|hash| hash.starts_with("$1$"))
+    );
+    assert_eq!(saved.swf_movie, d.editor.workspace.publish.swf_movie);
+    let direct = dir.join("direct.swf");
+    assert!(
+        d.editor.export_swf_dialog(Some(direct.clone())),
+        "{}",
+        d.editor.status
+    );
+    let movie = std::fs::read(&direct).unwrap();
+    assert_eq!(&movie[..4], b"FWS\x09");
+    assert!(dir.join("direct.swf.size.txt").is_file());
+    assert!(d.editor.publish_swf_with_settings(None, &saved));
+    assert_eq!(std::fs::read(dir.join("Scene_One.swf")).unwrap(), movie);
+    d.editor.workspace.publish.output_folder = None;
+    assert!(!d.editor.publish_enabled_targets_with_settings(
+        None,
+        &dir,
+        &d.editor.workspace.publish.clone(),
+        false
+    ));
+    assert!(d.editor.status.contains("SWF publish skipped"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -30,9 +30,52 @@ pub(super) fn build_sound_stream_head2_payload(info: &SwfSoundInfo, fps: u32) ->
     w.u8(stream_flags);
     w.u16(avg_samples);
     if info.mp3 {
-        w.i16(0); // LatencySeek = 0
+        w.i16(info.seek_samples);
     }
     w.buf
+}
+
+/// SWF file format, “Frame subdivision for streaming sound”. Whole MPEG
+/// packets trail the cumulative frame clock. SeekSamples describes the gap
+/// at the start of the block. The last block also carries the encoder tail.
+fn insert_mp3_blocks(
+    blocks: &mut BTreeMap<u32, Vec<u8>>,
+    span: std::ops::Range<u32>,
+    fps: u64,
+    stream: &PreparedSwfStreamSound,
+) -> Result<(), ExportError> {
+    let delay = stream.info.seek_samples as u64;
+    let rate = u64::from(stream.info.sample_rate);
+    let mut next = 0;
+    let mut emitted = 0;
+    for frame in span.clone() {
+        let relative = u64::from(frame - span.start);
+        let target = delay + (relative + 1) * rate / fps;
+        let first = next;
+        let previous = emitted;
+        while let Some(packet) = stream.mp3_frames.get(next) {
+            if frame + 1 < span.end && u64::from(packet.end_sample) > target {
+                break;
+            }
+            emitted = u64::from(packet.end_sample);
+            next += 1;
+        }
+        let count = u16::try_from(emitted - previous).map_err(|_| {
+            ExportError::Options("SWF MP3 stream block exceeds 65535 samples.".into())
+        })?;
+        let mut block = SwfBitWriter::new();
+        block.u16(count);
+        if count == 0 {
+            block.i16(0);
+        } else {
+            let seek = delay + relative * rate / fps - previous;
+            block.i16(seek as i16);
+            let bytes = stream.mp3_frames[first].start..stream.mp3_frames[next - 1].end;
+            block.bytes(&stream.audio_bytes[bytes]);
+        }
+        blocks.insert(frame, block.buf);
+    }
+    Ok(())
 }
 
 pub(super) fn plan_timeline_stream_sounds(
@@ -40,6 +83,7 @@ pub(super) fn plan_timeline_stream_sounds(
     total_frames: u32,
     fps: u32,
     prepared: &BTreeMap<String, PreparedSwfStreamSound>,
+    encoding: SwfAudioEncoding,
 ) -> Result<TimelineStreamPlan, ExportError> {
     let mut head_by_frame = BTreeMap::new();
     let mut block_by_frame = BTreeMap::new();
@@ -183,6 +227,8 @@ pub(super) fn plan_timeline_stream_sounds(
                         )));
                     }
                     let total_virtual_samples = total_virtual_samples as usize;
+                    let mut rendered = Vec::new();
+                    let mut rendered_end = kf.frame;
                     for f in kf.frame..span_end {
                         let off0 = u64::from(f - kf.frame);
                         let off1 = off0 + 1;
@@ -214,10 +260,27 @@ pub(super) fn plan_timeline_stream_sounds(
                                     envelope_samples,
                                 );
                             }
-                            block_by_frame.insert(f, pcm_chunk);
+                            if encoding == SwfAudioEncoding::Original {
+                                block_by_frame.insert(f, pcm_chunk);
+                            } else {
+                                rendered.extend_from_slice(&pcm_chunk);
+                                rendered_end = f + 1;
+                            }
                             occupied_frames.insert(f);
                             produced_any = true;
                         }
+                    }
+                    if let SwfAudioEncoding::Mp3 { kbps, stereo } = encoding
+                        && produced_any
+                    {
+                        let encoded = audio_settings::encode(&head, &rendered, kbps, stereo)?;
+                        insert_mp3_blocks(
+                            &mut block_by_frame,
+                            kf.frame..rendered_end,
+                            eff_fps,
+                            &encoded,
+                        )?;
+                        head = encoded.info;
                     }
                 }
             }

@@ -150,7 +150,8 @@ class MacosReleaseScriptTests(unittest.TestCase):
         doc_types = {entry["CFBundleTypeName"]: entry for entry in plist["CFBundleDocumentTypes"]}
         for name, entry in doc_types.items():
             with self.subTest(doc_type=name):
-                self.assertTrue(entry.get("LSItemContentTypes"))
+                if name != "Flash Authoring Document":
+                    self.assertTrue(entry.get("LSItemContentTypes"))
                 self.assertTrue(entry.get("CFBundleTypeExtensions"))
 
         owner = doc_types["NeoFlash Document"]
@@ -174,6 +175,13 @@ class MacosReleaseScriptTests(unittest.TestCase):
                 "public.plain-text",
             ],
         )
+
+        fla = doc_types["Flash Authoring Document"]
+        self.assertEqual(fla["CFBundleTypeRole"], "Editor")
+        self.assertEqual(fla["LSHandlerRank"], "Alternate")
+        self.assertEqual(fla["CFBundleTypeExtensions"], ["fla"])
+        self.assertEqual(fla["CFBundleTypeOSTypes"], ["SPA "])
+        self.assertNotIn("LSItemContentTypes", fla)
 
         viewer = doc_types["Flash & Design Interchange Documents"]
         self.assertEqual(viewer["CFBundleTypeRole"], "Viewer")
@@ -201,7 +209,6 @@ class MacosReleaseScriptTests(unittest.TestCase):
         self.assertEqual(
             viewer["CFBundleTypeExtensions"],
             [
-                "fla",
                 "xfl",
                 "as",
                 "swf",

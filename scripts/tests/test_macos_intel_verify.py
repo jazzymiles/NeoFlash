@@ -86,10 +86,11 @@ class MacosIntelVerifyScriptTests(unittest.TestCase):
             doc_types["ActionScript Source"]["LSItemContentTypes"],
         )
         self.assertIn("Flash & Design Interchange Documents", doc_types)
-        self.assertIn(
-            "fla",
-            doc_types["Flash & Design Interchange Documents"]["CFBundleTypeExtensions"],
-        )
+        fla = doc_types["Flash Authoring Document"]
+        self.assertEqual(fla["CFBundleTypeExtensions"], ["fla"])
+        self.assertEqual(fla["LSHandlerRank"], "Alternate")
+        self.assertEqual(fla["CFBundleTypeRole"], "Editor")
+        self.assertNotIn("LSItemContentTypes", fla)
         self.assertIn(
             "swf",
             doc_types["Flash & Design Interchange Documents"]["CFBundleTypeExtensions"],

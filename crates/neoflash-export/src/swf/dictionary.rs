@@ -234,12 +234,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 let image = res
                     .decode_image()
                     .map_err(|e| ExportError::Options(e.to_string()))?;
-                if embeds_original_jpeg(res) && raw.starts_with(&[0xff, 0xd8]) {
-                    let mut jpeg = SwfBitWriter::new();
-                    jpeg.u16(bid);
-                    jpeg.bytes(&raw);
-                    self.root_tags.write_tag(21, &jpeg.buf);
-                } else {
+                let encoding = jpeg::encoding(res, &self.options.movie);
+                if matches!(encoding, jpeg::Encoding::Lossless) {
                     let payload =
                         build_define_bits_lossless2_payload(bid, &image).ok_or_else(|| {
                             ExportError::Options(format!(
@@ -248,6 +244,15 @@ impl<'a> SwfDictionaryCompiler<'a> {
                             ))
                         })?;
                     self.root_tags.write_tag(36, &payload);
+                } else {
+                    let mut jpeg = SwfBitWriter::new();
+                    jpeg.u16(bid);
+                    if let jpeg::Encoding::Quality(quality) = encoding {
+                        jpeg.bytes(&jpeg::recompress(&image, quality)?);
+                    } else {
+                        jpeg.bytes(&raw);
+                    }
+                    self.root_tags.write_tag(21, &jpeg.buf);
                 }
                 self.bitmap_ids.insert(res.id.clone(), bid);
                 self.bitmap_meta.insert(
@@ -268,11 +273,19 @@ impl<'a> SwfDictionaryCompiler<'a> {
             }
             if let Some(usage) = used_sounds.get(&res.id) {
                 let mut mp3_frames = Vec::new();
-                let info = inspect_swf_sound_resource(&res.media_type, &raw, |frame| {
-                    if usage.stream {
-                        mp3_frames.push(frame);
-                    }
-                })
+                let movie = &self.options.movie;
+                let stream_mp3 = usage.stream && movie.audio_stream != SwfAudioEncoding::Original;
+                let event_mp3 = usage.event && movie.audio_event != SwfAudioEncoding::Original;
+                let info = audio_settings::inspect_source(
+                    &res.media_type,
+                    &raw,
+                    audio_settings::all_transcoded(usage, movie),
+                    |frame| {
+                        if usage.stream && !stream_mp3 {
+                            mp3_frames.push(frame);
+                        }
+                    },
+                )
                 .map_err(|issue| {
                     ExportError::Options(format!(
                         "Frame sound '{}' cannot be encoded as SWF audio: {issue}",
@@ -280,11 +293,19 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     ))
                 })?;
                 let audio = info.audio_bytes(&raw);
+                let decoded = (info.mp3 && (event_mp3 || stream_mp3))
+                    .then(|| audio_settings::decode_mp3(&info, &raw))
+                    .transpose()?;
                 if usage.event {
-                    let duration_44 = u64::from(info.sample_count).saturating_mul(44_100)
-                        / u64::from(info.sample_rate.max(1));
+                    let (event_info, event_audio) = decoded
+                        .as_ref()
+                        .filter(|_| event_mp3)
+                        .map_or((&info, audio.as_ref()), |s| {
+                            (&s.info, s.audio_bytes.as_slice())
+                        });
                     let sid = self.alloc_char_id();
-                    let payload = build_define_sound_payload(sid, &info, &audio);
+                    let (payload, duration_44) =
+                        audio_settings::event(sid, event_info, event_audio, movie.audio_event)?;
                     self.root_tags.write_tag(14, &payload);
                     self.sound_ids.insert(res.id.clone(), sid);
                     self.sound_durations_44
@@ -300,11 +321,13 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 if usage.stream {
                     self.stream_sounds.insert(
                         res.id.clone(),
-                        PreparedSwfStreamSound {
-                            info,
-                            audio_bytes: audio.into_owned(),
-                            mp3_frames,
-                        },
+                        decoded
+                            .filter(|_| stream_mp3)
+                            .unwrap_or_else(|| PreparedSwfStreamSound {
+                                info,
+                                audio_bytes: audio.into_owned(),
+                                mp3_frames,
+                            }),
                     );
                 }
             }
@@ -741,12 +764,13 @@ impl<'a> SwfDictionaryCompiler<'a> {
             && !self.options.scriptless_mode
             && !scripts.is_empty()
         {
-            encode_button2_cond_actions(self.project, scripts).map_err(|error| {
-                ExportError::Options(format!(
-                    "Button '{}' cannot encode its AVM1 actions: {error}",
-                    sym.name
-                ))
-            })?
+            encode_button2_cond_actions(self.project, scripts, self.options.movie.omit_trace)
+                .map_err(|error| {
+                    ExportError::Options(format!(
+                        "Button '{}' cannot encode its AVM1 actions: {error}",
+                        sym.name
+                    ))
+                })?
         } else {
             Vec::new()
         };
@@ -956,6 +980,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 total_frames,
                 self.project.fps.clamp(1, 255),
                 &self.stream_sounds,
+                self.options.movie.audio_stream,
             )?
         };
         // Ensure fallback DefineSound entries exist if overlapping Stream sounds fell back to StartSound.
@@ -969,11 +994,13 @@ impl<'a> SwfDictionaryCompiler<'a> {
             {
                 let sid = self.alloc_char_id();
                 let stream = &self.stream_sounds[&snd.resource];
-                let info = stream.info;
-                let payload = build_define_sound_payload(sid, &info, &stream.audio_bytes);
+                let (payload, duration_44) = audio_settings::event(
+                    sid,
+                    &stream.info,
+                    &stream.audio_bytes,
+                    self.options.movie.audio_stream,
+                )?;
                 self.root_tags.write_tag(14, &payload);
-                let duration_44 = u64::from(info.sample_count).saturating_mul(44_100)
-                    / u64::from(info.sample_rate.max(1));
                 self.sound_ids.insert(snd.resource.clone(), sid);
                 self.sound_durations_44
                     .insert(snd.resource.clone(), duration_44.max(1));
@@ -1108,11 +1135,6 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 );
                 for (e_offset, el) in sampled_elements.iter().enumerate() {
                     let scripted = avm2_events && avm2_events::scripted(el);
-                    let placement_name = if scripted && el.name.is_empty() {
-                        anonymous_names.get(&el.id).unwrap_or(&el.name)
-                    } else {
-                        &el.name
-                    };
                     let synced_cid = if let ElementKind::Instance {
                         symbol_id,
                         playback,
@@ -1191,12 +1213,31 @@ impl<'a> SwfDictionaryCompiler<'a> {
                                 .expect("element offset is checked by SWF depth preflight"),
                         )
                         .expect("display depth is checked by SWF preflight");
-                    let is_button_inst =
-                        el.effective_symbol_kind(self.project) == Some(SymbolKind::Button);
+                    let depth = event_depths.placement(depth, active_k_idx);
+                    let kind = el.effective_symbol_kind(self.project);
+                    // A tween's end key may omit the name of a continuing clip.
+                    // Replacing it would restart its timeline and discard any
+                    // loaded movie or script state at the end of the fade.
+                    let placement_name = if el.name.is_empty()
+                        && kind == Some(SymbolKind::MovieClip)
+                        && synced_cid.is_none()
+                        && active_k_idx
+                            .and_then(|k| k.checked_sub(1))
+                            .is_some_and(|k| layer.keyframes[k].tween.is_some())
+                        && let Some(prev) = active_slots.get(&depth)
+                        && prev.character_id == cid
+                        && prev.element_id == el.id
+                    {
+                        &prev.name
+                    } else if scripted && el.name.is_empty() {
+                        anonymous_names.get(&el.id).unwrap_or(&el.name)
+                    } else {
+                        &el.name
+                    };
                     let clip_actions = if !visual_only
                         && !self.options.profile.is_avm2()
                         && !self.options.scriptless_mode
-                        && !is_button_inst
+                        && kind != Some(SymbolKind::Button)
                     {
                         self.placement_actions(el).map_err(|error| {
                             ExportError::Options(format!(
@@ -1210,7 +1251,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     max_placed_layer_idx =
                         Some(max_placed_layer_idx.map_or(l_idx, |prev| prev.max(l_idx)));
                     next_slots.insert(
-                        event_depths.placement(depth, active_k_idx),
+                        depth,
                         SlotPlacement {
                             element_id: el.id.clone(),
                             character_id: cid,
@@ -1280,7 +1321,12 @@ impl<'a> SwfDictionaryCompiler<'a> {
                                 frame + 1
                             ))
                         })?;
-                        let actions = compile_avm1_actions(&expanded).map_err(|err| {
+                        let actions = compile_avm1_actions_mode(
+                            &expanded,
+                            false,
+                            self.options.movie.omit_trace,
+                        )
+                        .map_err(|err| {
                             ExportError::Options(format!(
                                 "Frame {} AVM1 script failed to compile: {err}",
                                 frame + 1
@@ -1294,26 +1340,40 @@ impl<'a> SwfDictionaryCompiler<'a> {
             }
 
             // Emit PlaceObject2 / PlaceObject3 for new or changed slots
-            for (&depth, slot) in &next_slots {
-                match active_slots.get(&depth) {
-                    None => {
+            let mut place = |depth: u16, slot: &SlotPlacement| match active_slots.get(&depth) {
+                None => {
+                    write_place_object_tag(&mut stream_tags, depth, slot, None);
+                }
+                Some(prev) if !prev.same_state(slot) => {
+                    let is_move = prev.element_id == slot.element_id
+                        && prev.character_id == slot.character_id
+                        && prev.name == slot.name
+                        && prev.clip_depth == slot.clip_depth
+                        && prev.clip_actions == slot.clip_actions
+                        && !(prev.ratio.is_some() && slot.ratio.is_none());
+                    if is_move {
+                        write_place_object_tag(&mut stream_tags, depth, slot, Some(prev));
+                    } else {
+                        stream_tags.write_tag(28, &depth.to_le_bytes());
                         write_place_object_tag(&mut stream_tags, depth, slot, None);
                     }
-                    Some(prev) if !prev.same_state(slot) => {
-                        let is_move = prev.element_id == slot.element_id
-                            && prev.character_id == slot.character_id
-                            && prev.name == slot.name
-                            && prev.clip_depth == slot.clip_depth
-                            && prev.clip_actions == slot.clip_actions
-                            && !(prev.ratio.is_some() && slot.ratio.is_none());
-                        if is_move {
-                            write_place_object_tag(&mut stream_tags, depth, slot, Some(prev));
-                        } else {
-                            stream_tags.write_tag(28, &depth.to_le_bytes());
-                            write_place_object_tag(&mut stream_tags, depth, slot, None);
+                }
+                Some(_) => {}
+            };
+            if is_root && frame == 0 && self.options.movie.top_down {
+                // Flash's Load Order controls the first frame's layer traversal.
+                // Keep final depths, mask boundaries and within-layer ordering.
+                for &(base, end) in depth_bands.iter().rev() {
+                    if base != 0 {
+                        let range = event_depths.placement(base, None)..=event_depths.clip_end(end);
+                        for (&depth, slot) in next_slots.range(range) {
+                            place(depth, slot);
                         }
                     }
-                    Some(_) => {}
+                }
+            } else {
+                for (&depth, slot) in &next_slots {
+                    place(depth, slot);
                 }
             }
             active_slots = next_slots;
@@ -1365,7 +1425,12 @@ impl<'a> SwfDictionaryCompiler<'a> {
                                 frame + 1
                             ))
                         })?;
-                        let actions = compile_avm1_actions(&expanded).map_err(|err| {
+                        let actions = compile_avm1_actions_mode(
+                            &expanded,
+                            false,
+                            self.options.movie.omit_trace,
+                        )
+                        .map_err(|err| {
                             ExportError::Options(format!(
                                 "Frame {} AVM1 script failed to compile: {err}",
                                 frame + 1

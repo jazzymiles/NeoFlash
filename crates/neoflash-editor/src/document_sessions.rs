@@ -270,6 +270,8 @@ document_state! { project, path, undo_levels, recovery, saved_project, root;
     path: Option<PathBuf> = path,
     import_source: Option<PathBuf> = None,
     standalone_script: bool = false,
+    // Review once on first display, including tabs opened in a multi-file batch.
+    pending_font_review: bool = true,
     saved_project: Option<Project> = saved_project,
     dirty_cache: Cell<DirtyCacheState> = Cell::new(DirtyCacheState::default()),
     edit_session: crate::symbol_edit::SymbolEditSession = crate::symbol_edit::SymbolEditSession::for_scene(root.clone(), 0.75, Vec2::ZERO),

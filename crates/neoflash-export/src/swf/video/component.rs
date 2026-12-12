@@ -46,9 +46,14 @@ pub(super) fn player<'a>(
     symbol: &Symbol,
     options: &SwfPublishOptions,
 ) -> Option<&'a Symbol> {
-    if options.profile.is_avm2()
-        || options.scriptless_mode
-        || !registers(symbol, "FLVPlayback")
+    if options.profile.is_avm2() || options.scriptless_mode {
+        return None;
+    }
+    component_player(project, symbol)
+}
+
+fn component_player<'a>(project: &'a Project, symbol: &Symbol) -> Option<&'a Symbol> {
+    if !registers(symbol, "FLVPlayback")
         || project.sources.iter().any(|s| {
             s.path
                 .replace('\\', "/")
@@ -85,6 +90,29 @@ pub(super) fn player<'a>(
                 })
             }))
         .then_some(player)
+    })
+}
+
+/// An AS2 component distributed with a stopped bounds frame and a second
+/// frame containing the helper player and icon. The latter is library artwork
+/// and must not cycle into nested Stage playback when scripts are disabled.
+pub fn is_stopped_flv_playback_shell(project: &Project, symbol: &Symbol) -> bool {
+    if symbol.timeline.frame_count != 2 {
+        return false;
+    }
+    let Some(player) = component_player(project, symbol) else {
+        return false;
+    };
+    let has_helper_frame = symbol.timeline.layers.iter().flat_map(|l| &l.keyframes).any(|k| {
+        k.frame == 1 && k.elements.iter().any(|e| matches!(&e.kind, ElementKind::Instance { symbol_id, .. } if symbol_id == &player.id))
+    });
+    has_helper_frame && symbol.timeline.scripts.iter().any(|frame| {
+        frame.frame == 0
+            && matches!(frame.script.language, ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2)
+            && parse_swf_statements_strict(&frame.script.source, false).is_ok_and(|stmts| {
+                stmts.iter().any(|stmt| matches!(stmt, SwfStmt::Expr(SwfExpr::Call { callee, args })
+                    if args.is_empty() && (has_path(callee, &["stop"]) || has_path(callee, &["this", "stop"]))))
+            })
     })
 }
 
@@ -157,7 +185,7 @@ fn scripts(link: &str, authored: &[ObjectScript]) -> Vec<ObjectScript> {
 }
 
 pub(super) fn preflight(project: &Project, report: &mut FlaCompatibilityReport, location: &str) {
-    match encode_clip_actions(project, &scripts("player", &[])) {
+    match encode_clip_actions(project, &scripts("player", &[]), false) {
         Ok(_) => report.push(
             "swf_avm1_flv_playback",
             FlaCompatibilityCategory::MediaAndSound,
@@ -223,13 +251,18 @@ impl SwfDictionaryCompiler<'_> {
                 return Ok(Some(actions.clone()));
             }
             let scripts = scripts(&component.link, &element.scripts);
-            let actions = encode_clip_actions(self.project, &scripts)?;
+            let actions =
+                encode_clip_actions(self.project, &scripts, self.options.movie.omit_trace)?;
             if let Some(bytes) = &actions {
                 component.actions.insert(key, bytes.clone());
             }
             return Ok(actions);
         }
-        encode_clip_actions(self.project, &element.scripts)
+        encode_clip_actions(
+            self.project,
+            &element.scripts,
+            self.options.movie.omit_trace,
+        )
     }
 }
 

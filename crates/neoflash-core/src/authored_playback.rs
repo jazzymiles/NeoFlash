@@ -882,10 +882,22 @@ impl AuthoredPlayback {
         include_guides: bool,
         show_masking: bool,
     ) -> AuthoredScene {
+        self.scene_with_symbol_overrides(project, None, include_guides, show_masking)
+    }
+
+    /// Use temporary authoring symbol definitions while retaining the same
+    /// placement clocks and live-script patches as the transport.
+    pub fn scene_with_symbol_overrides(
+        &self,
+        project: &Project,
+        symbol_overrides: Option<&HashMap<Id, crate::Symbol>>,
+        include_guides: bool,
+        show_masking: bool,
+    ) -> AuthoredScene {
         let live = self.live_scripts;
         let evaluation = crate::evaluate::snapshot_mode_with_overrides(
             project,
-            None,
+            symbol_overrides,
             &self.symbol,
             self.frame(),
             &|path| self.player.clip_frame(path),

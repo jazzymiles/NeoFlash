@@ -49,7 +49,7 @@ Authoring tools: stage, vectors, text, selection and library.
 - Working: Info panel with a 9-point registration grid, editable selection bounds, cursor position and live RGBA values for the active document
 - Working: Stage breadcrumb Symbols & scenes popover with live search and keyboard navigation
 - Working: Movie Explorer panel: searchable scene, symbol, text, script, media and frame tree
-- Working: Find and Replace dialog (⌘F) for Text, Symbol, Video, Sound, Bitmap, Color and Font
+- Working: Find and replace text, symbols, video, sound, bitmaps, colours and fonts, including missing font review and face selection
 - Working: Hide panels (F4), Open recent, Revert and Enable simple buttons (⌥⌘B)
 - Working: Save or cancel Autosave, density and Timeline choices together in Preferences, alongside Text, Clipboard and Publish settings
 - Working: Preferences: Code editor, Drawing and Shortcuts command registry
@@ -210,7 +210,7 @@ Authoring tools: stage, vectors, text, selection and library.
 
 - Working: Create point text by click and fixed wrapping text boxes by drag
 - Working: Break Apart text through characters into editable installed-font outlines
-- Working: Installed fonts with regular, bold and italic styles
+- Working: Search and scroll installed font families and select named faces, including collection members
 - Working: Font size, color, leading and alignment
 - Working: Advanced ligatures, figure styles, locale casing and vertical glyph rotation
 - Working: Embed an exact font family/style from selected TextField Properties
@@ -445,7 +445,7 @@ Nested instances, frames, interpolation and safe authoring previews.
 - Working: Morph shapes with different contours
 - Working: Add, drag and remove shape hints on start/end keyframes
 - Working: Morph across topology changes
-- Working: Create shape tweens from the timeline and menus
+- Working: Create shape tweens and fade stationary outlines without rotating their corners
 
 **Scope:** Shape tweens are a span kind (green) created from the Timeline controls, frame menu and Insert menu. Shapes pair by identity, then by order; rectangles, ovals and paths morph in parent space. Matching command structure interpolates exactly; different contours are resampled by arc length with start-point alignment. Ordered authored `ShapeHint`s (`Modify ▸ Shape ▸ Add Shape Hint` `⇧⌘H` and `Remove All Hints`) split the paired curves piecewise with exact de Casteljau subdivision before correspondence, while compatible contiguous Merge strokes are welded for tween evaluation. Fills, strokes and compatible gradients interpolate. Unpaired shapes and contours shrink or grow from their centre. Evaluation is shared by the editor and HTML5. View ▸ Show shape hints (⌥⌘H) controls the a–z markers; ⇧⌘H adds one, dragging snaps it to the first contour and dropping offstage removes it, with one Undo. Binary FLA and XFL shape hints import into the same model. Markers appear only on current-layer tween endpoint keys.
 
@@ -459,7 +459,7 @@ Nested instances, frames, interpolation and safe authoring previews.
 
 - Working: Select one frame by ordinary click or exact ranges with Shift-click and drag
 - Working: Copy, cut and paste frame ranges
-- Working: Move and clear frame ranges
+- Working: Move and clear frame ranges or delete all artwork in selected keyframe spans
 - Working: Insert and remove time
 - Working: Deselect layers and open the compact 10-item contextless menu from blank Layers space, and apply Remove Frames to the preserved range
 - Working: Include frame scripts when transferring ranges
@@ -504,7 +504,7 @@ Nested instances, frames, interpolation and safe authoring previews.
 - Working: Frame sound in/out trim windows and decoded waveform peaks
 - Working: Sound properties dialog (rename, source info, audition, Update/Import replacement and publish compression settings)
 - Working: Export audio dialog and CLI (--audio) for WAV, MP3, OGG and AAC
-- Working: Timeline video with HTML5, native Embedded, local External and Progressive playback and bounded on-demand windowed decoding
+- Working: Preview nested video without duplicate FLVPlayback helpers and play embedded, external and progressive timeline video
 - Working: Media synchronization modes
 - Working: Coordinated media pause, resume, stops and seeks across linked timelines
 - Working: Non-destructive timeline video/audio montage: Properties ▸ Video, In/Out trim, Razor split, Link/Unlink tracks, Extract audio and cue points
@@ -541,7 +541,7 @@ Publishing websites, apps, games and animation; JS/TS and the browser runtime.
 - Working: Play editable AS2 and AS3 Snake, Arkanoid and Tetris examples with coordinated arcade artwork, dimensional pieces and readable score panels
 - Working: Export image dialog for single frames and manual/scripted frame sequences inside a project-named folder
 - Working: HTML5 Stage scaleMode, nine-anchor Stage.align, fullscreen toggle/API and high-DPI pointer hit-testing
-- Working: Publish settings, Preferences ▸ Publish and export dialogs: persistent target routes, project-named default output folders, profiles and clean preview
+- Working: Save publish targets including Flash Movie (SWF), project-named output folders, profiles and clean preview
 - Working: Compile eligible projects into a zero-WASM single-file HTML5 banner (--banner / Web Banner · Native) with clickTag and hard raw/gzip byte budget
 - Working: Publish a self-contained animated HTML5 ad as a Criteo ZIP with a click-through and exact byte budget
 - Working: Per-bitmap Library compression (Photo JPEG, Lossless PNG, WebP), smoothing and SHA-256 content-hashed export deduplication/cache
@@ -984,8 +984,8 @@ Project format, macOS, verification, accessibility and application delivery.
 - Working: Save .nflash projects as JSON or binary bundles
 - Working: Convert project scripts deterministically during Save As (AS2 ↔ AS3, AS2 → JS, AS3 → JS) into a new (converted) copy without altering the open document
 - Working: Export derived copies through versioned FLA/XFL target profiles with compatibility preflight
-- Working: Publish SWF with class bindings, instance events, styled fields, rig animation, sound, video and linked data files
-- Working: Open and validate JSON and binary .nflash projects
+- Working: Publish SWF with player settings, scripts, fields, rig animation, separate Stream and Event audio, video, linked data and size reports
+- Working: Open and validate JSON and binary .nflash projects and open FLA documents from Finder
 - Working: Projects independent of absolute paths
 
 **Scope:** The editor saves and opens `.nflash` (both inline UTF-8 JSON and opt-in self-contained `NFLASHB1` binary bundles up to `512 MiB` resources across open, save, revert, crash recovery and `--headless` CLI) through serialization and validation without tying the document to absolute paths, opens standalone `.as` ActionScript source files into pure Script Editor tabs via Finder/Dock (`application:openURLs:` + `com.adobe.actionscript-source` / `com.apple.applesingle-archive` UTI declarations while rejecting real binary `0x00051600`/`0x00051607` AppleSingle/AppleDouble files), multi-file `File ▸ Open…` selection and Stage drag-and-drop (with UTF-8/UTF-16 BOM, Windows-1251/1252 and CRLF/CR normalization and cached `src/` package-root sibling `.as` hydration), converts ActionScript project scripts deterministically during Save As (`AS1/AS2 ↔ AS3`, `AS1/AS2 → JavaScript`, `AS3 → JavaScript`, preserving `document_class` across AS3 ↔ AS2/JS round trips and verified across all 24 reference and arcade `.nflash` projects) via native Format and Script selectors into a `<Stem> (converted)` `.nflash`, `.fla` or `.xfl` copy opened in a new document tab without discarding unsaved edits on the source tab or overwriting another open document or imported source, opens converted interchange documents (`.swf`/`.swc`/`.fla`/`.xfl`/`.fig`/`.figma`/`.svg`/`.psd`/`.psb`/`.pdf`/`.ai`/`.fxg`) directly into editable untitled sessions that preserve their canonical import source for Revert while routing Save (⌘S) and crash recovery safely to `.nflash` Save As… without overwriting source files, exports derived copies across all seven versioned `.fla`/XFL profiles (Animate CC, CS6, CS5.5, CS5, Uncompressed XFL, CS4 binary, Flash 8 binary) plus `neoflash_import::export_fla` through target-profile preflight (retaining frame/object scripts, `document_class`, `class_name`/`linkage_id`, external `.as` sources, XFL `bin/sound*.dat` media caches, sound trims/envelopes, filters and video placeholders/items), and exports Flash Player 8 AVM1 and Flash Player 9/10 AVM2 standalone `.swf` movies (including independent MovieClip timelines, explicit AS1/2 button event masks, AS3 accessors and regular expressions, live formatted text fields, native silent FLV packets and NetStream viewports, spec `CLIPACTIONS` round-tripping with quote-aware key codes and SWF 6/7+ clip/button events, `DefineFont3` `20480`-EM vector glyph tables with `DefineText2` / `DefineEditText(UseOutlines=1)`, `SoundStreamHead2` + per-frame PCM/MP3 `SoundStreamBlock` timeline stream audio, non-scriptless AS1/AS2 library-only `DefineSound` / `DefineBits*` media with deterministic `ExportAssets` linkage aliases, dynamic `MovieClip`/`Sprite.graphics` drawing calls, `DefineScalingGrid` tag 78 9-slice guides, mid-timeline `clip_depth` masks, `PlaceObject2`/`PlaceObject3` `is_move` property resets, Douglas-Peucker 15-stop resampling for `>15`-stop gradients in non-strict mode, AVM1 `DefineFunction2`/`ActionTry`/`ActionThrow`/`ActionInstanceOf`, and AVM2 multi-file `interface` + `extends` + `implements` + `TRAIT_Override` + `CONSTANT_PrivateNs` + `HAS_OPTIONAL`/`NEED_REST` + `newactivation` lexical closures + `EXCEPTION_INFO` `try`/`catch`/`finally`/`throw` + E4X XML/XMLList literals & `@attr`/`..descendant`/`default xml namespace` + `is`/`as`/`instanceof`) verified across structural re-import, `SwfBytecodePlayer`, HTML5 `Loader.load`/`loadBytes` and Adobe Flash Player Debugger.
@@ -1032,7 +1032,7 @@ Project format, macOS, verification, accessibility and application delivery.
 
 - Working: Local macOS 15+ app
 - Working: Core keyboard shortcuts
-- Working: System fonts
+- Working: Resolve system font family and PostScript names, including individual faces in collections
 - Working: Native menus and document integration
 - Working: IME input
 - Working: Trackpad conventions

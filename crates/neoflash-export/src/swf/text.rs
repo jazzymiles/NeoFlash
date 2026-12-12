@@ -4,6 +4,9 @@ use super::*;
 use neoflash_core::{TextFieldState, TextFieldType, TextFormat};
 use std::fmt::Write as _;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) type Face = (String, bool, bool);
 
 fn face(format: &TextFormat) -> Face {
@@ -57,6 +60,15 @@ impl TextPlan {
                 field.format = field.default_format.clone();
                 field.normalize_runs();
             }
+        }
+        // Some authored faces include weight/slant in their PostScript name
+        // only. Flash also needs the style bits on DefineFont3 and HTML runs.
+        for format in std::iter::once(&mut field.format)
+            .chain(std::iter::once(&mut field.default_format))
+            .chain(field.format_runs.iter_mut().map(|run| &mut run.format))
+        {
+            (format.bold, format.italic) =
+                crate::fonts::font_name_style(&format.font, format.bold, format.italic);
         }
         let html = field.html || !field.format_runs.is_empty() || needs_markup(&field.format);
         let named = !element.name.trim().is_empty();
@@ -350,18 +362,59 @@ pub(super) fn preflight(
         );
         return;
     }
+    let mut substituted = false;
     for face in plan.faces() {
-        if face.0.len() > u8::MAX as usize {
+        if face.0.contains('\0') || face.0.len() > u8::MAX as usize {
             add(
                 "swf_text_font_name_limit",
                 Blocking,
-                "DefineFont3 requires a font family name of at most 255 UTF-8 bytes.",
+                "DefineFont3 requires a font family name of at most 255 UTF-8 bytes without NUL characters.",
             );
             return;
         }
-        if !plan.device
-            && field.embed_fonts
-            && matches!(issues.get(&face), Some(Font3Issue::SystemSubset))
+        if plan.device {
+            if !field.embed_fonts && !matches!(face.0.as_str(), "_sans" | "_serif" | "_typewriter")
+            {
+                add(
+                    "swf_text_device_font",
+                    Converted,
+                    &format!(
+                        "This live field uses the device font '{}'. Its appearance depends on the player's installed fonts. Enable font embedding for consistent glyphs.",
+                        face.0
+                    ),
+                );
+            }
+            continue;
+        }
+        if let Some(Font3Issue::Resolved {
+            substitution: Some(replacement),
+            ..
+        }) = issues.get(&face)
+        {
+            substituted = true;
+            add(
+                "swf_font_substituted",
+                Approximated,
+                &format!(
+                    "Embedded glyphs from '{replacement}' for '{}' ({}). The requested face or complete glyph coverage is unavailable. The SWF retains the authored font name.",
+                    face.0,
+                    match (face.1, face.2) {
+                        (true, true) => "bold italic",
+                        (true, false) => "bold",
+                        (false, true) => "italic",
+                        _ => "regular",
+                    }
+                ),
+            );
+        }
+        if field.embed_fonts
+            && matches!(
+                issues.get(&face),
+                Some(Font3Issue::Resolved {
+                    system_subset: true,
+                    ..
+                })
+            )
         {
             add(
                 "swf_text_system_subset",
@@ -372,9 +425,7 @@ pub(super) fn preflight(
                 ),
             );
         }
-        if !plan.device
-            && let Some(Font3Issue::Unavailable(message)) = issues.get(&face)
-        {
+        if let Some(Font3Issue::Unavailable(message)) = issues.get(&face) {
             add(
                 "swf_text_requires_outlines",
                 Blocking,
@@ -389,7 +440,7 @@ pub(super) fn preflight(
     if !plan.editable {
         add(
             "swf_font3_embedded",
-            Exact,
+            if substituted { Approximated } else { Exact },
             "DefineText2 uses embedded DefineFont3 glyphs and advances.",
         );
         return;

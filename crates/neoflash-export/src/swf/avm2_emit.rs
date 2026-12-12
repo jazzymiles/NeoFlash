@@ -790,13 +790,26 @@ pub(super) fn compile_avm2_call(
 
     let direct_fn = match callee {
         SwfExpr::Ident(name) => Some(name.as_str()),
-        SwfExpr::Member(recv, prop) if matches!(recv.as_ref(), SwfExpr::Ident(id) if id == "this") => {
+        SwfExpr::Member(recv, prop)
+            if prop != "trace" && matches!(recv.as_ref(), SwfExpr::Ident(id) if id == "this") =>
+        {
             Some(prop.as_str())
         }
         _ => None,
     };
 
     if let Some(short_fn) = direct_fn {
+        let global_trace = short_fn == "trace"
+            && env.imports.trace != TraceBinding::Shadowed
+            && !env.imports.imported_classes.contains_key(short_fn)
+            && !env.declared_names.contains(short_fn);
+        if global_trace && env.imports.trace == TraceBinding::Omit {
+            // Suppress argument evaluation too, keeping the caller's stack balanced.
+            if !discard_result {
+                code.u8(0x21); // pushundefined
+            }
+            return Ok(());
+        }
         let is_builtin = matches!(
             short_fn,
             "stop"
@@ -810,7 +823,6 @@ pub(super) fn compile_avm2_call(
                 | "addChild"
                 | "removeChild"
                 | "getChildByName"
-                | "trace"
                 | "int"
                 | "uint"
                 | "Number"
@@ -823,7 +835,7 @@ pub(super) fn compile_avm2_call(
                 | "isNaN"
                 | "isFinite"
         );
-        if is_builtin {
+        if is_builtin || global_trace {
             let fn_mn = pool.add_qname("", short_fn);
             code.u8(0x5D); // findpropstrict
             code.u32_v(fn_mn);

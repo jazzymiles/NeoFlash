@@ -65,7 +65,7 @@ impl Editor {
             };
             let placement = &target.element;
             let (mut scene, mut branch_clip_ids) = {
-                let project = self.project_for_symbol_stage_eval(&parent_symbol);
+                let project = self.stage_context_project(&parent_symbol);
                 evaluate_scene_with_frozen_clips(
                     &project,
                     &parent_symbol,
@@ -96,7 +96,7 @@ impl Editor {
             let mut scene = mapping.map_scene(&scene);
             inherited.attach(&mut scene, &format!("parent-{parent_index}"));
             inherited.extend_from_branch(&mapped_full, placement, branch_clip_ids.into_iter());
-            self.paint_authored_scene(
+            self.paint_authored_scene_opts(
                 painter,
                 &scene,
                 DrawStyle {
@@ -109,6 +109,12 @@ impl Editor {
                     outlines: false,
                     bitmap_texture: None,
                 },
+                true,
+                StageSceneSource::Frozen {
+                    symbol: &parent_symbol,
+                    frame: parent_frame,
+                    clips: &clip_frames,
+                },
             );
         }
         inherited
@@ -120,7 +126,7 @@ impl Editor {
         scene: &AuthoredScene,
         style: DrawStyle,
     ) {
-        self.paint_authored_scene_opts(painter, scene, style, true, false);
+        self.paint_authored_scene_opts(painter, scene, style, true, StageSceneSource::Active);
     }
 
     pub(super) fn paint_authored_scene_opts(
@@ -129,7 +135,7 @@ impl Editor {
         scene: &AuthoredScene,
         style: DrawStyle,
         retain_stage_meshes: bool,
-        use_library_source: bool,
+        source: StageSceneSource<'_>,
     ) {
         if !style.outlines
             && (scene
@@ -138,8 +144,7 @@ impl Editor {
                 .any(|clip| clip.alpha_components.is_some() || clip.invert)
                 || (style.tint.is_none() && scene.has_blend_modes()))
         {
-            if let Err(error) = alpha_masks::paint(self, painter, scene, style, use_library_source)
-            {
+            if let Err(error) = alpha_masks::paint(self, painter, scene, style, source) {
                 self.message(error);
             }
             return;
@@ -175,48 +180,7 @@ impl Editor {
                     }
                 }
             }
-            let video_placement =
-                if !use_library_source && matches!(draw.item.kind, ElementKind::Video { .. }) {
-                    self.resolve_stage_video_placement(&draw.item)
-                } else {
-                    None
-                };
-            let bitmap_texture = if let Some(placement) = &video_placement {
-                let base_dir = self
-                    .tracked_disk_path()
-                    .and_then(std::path::Path::parent)
-                    .map(std::path::Path::to_path_buf);
-                self.video_textures.texture_for_placement(
-                    painter.ctx(),
-                    &self.project,
-                    base_dir.as_deref(),
-                    placement,
-                    draw.item.color_transform,
-                )
-            } else {
-                let source_project = if use_library_source {
-                    match self.library_panel.source {
-                        crate::panels::library::LibrarySource::Session(index)
-                            if index != self.active_session =>
-                        {
-                            self.sessions
-                                .get(index)
-                                .and_then(Option::as_ref)
-                                .map_or(&self.project, |s| &s.project)
-                        }
-                        crate::panels::library::LibrarySource::External => self
-                            .library_panel
-                            .external_library
-                            .as_ref()
-                            .map_or(&self.project, |(_, p)| p),
-                        _ => &self.project,
-                    }
-                } else {
-                    &self.project
-                };
-                self.bitmap_textures
-                    .texture_transformed(painter.ctx(), source_project, &draw.item)
-            };
+            let (bitmap_texture, video_placement) = source.texture(self, painter.ctx(), &draw.item);
             let video_status_badge = if matches!(draw.item.kind, ElementKind::Video { .. })
                 && bitmap_texture.is_none()
             {
@@ -228,6 +192,9 @@ impl Editor {
                             .map(str::to_owned)
                     })
                     .or_else(|| {
+                        if !matches!(source, StageSceneSource::Active) {
+                            return None;
+                        }
                         self.timeline_video
                             .status_for_path(&draw.item.instance_path)
                             .map(|status| {
@@ -324,7 +291,9 @@ impl Editor {
         scene: &AuthoredScene,
         origin: Pos2,
         zoom: f32,
+        frame: u32,
     ) {
+        let symbol = self.symbol_id().to_owned();
         self.paint_authored_scene_opts(
             painter,
             scene,
@@ -337,7 +306,11 @@ impl Editor {
                 bitmap_texture: None,
             },
             false,
-            false,
+            StageSceneSource::Frozen {
+                symbol: &symbol,
+                frame,
+                clips: &Default::default(),
+            },
         );
     }
     pub(crate) fn paint_library_preview(&mut self, ui: &mut egui::Ui, scene: &AuthoredScene) {
@@ -381,7 +354,7 @@ impl Editor {
                 bitmap_texture: None,
             },
             false,
-            true,
+            StageSceneSource::Library,
         );
     }
 

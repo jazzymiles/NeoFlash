@@ -70,7 +70,10 @@ pub(super) fn collect_project_font3_usage(
 
 pub(super) enum Font3Issue {
     Unavailable(String),
-    SystemSubset,
+    Resolved {
+        substitution: Option<String>,
+        system_subset: bool,
+    },
 }
 
 /// Validate the same per-face union the dictionary will actually embed.
@@ -90,10 +93,16 @@ pub(super) fn check_project_font3_support(
                 project, &face.0, face.1, face.2, &chars, &mut probe,
             ) {
                 Err(message) => Font3Issue::Unavailable(message),
-                Ok(source) if !source.from_project && usage.dynamic_faces.contains(&face) => {
-                    Font3Issue::SystemSubset
+                Ok(source) => {
+                    let system_subset = !source.from_project && usage.dynamic_faces.contains(&face);
+                    if !system_subset && source.substitution.is_none() {
+                        return None;
+                    }
+                    Font3Issue::Resolved {
+                        substitution: source.substitution,
+                        system_subset,
+                    }
                 }
-                Ok(_) => return None,
             };
             Some((face, issue))
         })
@@ -146,6 +155,7 @@ fn sfnt_slice_covers_chars(raw: &[u8], family: &str, chars: &[char]) -> bool {
 pub(super) struct FontSource {
     pub bytes: Vec<u8>,
     pub from_project: bool,
+    pub substitution: Option<String>,
 }
 
 pub(super) fn resolve_swf_font3_sfnt_bytes(
@@ -195,6 +205,7 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
                     return Ok(FontSource {
                         bytes: sfnt,
                         from_project: true,
+                        substitution: None,
                     });
                 }
             }
@@ -206,98 +217,62 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
                 return Ok(FontSource {
                     bytes: decoded,
                     from_project: true,
+                    substitution: None,
                 });
             }
         }
     }
 
-    // 2. Recently resolved system SFNT faces.
-    for (name, b, i, bytes) in &outline_fonts.recent {
-        if name == family
-            && *b == bold
-            && *i == italic
-            && sfnt_slice_covers_chars(bytes, family, chars)
-        {
-            return Ok(FontSource {
-                bytes: bytes.clone(),
-                from_project: false,
-            });
-        }
-    }
-
-    // 3. System font database (`fontdb`).
-    let db = outline_fonts.system.get_or_insert_with(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        db
-    });
-    let weight = if bold {
-        fontdb::Weight::BOLD
-    } else {
-        fontdb::Weight::NORMAL
-    };
-    let matches_face = |face: &fontdb::FaceInfo| {
-        face.post_script_name.eq_ignore_ascii_case(family)
-            || face
-                .families
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(family))
-    };
-    let mut faces: Vec<_> = db.faces().collect();
-    faces.sort_by_key(|face| {
-        (
-            !matches_face(face),
-            (face.style != fontdb::Style::Normal) != italic,
-            face.weight.0.abs_diff(weight.0),
-            face.index,
-            face.post_script_name.as_str(),
-        )
-    });
-    for face in faces {
-        let face_idx = face.index;
-        let exact_family = matches_face(face);
-        let post_script = face.post_script_name.clone();
-        if let Some(Some(sfnt)) = db.with_face_data(face.id, |bytes, _| {
-            let candidate = if face_idx > 0 || bytes.starts_with(b"ttcf") {
-                neoflash_core::extract_ttc_face_to_sfnt(bytes, face_idx)?
-            } else {
-                neoflash_core::sfnt_view_bytes(bytes)
-                    .map_or_else(|| bytes.to_vec(), std::borrow::Cow::into_owned)
-            };
-            if candidate.len() > 32 * 1024 * 1024
-                || !sfnt_slice_covers_chars(&candidate, family, chars)
-            {
-                return None;
-            }
-            Some(candidate)
-        }) {
-            if !exact_family {
-                outline_fonts
-                    .substitutions
-                    .insert((family.to_owned(), post_script));
-            }
-            if outline_fonts.recent.len() == 4 {
-                outline_fonts.recent.remove(0);
-            }
-            outline_fonts
-                .recent
-                .push((family.to_owned(), bold, italic, sfnt.clone()));
-            return Ok(FontSource {
-                bytes: sfnt,
-                from_project: false,
-            });
-        }
-    }
-
-    // 4. Deterministic bundled SFNT fallback (Inter / RobotoMono) if it covers all required glyphs.
     let bundled = crate::fonts::fallback_font(family, bold);
+    let bundled_name = crate::fonts::bundled_font_name(family, bold);
+    if crate::fonts::is_bundled_family(family)
+        && !italic
+        && (!bold || bundled_name.ends_with("SemiBold"))
+        && sfnt_slice_covers_chars(bundled, family, chars)
+    {
+        return Ok(FontSource {
+            bytes: bundled.to_vec(),
+            from_project: false,
+            substitution: None,
+        });
+    }
+
+    // The dictionary caches the resolved table per face. An earlier outline
+    // request may have had a much smaller set of characters; never let that
+    // cache override the best match for this face's complete character set.
+    let db = outline_fonts
+        .system
+        .as_ref()
+        .unwrap_or_else(|| crate::fonts::system_font_db());
+    for (face, exact) in crate::fonts::ranked_font_faces(db, family, bold, italic) {
+        if let Some(Some(bytes)) = db.with_face_data(face.id, |bytes, index| {
+            let sfnt = if bytes.starts_with(b"ttcf") {
+                neoflash_core::extract_ttc_face_to_sfnt(bytes, index)?
+            } else {
+                if bytes.len() > 32 * 1024 * 1024 || !sfnt_slice_covers_chars(bytes, family, chars)
+                {
+                    return None;
+                }
+                return Some(bytes.to_vec());
+            };
+            (sfnt.len() <= 32 * 1024 * 1024 && sfnt_slice_covers_chars(&sfnt, family, chars))
+                .then_some(sfnt)
+        }) {
+            return Ok(FontSource {
+                bytes,
+                from_project: false,
+                substitution: (!exact).then(|| face.post_script_name.clone()),
+            });
+        }
+    }
+
     if sfnt_slice_covers_chars(bundled, family, chars) {
         return Ok(FontSource {
             bytes: bundled.to_vec(),
             from_project: false,
+            substitution: Some(bundled_name.to_owned()),
         });
     }
-
     Err(format!(
         "no embedded or system SFNT vector font covers all glyphs in '{family}'"
     ))

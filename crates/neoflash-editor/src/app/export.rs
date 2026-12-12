@@ -490,6 +490,23 @@ impl Editor {
                 ok = false;
             }
         }
+        if settings.swf_enabled {
+            if allow_target_dialogs
+                || shared_output.is_some()
+                || configured(&settings.swf_file)
+                || configured(&settings.output_folder)
+            {
+                ok &= self.publish_swf_with_settings(shared_output, settings);
+            } else {
+                let _ = self.message_event(
+                    OutputSeverity::Warning,
+                    OutputSource::Publish,
+                    "SWF publish skipped: set its output file or the shared Output folder.",
+                    None,
+                );
+                ok = false;
+            }
+        }
         ok
     }
 
@@ -596,11 +613,7 @@ impl Editor {
             self.open_publish_settings();
             return;
         }
-        let needs_shared_output = settings.html5_enabled
-            || (settings.desktop_app_enabled && settings.desktop_app_folder.is_none())
-            || (settings.image_sequence_enabled && settings.image_sequence_folder.is_none())
-            || (settings.svg_enabled && settings.svg_file.is_none());
-        if !needs_shared_output {
+        if !settings.needs_shared_output() {
             self.publish_enabled_targets_with_settings(None, runtime_dir, &settings, true);
             return;
         }
@@ -919,41 +932,82 @@ impl Editor {
         }
     }
 
-    /// Export the active project to a standalone Flash Movie (`.swf`) via `publish_swf_to_path` (`T-192`).
-    pub fn export_swf_dialog(&mut self, dest: Option<PathBuf>) -> bool {
-        if !self.has_document() {
-            return false;
-        }
-        let default_profile = match self
-            .project
-            .with_resolved_script_language()
-            .effective_script_language()
-        {
+    pub(crate) fn swf_file_name(project: &Project) -> String {
+        let stem = crate::output_paths::safe_output_file_stem(&project.name, "Untitled");
+        format!("{stem}.swf")
+    }
+
+    pub(crate) fn swf_profile(project: &Project) -> neoflash_export::SwfPublishProfile {
+        match project.effective_script_language() {
             ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
                 neoflash_export::SwfPublishProfile::FlashPlayer8Avm1
             }
             ScriptLanguage::ActionScript3
             | ScriptLanguage::JavaScript
             | ScriptLanguage::TypeScript => neoflash_export::SwfPublishProfile::FlashPlayer10Avm2,
-        };
-        self.export_swf_profile_dialog(default_profile, false, dest)
+        }
     }
 
-    /// Export the active project to an explicit Flash Player `.swf` target profile (`T-311`).
-    pub fn export_swf_profile_dialog(
+    pub(crate) fn publish_swf_with_settings(
         &mut self,
-        profile: neoflash_export::SwfPublishProfile,
-        scriptless_mode: bool,
-        dest: Option<PathBuf>,
+        shared: Option<&std::path::Path>,
+        settings: &crate::workspace::PublishPrefs,
     ) -> bool {
+        let mut dest = settings
+            .swf_file
+            .as_deref()
+            .and_then(Self::publish_path)
+            .or_else(|| {
+                shared
+                    .map(std::path::Path::to_path_buf)
+                    .or_else(|| {
+                        settings
+                            .output_folder
+                            .as_deref()
+                            .and_then(Self::publish_path)
+                    })
+                    .map(|folder| folder.join(Self::swf_file_name(&self.project)))
+            });
+        if let Some(path) = &mut dest {
+            if path.extension().is_none() {
+                path.set_extension("swf");
+            }
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("swf"))
+            {
+                self.message("SWF publish needs a .swf output file.");
+                return false;
+            }
+            if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                self.message(format!("SWF publish failed: {err}"));
+                return false;
+            }
+        }
+        self.export_swf_configured(dest, settings)
+    }
+
+    /// The Export command prompts for a file even if SWF is disabled for batch publishing.
+    pub fn export_swf_dialog(&mut self, dest: Option<PathBuf>) -> bool {
+        self.export_swf_configured(dest, &self.effective_publish_preferences())
+    }
+
+    fn export_swf_configured(
+        &mut self,
+        dest: Option<PathBuf>,
+        settings: &crate::workspace::PublishPrefs,
+    ) -> bool {
+        let profile = settings
+            .swf_profile
+            .unwrap_or_else(|| Self::swf_profile(&self.project));
+        let scriptless_mode = settings.swf_scriptless;
         if !self.has_document() {
             return false;
         }
         self.finish_edits();
-        let default_name = format!(
-            "{}.swf",
-            self.project.name.trim().replace(['/', '\\', ':'], "_")
-        );
+        let default_name = Self::swf_file_name(&self.project);
         let profile_label = match profile {
             neoflash_export::SwfPublishProfile::FlashPlayer8Avm1 => "Flash Player 8, AVM1",
             neoflash_export::SwfPublishProfile::FlashPlayer9Avm2 => "Flash Player 9, AVM2",
@@ -976,12 +1030,20 @@ impl Editor {
         } else {
             return false;
         };
-        // Outline plain static labels. The SWF compiler preserves field bindings,
-        // input and styled text using native text records.
+        if self.session_for_open_path(&swf_path).is_some() {
+            self.message("Choose another SWF destination. This file is open as a source document.");
+            return false;
+        }
         let opts = neoflash_export::SwfPublishOptions {
             profile,
             scriptless_mode,
-            outline_text: true,
+            movie: settings.swf_movie.clone(),
+            compression: if settings.swf_compress {
+                neoflash_export::SwfCompression::DeflateCws
+            } else {
+                neoflash_export::SwfCompression::UncompressedFws
+            },
+            outline_text: settings.swf_outline_text,
             ..neoflash_export::SwfPublishOptions::default()
         };
         let hydrated = self.project_with_hydrated_includes();
@@ -1001,6 +1063,10 @@ impl Editor {
                 for item in &report.items {
                     let severity = if item.code == "swf_linked_resource" {
                         companions += 1;
+                        OutputSeverity::Info
+                    } else if item.code == "swf_text_device_font"
+                        && seen.insert((&item.code, &item.message))
+                    {
                         OutputSeverity::Info
                     } else if matches!(item.disposition, Approximated | Omitted)
                         && !matches!(

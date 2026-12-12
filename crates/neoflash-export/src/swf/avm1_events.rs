@@ -76,6 +76,7 @@ impl From<String> for ButtonActionError {
 pub(super) fn compile_button_actions(
     project: &Project,
     scripts: &[ObjectScript],
+    omit_trace: bool,
 ) -> Result<Vec<u8>, ButtonActionError> {
     let mut valid: Vec<(u8, u8, Vec<u8>)> = Vec::new();
     for os in scripts {
@@ -122,7 +123,7 @@ pub(super) fn compile_button_actions(
             };
             reject_nested_handlers(body)?;
             let mut actions = Vec::new();
-            avm1_compile_stmt_list(&mut actions, body, false, &HashMap::new())?;
+            avm1_compile_unit(&mut actions, body, omit_trace)?;
             if !actions.is_empty() {
                 actions.push(0);
                 for (b0, b1) in masks {
@@ -160,8 +161,9 @@ pub(super) fn compile_button_actions(
 pub(super) fn encode_button2_cond_actions(
     project: &Project,
     scripts: &[ObjectScript],
+    omit_trace: bool,
 ) -> Result<Vec<u8>, String> {
-    compile_button_actions(project, scripts).map_err(|error| error.diagnostic().1)
+    compile_button_actions(project, scripts, omit_trace).map_err(|error| error.diagnostic().1)
 }
 
 fn reject_nested_handlers(body: &[SwfStmt]) -> Result<(), String> {
@@ -343,6 +345,7 @@ fn clip_event_handler_flags(
 pub(super) fn encode_clip_actions(
     project: &Project,
     scripts: &[ObjectScript],
+    omit_trace: bool,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut records: Vec<(u32, Option<u8>, Vec<u8>)> = Vec::new();
     let mut all_flags = 0u32;
@@ -355,7 +358,7 @@ pub(super) fn encode_clip_actions(
         }
         let expanded = expand_swf_includes(project, os.script.language, "", &os.script.source)?;
         if let Some((flag, key)) = parse_clip_event_header_override(&os.script.source) {
-            let actions = compile_avm1_actions(&expanded)?;
+            let actions = compile_avm1_actions_mode(&expanded, false, omit_trace)?;
             if actions.len() > 1 {
                 all_flags |= flag;
                 records.push((flag, key, actions));
@@ -374,7 +377,7 @@ pub(super) fn encode_clip_actions(
                 reject_nested_handlers(&body)?;
                 let (flag, key) = clip_event_handler_flags(is_clip_event, &events)?;
                 let mut h_bytes = Vec::new();
-                avm1_compile_stmt_list(&mut h_bytes, &body, false, &HashMap::new())?;
+                avm1_compile_unit(&mut h_bytes, &body, omit_trace)?;
                 h_bytes.push(0x00);
                 if h_bytes.len() > 1 {
                     all_flags |= flag;
@@ -387,7 +390,7 @@ pub(super) fn encode_clip_actions(
         if !top_stmts.is_empty() {
             reject_nested_handlers(&top_stmts)?;
             let mut t_bytes = Vec::new();
-            avm1_compile_stmt_list(&mut t_bytes, &top_stmts, false, &HashMap::new())?;
+            avm1_compile_unit(&mut t_bytes, &top_stmts, omit_trace)?;
             t_bytes.push(0x00);
             if t_bytes.len() > 1 {
                 let flag = match os.event {

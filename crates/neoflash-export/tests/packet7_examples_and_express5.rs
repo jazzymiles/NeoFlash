@@ -341,6 +341,7 @@ fn verify_midnight_express_episode(
 
     // 4. SWF publish (baking Motion/Shape/Guided tweens + outlined vector text)
     let swf_opts = SwfPublishOptions {
+        movie: Default::default(),
         profile: SwfPublishProfile::FlashPlayer10Avm2,
         compression: SwfCompression::DeflateCws,
         swf_version_override: None,

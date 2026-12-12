@@ -174,6 +174,7 @@ pub struct Editor {
     pub(crate) code_snippets: crate::panels::code_snippets::CodeSnippetsState,
     pub(crate) movie_explorer: crate::panels::movie_explorer::MovieExplorerState,
     pub(crate) find_replace: Option<crate::panels::find_replace::FindReplaceState>,
+    pub(crate) pending_font_review: bool,
     pub(crate) test_movie_preview_open: bool,
     pub(crate) confirm_revert: bool,
     pub(crate) panels_hidden: bool,
@@ -422,6 +423,7 @@ impl Editor {
             code_snippets: Default::default(),
             movie_explorer: Default::default(),
             find_replace: None,
+            pending_font_review: false,
             test_movie_preview_open: false,
             confirm_revert: false,
             panels_hidden: false,
@@ -1239,8 +1241,7 @@ impl Editor {
     pub fn enter_symbol(&mut self, id: String) {
         self.enter_symbol_isolated(id);
     }
-    pub fn load_project_fonts(&mut self, ctx: &egui::Context) {
-        self.fonts.sync_project_embedded_fonts(&self.project);
+    pub(crate) fn project_font_faces(&self) -> Vec<(String, bool, bool)> {
         let mut families: Vec<(String, bool, bool)> = Vec::new();
         for e in self
             .project
@@ -1266,12 +1267,17 @@ impl Editor {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        for (family, bold, italic) in families {
-            let trimmed = family.trim();
-            if trimmed.is_empty() || !seen.insert((trimmed.to_owned(), bold, italic)) {
-                continue;
-            }
-            if let Err(e) = self.fonts.load_style(ctx, trimmed, bold, italic)
+        families.retain_mut(|(name, bold, italic)| {
+            *name = name.trim().to_owned();
+            !name.is_empty() && seen.insert((name.clone(), *bold, *italic))
+        });
+        families
+    }
+
+    pub fn load_project_fonts(&mut self, ctx: &egui::Context) {
+        self.fonts.sync_project_embedded_fonts(&self.project);
+        for (family, bold, italic) in self.project_font_faces() {
+            if let Err(e) = self.fonts.load_style(ctx, &family, bold, italic)
                 && self.workspace.text_prefs.substitution_warning
             {
                 self.status = e.clone();
@@ -1578,6 +1584,7 @@ impl Editor {
                     self.message("ActionScript file reverted to saved version.");
                 } else {
                     self.load_project_fonts(ctx);
+                    self.pending_font_review = true;
                     self.message("Project reverted to saved version.");
                 }
                 true
@@ -2445,7 +2452,11 @@ impl Editor {
         development_dir
     }
     pub(crate) fn configured_publish_folder(&self) -> Option<PathBuf> {
-        let raw = self.workspace.publish.output_folder.as_deref()?.trim();
+        Self::publish_path(self.workspace.publish.output_folder.as_deref()?)
+    }
+
+    pub(crate) fn publish_path(raw: &str) -> Option<PathBuf> {
+        let raw = raw.trim();
         if raw.is_empty() {
             return None;
         }

@@ -83,31 +83,11 @@ impl SwfOutlineFonts {
                 return Some(commands);
             }
         }
-        let db = self.system.get_or_insert_with(|| {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            db
-        });
-        let weight = if bold {
-            fontdb::Weight::BOLD
-        } else {
-            fontdb::Weight::NORMAL
-        };
-        let mut faces: Vec<_> = db.faces().collect();
-        faces.sort_by_key(|face| {
-            (
-                !face.post_script_name.eq_ignore_ascii_case(family)
-                    && !face
-                        .families
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case(family)),
-                (face.style != fontdb::Style::Normal) != italic,
-                face.weight.0.abs_diff(weight.0),
-                face.index,
-                face.post_script_name.as_str(),
-            )
-        });
-        for face in faces {
+        let db = self
+            .system
+            .as_ref()
+            .unwrap_or_else(|| crate::fonts::system_font_db());
+        for (face, exact) in crate::fonts::ranked_font_faces(db, family, bold, italic) {
             let face_idx = face.index;
             if let Some(Some((commands, cached))) = db.with_face_data(face.id, |bytes, _| {
                 if !covers_face(bytes, face_idx) {
@@ -128,8 +108,10 @@ impl SwfOutlineFonts {
                 };
                 Some((commands, cached))
             }) {
-                self.substitutions
-                    .insert((family.to_owned(), face.post_script_name.clone()));
+                if !exact {
+                    self.substitutions
+                        .insert((family.to_owned(), face.post_script_name.clone()));
+                }
                 if let Some(bytes) = cached {
                     if self.recent.len() == 4 {
                         self.recent.remove(0);
@@ -152,21 +134,17 @@ pub(super) fn swf_text_outline(
         ExportError::Options(format!("No text field for SWF outline on {}", element.id))
     })?;
     let format = &field.format;
+    let (bold, italic) = crate::fonts::font_name_style(&format.font, format.bold, format.italic);
     let font =
-        crate::fonts::resolve_project_font_bytes(project, &format.font, format.bold, format.italic)
-            .map(|raw| {
-                if neoflash_core::sfnt_face_count(&raw) > 1 {
-                    let idx = neoflash_core::select_best_sfnt_face_index(
-                        &raw,
-                        &format.font,
-                        format.bold,
-                        format.italic,
-                    );
-                    neoflash_core::extract_ttc_face_to_sfnt(&raw, idx).unwrap_or(raw)
-                } else {
-                    raw
-                }
-            });
+        crate::fonts::resolve_project_font_bytes(project, &format.font, bold, italic).map(|raw| {
+            if neoflash_core::sfnt_face_count(&raw) > 1 {
+                let idx =
+                    neoflash_core::select_best_sfnt_face_index(&raw, &format.font, bold, italic);
+                neoflash_core::extract_ttc_face_to_sfnt(&raw, idx).unwrap_or(raw)
+            } else {
+                raw
+            }
+        });
     let extract = |bytes: Option<&[u8]>| match &element.kind {
         ElementKind::Text {
             text,
@@ -186,17 +164,32 @@ pub(super) fn swf_text_outline(
             bytes,
         ),
     };
-    let commands = extract(font.as_deref()).or_else(|errors| {
+    let bundled = crate::fonts::fallback_font(&format.font, bold);
+    let bundled_name = crate::fonts::bundled_font_name(&format.font, bold);
+    let commands = if let Some(raw) = font.as_deref()
+        && let Ok(commands) = extract(Some(raw))
+    {
+        commands
+    } else if crate::fonts::is_bundled_family(&format.font)
+        && !italic
+        && (!bold || bundled_name.ends_with("SemiBold"))
+        && let Ok(commands) = extract(Some(bundled))
+    {
+        commands
+    } else if let Some(commands) =
+        fonts.system_outline(&format.font, bold, italic, &field.text, |bytes| {
+            extract(Some(bytes))
+        })
+    {
+        commands
+    } else {
+        let commands =
+            extract(Some(bundled)).map_err(|errors| ExportError::Options(errors.join("\n")))?;
         fonts
-            .system_outline(
-                &format.font,
-                format.bold,
-                format.italic,
-                &field.text,
-                |bytes| extract(Some(bytes)),
-            )
-            .ok_or_else(|| ExportError::Options(errors.join("\n")))
-    })?;
+            .substitutions
+            .insert((format.font.clone(), bundled_name.to_owned()));
+        commands
+    };
     let rgb = format.color.to_be_bytes();
     Ok((commands, [rgb[1], rgb[2], rgb[3], field.alpha]))
 }
@@ -258,9 +251,43 @@ pub enum SwfCompression {
     LzmaZws,
 }
 
+mod audio_settings;
+
+/// Independent event/stream encoding. Original preserves native MP3 or PCM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwfAudioEncoding {
+    #[default]
+    Original,
+    Mp3 {
+        kbps: u16,
+        stereo: bool,
+    },
+}
+
+/// Optional movie settings. Defaults keep the document's publish policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwfMovieOptions {
+    pub audio_stream: SwfAudioEncoding,
+    pub audio_event: SwfAudioEncoding,
+    /// Also write a tag size breakdown next to a published SWF file.
+    pub generate_size_report: bool,
+    pub jpeg_quality: Option<u8>,
+    pub export_hidden_layers: bool,
+    pub omit_trace: bool,
+    pub use_network: bool,
+    pub script_timeout: Option<u16>,
+    pub top_down: bool,
+    pub protect: bool,
+    pub permit_debugging: bool,
+    pub password_hash: Option<String>,
+}
+
 /// Options controlling SWF movie compilation and preflight behavior.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwfPublishOptions {
+    #[serde(default)]
+    pub movie: SwfMovieOptions,
     pub profile: SwfPublishProfile,
     pub compression: SwfCompression,
     /// Optional explicit SWF container version override (must be `>= profile.swf_version()`, and `>= 13` for `LzmaZws`).
@@ -279,6 +306,7 @@ pub struct SwfPublishOptions {
 impl Default for SwfPublishOptions {
     fn default() -> Self {
         Self {
+            movie: SwfMovieOptions::default(),
             profile: SwfPublishProfile::FlashPlayer10Avm2,
             compression: SwfCompression::DeflateCws,
             swf_version_override: None,
@@ -1323,9 +1351,12 @@ mod dictionary;
 mod dictionary_capacity_tests;
 mod embedded_video;
 mod font_table;
+mod jpeg;
+mod movie_settings;
 mod parser;
 mod preflight;
 mod shapes;
+mod size_report;
 mod sound;
 mod stream_sound;
 mod tags;
@@ -1335,7 +1366,8 @@ mod tests_t414;
 mod text;
 mod video;
 
-pub(crate) use avm1::compile_avm1_actions;
+pub use movie_settings::swf_password_hash;
+pub use video::is_stopped_flv_playback_shell;
 /// Preflight the layers that will appear in the published SWF.
 pub fn preflight_swf_publish(
     project: &Project,
@@ -1358,7 +1390,7 @@ fn preflight_swf_with_strict(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> FlaCompatibilityReport {
-    let published = publication_view(project);
+    let published = publication_view(project, options.movie.export_hidden_layers);
     preflight::preflight_swf_publish_inner(&published, options, strict)
 }
 
@@ -1366,10 +1398,23 @@ fn preflight_swf_with_strict(
 /// An imported library Graphic can have a scripted timeline and be placed as a
 /// MovieClip. Use a sprite for that timeline, while keeping synchronized graphic
 /// placements as frame snapshots (including implicit Graphic placements).
-fn publication_view(project: &Project) -> std::borrow::Cow<'_, Project> {
+fn publication_view(
+    project: &Project,
+    export_hidden_layers: bool,
+) -> std::borrow::Cow<'_, Project> {
     let mut published = std::borrow::Cow::Borrowed(project);
     if project.uses_format_15() {
         published.to_mut().apply_publish_layer_visibility();
+    }
+    if export_hidden_layers {
+        for layer in published
+            .to_mut()
+            .symbols
+            .iter_mut()
+            .flat_map(|s| &mut s.timeline.layers)
+        {
+            layer.visible = true;
+        }
     }
     let candidates: HashSet<_> = project
         .symbols
@@ -1450,7 +1495,7 @@ fn compile_swf_document(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> Result<(Vec<u8>, FlaCompatibilityReport, usize), ExportError> {
-    compile_movie(project, options, strict, "")
+    compile_movie(project, options, strict, "", None)
 }
 
 // A generated timeline class in the parent application domain can shadow a
@@ -1461,12 +1506,13 @@ fn compile_movie(
     options: &SwfPublishOptions,
     strict: bool,
     generated_prefix: &str,
+    size_report: Option<&mut String>,
 ) -> Result<(Vec<u8>, FlaCompatibilityReport, usize), ExportError> {
     if project.symbol(&project.root).is_none() {
         return Err(ExportError::MissingRootSymbol(project.root.clone()));
     }
 
-    let published_visibility_cow = publication_view(project);
+    let published_visibility_cow = publication_view(project, options.movie.export_hidden_layers);
     let mut project_cow = crate::strip_skipped_foreign_scripts(published_visibility_cow.as_ref());
     let prepared_scripts = PreparedSwfProjectScripts::prepare(project_cow.as_ref());
     let video_plan = embedded_video::VideoPlan::prepare(project_cow.as_ref());
@@ -1534,7 +1580,8 @@ fn compile_movie(
         let init = if options.scriptless_mode {
             Avm1Init::default()
         } else {
-            avm1_project_init(project, &prepared_scripts).map_err(ExportError::Options)?
+            avm1_project_init(project, &prepared_scripts, options.movie.omit_trace)
+                .map_err(ExportError::Options)?
         };
         init.emit(&mut compiler).map_err(ExportError::Options)?;
     }
@@ -1731,14 +1778,9 @@ fn compile_movie(
     let fps_fixed8 = (project.fps.clamp(1, 255) as u16) << 8;
     body.u16(fps_fixed8);
     body.u16(root_frame_count.max(1));
+    let frame_header_len = body.buf.len();
 
-    // FileAttributes (tag 69): UseABC (0x08) for AVM2
-    let file_attr_flags: u32 = if options.profile.is_avm2() {
-        0x08
-    } else {
-        0x00
-    };
-    body.write_tag(69, &file_attr_flags.to_le_bytes());
+    movie_settings::write(&mut body, options);
 
     // SetBackgroundColor (tag 9)
     body.write_tag(
@@ -1757,6 +1799,14 @@ fn compile_movie(
         options.effective_swf_version(),
         options.compression,
     )?;
+    if let Some(text) = size_report {
+        *text = size_report::render(
+            &swf_bytes,
+            &body.buf,
+            frame_header_len,
+            root_frame_count.max(1),
+        )?;
+    }
     for (family, face) in compiler.outline_fonts.substitutions {
         report.push(
             "swf_outline_font_substituted",
@@ -1764,7 +1814,7 @@ fn compile_movie(
             FlaCompatibilityStatus::Approximated,
             format!("font:{family}"),
             format!(
-                "Outlined text using installed face '{face}' for glyphs missing from '{family}'."
+                "Outlined text using '{face}' because the requested face or glyphs were unavailable for '{family}'."
             ),
         );
     }
@@ -1802,8 +1852,9 @@ pub fn export_swf(
     let dest = dest.as_ref();
     let mut companions = companions::Companions::default();
     let view = companions.prepare(project, options)?;
+    let mut sizes = options.publish.movie.generate_size_report.then(String::new);
     let (bytes, mut report, bitmap_bytes) =
-        compile_swf_document(&view, &options.publish, options.strict)?;
+        compile_movie(&view, &options.publish, options.strict, "", sizes.as_mut())?;
     let editable_bytes = neoflash_import::verify_swf_publication(&bytes, bitmap_bytes)
         .map_err(|err| ExportError::RoundTripVerification(err.to_string()))?;
     if editable_bytes > neoflash_core::MAX_PROJECT_JSON_BYTES {
@@ -1811,7 +1862,7 @@ pub fn export_swf(
             FlaCompatibilityStatus::Approximated, "document",
             format!("The validated SWF movie can be published. Reopening the compiled vectors as editable JSON requires {editable_bytes} bytes, above the 128 MiB .nflash file limit. Keep the original editable project."));
     }
-    companions.publish(dest, &bytes, &mut report)?;
+    companions.publish(dest, &bytes, &mut report, sizes.as_deref())?;
     Ok(report)
 }
 

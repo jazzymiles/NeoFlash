@@ -56,7 +56,7 @@ fn one_frame_mp3() -> Vec<u8> {
     frame
 }
 
-fn collect_uncompressed_swf_tags(bytes: &[u8]) -> Vec<(u16, Vec<u8>)> {
+pub(super) fn collect_uncompressed_swf_tags(bytes: &[u8]) -> Vec<(u16, Vec<u8>)> {
     assert_eq!(&bytes[..3], b"FWS");
     let nbits = usize::from(bytes[8] >> 3);
     let rect_bytes = (5 + nbits * 4).div_ceil(8);
@@ -1093,7 +1093,9 @@ fn clip_actions_use_spec_event_flag_bits() {
         },
     ];
     let project = Project::blank();
-    let encoded = encode_clip_actions(&project, &scripts).unwrap().unwrap();
+    let encoded = encode_clip_actions(&project, &scripts, false)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         u32::from_le_bytes(encoded[2..6].try_into().unwrap()),
         0x0803
@@ -1149,6 +1151,7 @@ fn clip_event_header_override_preserves_comma_quote_and_numeric_key_codes() {
                     source: source.to_owned(),
                 },
             }],
+            false,
         )
         .unwrap()
         .unwrap();
@@ -1211,7 +1214,7 @@ fn avm1_record_lengths_refuse_oversized_strings_labels_and_conditional_blocks() 
             },
         },
     ];
-    let error = encode_button2_cond_actions(&project, &scripts).unwrap_err();
+    let error = encode_button2_cond_actions(&project, &scripts, false).unwrap_err();
     assert!(error.contains("BUTTONCONDACTION"), "got: {error}");
 
     let bad_btn_event = vec![ObjectScript {
@@ -1221,7 +1224,7 @@ fn avm1_record_lengths_refuse_oversized_strings_labels_and_conditional_blocks() 
             source: "play();".to_owned(),
         },
     }];
-    let bad_err = encode_button2_cond_actions(&project, &bad_btn_event).unwrap_err();
+    let bad_err = encode_button2_cond_actions(&project, &bad_btn_event, false).unwrap_err();
     assert!(bad_err.contains("Button instance"), "got: {bad_err}");
 
     let mut button = project.symbols[0].clone();
@@ -1390,7 +1393,7 @@ fn avm1_and_avm2_logical_operators_short_circuit_rhs_evaluation() {
             lhs: Box::new(SwfExpr::Bool(false)),
             rhs: Box::new(SwfExpr::Int(7)),
         },
-        &HashMap::new(),
+        &Default::default(),
     )
     .unwrap();
     assert!(avm1_and.contains(&0x9d), "AVM1 && uses ActionIf");
@@ -1404,7 +1407,7 @@ fn avm1_and_avm2_logical_operators_short_circuit_rhs_evaluation() {
             lhs: Box::new(SwfExpr::Bool(true)),
             rhs: Box::new(SwfExpr::Int(7)),
         },
-        &HashMap::new(),
+        &Default::default(),
     )
     .unwrap();
     assert!(avm1_or.contains(&0x9d), "AVM1 || uses ActionIf");
@@ -1508,6 +1511,37 @@ fn avm1_script(source: &str) -> neoflash_core::Script {
     neoflash_core::Script {
         language: ScriptLanguage::ActionScript2,
         source: source.into(),
+    }
+}
+
+#[test]
+fn omit_trace_applies_to_avm1_clip_and_button_handlers() {
+    let mut options = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    options.compression = SwfCompression::UncompressedFws;
+    for (kind, source) in [
+        (SymbolKind::Button, "on(release)"),
+        (SymbolKind::MovieClip, "onClipEvent(load)"),
+    ] {
+        let mut project = avm1_instance_project(kind);
+        if kind == SymbolKind::Button {
+            project.symbols[1].timeline.frame_count = 4;
+        }
+        root_keyframe_mut(&mut project).elements[0]
+            .scripts
+            .push(ObjectScript {
+                event: ObjectEvent::Load,
+                script: avm1_script(&format!(
+                    "{source} {{ trace('debug-event'); logger.trace('user-event'); }}"
+                )),
+            });
+        project.upgrade_format_for_features();
+        for omit in [false, true] {
+            options.movie.omit_trace = omit;
+            let bytes = publish_swf_bytes(&project, &options).unwrap().0;
+            let contains = |s: &str| bytes.windows(s.len()).any(|part| part == s.as_bytes());
+            assert_eq!(contains("debug-event"), !omit, "{kind:?}");
+            assert!(contains("user-event"), "{kind:?}");
+        }
     }
 }
 
@@ -1901,6 +1935,133 @@ fn disk_publish_rewrites_only_literal_resource_requests_and_protects_existing_fi
     assert_eq!(std::fs::read(&dest).unwrap(), b"keep movie");
     assert_eq!(std::fs::read(&sibling).unwrap(), b"keep resource");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn tween_fade_keeps_a_live_clip_across_an_unnamed_end_key() {
+    let mut project = avm1_instance_project(SymbolKind::MovieClip);
+    let opts = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    project.symbols[1].timeline.frame_count = 6;
+    project.symbols[1]
+        .timeline
+        .scripts
+        .push(neoflash_core::FrameScript {
+            frame: 0,
+            layer: None,
+            script: avm1_script("trace(this._name);"),
+        });
+    project.symbols[0].timeline.frame_count = 5;
+    let first = root_keyframe_mut(&mut project);
+    let mut end = first.clone();
+    end.frame = 2;
+    end.elements[0].name.clear();
+    first.tween = Some(Easing::Linear);
+    first.sync_symbols = true;
+    first.elements[0].transform.color_transform.multipliers[3] = 0.;
+    let mut replacement = end.clone();
+    replacement.frame = 4;
+    replacement.elements[0].id = "replacement".into();
+    replacement.elements[0].name = "next".into();
+    project.symbols[0].timeline.layers[0]
+        .keyframes
+        .extend([end, replacement]);
+    project.upgrade_format_for_features();
+    let (bytes, _) = publish_swf_bytes(&project, &opts).unwrap();
+    let result = play_swf_bytes(&bytes, 5).unwrap();
+    assert_eq!(result.trace_output, ["placed", "next"]);
+    for (frame, alpha) in [0., 50., 100., 100.].into_iter().enumerate() {
+        let clip = &result.frames_executed[frame].display_list[0];
+        assert_eq!(clip.name, "placed");
+        assert_eq!(clip.alpha, alpha);
+        assert_eq!(clip.current_frame, frame as u32);
+    }
+}
+
+#[test]
+fn gradient_fade_morph_preserves_outline_and_composes_placement_alpha() {
+    let [a, b, c, d] = [
+        [-1700., -850.],
+        [1700., -850.],
+        [1700., 850.],
+        [-1700., 850.],
+    ];
+    let key = |frame, points: [[f64; 2]; 4], scale, opacity| {
+        let [x, y] = points[0];
+        let mut commands = vec![PathCommand::MoveTo { x, y }];
+        commands.extend(
+            points[1..]
+                .iter()
+                .map(|&[x, y]| PathCommand::LineTo { x, y }),
+        );
+        commands.push(PathCommand::LineTo { x, y });
+        commands.push(PathCommand::Close);
+        let mut shape = Element {
+            id: "cover".into(),
+            kind: ElementKind::PaintedPath {
+                commands,
+                fill_rule: FillRule::NonZero,
+                fill: [0; 4],
+                stroke: [0; 4],
+                stroke_width: 0.,
+                stroke_gradient: None,
+                fill_gradient: Some(GradientPaint {
+                    kind: GradientKind::Radial,
+                    matrix: [scale, 0., 0., scale, 0., 0.],
+                    stops: vec![
+                        neoflash_core::GradientStop {
+                            ratio: 0,
+                            color: [0, 0, 0, opacity],
+                        },
+                        neoflash_core::GradientStop {
+                            ratio: 255,
+                            color: [0, 0, 0, 255],
+                        },
+                    ],
+                    ..Default::default()
+                }),
+            },
+            ..Element::default()
+        };
+        shape.transform.x = 100.;
+        shape.transform.alpha = if frame == 0 { 0. } else { 1. };
+        shape.transform.color_transform.multipliers[3] = 0.5;
+        shape.transform.color_transform.offsets[3] = 40.;
+        neoflash_core::Keyframe {
+            frame,
+            tween: (frame == 0).then_some(Easing::Linear),
+            tween_kind: TweenKind::Shape,
+            elements: vec![shape],
+            ..Default::default()
+        }
+    };
+    let first = key(0, [a, b, c, d], 2., 0);
+    let morph = |end: &neoflash_core::Keyframe| {
+        build_define_morph_shape_tag(1, prepare_morph_keys(&first, end).unwrap())
+    };
+    let reference = morph(&key(2, [a, b, c, d], 0.25, 255));
+    assert_eq!(reference.0, 84);
+    let last = key(2, [b, c, d, a], 0.25, 255);
+    assert_eq!(morph(&last), reference);
+    assert_eq!(morph(&key(2, [c, b, a, d], 0.25, 255)), reference);
+    assert_ne!(morph(&key(2, [b, c, d, a], 1., 255)), reference);
+    assert_ne!(morph(&key(2, [b, c, d, a], 0.25, 128)), reference);
+
+    let mut project = Project::blank();
+    let root = project.root.clone();
+    let timeline = &mut project.symbol_mut(&root).unwrap().timeline;
+    timeline.frame_count = 3;
+    timeline.layers[0].keyframes = vec![first, last];
+    project.upgrade_format_for_features();
+    let (bytes, _) = publish_swf_bytes(&project, &SwfPublishOptions::default()).unwrap();
+    let mut player = SwfBytecodePlayer::from_bytes(&bytes).unwrap();
+    for (mul, offset) in [(0., 0.), (0.25, 20.), (0.5, 40.)] {
+        player.step_frame();
+        let entry = &player.display_list()[0];
+        assert_eq!(entry.rotation, 0.);
+        let color = entry.color_transform.with_alpha(entry.alpha / 100.);
+        assert_eq!(color.multipliers[3], mul);
+        assert_eq!(color.offsets[3], offset);
+    }
 }
 
 #[test]

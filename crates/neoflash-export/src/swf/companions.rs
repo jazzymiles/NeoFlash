@@ -249,7 +249,7 @@ impl Companions {
             &crate::sha256_hex(&serde_json::to_vec(&child)?)[..16]
         );
         let (bytes, report, bitmap_bytes) =
-            compile_movie(&view, &options.publish, options.strict, &prefix)
+            compile_movie(&view, &options.publish, options.strict, &prefix, None)
                 .map_err(|e| ExportError::Options(format!("Cannot compile child '{path}': {e}")))?;
         if report
             .items
@@ -271,13 +271,27 @@ impl Companions {
         dest: &Path,
         bytes: &[u8],
         report: &mut FlaCompatibilityReport,
+        sizes: Option<&str>,
     ) -> Result<(), ExportError> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && sizes.is_none() {
             return Ok(crate::atomic_write(dest, bytes)?);
         }
         let parent = dest.parent().unwrap_or_else(|| Path::new("."));
         let mut staged = Vec::new();
         let mut guards = Vec::new();
+        if let Some(text) = sizes {
+            let path = size_report::destination(dest)?;
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && self.files.keys().any(|key| key.eq_ignore_ascii_case(name))
+            {
+                return Err(ExportError::Options(
+                    "SWF size report collides with a companion file.".into(),
+                ));
+            }
+            let tmp = crate::reserve_temp_file(&path, text.as_bytes())?;
+            guards.push(crate::TemporaryPathGuard::new(tmp.clone()));
+            staged.push((tmp, path));
+        }
         for (name, data) in self.files {
             let path = parent.join(&name);
             if dest

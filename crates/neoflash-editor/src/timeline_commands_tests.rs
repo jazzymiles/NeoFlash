@@ -8818,3 +8818,166 @@ fn t511_ed02_ed10_ed60_ed63_video_source_baseline_stepped_and_motion_keys() {
     );
     mot_editor.project.validate().unwrap();
 }
+
+#[test]
+fn t535_edit_clear_targets_whole_exposures_and_keeps_clear_frames_and_stage_distinct() {
+    use crate::commands::CommandId;
+    fn press(editor: &mut Editor, ctx: &egui::Context, key: egui::Key, modifiers: egui::Modifiers) {
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ctx| editor.shortcuts(ctx),
+        );
+    }
+    let ctx = egui::Context::default();
+    let mut editor = editor_with(
+        vec![
+            element("a", rectangle(), 0.),
+            element("b", rectangle(), 20.),
+        ],
+        vec![element("next", rectangle(), 100.)],
+    );
+    let id = editor.symbol().timeline.layers[0].id.clone();
+    editor
+        .project
+        .resources
+        .push(ResourceUnit::from_bytes("sound", "beep.wav", "audio/wav", b"fixture").unwrap());
+    let timeline = &mut editor.symbol_mut().timeline;
+    let key = &mut timeline.layers[0].keyframes[0];
+    key.label = "keep".into();
+    key.sound = Some(FrameSound::new("sound"));
+    key.controller_elements.push("a".into());
+    timeline.scripts.push(FrameScript {
+        frame: 0,
+        layer: Some(id.clone()),
+        script: Script {
+            language: ScriptLanguage::ActionScript2,
+            source: "stop();".into(),
+        },
+    });
+    let mut second_layer = timeline.layers[0].clone();
+    second_layer.id = "other".into();
+    second_layer.name = "Other".into();
+    second_layer.keyframes = vec![Keyframe {
+        elements: vec![element("other-art", rectangle(), 10.)],
+        ..Default::default()
+    }];
+    timeline.layers.push(second_layer);
+    editor.project.upgrade_format_for_features();
+    editor.project.validate().unwrap();
+    let before = editor.project.clone();
+    editor.frame = 4;
+    editor.timeline_edit.include_scripts = true;
+    let range = FrameRange {
+        layers: vec![id.clone()],
+        start: 4,
+        end: 4,
+    };
+
+    for action in [Some(egui::Key::Delete), Some(egui::Key::Backspace), None] {
+        editor.workspace.timeline_prefs.auto_keyframe = action == Some(egui::Key::Backspace);
+        editor.select_frame_range(range.clone());
+        assert!(
+            editor
+                .command_menu_state(Some(&ctx), CommandId::EditClear)
+                .enabled
+        );
+        if let Some(key) = action {
+            press(&mut editor, &ctx, key, egui::Modifiers::NONE);
+        } else {
+            assert!(editor.execute_menu_command(&ctx, CommandId::EditClear));
+        }
+        let mut expected = before.clone();
+        let cleared = &mut expected.symbols[0].timeline.layers[0].keyframes[0];
+        cleared.elements.clear();
+        cleared.controller_elements.clear();
+        assert_eq!(editor.project, expected);
+        assert_eq!(editor.frame, 4);
+        assert!(
+            !editor
+                .command_menu_state(Some(&ctx), CommandId::EditClear)
+                .enabled
+        );
+        editor.project.validate().unwrap();
+        undo_restores(&mut editor, &before);
+    }
+
+    // Alt-Backspace still blanks only the selected cells, splitting the held artwork.
+    editor.select_frame_range(range.clone());
+    press(
+        &mut editor,
+        &ctx,
+        egui::Key::Backspace,
+        egui::Modifiers::ALT,
+    );
+    let layer = &editor.symbol().timeline.layers[0];
+    assert_eq!(sample_layer(layer, 3).len(), 2);
+    assert!(sample_layer(layer, 4).is_empty());
+    assert_eq!(sample_layer(layer, 5).len(), 2);
+    undo_restores(&mut editor, &before);
+
+    // Stage focus wins over a remembered, inactive Timeline selection.
+    for auto_keyframe in [false, true] {
+        editor.workspace.timeline_prefs.auto_keyframe = auto_keyframe;
+        editor.timeline_edit.focused = false;
+        editor.select_single_id("a".into());
+        press(&mut editor, &ctx, egui::Key::Delete, egui::Modifiers::NONE);
+        let layer = &editor.symbol().timeline.layers[0];
+        assert_eq!(
+            sample_layer(layer, 3).len(),
+            if auto_keyframe { 2 } else { 1 }
+        );
+        assert_eq!(sample_layer(layer, 4).len(), 1);
+        assert_eq!(sample_layer(layer, 4)[0].id, "b");
+        editor.project.validate().unwrap();
+        undo_restores(&mut editor, &before);
+    }
+
+    // A selected locked exposure cannot redirect deletion to a different layer.
+    editor.symbol_mut().timeline.layers[0].locked = true;
+    editor.select_frame_range(range);
+    let locked = editor.project.clone();
+    assert!(!editor.execute_menu_command(&ctx, CommandId::EditClear));
+    press(&mut editor, &ctx, egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(editor.project, locked);
+}
+
+#[test]
+fn t535_edit_clear_removes_motion_poses_even_when_art_is_also_selected() {
+    let mut editor = clip_editor();
+    editor.toggle_tween(TweenKind::Motion);
+    editor.frame = 5;
+    editor.select_single_id("clip".into());
+    editor.transact(|e| {
+        e.ensure_selected_key();
+        e.selected_element_mut().unwrap().transform.x = 50.;
+    });
+    let before = editor.project.clone();
+    let id = editor.symbol().timeline.layers[0].id.clone();
+    editor.select_frame_range(FrameRange {
+        layers: vec![id],
+        start: 5,
+        end: 5,
+    });
+    assert!(!editor.selection.is_empty());
+    editor.edit_clear();
+    let layer = &editor.symbol().timeline.layers[0];
+    assert_eq!(layer.keyframes.len(), 2);
+    assert!(layer.keyframes[0].tween.is_none());
+    assert_eq!(
+        layer.keyframes[1],
+        before.symbols[0].timeline.layers[0].keyframes[2]
+    );
+    assert!((0..10).all(|frame| sample_layer(layer, frame).is_empty()));
+    editor.project.validate().unwrap();
+    undo_restores(&mut editor, &before);
+}

@@ -701,10 +701,6 @@ pub enum CommandId {
     FileExportXcodeSwift,
     FileExportTextureAtlas,
     FileExportSwf,
-    FileExportSwfFp8,
-    FileExportSwfFp9,
-    FileExportSwfFp10,
-    FileExportSwfFp10Scriptless,
     FilePublishSettings,
     FilePublish,
     // Edit
@@ -1044,10 +1040,6 @@ impl CommandId {
         Self::FileExportXcodeSwift,
         Self::FileExportTextureAtlas,
         Self::FileExportSwf,
-        Self::FileExportSwfFp8,
-        Self::FileExportSwfFp9,
-        Self::FileExportSwfFp10,
-        Self::FileExportSwfFp10Scriptless,
         Self::FilePublishSettings,
         Self::FilePublish,
         Self::EditUndo,
@@ -1344,38 +1336,6 @@ impl CommandId {
                 category: C::File,
                 title: "File ▸ Export ▸ Export Flash Movie (.swf)…",
                 keywords: "swf flash player movie bytecode",
-                defaults: &[],
-                allow_when_typing: false,
-            },
-            Self::FileExportSwfFp8 => CommandMeta {
-                id: "file.export.swf_fp8",
-                category: C::File,
-                title: "File ▸ Export ▸ Export SWF Target ▸ Flash Player 8 (AVM1)…",
-                keywords: "swf flash player 8 avm1 actionscript 1 2 bytecode",
-                defaults: &[],
-                allow_when_typing: false,
-            },
-            Self::FileExportSwfFp9 => CommandMeta {
-                id: "file.export.swf_fp9",
-                category: C::File,
-                title: "File ▸ Export ▸ Export SWF Target ▸ Flash Player 9 (AVM2)…",
-                keywords: "swf flash player 9 avm2 actionscript 3 bytecode",
-                defaults: &[],
-                allow_when_typing: false,
-            },
-            Self::FileExportSwfFp10 => CommandMeta {
-                id: "file.export.swf_fp10",
-                category: C::File,
-                title: "File ▸ Export ▸ Export SWF Target ▸ Flash Player 10 (AVM2)…",
-                keywords: "swf flash player 10 avm2 actionscript 3 bytecode",
-                defaults: &[],
-                allow_when_typing: false,
-            },
-            Self::FileExportSwfFp10Scriptless => CommandMeta {
-                id: "file.export.swf_fp10_scriptless",
-                category: C::File,
-                title: "File ▸ Export ▸ Export SWF Target ▸ Flash Player 10 (Visuals Only)…",
-                keywords: "swf flash player 10 visuals scriptless animation",
                 defaults: &[],
                 allow_when_typing: false,
             },
@@ -3292,10 +3252,6 @@ impl Editor {
             | CommandId::FileExportXcodeSwift
             | CommandId::FileExportTextureAtlas
             | CommandId::FileExportSwf
-            | CommandId::FileExportSwfFp8
-            | CommandId::FileExportSwfFp9
-            | CommandId::FileExportSwfFp10
-            | CommandId::FileExportSwfFp10Scriptless
             | CommandId::FilePublishSettings
             | CommandId::FilePublish
             | CommandId::EditSelectAll
@@ -3377,9 +3333,8 @@ impl Editor {
             }
             CommandId::EditPaste => (!standalone_as && has_doc) || text_target(),
             CommandId::EditPasteInPlace => !standalone_as && has_doc && !text_target(),
-            CommandId::EditClear | CommandId::EditDuplicate | CommandId::EditDeselect => {
-                !self.selection.is_empty()
-            }
+            CommandId::EditClear => self.edit_clear_enabled(),
+            CommandId::EditDuplicate | CommandId::EditDeselect => !self.selection.is_empty(),
             CommandId::EditTimelineCutFrames => self.frame_command_enabled(FrameCommand::Cut),
             CommandId::EditTimelineCopyFrames => self.frame_command_enabled(FrameCommand::Copy),
             CommandId::EditTimelinePasteFrames => self.frame_command_enabled(FrameCommand::Paste),
@@ -3561,34 +3516,6 @@ impl Editor {
             CommandId::FileExportSwf => {
                 let _ = self.export_swf_dialog(None);
             }
-            CommandId::FileExportSwfFp8 => {
-                let _ = self.export_swf_profile_dialog(
-                    neoflash_export::SwfPublishProfile::FlashPlayer8Avm1,
-                    false,
-                    None,
-                );
-            }
-            CommandId::FileExportSwfFp9 => {
-                let _ = self.export_swf_profile_dialog(
-                    neoflash_export::SwfPublishProfile::FlashPlayer9Avm2,
-                    false,
-                    None,
-                );
-            }
-            CommandId::FileExportSwfFp10 => {
-                let _ = self.export_swf_profile_dialog(
-                    neoflash_export::SwfPublishProfile::FlashPlayer10Avm2,
-                    false,
-                    None,
-                );
-            }
-            CommandId::FileExportSwfFp10Scriptless => {
-                let _ = self.export_swf_profile_dialog(
-                    neoflash_export::SwfPublishProfile::FlashPlayer10Avm2,
-                    true,
-                    None,
-                );
-            }
             CommandId::FilePublishSettings => self.open_publish_settings(),
             CommandId::FilePublish => self.export(false),
             CommandId::EditUndo => self.undo(),
@@ -3599,7 +3526,7 @@ impl Editor {
             CommandId::EditPasteInPlace => {
                 self.request_clipboard(ctx, ClipboardCommand::PasteInPlace);
             }
-            CommandId::EditClear => self.delete_selected(),
+            CommandId::EditClear => self.edit_clear(),
             CommandId::EditDuplicate => self.duplicate(),
             CommandId::EditSelectAll => {
                 if self.clipboard_target(ctx).is_text() {

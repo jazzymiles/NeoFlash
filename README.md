@@ -96,7 +96,9 @@ Ordinary `./scripts/package-macos.sh` builds only the ad-hoc-signed `arm64` `dis
 
 ## Flash movies
 
-Use **File ▸ Export ▸ Export Flash Movie (.swf)…** to compile a SWF. Choose Flash Player 8 for AS1/AS2 or Flash Player 9/10 for AS3. The compiled movie keeps supported buttons, fields, timeline sound and video. Keep the linked files listed in Output beside the movie. Deploy other external media at the paths used by your scripts. **Visuals Only** omits scripts. See the [publishing limits](docs/COMPATIBILITY.md#swf-publishing).
+Choose **File ▸ Publish settings ▸ Flash Movie (SWF)** to configure the player, image quality and separate stream and event audio. Auto selects Flash Player 8 for AS1/AS2 and Flash Player 10 for AS3. You can also select Flash Player 9 for AS3. Enable the SWF checkbox to include it in **Publish**. **File ▸ Export ▸ Export Flash Movie (.swf)…** uses the saved settings and asks where to save one movie.
+
+The compiled movie keeps supported buttons, fields, timeline sound and video. Keep the linked files listed in Output beside the movie. Deploy other external media at the paths used by your scripts. **Visuals Only** omits scripts. See the [publishing limits](docs/COMPATIBILITY.md#swf-publishing).
 
 ## Examples
 

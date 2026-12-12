@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// A named local, imported or class member takes precedence over the
+/// compiler intrinsic, even if the global trace action is being omitted.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum TraceBinding {
+    #[default]
+    Builtin,
+    Omit,
+    Shadowed,
+}
+
+impl TraceBinding {
+    pub(super) fn resolve(omit: bool, shadowed: bool) -> Self {
+        if shadowed {
+            Self::Shadowed
+        } else if omit {
+            Self::Omit
+        } else {
+            Self::Builtin
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Avm1Bindings {
+    registers: HashMap<String, u8>,
+    trace: TraceBinding,
+}
+
 pub(super) fn avm1_push_string(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     let bytes: Vec<u8> = s.bytes().filter(|&b| b != 0).collect();
     let payload_len = bytes
@@ -499,7 +527,7 @@ fn avm1_expr_is_pure(expr: &SwfExpr) -> bool {
 fn avm1_emit_reversed_args(
     out: &mut Vec<u8>,
     args: &[SwfExpr],
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     next_depth: usize,
 ) -> Result<(), String> {
     if args.len() <= 1 || args.iter().all(avm1_expr_is_pure) {
@@ -538,7 +566,7 @@ fn avm1_emit_target_and_reversed_args(
     out: &mut Vec<u8>,
     target: &SwfExpr,
     args: &[SwfExpr],
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     next_depth: usize,
 ) -> Result<(), String> {
     if args.is_empty() {
@@ -585,7 +613,7 @@ fn avm1_read_reference(out: &mut Vec<u8>, name: &str) -> Result<(), String> {
 pub(super) fn avm1_compile_expr(
     out: &mut Vec<u8>,
     expr: &SwfExpr,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
 ) -> Result<(), String> {
     avm1_compile_expr_bounded(out, expr, reg_map, 0)
 }
@@ -593,7 +621,7 @@ pub(super) fn avm1_compile_expr(
 fn avm1_compile_expr_bounded(
     out: &mut Vec<u8>,
     expr: &SwfExpr,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     depth: usize,
 ) -> Result<(), String> {
     if depth >= MAX_SWF_AST_DEPTH {
@@ -621,7 +649,7 @@ fn avm1_compile_expr_bounded(
         SwfExpr::Float(fv) => avm1_push_double(out, *fv),
         SwfExpr::Str(s) => avm1_push_string(out, s)?,
         SwfExpr::Ident(name) => {
-            if let Some(&reg) = reg_map.get(name) {
+            if let Some(&reg) = reg_map.registers.get(name) {
                 avm1_push_register(out, reg);
             } else {
                 avm1_read_reference(out, name)?;
@@ -646,7 +674,7 @@ fn avm1_compile_expr_bounded(
             // An unnamed ActionDefineFunction2 pushes the function value onto the stack;
             // if a function-expression self-name is present (`function fact(n)`), bind it
             // inside the function's own local activation scope via `arguments.callee`.
-            avm1_compile_function(out, "", name.as_deref(), params, body)?;
+            avm1_compile_function(out, "", name.as_deref(), params, body, reg_map.trace)?;
         }
         SwfExpr::Member(obj, prop) => {
             compile_child(out, obj)?;
@@ -871,7 +899,7 @@ fn avm1_compile_expr_bounded(
             SwfExpr::Ident(name) => {
                 avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
                 avm1_push_int(out, args.len() as i32);
-                if let Some(&reg) = reg_map.get(name) {
+                if let Some(&reg) = reg_map.registers.get(name) {
                     avm1_push_register(out, reg);
                     out.push(0x96);
                     out.extend_from_slice(&1u16.to_le_bytes());
@@ -904,7 +932,7 @@ pub(super) fn avm1_compile_call(
     callee: &SwfExpr,
     args: &[SwfExpr],
     discard_result: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
 ) -> Result<(), String> {
     avm1_compile_call_bounded(out, callee, args, discard_result, reg_map, 0)
 }
@@ -914,7 +942,7 @@ fn avm1_compile_call_bounded(
     callee: &SwfExpr,
     args: &[SwfExpr],
     discard_result: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     depth: usize,
 ) -> Result<(), String> {
     if depth >= MAX_SWF_AST_DEPTH {
@@ -927,7 +955,7 @@ fn avm1_compile_call_bounded(
         avm1_compile_expr_bounded(buf, child, reg_map, next_depth)
     };
     if let SwfExpr::Ident(name) = callee
-        && let Some(&reg) = reg_map.get(name)
+        && let Some(&reg) = reg_map.registers.get(name)
     {
         avm1_emit_reversed_args(out, args, reg_map, next_depth)?;
         avm1_push_int(out, args.len() as i32);
@@ -1174,7 +1202,14 @@ fn avm1_compile_call_bounded(
                 }
                 return Ok(());
             }
-            "trace" if discard_result => {
+            "trace" if reg_map.trace == TraceBinding::Omit => {
+                // Omit the call itself, including all argument evaluation.
+                if !discard_result {
+                    out.extend_from_slice(&[0x96, 1, 0, 3]); // undefined
+                }
+                return Ok(());
+            }
+            "trace" if reg_map.trace == TraceBinding::Builtin => {
                 if let Some(first) = args.first() {
                     compile_child(out, first)?;
                     for arg in &args[1..] {
@@ -1187,6 +1222,9 @@ fn avm1_compile_call_bounded(
                     avm1_push_string(out, "")?;
                 }
                 out.push(0x26); // ActionTrace
+                if !discard_result {
+                    out.extend_from_slice(&[0x96, 1, 0, 3]); // undefined
+                }
                 return Ok(());
             }
             "fscommand" if discard_result && !args.is_empty() => {
@@ -1357,7 +1395,7 @@ fn avm1_compile_assignment(
     target: &SwfLValue,
     op: SwfAssignOp,
     value: &SwfExpr,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     depth: usize,
     keep_result: bool,
 ) -> Result<(), String> {
@@ -1394,7 +1432,7 @@ fn avm1_compile_assignment(
 pub(super) fn avm1_store_lvalue_with_rhs<F>(
     out: &mut Vec<u8>,
     target: &SwfLValue,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     read_previous: bool,
     emit_rhs: F,
 ) -> Result<(), String>
@@ -1403,7 +1441,7 @@ where
 {
     match target {
         SwfLValue::Ident(name) => {
-            if let Some(&reg) = reg_map.get(name) {
+            if let Some(&reg) = reg_map.registers.get(name) {
                 if read_previous {
                     avm1_push_register(out, reg);
                 }
@@ -1454,6 +1492,7 @@ pub(super) fn avm1_compile_function(
     self_expr_name: Option<&str>,
     params: &[String],
     body: &[SwfStmt],
+    parent_trace: TraceBinding,
 ) -> Result<(), String> {
     let mut own_vars = Vec::new();
     let mut own_funcs = Vec::new();
@@ -1478,7 +1517,21 @@ pub(super) fn avm1_compile_function(
         flags |= 0x0020; // suppress_super
     }
 
-    let mut fn_reg_map = HashMap::new();
+    let mut fn_reg_map = Avm1Bindings {
+        trace: if self_expr_name == Some("trace")
+            || name == "trace"
+            || params
+                .iter()
+                .chain(&own_vars)
+                .chain(&own_funcs)
+                .any(|n| n == "trace")
+        {
+            TraceBinding::Shadowed
+        } else {
+            parent_trace
+        },
+        ..Default::default()
+    };
     let mut next_reg = 1u8;
     let mut param_specs: Vec<(u8, &str)> = Vec::with_capacity(params.len());
     let mut seen_params = HashSet::new();
@@ -1495,7 +1548,7 @@ pub(super) fn avm1_compile_function(
         } else {
             let reg = next_reg;
             next_reg += 1;
-            fn_reg_map.insert(param.clone(), reg);
+            fn_reg_map.registers.insert(param.clone(), reg);
             param_specs.push((reg, param.as_str()));
         }
     }
@@ -1574,7 +1627,7 @@ fn patch_avm1_branch(out: &mut [u8], patch_pos: usize, target_pos: usize) -> Res
 fn avm1_emit_unwind_finally_range(
     out: &mut Vec<u8>,
     in_function: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     ctx: &mut Avm1FlowCtx,
     target_depth: usize,
 ) -> Result<(), String> {
@@ -1603,7 +1656,7 @@ fn avm1_compile_with(
     object: &SwfExpr,
     body: &[SwfStmt],
     in_function: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     ctx: &mut Avm1FlowCtx,
 ) -> Result<(), String> {
     let set_exit = |out: &mut Vec<u8>, code| {
@@ -1667,11 +1720,27 @@ fn avm1_compile_with(
     Ok(())
 }
 
-pub(super) fn avm1_compile_stmt_list(
+pub(super) fn avm1_compile_unit(
+    out: &mut Vec<u8>,
+    stmts: &[SwfStmt],
+    omit_trace: bool,
+) -> Result<(), String> {
+    let mut vars = Vec::new();
+    let mut funcs = Vec::new();
+    collect_direct_decls_in_stmts(stmts, &mut vars, &mut funcs);
+    let shadowed = vars.iter().chain(&funcs).any(|name| name == "trace");
+    let bindings = Avm1Bindings {
+        trace: TraceBinding::resolve(omit_trace, shadowed),
+        ..Default::default()
+    };
+    avm1_compile_stmt_list(out, stmts, false, &bindings)
+}
+
+fn avm1_compile_stmt_list(
     out: &mut Vec<u8>,
     stmts: &[SwfStmt],
     in_function: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
 ) -> Result<(), String> {
     let mut ctx = Avm1FlowCtx {
         frames: Vec::new(),
@@ -1685,7 +1754,7 @@ fn avm1_compile_stmt_list_with_flow(
     out: &mut Vec<u8>,
     stmts: &[SwfStmt],
     in_function: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     ctx: &mut Avm1FlowCtx,
 ) -> Result<(), String> {
     for stmt in stmts {
@@ -1695,10 +1764,10 @@ fn avm1_compile_stmt_list_with_flow(
         {
             if in_function {
                 avm1_push_string(out, name)?;
-                avm1_compile_function(out, "", Some(name), params, body)?;
+                avm1_compile_function(out, "", Some(name), params, body, reg_map.trace)?;
                 out.push(0x3c); // ActionDefineLocal on enclosing activation scope
             } else {
-                avm1_compile_function(out, name, None, params, body)?;
+                avm1_compile_function(out, name, None, params, body, reg_map.trace)?;
             }
         }
     }
@@ -1715,7 +1784,7 @@ fn avm1_compile_stmt_with_flow(
     out: &mut Vec<u8>,
     stmt: &SwfStmt,
     in_function: bool,
-    reg_map: &HashMap<String, u8>,
+    reg_map: &Avm1Bindings,
     ctx: &mut Avm1FlowCtx,
 ) -> Result<(), String> {
     match stmt {
@@ -1924,7 +1993,7 @@ fn avm1_compile_stmt_with_flow(
                 avm1_push_string(out, &key_tmp)?;
                 out.push(0x4d); // ActionSwap -> [..., key_tmp, ki]
                 out.push(if in_function { 0x3c } else { 0x1d });
-                if let Some(&reg) = reg_map.get(var_name) {
+                if let Some(&reg) = reg_map.registers.get(var_name) {
                     avm1_push_string(out, &obj_tmp)?;
                     out.push(0x1c);
                     avm1_push_string(out, &key_tmp)?;
@@ -1947,7 +2016,7 @@ fn avm1_compile_stmt_with_flow(
                         0x1d
                     });
                 }
-            } else if let Some(&reg) = reg_map.get(var_name) {
+            } else if let Some(&reg) = reg_map.registers.get(var_name) {
                 out.push(0x87); // ActionStoreRegister
                 out.extend_from_slice(&1u16.to_le_bytes());
                 out.push(reg);
@@ -2307,7 +2376,14 @@ fn avm1_compile_stmt_with_flow(
                     callee:Box::new(SwfExpr::Ident("super".to_owned())),args:Vec::new()
                 }));
             }
-            avm1_compile_function(out, name, None, ctor_params, &synthesized_body)?;
+            avm1_compile_function(
+                out,
+                name,
+                None,
+                ctor_params,
+                &synthesized_body,
+                reg_map.trace,
+            )?;
             // Register `_global.<pkg>.<Class> = <Class>` when packaged so both qualified
             // `pkg.Class` and short `Class` work in Flash Player 8 and round-trip on SWF import.
             let segs: Vec<&str> = full_name.split('.').filter(|s| !s.is_empty()).collect();
@@ -2386,21 +2462,21 @@ fn avm1_compile_stmt_with_flow(
                     out.push(0x4e); // ActionGetMember
                 }
                 avm1_push_string(out, m_name)?;
-                avm1_compile_function(out, "", None, m_params, m_body)?;
+                avm1_compile_function(out, "", None, m_params, m_body, reg_map.trace)?;
                 out.push(0x4f); // ActionSetMember
             }
             for ((is_static, property), [getter, setter]) in accessors {
                 // addProperty(name, getter, setter) consumes arguments in
                 // reverse order. A null setter makes the property read-only.
                 if let Some((params, body)) = setter {
-                    avm1_compile_function(out, "", None, params, body)?;
+                    avm1_compile_function(out, "", None, params, body, reg_map.trace)?;
                 } else {
                     out.extend([0x96, 1, 0, 2]);
                 }
                 if let Some((params, body)) = getter {
-                    avm1_compile_function(out, "", None, params, body)?;
+                    avm1_compile_function(out, "", None, params, body, reg_map.trace)?;
                 } else {
-                    avm1_compile_function(out, "", None, &[], &[])?;
+                    avm1_compile_function(out, "", None, &[], &[], reg_map.trace)?;
                 }
                 avm1_push_string(out, property)?;
                 avm1_push_int(out, 3);
@@ -2433,7 +2509,7 @@ fn avm1_compile_stmt_with_flow(
         SwfStmt::FunctionDecl {
             name, params, body, ..
         } => {
-            avm1_compile_function(out, name, None, params, body)?;
+            avm1_compile_function(out, name, None, params, body, reg_map.trace)?;
         }
         SwfStmt::Return(expr_opt) => {
             if let Some(expr) = expr_opt {
@@ -2477,6 +2553,7 @@ fn is_scalar_avm1_field_expr(expr: &SwfExpr) -> bool {
 pub(super) fn compile_avm1_actions_mode(
     source: &str,
     allow_event_handlers: bool,
+    omit_trace: bool,
 ) -> Result<Vec<u8>, String> {
     let stmts = parse_swf_statements_strict(source, false)?;
     if !allow_event_handlers && find_event_handler_in_stmts(&stmts).is_some() {
@@ -2486,15 +2563,14 @@ pub(super) fn compile_avm1_actions_mode(
         );
     }
     let mut out = Vec::new();
-    let empty_regs = HashMap::new();
-    avm1_compile_stmt_list(&mut out, &stmts, false, &empty_regs)?;
+    avm1_compile_unit(&mut out, &stmts, omit_trace)?;
     out.push(0x00); // ActionEndFlag
     Ok(out)
 }
 
 /// Compile an AS1/AS2 script source into AVM1 action bytecode (terminated by `0x00`).
 pub(crate) fn compile_avm1_actions(source: &str) -> Result<Vec<u8>, String> {
-    compile_avm1_actions_mode(source, false)
+    compile_avm1_actions_mode(source, false, false)
 }
 
 #[derive(Default)]
@@ -2508,6 +2584,7 @@ pub(super) struct Avm1Init {
 pub(super) fn avm1_project_init(
     project: &Project,
     prepared: &PreparedSwfProjectScripts,
+    omit_trace: bool,
 ) -> Result<Avm1Init, String> {
     let mut classes = BTreeMap::new();
     let mut ordered = Vec::new();
@@ -2769,7 +2846,7 @@ pub(super) fn avm1_project_init(
             }
             instance_members.insert(name.clone(), own);
         }
-        init.add_unit(&[stmt])?;
+        init.add_unit(&[stmt], omit_trace)?;
         for child in dependants.remove(&name).unwrap_or_default() {
             let count = dependencies.get_mut(&child).unwrap();
             *count -= 1;
@@ -2784,15 +2861,15 @@ pub(super) fn avm1_project_init(
         ));
     }
     for unit in other_units {
-        init.add_unit(&unit)?;
+        init.add_unit(&unit, omit_trace)?;
     }
     Ok(init)
 }
 
 impl Avm1Init {
-    fn add_unit(&mut self, unit: &[SwfStmt]) -> Result<(), String> {
+    fn add_unit(&mut self, unit: &[SwfStmt], omit_trace: bool) -> Result<(), String> {
         let mut actions = Vec::new();
-        avm1_compile_stmt_list(&mut actions, unit, false, &HashMap::new())?;
+        avm1_compile_unit(&mut actions, unit, omit_trace)?;
         actions.push(0);
         self.actions.push(actions);
         Ok(())
@@ -2901,8 +2978,12 @@ mod tests {
         ))
         .unwrap();
         project.sources.reverse(); // app.Widget appears before its superclass.
-        let init =
-            avm1_project_init(&project, &PreparedSwfProjectScripts::prepare(&project)).unwrap();
+        let init = avm1_project_init(
+            &project,
+            &PreparedSwfProjectScripts::prepare(&project),
+            false,
+        )
+        .unwrap();
         assert_eq!(init.movie_clips.len(), 3);
         assert_eq!(init.actions.len(), 3);
         assert!(contains_bytes(&init.actions[1], b"Base\0"));
@@ -2951,8 +3032,12 @@ mod tests {
             "#
             .to_owned(),
         });
-        let init =
-            avm1_project_init(&project, &PreparedSwfProjectScripts::prepare(&project)).unwrap();
+        let init = avm1_project_init(
+            &project,
+            &PreparedSwfProjectScripts::prepare(&project),
+            false,
+        )
+        .unwrap();
         assert_eq!(init.actions.len(), 3);
         assert!(contains_bytes(&init.actions[0], b"Named\0"));
         let class = &init.actions[1];
@@ -2979,7 +3064,12 @@ mod tests {
         ] {
             project.sources[0].source = invalid.to_owned();
             assert!(
-                avm1_project_init(&project, &PreparedSwfProjectScripts::prepare(&project)).is_err(),
+                avm1_project_init(
+                    &project,
+                    &PreparedSwfProjectScripts::prepare(&project),
+                    false
+                )
+                .is_err(),
                 "{invalid}"
             );
         }
@@ -3066,7 +3156,7 @@ mod tests {
     fn avm1_fractional_literals_reference_statements_and_legacy_calls() {
         let handler = "onClipEvent(load){ a = .01; b = .5e-2; }";
         assert_eq!(
-            compile_avm1_actions_mode(handler, true).unwrap(),
+            compile_avm1_actions_mode(handler, true, false).unwrap(),
             compile_avm1_actions("a = 0.01; b = 0.005;").unwrap()
         );
         assert!(compile_avm1_actions(handler).is_err());

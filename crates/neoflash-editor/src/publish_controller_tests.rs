@@ -217,6 +217,7 @@ fn publish_on_save_routes_every_enabled_target_and_never_uses_disabled_default_v
     let desktop_dir = fixture.0.join("save-desktop");
     let image_dir = fixture.0.join("save-images");
     let svg_file = fixture.0.join("save-svg/animation.svg");
+    let swf_file = fixture.0.join("save-swf/animation.swf");
     let disabled_video = fixture.0.join("must-not-exist.mp4");
 
     let settings = &mut editor.workspace.publish;
@@ -231,6 +232,8 @@ fn publish_on_save_routes_every_enabled_target_and_never_uses_disabled_default_v
     settings.image_sequence_folder = Some(image_dir.to_string_lossy().into_owned());
     settings.svg_enabled = true;
     settings.svg_file = Some(svg_file.to_string_lossy().into_owned());
+    settings.swf_enabled = true;
+    settings.swf_file = Some(swf_file.to_string_lossy().into_owned());
     settings.output_folder = None;
 
     assert!(editor.save_to_path_with_runtime(
@@ -247,6 +250,7 @@ fn publish_on_save_routes_every_enabled_target_and_never_uses_disabled_default_v
         "enabled image publishing must write at least one frame"
     );
     assert!(svg_file.is_file());
+    assert!(swf_file.is_file());
     assert!(
         !disabled_video.exists(),
         "default_target must never override a disabled video checkbox"

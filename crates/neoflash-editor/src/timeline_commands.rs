@@ -25,6 +25,24 @@ fn keyframe_has_authored_content(key: &Keyframe) -> bool {
     key != &empty
 }
 
+fn clear_tween_metadata(key: &mut Keyframe) {
+    key.tween = None;
+    key.tween_kind = TweenKind::Classic;
+    key.keyed_properties = None;
+    key.orient_to_path = false;
+    key.property_eases.clear();
+    key.motion_path = None;
+    key.motion_tracks.clear();
+    key.motion_keys = None;
+    key.sync_symbols = false;
+    key.snap_to_guide = false;
+    key.shape_hints.clear();
+    key.classic_rotate_turns = 0;
+    key.classic_rotate_dir = ClassicRotateDirection::Auto;
+    key.tween_scale = true;
+    key.roving = false;
+}
+
 fn copy_property(to: &mut Transform, from: &Transform, property: TweenProperty) {
     match property {
         TweenProperty::X => to.x = from.x,
@@ -602,6 +620,97 @@ impl Editor {
             self.normalize_selection();
         }
         committed
+    }
+
+    /// One inclusive selection covers entire ordinary keyframe exposures, including
+    /// any Motion property keys inside them. Never expand to linked or unselected layers.
+    fn frame_object_targets(&self) -> Option<Vec<(usize, std::ops::RangeInclusive<u32>)>> {
+        if !self.timeline_edit.focused {
+            return None;
+        }
+        let range = self.frame_range()?;
+        let timeline = &self.symbol().timeline;
+        let mut targets = Vec::new();
+        for (index, layer) in timeline.layers.iter().enumerate() {
+            if !range.layers.contains(&layer.id) || !self.layer_is_selectable(layer) {
+                continue;
+            }
+            let end = layer
+                .properties
+                .end_frame
+                .unwrap_or(timeline.frame_count)
+                .min(timeline.frame_count);
+            if range.start >= end {
+                continue;
+            }
+            let (start, mut last) = self.layer_span_range(index, range.start, timeline.frame_count);
+            if range.end > last {
+                last = self
+                    .layer_span_range(index, range.end.min(end - 1), timeline.frame_count)
+                    .1;
+            }
+            let frames = start..=last;
+            if layer
+                .keyframes
+                .iter()
+                .any(|key| frames.contains(&key.frame) && !key.elements.is_empty())
+            {
+                targets.push((index, frames));
+            }
+        }
+        Some(targets)
+    }
+
+    pub(crate) fn edit_clear_enabled(&self) -> bool {
+        self.frame_object_targets()
+            .map_or_else(|| !self.selection.is_empty(), |targets| !targets.is_empty())
+    }
+
+    /// Edit ▸ Clear follows focus. A Timeline selection owns the exposures even
+    /// when the editor has also highlighted their artwork on the Stage.
+    pub(crate) fn edit_clear(&mut self) {
+        let Some(targets) = self.frame_object_targets() else {
+            self.delete_selected();
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
+        self.set_playing(false);
+        self.transact_named("Clear frame objects", move |editor| {
+            let timeline = &mut editor.symbol_mut().timeline;
+            for (index, frames) in targets {
+                timeline.layers[index].keyframes.retain_mut(|key| {
+                    if !frames.contains(&key.frame) {
+                        return true;
+                    }
+                    let property_key = key.keyed_properties.is_some();
+                    if key
+                        .elements
+                        .iter()
+                        .any(|el| matches!(el.kind, ElementKind::Video { .. }))
+                    {
+                        key.video = None;
+                    }
+                    key.elements.clear();
+                    clear_tween_metadata(key);
+                    // Preserve ordinary keys and any independent metadata on property
+                    // keys, without converting empty Motion poses into new span starts.
+                    if property_key {
+                        prune_keyframe_orphan_element_refs(key);
+                        return keyframe_has_authored_content(key)
+                            || timeline
+                                .scripts
+                                .iter()
+                                .any(|script| script.frame == key.frame);
+                    }
+                    true
+                });
+            }
+        });
+        self.reset_authored_preview();
+        self.normalize_selection();
+        self.clear_selection();
     }
 
     /// Collect `(layer_index, span_start_frames)` for all editable spans intersecting the active
@@ -3269,24 +3378,6 @@ impl Editor {
         strip_tween: bool,
         fps: f64,
     ) -> usize {
-        fn clear_tween_metadata(key: &mut Keyframe) {
-            key.tween = None;
-            key.tween_kind = TweenKind::Classic;
-            key.keyed_properties = None;
-            key.orient_to_path = false;
-            key.property_eases.clear();
-            key.motion_path = None;
-            key.motion_tracks.clear();
-            key.motion_keys = None;
-            key.sync_symbols = false;
-            key.snap_to_guide = false;
-            key.shape_hints.clear();
-            key.classic_rotate_turns = 0;
-            key.classic_rotate_dir = ClassicRotateDirection::Auto;
-            key.tween_scale = true;
-            key.roving = false;
-        }
-
         let step = step.max(1);
         if start > end {
             return 0;

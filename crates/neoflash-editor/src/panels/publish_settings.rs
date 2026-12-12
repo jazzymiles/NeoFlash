@@ -1,6 +1,8 @@
 //! Publish settings (DL-03 / R-032; v3 composition `S.publish`). The draft and estimate share one
 //! PublishPrefs snapshot. The dialog has one size per density: a target sidebar, one scrolling page
 //! on the form grid and a footer that is the same for every target.
+mod swf;
+
 use super::dialog_helpers::{
     DialogShell, fixed_dialog_size, form_block, form_hint, form_row, group_caption, nav_row,
     output_group,
@@ -29,6 +31,7 @@ pub(crate) struct PublishSettingsDraft {
     pub(crate) selected_target: PublishTarget,
     /// Keep the URL while trying another level. Only Shared serializes it.
     runtime_url: String,
+    swf_password: swf::PasswordDraft,
     error: Option<String>,
     pub(crate) custom_profiles: Vec<PublishProfile>,
     pub(crate) active_custom_profile_id: Option<String>,
@@ -45,6 +48,14 @@ impl PublishSettingsDraft {
         };
         let selected_target = if settings.profile == PublishProfilePreset::Criteo {
             PublishTarget::Html5
+        } else if settings.swf_enabled
+            && !settings.html5_enabled
+            && !settings.desktop_app_enabled
+            && !settings.video_enabled
+            && !settings.image_sequence_enabled
+            && !settings.svg_enabled
+        {
+            PublishTarget::Swf
         } else {
             settings.default_target
         };
@@ -52,6 +63,7 @@ impl PublishSettingsDraft {
             settings,
             selected_target,
             runtime_url,
+            swf_password: Default::default(),
             error: None,
             custom_profiles: Vec::new(),
             active_custom_profile_id: None,
@@ -165,6 +177,7 @@ impl PublishSettingsDraft {
     }
 
     fn validate_for_commit(&mut self) -> Result<(), String> {
+        self.swf_password.apply(&mut self.settings.swf_movie)?;
         self.settings.sanitize();
         self.sync_active_custom_profile();
         if let Some(err) = self.url_error() {
@@ -316,6 +329,7 @@ impl PublishSettingsDraft {
             "video" => PublishTarget::VideoMp4,
             "images" => PublishTarget::ImageSequence,
             "svg" => PublishTarget::SvgAnimation,
+            "swf" => PublishTarget::Swf,
             _ => self.selected_target,
         };
     }
@@ -703,6 +717,7 @@ impl Editor {
                 PublishTarget::VideoMp4 => &mut draft.settings.video_enabled,
                 PublishTarget::ImageSequence => &mut draft.settings.image_sequence_enabled,
                 PublishTarget::SvgAnimation => &mut draft.settings.svg_enabled,
+                PublishTarget::Swf => &mut draft.settings.swf_enabled,
             };
             if nav_row(ui, icon, name, selected, Some(enabled)).clicked() {
                 draft.selected_target = target;
@@ -741,6 +756,17 @@ impl Editor {
                     )
                 }
             }
+            PublishTarget::Swf => format!(
+                "SWF {} · {}×{} · {} fps",
+                draft
+                    .settings
+                    .swf_profile
+                    .unwrap_or_else(|| Self::swf_profile(&self.project))
+                    .swf_version(),
+                self.project.width,
+                self.project.height,
+                self.project.fps
+            ),
             PublishTarget::SvgAnimation => {
                 format!("SVG 1.1 · {}×{}", self.project.width, self.project.height)
             }
@@ -1213,7 +1239,11 @@ impl Editor {
         let mut export_profile_dialog = false;
         let kb = super::dialog_helpers::DialogKeyboardState::capture(ctx);
         let p = neoflash_ui::palette(ctx);
-        let mut estimate = self.request_publish_estimate(ctx, &draft.settings).clone();
+        let mut estimate = if draft.selected_target == PublishTarget::Html5 {
+            self.request_publish_estimate(ctx, &draft.settings).clone()
+        } else {
+            EstimateState::Idle
+        };
         // v3: one size for every target and option; the sidebar, the Output row and the footer
         // never move, a short page leaves empty space.
         let size = fixed_dialog_size(ctx, metrics::dialog_xl(), metrics::dialog_l_height());
@@ -1242,8 +1272,8 @@ impl Editor {
                         PublishTarget::ImageSequence => {
                             image_sequence_target_page(ui, &self.project, &mut draft);
                         }
-                        PublishTarget::SvgAnimation => {
-                            svg_target_page(ui, &self.project, &mut draft);
+                        PublishTarget::SvgAnimation | PublishTarget::Swf => {
+                            movie_file_target_page(ui, &self.project, &mut draft);
                         }
                     }
                     if let Some(error) = &draft.error {
@@ -1308,12 +1338,7 @@ impl Editor {
                 let publish_desktop = draft.settings.desktop_app_enabled;
                 let publish_images = draft.settings.image_sequence_enabled;
                 let publish_svg = draft.settings.svg_enabled;
-                let unconfigured =
-                    |opt: &Option<String>| opt.as_deref().is_none_or(|s| s.trim().is_empty());
-                let needs_shared_output = publish_html5
-                    || (publish_desktop && unconfigured(&draft.settings.desktop_app_folder))
-                    || (publish_images && unconfigured(&draft.settings.image_sequence_folder))
-                    || (publish_svg && unconfigured(&draft.settings.svg_file));
+                let needs_shared_output = draft.settings.needs_shared_output();
                 let chosen_output = if needs_shared_output {
                     publish_output(&draft.settings, &self.project)
                 } else {
@@ -1414,6 +1439,9 @@ impl Editor {
                         }
                     }
 
+                    if ok && draft.settings.swf_enabled {
+                        ok = self.publish_swf_with_settings(shared_opt, &draft.settings);
+                    }
                     if let Some(prev_project) = saved_project_snapshot {
                         self.project = prev_project;
                     }
@@ -1589,13 +1617,14 @@ enum ProfileFileAction {
 }
 
 /// Publish targets in sidebar order: icon and the short name of the sidebar row.
-fn publish_targets() -> [(PublishTarget, neoflash_ui::Icon, &'static str); 5] {
+fn publish_targets() -> [(PublishTarget, neoflash_ui::Icon, &'static str); 6] {
     [
         (PublishTarget::Html5, i16::GLOBE, "HTML5"),
         (PublishTarget::DesktopApp, i16::DESKTOP, "Desktop app"),
         (PublishTarget::VideoMp4, i16::VIDEO, "Video (MP4)"),
         (PublishTarget::ImageSequence, i16::GRID, "Image sequence"),
         (PublishTarget::SvgAnimation, i16::CODE, "SVG animation"),
+        (PublishTarget::Swf, i16::VIDEO, "Flash Movie (SWF)"),
     ]
 }
 
@@ -2082,55 +2111,84 @@ fn image_sequence_target_page(
     );
 }
 
-fn svg_target_page(
+/// Both movie formats use the same file destination row and information line.
+fn movie_file_target_page(
     ui: &mut Ui,
     project: &neoflash_core::Project,
     draft: &mut PublishSettingsDraft,
 ) {
-    page_title(ui, PublishTarget::SvgAnimation, draft);
-    let mut file = draft
-        .settings
-        .svg_file
+    page_title(ui, draft.selected_target, draft);
+    let (path, ext, label, title, name, hint) = match draft.selected_target {
+        PublishTarget::Swf => (
+            &mut draft.settings.swf_file,
+            "swf",
+            "SWF file",
+            "Export Flash Movie",
+            Editor::swf_file_name(project),
+            format!(
+                "{} · {}×{} px · {} fps",
+                draft
+                    .settings
+                    .swf_profile
+                    .unwrap_or_else(|| Editor::swf_profile(project))
+                    .label(),
+                project.width,
+                project.height,
+                project.fps
+            ),
+        ),
+        PublishTarget::SvgAnimation => (
+            &mut draft.settings.svg_file,
+            "svg",
+            "SVG file",
+            "Export SVG animation",
+            "animation.svg".to_owned(),
+            format!(
+                "Exports vector SVG 1.1 ({}×{} px).",
+                project.width, project.height
+            ),
+        ),
+        _ => unreachable!(),
+    };
+    let mut file = path
         .clone()
         .or_else(|| {
             draft
                 .settings
                 .output_folder
                 .as_deref()
-                .map(|s| PathBuf::from(s).join("animation.svg").display().to_string())
+                .and_then(Editor::publish_path)
+                .map(|folder| folder.join(&name).display().to_string())
         })
         .unwrap_or_default();
     let mut edited = false;
     let browse = output_group(ui, "File", |ui, width| {
         edited = ui
             .add(
-                c::TextField::new(&mut file, "SVG file")
+                c::TextField::new(&mut file, label)
                     .hint("Choose a file")
                     .width(width),
             )
             .changed();
     });
     if edited {
-        draft.settings.svg_file = (!file.trim().is_empty()).then(|| file.trim().to_owned());
+        *path = (!file.trim().is_empty()).then(|| file.trim().to_owned());
         draft.error = None;
     }
     if browse
         && let Some(picked) = rfd::FileDialog::new()
-            .set_title("Export SVG animation")
-            .add_filter("SVG", &["svg"])
-            .set_file_name("animation.svg")
+            .set_title(title)
+            .add_filter(ext.to_ascii_uppercase(), &[ext])
+            .set_file_name(name)
             .save_file()
     {
-        draft.settings.svg_file = Some(picked.to_string_lossy().into_owned());
+        *path = Some(picked.to_string_lossy().into_owned());
         draft.error = None;
     }
-    form_hint(
-        ui,
-        &format!(
-            "Exports vector SVG 1.1 ({}×{} px).",
-            project.width, project.height
-        ),
-    );
+    form_hint(ui, &hint);
+    if draft.selected_target == PublishTarget::Swf {
+        swf::settings_page(ui, project, draft);
+    }
 }
 
 fn publish_output(settings: &PublishPrefs, project: &neoflash_core::Project) -> Option<PathBuf> {

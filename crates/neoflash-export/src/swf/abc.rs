@@ -377,7 +377,14 @@ pub(super) fn build_abc_bytes(
         }
         let instance_member_types =
             collect_instance_member_types(cls, &ancestor_chain, &ordered_classes);
+        let omit_trace = compiler.options.movie.omit_trace;
+        let static_trace = cls.static_fields.iter().any(|(name, _, _)| name == "trace")
+            || cls
+                .static_methods
+                .iter()
+                .any(|(name, _, _)| abc_method_trait(name).0 == "trace");
         let static_imports = Avm2ImportCtx {
+            trace: TraceBinding::resolve(omit_trace, static_trace),
             current_pkg: cls.pkg.clone(),
             current_class: cls.class_name.clone(),
             imported_classes: cls.imported_classes.clone(),
@@ -388,6 +395,7 @@ pub(super) fn build_abc_bytes(
             static_field_types: static_field_types.clone(),
         };
         let mut class_imports = Avm2ImportCtx {
+            trace: TraceBinding::Builtin,
             current_pkg: cls.pkg.clone(),
             current_class: cls.class_name.clone(),
             imported_classes: cls.imported_classes.clone(),
@@ -615,6 +623,10 @@ pub(super) fn build_abc_bytes(
             }
         }
 
+        // Frame declarations are hoisted across the entire timeline. Resolve
+        // the intrinsic only after inherited and authored members are known.
+        class_imports.trace =
+            TraceBinding::resolve(omit_trace, reserved_instance_names.contains("trace"));
         let mut instance_slots: Vec<(u32, u32)> = cls
             .instance_fields
             .iter()

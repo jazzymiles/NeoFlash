@@ -873,30 +873,21 @@ fn t311_swf_export_profiles_and_as1_as2_gui_export_succeed() {
     let spec = NativeMenuSpec::build(&editor, Some(&ctx));
     let file_items = &spec.menu("File").expect("File menu").items;
     let export_items = find_submenu(file_items, "Export").expect("Export submenu");
-    let swf_target_items =
-        find_submenu(export_items, "Export SWF Target").expect("Export SWF Target submenu");
-    for (expected_cmd, expected_label) in [
-        (CommandId::FileExportSwfFp8, "Flash Player 8 (AVM1)…"),
-        (CommandId::FileExportSwfFp9, "Flash Player 9 (AVM2)…"),
-        (CommandId::FileExportSwfFp10, "Flash Player 10 (AVM2)…"),
-        (
-            CommandId::FileExportSwfFp10Scriptless,
-            "Flash Player 10 (Visuals Only)…",
-        ),
-    ] {
-        assert!(
-            swf_target_items.iter().any(|item| matches!(
+    assert!(find_submenu(export_items, "Export SWF Target").is_none());
+    assert_eq!(
+        export_items
+            .iter()
+            .filter(|item| matches!(
                 item,
                 NativeMenuItemSpec::Action {
-                    label,
-                    command_id: Some(cmd),
+                    command_id: Some(CommandId::FileExportSwf),
                     enabled: true,
                     ..
-                } if *cmd == expected_cmd && label == expected_label
-            )),
-            "missing SWF target item {expected_label}"
-        );
-    }
+                }
+            ))
+            .count(),
+        1
+    );
 
     for (lang, tag) in [
         (neoflash_core::ScriptLanguage::ActionScript1, "as1"),
@@ -932,12 +923,11 @@ fn t311_swf_export_profiles_and_as1_as2_gui_export_succeed() {
         assert!(!ed.status.contains("Visuals Only"));
 
         let visuals_out = dir.join(format!("visuals-{tag}.swf"));
+        ed.workspace.publish.swf_profile =
+            Some(neoflash_export::SwfPublishProfile::FlashPlayer10Avm2);
+        ed.workspace.publish.swf_scriptless = true;
         assert!(
-            ed.export_swf_profile_dialog(
-                neoflash_export::SwfPublishProfile::FlashPlayer10Avm2,
-                true,
-                Some(visuals_out.clone()),
-            ),
+            ed.export_swf_dialog(Some(visuals_out.clone())),
             "Flash Player 10 (Visuals Only) export must succeed on {lang:?} projects"
         );
         assert!(ed.status.contains("Flash Player 10, AVM2, Visuals Only"));

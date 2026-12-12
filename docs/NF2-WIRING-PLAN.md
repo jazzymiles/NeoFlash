@@ -341,6 +341,7 @@ content. Shape hints are §7.4.
 - Registry: `editor-paint-effects`.
 
 **W1.10 · Publish settings (DL-03, Preferences ▸ Publish)** — E-15
+- Flash Movie (SWF) shares `PublishPrefs` between the modal, publish on save and direct export. The file command asks for a destination. Player and audio options live in the modal.
 - Available: workspace `PublishPrefs` (`options`, `default_target`, `enable_html5`, `enable_video_mp4`, `video_output_file`, `video_options`) feeds Publish/publish-on-save; draft publication and cancellable
   background estimates reuse exporter options and validation. R-032 is wired in `panels/publish_settings.rs`: four
   levels, on-disk bar/legend, exact gzip/files, Computing/Failed/Retry, omissions, Custom reset, Shared URL
@@ -604,6 +605,8 @@ Layer copy remaps copied motion-guide links; layer merge samples guided poses an
 sound collision or shortened Stream span is rejected before editing (`layer_controls.rs` family tests).
 
 ### 7.4 Remaining timeline work (task cards)
+
+Timeline Delete and Edit ▸ Clear act on the artwork of intersected exposures. The explicit Clear Frames command retains exact range semantics. Coverage includes ordinary holds, Motion property keys, locked layers, sound, scripts, Stage focus and Undo.
 
 Each row is one delivery unless grouped. Do not change visuals (§1); file a request when the design is missing. Every
 model change follows §1.7: serde default, one format bump per batch (current format is **12**:
