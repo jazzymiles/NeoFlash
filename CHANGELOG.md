@@ -1605,10 +1605,6 @@ See the [compatibility matrix](docs/COMPATIBILITY.md) for current support and li
 
 ## Unreleased
 
-- SWF publishing follows local dependencies of precompiled movies. Choose project resources for computed URLs in **Runtime files** and check **Output tree** before publishing.
-- Loaded movies receive URL parameters on the first frame. HTML5 playback now supports independent numbered movie levels, wheel targets, per-movie cursor control and seeking through longer legacy videos.
-- The player footer shows the complete generated size even at narrow widths. The Criteo size report includes the exact ZIP byte count.
-
 - AS2 `Sound.stop()` on an untargeted sound now stops other movie loops when switching sections. Clip-scoped and named stops keep unrelated audio playing. Movie volume persists across section changes. Attachments of the same bundled audio share a decoded buffer.
 ### Authoring
 
