@@ -1,0 +1,92 @@
+{
+  "color/syntax/identifier": {
+    "dark": "#9cdcfe",
+    "light": "#1e3a8a",
+    "mid_neutral_gray": "#c8ecff",
+    "dark_graphite": "#7ec4eb"
+  },
+  "color/syntax/comment": {
+    "dark": "#929eb8",
+    "light": "#515e73",
+    "mid_neutral_gray": "#dbdbdb",
+    "dark_graphite": "#abb3b9"
+  },
+  "color/syntax/keyword": {
+    "dark": "#c6a0f6",
+    "light": "#7036af",
+    "mid_neutral_gray": "#efdaff",
+    "dark_graphite": "#c69feb"
+  },
+  "color/syntax/type": {
+    "dark": "#8bd5ca",
+    "light": "#076354",
+    "mid_neutral_gray": "#a3f6e8",
+    "dark_graphite": "#6ec8b9"
+  },
+  "color/syntax/function": {
+    "dark": "#8aadf4",
+    "light": "#224dc5",
+    "mid_neutral_gray": "#c8dbff",
+    "dark_graphite": "#78b9fa"
+  },
+  "color/syntax/string": {
+    "dark": "#a6da95",
+    "light": "#306521",
+    "mid_neutral_gray": "#cdf6b8",
+    "dark_graphite": "#97c97c"
+  },
+  "color/syntax/number": {
+    "dark": "#f5a97f",
+    "light": "#994111",
+    "mid_neutral_gray": "#ffdfbb",
+    "dark_graphite": "#f3a570"
+  },
+  "color/syntax/tag": {
+    "dark": "#7dc4e4",
+    "light": "#075879",
+    "mid_neutral_gray": "#b1efff",
+    "dark_graphite": "#71bdf0"
+  },
+  "color/syntax/attr": {
+    "dark": "#eed49f",
+    "light": "#765600",
+    "mid_neutral_gray": "#fff0b0",
+    "dark_graphite": "#e4c04b"
+  },
+  "color/syntax/error": {
+    "dark": "#ff8484",
+    "light": "#b5222f",
+    "mid_neutral_gray": "#ffe6e6",
+    "dark_graphite": "#f98c85"
+  },
+  "color/syntax/warning": {
+    "dark": "#f5b94a",
+    "light": "#905600",
+    "mid_neutral_gray": "#ffecba",
+    "dark_graphite": "#eac260"
+  },
+  "color/syntax/breakpoint": {
+    "dark": "#ff9a5c",
+    "light": "#b85108",
+    "mid_neutral_gray": "#ffbd83",
+    "dark_graphite": "#e89855"
+  },
+  "color/syntax/current-line": {
+    "dark": "#171c27",
+    "light": "#f2f5fb",
+    "mid_neutral_gray": "#414141",
+    "dark_graphite": "#292929"
+  },
+  "color/syntax/selection": {
+    "dark": "#233355",
+    "light": "#d5e2ff",
+    "mid_neutral_gray": "#34445b",
+    "dark_graphite": "#233a52"
+  },
+  "color/success/default": {
+    "dark": "#3dd68c",
+    "light": "#0f6e45",
+    "mid_neutral_gray": "#bcf8cb",
+    "dark_graphite": "#59c480"
+  }
+}

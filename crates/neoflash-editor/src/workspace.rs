@@ -411,6 +411,11 @@ impl Default for TimelineView {
 }
 
 impl TimelineView {
+    pub(crate) fn set_density_rows(&mut self, density: DensityPref) {
+        self.short_rows = density == DensityPref::Compact;
+        self.compact_rows = density == DensityPref::ClassicFlash;
+    }
+
     /// Compact layer row height (`Frame view ▸ Compact`, 16 pt; R-052).
     pub const LAYER_ROW_COMPACT: f32 = neoflash_ui::metrics::LAYER_ROW_COMPACT;
 
@@ -814,8 +819,7 @@ impl WorkspacePrefs {
         self.density = density;
         self.stage_toolbar = StageToolbarMode::for_density(density);
         let d = density.ui();
-        self.timeline.short_rows = d == neoflash_ui::metrics::Density::Compact;
-        self.timeline.compact_rows = d == neoflash_ui::metrics::Density::ClassicFlash;
+        self.timeline.set_density_rows(density);
         self.sizes.layer_column_width = d.pick(
             neoflash_ui::metrics::LAYER_COLUMN_MODE_SOLO,
             neoflash_ui::metrics::LAYER_COLUMN_MODE_SOLO - 24.,

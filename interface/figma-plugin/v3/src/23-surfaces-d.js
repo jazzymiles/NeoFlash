@@ -4,7 +4,7 @@ S.menuBar = () => row({ name: 'Top bar', w: 'fill', h: 'size/top-bar', pad: [0, 
   [dot(14, 'accent/default'), txt('NeoFlash', 'Body Strong', 'text/primary'),
     row({ name: 'Menus', pad: [0, 6] }, ['File', 'Edit', 'View', 'Insert', 'Modify', 'Text', 'Control', 'Debug', 'Window', 'Help'].map(m => row({ name: m, pad: [0, 7], h: 'size/control' }, [txt(m, 'Body', 'text/secondary')]))),
     spacer(), K.select('Animator', { w: 'width/field-m' }), K.btn('Test Movie', { icon: 'play' }), K.btn('Publish', { kind: 'Primary', icon: 'upload' })]);
-S.docTabs = () => row({ name: 'Document tabs', w: 'fill', h: 'size/tab', fill: 'bg/app', stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [K.tab('Ideas in motion', true, 'file-code'), K.tab('Untitled-2', false, 'file-code'), K.ibtn('plus')]);
+S.docTabs = () => row({ name: 'Document tabs', w: 'fill', h: 'size/tab', fill: 'bg/app', stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [K.tab('Ideas in motion', true, 'document'), K.tab('Untitled-2', false, 'document'), K.ibtn('plus')]);
 S.statusBar = () => row({ name: 'Status bar', w: 'fill', h: 'size/status', pad: [0, 10], gap: 'gap/section', fill: 'bg/panel', stroke: 'border/subtle', sides: [1, 0, 0, 0] },
   [K.small('Selection tool', 'text/secondary'), K.small('960 × 600 · 24 fps'), spacer(), K.small('HTML5 · JavaScript'), K.small('Saved')]);
 S.layerRow = (name, color, sel) => row({ name: 'Layer row', w: 'fill', h: 'size/layer-row', pad: [0, 6, 0, 8], gap: 4, fill: sel ? 'timeline/row-selected' : null, stroke: 'timeline/line', sides: [0, 0, 1, 0] },
@@ -34,7 +34,7 @@ S.timeline = o => {
   markGrow(frames, true, true);
   const body = row({ name: 'Timeline body', w: 'fill', align: 'MIN', clip: true }, [layers, frames]); markGrow(body, true, true);
   const head = row({ name: 'Dock tabs', w: 'fill', h: 'size/tab', pad: [0, 4, 0, 0], stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [K.tab('Timeline', true, 'film'), K.tab('Output', false), K.tab('Compiler errors', false), spacer(), K.ibtn('more')]);
-  return col({ name: 'Panel / Timeline', w: o.w || 'fill', h: 'height/bottom-dock', fill: 'bg/panel', stroke: 'border/subtle', sides: [1, 0, 0, 0], clip: true }, [head, ctl, body]);
+  return col({ name: 'Panel / Timeline', w: o.w || 'fill', h: o.h || 'height/bottom-dock', fill: 'bg/panel', stroke: 'border/subtle', sides: [1, 0, 0, 0], clip: true }, [head, ctl, body]);
 };
 S.stageArt = () => {
   const f = figma.createFrame(); f.name = 'Stage'; f.resize(720, 450); f.fills = [rawPaint('#141926')]; f.clipsContent = true;
@@ -55,16 +55,25 @@ S.shell = () => {
   const root = col({ name: 'Editor window', w: 'width/window', h: 'height/window', fill: 'bg/app', stroke: 'border/default', clip: true }, [S.menuBar(), S.docTabs(), mid, S.timeline(), S.statusBar()]);
   return { root: root, stage: stage };
 };
+// Default Fit reserves both floating control bands. Explicit zoom examples keep their artwork size.
+S.fitStageArt = (W, H, R) => {
+  const margin = Math.max(R + 12 + NF3_DENSITY['size/control'][0], 14 + NF3_DENSITY['size/stage-bar'][0]) + 4;
+  const factor = Math.min(1, (W - 60) / 720, (H - margin * 2) / 450);
+  return factor > 0 && factor < 1 ? SC.art(factor) : S.stageArt();
+};
 S.shellChrome = stage => {
   const W = stage.width, H = stage.height, R = 18;
   const top = abs(stage, rect(W, R, 'bg/panel', { name: 'Ruler top', stroke: 'border/subtle' }), 0, 0, { horizontal: 'STRETCH', vertical: 'MIN' });
   top.setBoundVariable('height', V('size/stage-ruler'));
   const left = abs(stage, rect(R, H, 'bg/panel', { name: 'Ruler left', stroke: 'border/subtle' }), 0, 0, { horizontal: 'MIN', vertical: 'STRETCH' });
   left.setBoundVariable('width', V('size/stage-ruler'));
-  abs(stage, S.stageArt(), Math.round((W - 720) / 2) + 9, Math.round((H - 450) / 2) + 9, { horizontal: 'CENTER', vertical: 'CENTER' });
-  const rail = S.toolsPalette(1); abs(stage, rail, R + 12, R + 6);
+  const art = S.fitStageArt(W, H, R);
+  abs(stage, art, Math.round((W - art.width) / 2), Math.round((H - art.height) / 2), { horizontal: 'CENTER', vertical: 'CENTER' });
+  const rail = SC.fitTools(1, H - R - 10); abs(stage, rail, R + 12, R + 6);
   abs(stage, S.scenePill(), R + 12 + (rail.width > 200 ? 40 : rail.width) + 12, R + 12);
-  const bar = S.stageToolbar(); abs(stage, bar, W - bar.width - 14, H - bar.height - 14, { horizontal: 'MAX', vertical: 'MAX' });
+  const bar = S.stageToolbar();
+  bar.children.find(n => n.name === 'Zoom').children[0].characters = Math.round(100 * art.width / 960) + '%';
+  abs(stage, bar, W - bar.width - 14, H - bar.height - 14, { horizontal: 'MAX', vertical: 'MAX' });
 };
 S.studio = () => {
   const bar = row({ name: 'Studio toolbar', w: 'fill', h: 'size/timeline-controls', pad: [0, 'pad/panel'], gap: 'gap/control', stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [

@@ -1,6 +1,6 @@
 """Files, objects, panels, status, view, colour, timeline."""
 import math
-from kit import icon, FREE
+from kit import icon, FREE, COLOR, fmt
 
 
 # ── basic shapes ─────────────────────────────────────────────────────────────────────────────────
@@ -94,16 +94,25 @@ def _(g):
     g.poly([(10.5, 2.5), (13.5, 2.5), (13.5, 13.5), (10.5, 13.5)])
 
 
+def _onion(g, solid):
+    # The standard view fills just the intersection of the two frames.
+    with g.native():
+        c = g.s / 2
+        d, r = {12: (1.75, 3), 16: (2.5, 4), 20: (3, 5)}[g.s]
+        g.circle(c - d, c, r)
+        g.circle(c + d, c, r)
+        if solid:
+            a = math.degrees(math.acos(d / r))
+            g.path([('A', c - d, c, r, -a, a),
+                    ('A', c + d, c, r, 180 - a, 180 + a)], fill=True)
+
+
 @icon('onion')
-def _(g):
-    g.circle(5.5, 8, 3.5)
-    g.circle(10.5, 8, 3.5)
+def _(g): _onion(g, True)
 
 
 @icon('onionoutline')
-def _(g):
-    g.dash_arc(5.5, 8, 3.5, 6, 0, 26)
-    g.circle(10.5, 8, 3.5)
+def _(g): _onion(g, False)
 
 
 @icon('editmulti')
@@ -154,50 +163,73 @@ def _(g):
     g.dot(13, 3, 1.5)
 
 
-def _guide_arc(g, cx, cy, r):
-    for a0, a1 in ((196, 232), (252, 288), (308, 344)):
-        g.arc(cx, cy, r, a0, a1)
+def _guide_arc(g, add):
+    # Use the same endpoint line and replace the right endpoint with a plus.
+    with g.native():
+        if g.s == 12:
+            cx, y, r, dot, arm = 6, 7.5, 3.5, 1, 1.5
+        else:
+            cx, y, r, dot, arm = (7.5 if add else 8), 9.5, 5, 1.5, 2
+        for a0, a1 in ((223, 240), (260, 280), (300, 317)):
+            g.arc(cx, y, r, a0, a1)
+        g.dot(cx - r, y, dot)
+        if add:
+            g.plus(cx + r, y, arm)
+        else:
+            g.dot(cx + r, y, dot)
 
 
 @icon('motionguide')
-def _(g):
-    _guide_arc(g, 8, 11, 5)
-    g.dot(3, 11, 1.5)
-    g.dot(13, 11, 1.5)
+def _(g): _guide_arc(g, False)
 
 
 @icon('guideplus')
-def _(g):
-    _guide_arc(g, 6.5, 9, 4)
-    g.dot(2.5, 9, 1.25)
-    g.plus(11.5, 11.5, 2.5)
+def _(g): _guide_arc(g, True)
 
 
 @icon('scene')
 def _(g):
-    g.rect(2.5, 5.5, 13.5, 13.5, 1)
-    g.line(2.5, 8.5, 13.5, 8.5)
-    g.line(5, 8.5, 7, 5.5)
-    g.line(9, 8.5, 11, 5.5)
+    g.rect(2.5, 3.5, 13.5, 12.5, 1)
+    g.line(2.5, 6.5, 13.5, 6.5)
+    g.line(5, 6.5, 7, 3.5)
+    g.line(9, 6.5, 11, 3.5)
 
 
 # ── layers and files ─────────────────────────────────────────────────────────────────────────────
 PAGE = [(4.5, 2.5), (9.5, 2.5), (12.5, 5.5), (12.5, 13.5), (4.5, 13.5)]
 
 
-def _page(g):
+def _page(g, small_fold=False):
+    if small_fold and g.s == 12:
+        with g.native():
+            g.poly([(3.5, 1.5), (7.5, 1.5), (9.5, 3.5), (9.5, 10.5), (3.5, 10.5)], close=True)
+            g.poly([(7.5, 1.5), (7.5, 3.5), (9.5, 3.5)])
+        return
     g.axis(8.5, 8)
     g.poly(PAGE, close=True)
     g.poly([(9.5, 2.5), (9.5, 5.5), (12.5, 5.5)])
 
 
+def _plane(g, cy):
+    with g.at(None, cy):
+        g.poly([(8, cy - 3.5), (14, cy), (8, cy + 3.5), (2, cy)], close=True)
+
+
 @icon('layer')
-def _(g): _page(g)
+def _(g): _plane(g, 8)
+
+
+@icon('document')
+def _(g): _page(g, small_fold=True)
 
 
 @icon('new-file')
 def _(g):
-    _page(g)
+    _page(g, small_fold=True)
+    if g.s == 12:
+        with g.native():
+            g.plus(6.5, 7.5, 1)
+        return
     g.plus(8.5, 9.5, 2)
 
 
@@ -222,9 +254,13 @@ def _(g):
 
 @icon('layerplus')
 def _(g):
-    g.axis(8.5, 8.5)
-    g.poly([(7.5, 13.5), (3.5, 13.5), (3.5, 2.5), (8.5, 2.5), (11.5, 5.5), (11.5, 7.5)])
-    g.plus(11.5, 11.5, 2.5)
+    if g.s == 12:
+        with g.native():
+            g.poly([(5.5, 1.5), (9.5, 4), (5.5, 6.5), (1.5, 4)], close=True)
+            g.plus(8.5, 8.5, 1.5)
+        return
+    _plane(g, 6)
+    g.plus(12.5, 11.5, 2)
 
 
 @icon('layers')
@@ -358,8 +394,10 @@ def _(g):
 
 @icon('callstack')
 def _(g):
-    for t in (2.5, 6.5, 10.5):                    # three stack frames
-        g.rect(3.5, t, 12.5, t + 3, 1.5)
+    # Three rows in a single stack. Share each divider instead of doubling up adjacent outlines.
+    g.rect(3.5, 2.5, 12.5, 13.5, 1)
+    for y in (6.5, 9.5):
+        g.line(3.5, y, 12.5, y)
 
 
 @icon('tree')
@@ -525,11 +563,14 @@ def _(g):
 
 @icon('colorwheel')
 def _(g):
-    _badge(g)
-    g.line(8.5, 8.5, 8.5, 2.5)
-    c, s = 6 * math.cos(math.radians(30)), 6 * math.sin(math.radians(30))
-    g.line(8.5, 8.5, 8.5 - c, 8.5 + s)
-    g.line(8.5, 8.5, 8.5 + c, 8.5 + s)
+    # Six separate hue sectors. The radial seams remain open on the small wheel.
+    with g.native():
+        c = g.s / 2
+        outer, inner = (5, 2.5) if g.s == 12 else (6.5, 3.5)
+        for i in range(6):
+            a = i * 60
+            g.path([('A', c, c, outer, a - 25, a + 25),
+                    ('A', c, c, inner, a + 20, a - 20)], fill=True)
 
 
 @icon('target')
@@ -612,12 +653,16 @@ def _(g):
 
 @icon('find-replace')
 def _(g):
-    g.axis(6.5, 8.5)
-    g.circle(6.5, 8.5, 4)
-    d = 4 * math.cos(math.radians(45))
-    g.line(6.5 + d, 8.5 + d, 12.5, 14.5)
-    g.corner(13.5, 2.5, -1, 1, 3)
-    g.line(13.5, 2.5, 10.75, 5.25)
+    # Substitution: an outlined source, a filled replacement and a bent transfer arrow.
+    with g.native():
+        c, radius, offset, arm = (3.5, 1.5, 2, 1) if g.s == 12 else (4.5, 2.5, 3, 1.75)
+        far = g.s - c
+        g.circle(c, c, radius)
+        g.rect(far - radius, far - radius, far + radius, far + radius, 0.75, fill=True)
+        g.path([('M', far - offset, c), ('A', far - 1, c + 1, 1, 270, 360), ('L', far, c + offset)])
+        g.chevron(far, c + offset, 'd', arm)
+        g.path([('M', c + offset, far), ('A', c + 1, far - 1, 1, 90, 180), ('L', c, far - offset)])
+        g.chevron(c, far - offset, 'u', arm)
 
 
 @icon('fit')
@@ -660,6 +705,12 @@ def _(g):
 
 @icon('guides')
 def _(g):
+    if g.s == 12:
+        with g.native():
+            g.plus(3.5, 8.5, 2)
+            g.dashes(3.5, 1.5, 3.5, 4.5, 2)
+            g.dashes(7.5, 8.5, 10.5, 8.5, 2)
+        return
     # Two guides crossing: a solid cross where they meet, even dashes running away from it.
     g.plus(5.5, 10.5, 2)
     g.line(5.5, 2.5, 5.5, 3.5)
@@ -676,8 +727,12 @@ def _magnet(g, x0, x1, top, cy):
 
 @icon('snap-grid')
 def _(g):
-    g.line(2.5, 5.5, 8.5, 5.5)
-    g.line(5.5, 2.5, 5.5, 8.5)
+    if g.s == 12:
+        with g.native():
+            g.plus(3.5, 3.5, 2)
+            _magnet(g, 6.5, 10.5, 6.5, 8.5)
+        return
+    g.plus(5.5, 5.5, 3)
     _magnet(g, 8.5, 13.5, 8.5, 11)
 
 
@@ -731,7 +786,21 @@ def _sun(g, core, fill):
 
 
 @icon('settings')
-def _(g): _sun(g, 2.5, False)
+def _(g):
+    # A continuous toothed ring with a clear central bore, distinct from luminance rays.
+    with g.native():
+        c = g.s / 2
+        outer, root, bore = {12: (4.5, 3.45, 1.5), 16: (6.5, 5, 2.25), 20: (7.75, 6, 2.75)}[g.s]
+        points = []
+        teeth = 8
+        for i in range(teeth):
+            a = math.tau * i / teeth
+            for phase, r in ((-0.27, root), (-0.17, outer), (0.17, outer), (0.27, root)):
+                t = phase * math.tau / teeth
+                x, y = r * math.tan(t), -r
+                points.append((c + x * math.cos(a) - y * math.sin(a), c + x * math.sin(a) + y * math.cos(a)))
+        g.poly(points, close=True)
+        g.circle(c, c, bore)
 
 
 @icon('mask-luma')
@@ -821,9 +890,11 @@ def _(g):
 
 @icon('pressure')
 def _(g):
-    g.line(2.5, 13.5, 13.5, 13.5)
-    with g.rotate(45, 8, 6.5):
-        g.poly([(6.5, 1), (9.5, 1), (9.5, 8), (8, 11), (6.5, 8)], close=True)
+    # The footprint tapers from light contact to the width of the loaded nib.
+    with g.rotate(25, 8, 6.5):
+        g.poly([(6.5, 2), (9.5, 2), (9.5, 8), (8, 11), (6.5, 8)], close=True)
+    g.path([('M', 2, 14), ('C', 5, 13, 9.5, 11, 12.5, 11),
+            ('A', 12.5, 12.5, 1.5, 270, 450)], fill=True)
 
 
 @icon('fold-closed')
@@ -900,7 +971,14 @@ def _(g):
 
 
 @icon('gradient')
-def _(g): g.rect(3, 3, 13, 13, fill=True)
+def _(g):
+    # Tint the entire ramp with the current icon colour, varying only its alpha.
+    g.rect(2.5, 2.5, 13.5, 13.5, 1)
+    gid = 'nf_gradient_%d' % g.s
+    g.raw('<path d="%s" fill="url(#%s)"/>' % (g.strokes[0], gid))
+    g.raw('<defs>\n<linearGradient id="%s" x1="%s" y1="0" x2="%s" y2="0" gradientUnits="userSpaceOnUse">\n'
+          '<stop stop-color="%s"/>\n<stop offset="1" stop-color="%s" stop-opacity="0.05"/>\n</linearGradient>\n</defs>'
+          % (gid, fmt(g.X(2.5)), fmt(g.X(13.5)), COLOR, COLOR))
 
 
 # ── sound and controls ───────────────────────────────────────────────────────────────────────────

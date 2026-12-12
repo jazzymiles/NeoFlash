@@ -2724,11 +2724,9 @@ mod appearance_tests {
         );
 
         // Edit Fill color hex in ColorField and confirm 1-Undo round-trip.
-        let fill_color_rect = collect_accesskit_bounds(&out, "Fill color")[0].0;
-        let hex_pt = egui::pos2(
-            fill_color_rect.center().x - 10.0,
-            fill_color_rect.center().y,
-        );
+        let hex_pt = collect_accesskit_bounds(&out, "Fill color hex")[0]
+            .0
+            .center();
         run_appearance_panel(&mut editor, &ctx, 0.3, click_point_events(hex_pt));
         let _ = run_appearance_panel(
             &mut editor,

@@ -89,7 +89,7 @@ S.prefPages = {
     S.group('Workspace'),
     K.formRow('On launch', [K.select('Open the example', { w: 'width/field-l' })]),
     K.formRow('Undo levels', [K.num('', '150', null, { w: 'width/field-s', stepper: true })]),
-    K.formRow('Autosave', [K.sw('Every', true), K.num('', '5', 'min', { w: 'width/field-s', stepper: true })]),
+    K.formRow('Autosave', [K.check('Every', true), K.num('', '5', 'min', { w: 'width/field-s', stepper: true })]),
     K.formRow('Tooltips', [K.check('Show shortcuts in tooltips', true)]),
     S.group('Selection'),
     K.formRow('Shift-select', [K.check('Add to the selection with Shift', true)]),
@@ -99,24 +99,32 @@ S.prefPages = {
     K.formRow('Anti-alias', [K.select('For readability', { w: 'width/field-l', state: 'Disabled' })]),
     K.formRow('Substitution', [K.select('Show warning', { w: 'width/field-l' })]),
     S.group('Behaviour'),
-    K.formRow('Fonts', [K.check('Embed used glyphs automatically', true, { state: 'Disabled' })]),
-    K.formRow('Editing', [K.check('Spell check', true, { state: 'Disabled' })]),
-    K.formRow('Vertical text', [K.check('Right-to-left flow', false, { state: 'Disabled' }), K.check('No kerning', true, { state: 'Disabled' })]),
+    K.formRow('Fonts', [K.check('Embed used glyphs automatically', false, { state: 'Disabled' })]),
+    K.formRow('Editing', [K.check('Spell check', false, { state: 'Disabled' })]),
+    K.formRow('Vertical text', [K.check('Right-to-left flow', false, { state: 'Disabled' }), K.check('No kerning', false, { state: 'Disabled' })]),
     K.formRow('Input method', [K.select('System default', { w: 'width/field-l', state: 'Disabled' })])],
 };
 S.preferences = pg => K.dialog('Preferences', { w: 'width/dialog-l', h: 'height/dialog-l' }, [S.dialogBody([
   S.side(S.PREFS.map(p => S.navRow(p[0], p[1], p[1] === pg))), S.page(S.prefPages[pg]())])],
   [K.btn('Reset to defaults', { kind: 'Ghost' }), spacer(), K.btn('Cancel'), K.btn('Save', { kind: 'Primary' })]);
+// Modifier examples adjacent to the two rail widths, shown separately from the active tool.
+S.brushModifiers = () => col({ name: 'Brush modifiers', gap: 'gap/row' }, [
+  K.caption('Brush options'),
+  row({ name: 'Brush size and shape', gap: 'gap/control' }, [K.ibtn('mod-brush-size'), K.t('Size'), K.ibtn('mod-brush-shape'), K.t('Shape')]),
+  K.caption('Paint mode'),
+].concat(['normal', 'paint-fills', 'paint-behind', 'paint-selection', 'paint-inside'].map((mode, i) =>
+  row({ name: 'Brush / ' + mode, gap: 'gap/inline' }, [K.ibtn('mod-brush-' + mode, { state: i ? 'Default' : 'Selected' }),
+    K.t(['Normal', 'Fills', 'Behind', 'Selection', 'Inside'][i])]))));
 async function nf3BuildB() {
   nf3MoreVars();
   const page = await nfMaster(), out = [];
   out.push(nfBoard(page, 'Dialog / Publish settings', 'One size for every target (width/dialog-xl × height/dialog-l). The target list, the Output row (field + “Browse…”) and the footer never move; a short page leaves empty space instead of shrinking the dialog. Profile actions (Duplicate, Import JSON, Export JSON) live in the ⋯ menu.',
     [row({ gap: 40, align: 'MIN' }, ['HTML5', 'Video (MP4)', 'SVG animation'].map(t => S.publish(t)))], { noteW: 1100 }));
-  out.push(nfBoard(page, 'Dialog / Preferences', 'One size for every category (width/dialog-l × height/dialog-l). Label column + controls at their natural width; checkboxes for options, a switch only for Autosave.',
+  out.push(nfBoard(page, 'Dialog / Preferences', 'Each category uses the same dialog size. Save applies the selected options, including the Autosave interval. Unavailable options stay unchecked and show “Not available yet” on hover.',
     [row({ gap: 40, align: 'MIN' }, ['General', 'Text'].map(p => S.preferences(p)))], { noteW: 1100 }));
   out.push(nfBoard(page, 'Panel / Properties — Movie clip', null, [S.propsMovieClip()]));
   out.push(nfBoard(page, 'Panel / Properties — Document, Used colours', 'R-106: one row per colour (swatch · #HEX with alpha · usage · select on stage), “Only on stage” in the section header, Replace as one bar, Import palette… in the ⋯ menu.', [S.propsDocument()], { noteW: 420 }));
-  out.push(nfBoard(page, 'Panel / Tools', 'Grip instead of a clipped title; ⋯ closes the tool grid; options block has a fixed size.', [row({ gap: 24, align: 'MIN' }, [S.toolsPalette(2), S.toolsPalette(1)])], { noteW: 420 }));
+  out.push(nfBoard(page, 'Panel / Tools', 'Grip instead of a clipped title; ⋯ closes the tool grid; options block has a fixed size.', [row({ gap: 24, align: 'MIN' }, [S.toolsPalette(2), S.toolsPalette(1), S.brushModifiers()])], { noteW: 420 }));
   nfArrange(page);
   return out.map(b => ({ id: b.id, name: b.name, w: Math.round(b.width), h: Math.round(b.height) }));
 }

@@ -1996,7 +1996,12 @@ impl Editor {
                 if source_active {
                     self.library_edit_form(ui, &folders);
                 }
-                if symbols.is_empty() && folders.is_empty() && query.is_empty() && !editing {
+                if symbols.is_empty()
+                    && folders.is_empty()
+                    && resource_count == 0
+                    && query.is_empty()
+                    && !editing
+                {
                     let import = nf::EmptyState {
                         icon: i20::SYMBOL,
                         title: "Library is empty",
@@ -3641,4 +3646,37 @@ pub(crate) fn tree_row(
         .depth(depth)
         .meta(meta)
         .show(ui)
+}
+
+#[test]
+fn library_empty_state_accounts_for_visible_resources_symbols_and_search() {
+    use neoflash_core::{Project, ResourceUnit};
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    let empty = |editor: &mut Editor| {
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| editor.library_browser(ui, None));
+        });
+        out.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Library is empty"),
+        )
+    };
+    assert!(empty(&mut editor));
+    editor
+        .project
+        .resources
+        .push(ResourceUnit::from_bytes("data", "data.txt", "text/plain", b"sample").unwrap());
+    assert!(!empty(&mut editor));
+    editor.project.resources.clear();
+    editor.library_panel.search = "absent".into();
+    assert!(!empty(&mut editor));
+    editor.library_panel.search.clear();
+    let mut symbol = editor.project.symbols[0].clone();
+    symbol.id = "test-symbol".into();
+    symbol.name = "Example".into();
+    symbol.timeline.layers[0].id = "test-layer".into();
+    editor.project.symbols.push(symbol);
+    assert!(!empty(&mut editor));
+    editor.library_panel.search = "absent".into();
+    assert!(!empty(&mut editor));
 }

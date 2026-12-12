@@ -46,12 +46,18 @@ SC.legend = () => {
   const tg = (node, s) => row({ name: 'Toggle', gap: 12, h: 'size/layer-row' }, [row({ name: 'Glyph', w: 16, h: 16, justify: 'CENTER' }, [node]), cap(s)]);
   const grid = Array.from({ length: 20 }, (x, i) => rect(12, 'fill', (i + 1) % 5 === 0 ? 'timeline/empty-5th' : 'timeline/empty', { name: 'Frame ' + (i + 1) }));
   const onion = row({ name: 'Onion range', w: 84, h: 16, justify: 'SPACE_BETWEEN', fill: 'timeline/onion', fillOpacity: 0.25 }, [rect(3, 'fill', 'timeline/onion'),
-    row({ name: 'Playhead head', pad: [0, 4], radius: 3, fill: 'timeline/playhead' }, [txt('8', 'Mono Small', 'text/on-accent')]), rect(3, 'fill', 'timeline/onion')]);
+    row({ name: 'Playhead head', pad: [0, 4], radius: 3, fill: 'timeline/playhead' }, [txt('8', 'Mono Small', 'timeline/marker-inverse')]), rect(3, 'fill', 'timeline/onion')]);
   markGrow(onion, false, true);
   const ruler = col({ name: 'Ruler sample', w: 240 }, [
     row({ name: 'Frame ruler', w: 'fill', h: 'size/timeline-ruler', pad: [0, 0, 0, 48], gap: 6, fill: 'bg/panel', stroke: 'border/subtle', sides: [0, 0, 1, 0], clip: true }, [onion, txt('1.21s', 'Mono Small', 'timeline/playhead')]),
     SC.frames([[20, 'static', { end: true }]])]);
   P2.playhead(ruler, 89.5);
+  // Clamp badges to the visible ruler while the stem remains halfway through frame 1.
+  const first = col({ name: 'First frame', w: 240 }, [
+    row({ name: 'Time chip', pad: [0, 4], radius: 3, stroke: 'timeline/playhead', fill: 'bg/panel' }, [txt('0.00s', 'Mono Small', 'timeline/playhead')]),
+    row({ name: 'Frame chip', minW: 20, justify: 'CENTER', radius: 4, fill: 'timeline/playhead' }, [txt('1', 'Mono Small', 'timeline/marker-inverse')]),
+    SC.frames([[20, 'static', { end: true }]])]);
+  P2.playhead(first.children[2], 5.5);
   const layers = col({ name: 'Layer types', gap: 'gap/row' }, [head('Layer types'),
     lr('Layer', {}, 'Normal layer'),
     lr('character', { icon: 'folderopen', chev: true }, 'Folder (expanded) — children indent'),
@@ -80,7 +86,9 @@ SC.legend = () => {
     fs([[20, 'static', { comment: 'loop' }]], 'Frame comment (green //)'),
     fs([[20, 'static', { anchor: 'home' }]], 'Anchor (named anchor)'),
     fs([], 'Folder row — a folder has no frames', { fill: 'timeline/folder' }),
-    item(ruler, 'Playhead with frame number; onion-skin range on the ruler')]);
+    fs([[9, 'selected', { label: 'intro' }], [11, 'selected', { comment: 'loop' }]], 'Label and comment in a selected range'),
+    item(first, 'First frame with seconds enabled'),
+    item(ruler, 'Frame number and onion-skin range on the ruler')]);
   return col({ name: 'Panel / Timeline — states legend', pad: 'pad/dialog', fill: 'bg/panel', stroke: 'border/subtle', radius: 'radius/panel' },
     [row({ name: 'Columns', gap: 48, align: 'MIN' }, [layers, frames])]);
 };

@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body{font:12px/1.55 Inter,system-ui;margin:16px;background:var(--figma-color-bg);color:var(--figma-color-text)}
+h2{font-size:15px; margin:0 0 8px}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}button{border:0;border-radius:6px;padding:8px 15px;font:inherit;color:var(--figma-color-text-onbrand);background:var(--figma-color-bg-brand)}button:disabled{opacity:.5}
+</style>
+<h2>NeoFlash 3.1</h2>
+<pre id="state">Checking local components…</pre>
+<button id="sync" disabled>Apply &amp; export</button>
+<script>
+const statusBox=document.getElementById('state'), apply=document.getElementById('sync');
+const send = message => parent.postMessage({pluginMessage:message},'*');
+apply.onclick=()=>{apply.disabled=true;send({type:'sync'})}
+onmessage=async e=>{
+ const m=e.data.pluginMessage;
+ if(!m)return;
+ if(m.type==='status'){statusBox.textContent=m.message;apply.disabled=!m.ready;return}
+ if(m.type==='save'){
+  try{
+   const r=await fetch('http://localhost:8765/'+m.path,{method:'POST',body:m.data});
+   if(!r.ok)throw Error('HTTP '+r.status);
+   send({type:'saved',id:m.id})
+  }catch(err){send({type:'failed',id:m.id,message:String(err)})}
+ }
+};
+</script>

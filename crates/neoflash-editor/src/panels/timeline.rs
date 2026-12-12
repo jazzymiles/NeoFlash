@@ -2322,14 +2322,10 @@ impl Editor {
                 .as_ref()
                 .filter(|range| range.layers.contains(&layer_id))
                 .map(|range| (range.start, range.end));
-            if let Some((start, end)) = selected {
-                tl::paint_span(
-                    &grid_rp,
-                    &ctx,
-                    geo.span(grid_row, start + 1, end + 1),
-                    SpanType::Selected,
-                    tinted,
-                );
+            let selection_rect =
+                selected.map(|(start, end)| geo.span(grid_row, start + 1, end + 1));
+            if let Some(span) = selection_rect {
+                tl::paint_span(&grid_rp, &ctx, span, SpanType::Selected, tinted);
             }
             // Frame view ▸ Preview: keyframe thumbnails under the markers (visible spans only).
             if preview {
@@ -2469,13 +2465,14 @@ impl Editor {
                             None => (FrameLabelKind::Label, key.label.as_str()),
                         },
                     };
-                    tl::paint_frame_label(
+                    tl::paint_frame_label_with_selection(
                         &rp,
                         &ctx,
                         geo.cell(row, start + 1),
                         kind,
                         text,
                         geo.frame_x(next + 1),
+                        selection_rect,
                     );
                 }
             }

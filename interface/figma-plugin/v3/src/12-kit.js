@@ -22,7 +22,7 @@ K.select = (value, o) => { o = o || {}; return inst('Select', { State: o.state |
 K.search = (ph, o) => { o = o || {}; return inst('Search', { State: o.state || 'Default', Value: ph, Clear: !!o.clear }, { w: o.w || 'fill' }); };
 K.check = (label, on, o) => { o = o || {}; return inst('Checkbox', { Value: on === true ? 'On' : on === 'mixed' ? 'Mixed' : 'Off', State: o.state || 'Default', Label: label || 'Option', 'Show label': !!label }, o); };
 K.radio = (label, on, o) => { o = o || {}; return inst('Radio', { Value: on ? 'On' : 'Off', State: o.state || 'Default', Label: label }, o); };
-K.sw = (label, on, o) => { o = o || {}; return inst('Switch', { Value: on ? 'On' : 'Off', State: o.state || 'Default', Label: label || 'Autosave', 'Show label': !!label }, o); };
+K.sw = (label, on, o) => { o = o || {}; return inst('Switch', { Value: on ? 'On' : 'Off', State: o.state || 'Default', Label: label || 'Snapping', 'Show label': !!label }, o); };
 K.slider = o => { o = o || {}; return inst('Slider', { State: o.state || 'Default' }, { w: o.w || 'fill' }); };
 K.seg = (labels, sel, o) => {
   o = o || {};
@@ -42,9 +42,15 @@ K.tip = (label, key) => inst('Tooltip', { Label: label, Shortcut: key || 'V', 'S
 K.msg = (text, tone, o) => inst('Inline Message', { Tone: tone || 'Info', Text: text }, { w: (o && o.w) || 'fill' });
 K.swatch = hex => { const i = inst('Swatch'); i.fills = [rawPaint(hex)]; return i; };
 K.progress = o => inst('Progress', null, { w: (o && o.w) || 'fill' });
+K.toolMaster = (name, size) => {
+  const role = name.replace('tool-', '');
+  if (role === 'gradient') return 'gradient-transform';
+  if (size === 16 || role.indexOf('color-') === 0) return role;
+  return 'tool-' + role;
+};
 K.tool = (name, state, flyout) => {
-  const c20 = iconReq(name.indexOf('tool-') === 0 || name.indexOf('color-') === 0 ? name : 'tool-' + name, 20);
-  const c16 = iconComp(name.replace('tool-', ''), 16) || c20;
+  const c20 = iconReq(K.toolMaster(name, 20), 20);
+  const c16 = iconReq(K.toolMaster(name, 16), 16);
   const i = inst('Tool Button', { State: state || 'Default', 'Icon 20': c20, 'Icon 16': c16, Flyout: !!flyout });
   const fg = state === 'Selected' ? 'accent/default' : state === 'Disabled' ? 'text/disabled' : 'text/secondary';
   const nested = i.children.filter(x => x.type === 'INSTANCE');

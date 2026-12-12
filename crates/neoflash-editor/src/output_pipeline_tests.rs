@@ -452,8 +452,7 @@ fn t310_severity_and_search_work_together_and_copy_copies_only_visible_lines() {
     assert_eq!(compiler_errors.len(), 1);
     assert!(compiler_errors[0].message.contains("heroClip"));
 
-    // NF2 Output dock composition check: Search + Copy + Clear header, no extra chrome controls,
-    // and real NF2 `Severity` colors painted on `LogLine` rows (`danger_default` & `warning_default`).
+    // Output keeps the Search, Copy and Clear header and diagnostic text roles on the field fill.
     let unfiltered_out = run_output_frame(&mut editor, &ctx, vec![]);
     assert!(
         find_accesskit_button_center(&unfiltered_out, "Copy output").is_some(),
@@ -463,20 +462,36 @@ fn t310_severity_and_search_work_together_and_copy_copies_only_visible_lines() {
         find_accesskit_button_center(&unfiltered_out, "Clear output").is_some(),
         "Clear output button preserved"
     );
-    let palette = neoflash_ui::palette(&ctx);
-    let has_colored_error = unfiltered_out.shapes.iter().any(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.job.text.contains("Undefined identifier") => t
-            .galley
-            .job
-            .sections
-            .iter()
-            .any(|sec| sec.format.color == palette.danger_default),
-        _ => false,
-    });
-    assert!(
-        has_colored_error,
-        "Error severity must map to nf::code::Severity::Error in nf::LogLine"
-    );
+    // Match the exact foreground/background pairs covered by the UI contrast tests.
+    for theme in neoflash_ui::Theme::ALL {
+        neoflash_ui::theme::apply_visuals(&ctx, theme);
+        let frame = run_output_frame(&mut editor, &ctx, vec![]);
+        let palette = theme.palette();
+        for (message, expected) in [
+            ("HTML5 exported", palette.text_primary),
+            ("Font 'Avenir'", palette.syntax_warning),
+            ("Undefined identifier", palette.syntax_error),
+        ] {
+            let text = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(message) => Some(t),
+                    _ => None,
+                })
+                .expect("visible Output row");
+            let color = text
+                .override_text_color
+                .unwrap_or(text.galley.job.sections[0].format.color);
+            assert_eq!(color, expected, "{theme:?} {message}");
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.fill == palette.bg_field && r.rect.contains(text.pos)
+                )),
+                "{theme:?} Output background"
+            );
+        }
+    }
 
     // Search query combining severity + source + text (`"error: source:compiler hero"`), then click Copy.
     set_output_filter_text(&editor, &ctx, "error: source:compiler hero");

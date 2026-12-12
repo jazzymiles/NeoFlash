@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- NF 3.1 gives Spray, Ink Bottle, Bind, Razor and Asset Warp distinct silhouettes. Document and New File now have separate icons, as do even spacing and applying a fixed gap. Cursor details stay visible over light and dark artwork.
+- Code and diagnostics are easier to read in all four themes. Keyboard focus follows the named control, long Output messages scroll smoothly, and Timeline labels and the first time badge stay legible.
+- Small windows keep scene controls clear of fitted artwork and collapse crowded nested panels. The Library recognises resource-only projects. Preferences preserve later Timeline choices and apply Autosave on Save.
+
 - Reopening sections in HTML5 sites uses less memory. Loaded movies no longer accumulate source-line padding or retain a chain of previous AS2 frame handlers.
 - AS2 `Sound.stop()` on an untargeted sound now stops other movie loops when switching sections. Clip-scoped and named stops keep unrelated audio playing. Movie volume persists across section changes. Attachments of the same bundled audio share a decoded buffer.
 - HTML5 playback up to 60 fps now shows each timeline step before advancing again after a stall. Large scenes reuse unchanged vector artwork across frames. Slow devices can still take longer to play a movie.

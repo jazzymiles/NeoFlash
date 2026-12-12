@@ -30,7 +30,7 @@ S.propsMovieClip = () => K.panel('Properties', { tabs: ['Properties', 'Transform
   K.section('Filters', false),
 ]);
 S.propsDocument = () => K.panel('Properties', { tabs: ['Properties', 'Transform'] }, [
-  S.typeHeader('file-code', 'Document', 'Ideas in motion'),
+  S.typeHeader('document', 'Document', 'Ideas in motion'),
   K.section('Document'),
   K.body([K.pair(K.num('W', '960', 'px'), K.num('H', '600', 'px')), K.pair(K.num('FPS', '24'), row({ name: 'Stage colour', gap: 'gap/control', w: 'fill' }, [K.swatch('#141926'), K.field('#', '141926')]))]),
   K.section('Publish'),

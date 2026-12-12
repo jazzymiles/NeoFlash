@@ -41,6 +41,19 @@ pub(crate) enum EraserMode {
     Inside,
 }
 
+impl EraserMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::StrokeSegments => "Erase normal",
+            Self::Fills => "Erase fills",
+            Self::Strokes => "Erase lines",
+            Self::SelectedFills => "Erase selected fills",
+            Self::Inside => "Erase inside",
+            Self::Objects => "Erase whole objects",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum EraserShape {
     #[default]
@@ -88,7 +101,7 @@ pub(crate) enum GapCloseMode {
 }
 
 impl GapCloseMode {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::None => "Don’t close gaps",
             Self::Small => "Close small gaps",

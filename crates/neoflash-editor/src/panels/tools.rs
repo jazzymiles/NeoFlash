@@ -21,17 +21,9 @@ use crate::{ui_icons::Icon, workspace::PanelId};
 use eframe::egui::{self, Key, Rect, Vec2};
 use neoflash_ui::components::{self as nf, menu::menu_style};
 use neoflash_ui::icons::i20;
-use neoflash_ui::metrics;
+use neoflash_ui::metrics::{self, tool_gap, tools_pad};
 use neoflash_ui::tokens::space;
 
-/// Gap between tool cells (`gap/tool`).
-fn tool_gap() -> f32 {
-    metrics::density().pick(2.0, 2.0, 1.0)
-}
-/// Padding around every block of the palette (`pad/tools`).
-fn tools_pad() -> f32 {
-    metrics::density().pick(6.0, 6.0, 5.0)
-}
 /// Line between two blocks.
 const DIVIDER: f32 = 1.0;
 /// Height of the "⋯" bar under a tools grid whose rows are full, and its glyph size.
@@ -1155,6 +1147,7 @@ impl Editor {
                 if ui
                     .add(
                         nf::MenuItem::new(label)
+                            .icon(ToolModifierGlyph::BrushMode(mode).master())
                             .checked(self.authoring_tools.brush_paint_mode == mode),
                     )
                     .clicked()
@@ -1274,14 +1267,17 @@ impl Editor {
         let mut chosen = None;
         let keep = rail_popover(ui, response.rect, |ui| {
             ui.set_width(metrics::menu_width());
-            for (mode, label) in [
-                (GapCloseMode::None, "Don’t close gaps"),
-                (GapCloseMode::Small, "Close small gaps"),
-                (GapCloseMode::Medium, "Close medium gaps"),
-                (GapCloseMode::Large, "Close large gaps"),
+            for mode in [
+                GapCloseMode::None,
+                GapCloseMode::Small,
+                GapCloseMode::Medium,
+                GapCloseMode::Large,
             ] {
                 if ui
-                    .add(nf::MenuItem::new(label).checked(self.authoring_tools.gap_close == mode))
+                    .add(
+                        nf::MenuItem::new(mode.label())
+                            .checked(self.authoring_tools.gap_close == mode),
+                    )
                     .clicked()
                 {
                     chosen = Some(mode);
@@ -1318,16 +1314,19 @@ impl Editor {
         let mut chosen = None;
         let keep = rail_popover(ui, response.rect, |ui| {
             ui.set_width(metrics::menu_width());
-            for (mode, label) in [
-                (EraserMode::StrokeSegments, "Erase normal"),
-                (EraserMode::Fills, "Erase fills"),
-                (EraserMode::Strokes, "Erase lines"),
-                (EraserMode::SelectedFills, "Erase selected fills"),
-                (EraserMode::Inside, "Erase inside"),
-                (EraserMode::Objects, "Erase whole objects"),
+            for mode in [
+                EraserMode::StrokeSegments,
+                EraserMode::Fills,
+                EraserMode::Strokes,
+                EraserMode::SelectedFills,
+                EraserMode::Inside,
+                EraserMode::Objects,
             ] {
                 if ui
-                    .add(nf::MenuItem::new(label).checked(self.authoring_tools.eraser_mode == mode))
+                    .add(
+                        nf::MenuItem::new(mode.label())
+                            .checked(self.authoring_tools.eraser_mode == mode),
+                    )
                     .clicked()
                 {
                     chosen = Some(mode);

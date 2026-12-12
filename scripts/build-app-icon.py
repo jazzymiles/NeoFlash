@@ -16,7 +16,8 @@ Outputs (committed, regenerate with `python3 scripts/build-app-icon.py`):
 * `NeoFlash.icon/` Icon Composer document with a dark-appearance specialization, compiled by `actool` into
   `Assets.car` at packaging time so macOS 26+ shows the dark/tinted variants;
 * `windows/NeoFlash.ico` (16-256) and MSIX logos `windows/{Square44x44Logo,Square150x150Logo,StoreLogo}.png`;
-* `window-icon.png` (256, light) used by the editor window on Windows/Linux and for unbundled macOS runs.
+* `window-icon.png` (256, light) used by Linux and unbundled macOS runs.
+* `windows/window-icon.png` shares the 256 px artwork and insets of the Windows ICO.
 
 Dependency-free: rasterises analytically (signed distances, one coverage sample per pixel) and writes PNG with zlib.
 """
@@ -268,6 +269,7 @@ def main() -> int:
     win.mkdir()
     ico = [(s, png_bytes(s, render(s, LIGHT, "windows"))) for s in (16, 24, 32, 48, 64, 128, 256)]
     (win / "NeoFlash.ico").write_bytes(ico_bytes(ico))
+    (win / "window-icon.png").write_bytes(dict(ico)[256])
     for file_name, size in (("Square44x44Logo.png", 44), ("Square150x150Logo.png", 150), ("StoreLogo.png", 50)):
         (win / file_name).write_bytes(png_bytes(size, render(size, LIGHT, "windows")))
     print("windows: NeoFlash.ico + MSIX logos")

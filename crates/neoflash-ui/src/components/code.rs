@@ -912,16 +912,16 @@ pub fn script_status(
     problems: Option<(usize, usize)>,
 ) -> Response {
     let p = &syntax_palette(ui.ctx());
-    let dim = p.text_tertiary;
+    // The final status width determines hover. Resolve the dim text colour after layout.
     let lines_str = if lines == 1 {
         "1 line".to_owned()
     } else {
         format!("{lines} lines")
     };
     let full_pos_label = format!("Line {line}, Col {column}  ·  {lines_str}");
-    let sep_galley = problems.map(|_| galley(ui, "·", TextStyle::Mono, dim));
+    let sep_galley = problems.map(|_| galley(ui, "·", TextStyle::Mono, Color32::PLACEHOLDER));
     let no_errors_galley = problems.and_then(|(e, w)| {
-        (e == 0 && w == 0).then(|| galley(ui, "No errors", TextStyle::Mono, dim))
+        (e == 0 && w == 0).then(|| galley(ui, "No errors", TextStyle::Mono, Color32::PLACEHOLDER))
     });
     let err_galley = problems.and_then(|(e, _)| {
         (e > 0).then(|| {
@@ -981,7 +981,7 @@ pub fn script_status(
     ];
     let mut pos_galley: Option<std::sync::Arc<egui::Galley>> = None;
     for candidate in &candidates {
-        let g = galley(ui, candidate, TextStyle::Mono, dim);
+        let g = galley(ui, candidate, TextStyle::Mono, Color32::PLACEHOLDER);
         if g.size().x + sep_and_problems_w <= max_w + 0.5 {
             pos_galley = Some(g);
             break;
@@ -994,7 +994,7 @@ pub fn script_status(
                 ui,
                 &candidates[2],
                 TextStyle::Mono,
-                dim,
+                Color32::PLACEHOLDER,
                 pos_budget,
             ));
         } else if problems.is_none() {
@@ -1002,7 +1002,7 @@ pub fn script_status(
                 ui,
                 &candidates[2],
                 TextStyle::Mono,
-                dim,
+                Color32::PLACEHOLDER,
                 max_w.max(1.0),
             ));
         }
@@ -1022,9 +1022,12 @@ pub fn script_status(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(alloc_w, h), Sense::click());
     let has_problems = problems.is_some_and(|(e, w)| e > 0 || w > 0);
     let s = State::of(ui, &response);
-    if has_problems && s.hovered {
+    let dim = if has_problems && s.hovered {
         ui.painter().rect_filled(rect, cr(radius::sm()), p.bg_hover);
-    }
+        p.text_secondary
+    } else {
+        p.text_tertiary
+    };
 
     let mut x = rect.left();
     if let Some(pg) = pos_galley {
@@ -1149,8 +1152,16 @@ impl Widget for CompilerMessage<'_> {
         );
         job.wrap.max_width = text_w;
         let message = ui.fonts_mut(|f| f.layout_job(job));
+        // In Mid Neutral Gray secondary text on the warning row falls below 4.5:1.
+        let location_color = if self.severity == Severity::Warning
+            && Theme::current(ui.ctx()) == Theme::MidNeutralGray
+        {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
         let location = (!self.location.is_empty())
-            .then(|| galley(ui, self.location, TextStyle::Small, p.text_secondary));
+            .then(|| galley(ui, self.location, TextStyle::Small, location_color));
         let h = space::s2() * 2.0
             + message.size().y
             + location.as_ref().map_or(0.0, |g| g.size().y + 2.0);
@@ -1188,7 +1199,7 @@ impl Widget for CompilerMessage<'_> {
             ui.painter().galley(
                 egui::pos2(x, rect.top() + space::s2() + message_h + 2.0),
                 g,
-                p.text_secondary,
+                location_color,
             );
         }
         let chev = Rect::from_center_size(
@@ -1226,9 +1237,21 @@ pub struct LogLine<'a> {
     pub text: &'a str,
 }
 
-impl Widget for LogLine<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let p = palette(ui.ctx());
+struct LogLineLayout {
+    size: egui::Vec2,
+    text_x: f32,
+    time: Option<std::sync::Arc<egui::Galley>>,
+    text: std::sync::Arc<egui::Galley>,
+    color: Color32,
+}
+
+impl LogLine<'_> {
+    /// Full wrapped height at the current available width, including the row padding.
+    pub fn height(&self, ui: &Ui) -> f32 {
+        self.layout(ui, palette(ui.ctx())).size.y
+    }
+
+    fn layout(&self, ui: &Ui, p: &Palette) -> LogLineLayout {
         let width = ui.available_width();
         let color = match self.severity {
             Severity::Info => p.text_primary,
@@ -1247,11 +1270,23 @@ impl Widget for LogLine<'_> {
         job.wrap.max_width = (width - x0 - space::s2()).max(40.0);
         let text = ui.fonts_mut(|f| f.layout_job(job));
         let line_h = TextStyle::Mono.spec().line_height;
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(width, text.size().y.max(line_h) + space::s1()),
-            Sense::hover(),
-        );
+        LogLineLayout {
+            size: egui::vec2(width, text.size().y.max(line_h) + space::s1()),
+            text_x: x0,
+            time,
+            text,
+            color,
+        }
+    }
+}
+
+impl Widget for LogLine<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let p = palette(ui.ctx());
+        let layout = self.layout(ui, p);
+        let (rect, response) = ui.allocate_exact_size(layout.size, Sense::hover());
         let top = rect.top() + space::s1() / 2.0;
+        let line_h = TextStyle::Mono.spec().line_height;
         let icon = Rect::from_center_size(
             egui::pos2(rect.left() + space::s2() + 8.0, top + line_h / 2.0),
             egui::vec2(16.0, 16.0),
@@ -1263,15 +1298,18 @@ impl Widget for LogLine<'_> {
             self.severity.icon(),
             self.severity.color(p),
         );
-        if let Some(g) = time {
+        if let Some(g) = layout.time {
             ui.painter().galley(
                 egui::pos2(icon.right() + space::s2(), top),
                 g,
                 p.text_tertiary,
             );
         }
-        ui.painter()
-            .galley(egui::pos2(rect.left() + x0, top), text, color);
+        ui.painter().galley(
+            egui::pos2(rect.left() + layout.text_x, top),
+            layout.text,
+            layout.color,
+        );
         let label = if self.time.is_empty() {
             format!("{}: {}", self.severity.label(), self.text)
         } else {

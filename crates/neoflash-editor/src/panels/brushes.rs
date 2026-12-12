@@ -7,7 +7,7 @@ use crate::{
 use eframe::egui::{self, Color32};
 use neoflash_ui::{
     components as nf,
-    icons::{i16, i20},
+    icons::i16,
     tokens::{TextStyle, space},
     typography::rich,
 };
@@ -243,7 +243,7 @@ impl Editor {
     }
     pub(crate) fn brush_tool_contents(&mut self, ui: &mut egui::Ui) {
         ui.add(nf::CompactTypeHeader {
-            icon: i20::TOOL_BRUSH,
+            icon: i16::BRUSH,
             title: "Brush tool",
             subtitle: "Paints fills · B",
         });
@@ -357,7 +357,7 @@ impl Editor {
     }
     pub(crate) fn pencil_tool_contents(&mut self, ui: &mut egui::Ui) {
         ui.add(nf::CompactTypeHeader {
-            icon: i20::TOOL_PENCIL,
+            icon: i16::PENCIL,
             title: "Pencil tool",
             subtitle: "Draws strokes · Y",
         });

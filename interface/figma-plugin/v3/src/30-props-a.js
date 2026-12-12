@@ -33,9 +33,17 @@ P1.character = tlf => [K.select('Inter'), K.line([K.select('Regular'), K.btn('Em
   K.select('Anti-alias for readability'),
   K.line([P1.igroup(['text-underline', 'text-strikethrough', 'superscript', 'subscript'], -1), spacer(), K.check('Auto kern', true)]),
 ].concat(tlf ? [K.select('Auto', { label: 'Glyph rotation' })] : []);
+P1.orientationStates = () => col({ name: 'Text orientation', gap: 'gap/row' }, [
+  K.caption('Text orientation'),
+  ...['Horizontal', 'Vertical, Left to Right', 'Vertical, Right to Left'].map((label, i) =>
+    row({ name: label, gap: 'gap/inline' }, [
+      K.ibtn(['text-orientation-horizontal', 'text-orientation-vertical-ltr', 'text-orientation-vertical-rtl'][i], { state: i ? 'Selected' : 'Default' }),
+      K.t(label)])),
+]);
+P1.textField = (ic, field) => row({ name: ic, w: 'fill', gap: 'gap/tool' }, [icon(ic), field]);
 P1.propsText = tlf => P1.panel([
   S.typeHeader('text', 'Text', tlf ? 'Text box · TLF' : 'Simple text'),
-  K.body(tlf ? [K.pair(K.select('TLF Text (CS5)'), K.select('Editable')), K.pair(K.select('Horizontal'), K.select('LTR'))] : [K.check('Use text box', false)]),
+  K.body(tlf ? [K.line([K.select('TLF Text (CS5)'), K.select('Editable'), K.ibtn('text-orientation-horizontal')])] : [K.check('Use text box', false)]),
 ].concat(P1.pos('141.50', '137.85', '303.10', '151.20', [K.pair(K.num('Scale X', '100', '%'), K.num('Scale Y', '100', '%')), K.pair(K.num('Rotation', '0', '°'), K.num('Skew', '0', '°'))]), [
   K.section('Character'), K.body(P1.character(tlf)),
 ], tlf ? [
@@ -44,16 +52,18 @@ P1.propsText = tlf => P1.panel([
     K.select('Proportional', { label: 'Digit width' }), K.select('Common', { label: 'Ligatures' }),
     K.pair(K.num('Baseline', '0', 'px'), K.select('en-US', { label: 'Locale' }))]),
   K.section('Paragraph'),
-  K.body([K.line([P1.igroup(['talign-left', 'talign-center', 'talign-right', 'talign-justify', 'talign-justify-all'], 0), K.num('Indent', '0', 'px')]),
+  K.body([K.line([P1.igroup(['talign-left', 'talign-center', 'talign-right', 'talign-justify', 'talign-justify-all'], 0),
+    K.ibtn('text-bullets'), P1.igroup(['text-direction-ltr', 'text-direction-rtl'], 0)]),
+    K.pair(K.num('Indent', '0', 'px'), spacer()),
     K.pair(K.num('Left', '0', 'px'), K.num('Right', '0', 'px')),
     K.pair(K.num('Before', '0', 'pt'), K.num('After', '0', 'pt')),
     K.select('Inter-word', { label: 'Text justify' })]),
   K.section('Container and flow'),
-  K.body([K.select('Multiline', { label: 'Behavior' }), K.select('Top', { label: 'Vertical' }),
-    K.pair(K.num('Columns', '2'), K.num('Gutter', '20', 'px')),
+  K.body([K.select('Multiline', { label: 'Behavior' }), P1.labelled('Vertical', P1.igroup(['text-valign-top', 'text-valign-center', 'text-valign-bottom', 'text-valign-justify'], 0)),
+    K.pair(P1.textField('text-columns', K.num('Columns', '2')), P1.textField('text-gutter', K.num('Gutter', '20', 'px'))),
     K.pair(K.num('Padding L', '2', 'px'), K.num('Padding R', '2', 'px')),
     K.pair(K.num('Padding T', '2', 'px'), K.num('Padding B', '2', 'px')),
-    K.pair(K.num('Border', '1', 'pt'), K.field('Background', 'None')),
+    P1.textField('text-border', K.num('Border', '1', 'pt')), P1.textField('text-background', K.field('Background', 'None')),
     K.pair(K.select('Auto', { label: '1st line' }), K.num('Offset', '0', 'pt'))]),
   K.section('Options'),
   K.body([K.field('URL', 'https://'),
@@ -189,8 +199,8 @@ P1.propsSpray = () => P1.panel([
 
 async function nf3BuildPropsA() {
   const page = await nfMaster(), out = [];
-  out.push(nfBoard(page, 'Panel / Properties — Text', 'One layout that fits width/inspector in every density, so the v2.25 narrow fallback board is gone. The first section is “Position and size” (R-100); alignment and underline / strike / super / sub are icon groups instead of long selects. Left: text box, opacity stays in the colour field. Right: simple text with its own Display section holding Opacity.',
-    [P1.side([P1.propsText(true), P1.propsText(false)])], { noteW: 600 }));
+  out.push(nfBoard(page, 'Panel / Properties — Text', 'Text box and simple text use the same inspector width. The orientation button shows the order of the columns. Paragraph direction has its own controls. The examples on the right show all three orientations.',
+    [P1.side([P1.propsText(true), P1.propsText(false), P1.orientationStates()])], { noteW: 600 }));
   out.push(nfBoard(page, 'Panel / Properties — Frame sound', 'One-line type header; Effect and Sync share a row, Repeat / Loop sits next to its count. “Sound properties…” is the settings icon button at the end of the action row.',
     [P1.propsSound()], { noteW: 420 }));
   out.push(nfBoard(page, 'Panel / Properties — Video', 'Left: video instance on the stage; right: frame video on a video layer. Playback options are checkboxes, cue points are one row per record, and Display (Opacity, R-100) is a collapsed section of the instance.',

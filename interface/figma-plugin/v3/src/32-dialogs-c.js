@@ -43,7 +43,7 @@ D1.TOOL_LIST = [['3d-rotate', '3D rotation tool', 'W'], ['3d-translate', '3D tra
   ['spray', 'Spray brush tool', 'B'], ['subselect', 'Subselection tool', 'A'], ['text', 'Text tool', 'T'], ['zoom', 'Zoom tool', 'Z']];
 // mark: undefined = no marker column, true = the default tool of the slot, false = an empty marker (keeps the icons aligned).
 D1.toolRow = (t, sel, mark) => row({ name: 'Tool / ' + t[1], w: 'fill', h: 'size/tool', pad: [0, 'pad/field'], gap: 'gap/inline', radius: 'radius/check', fill: sel ? 'bg/selected' : null },
-  [mark == null ? null : dot(5, mark ? 'accent/default' : null, { name: 'Default marker' }), icon('tool-' + t[0], null, 20), txt(t[1], 'Body', 'text/primary', { grow: true }), txt(t[2], 'Mono Small', 'text/tertiary')]);
+  [mark == null ? null : dot(5, mark ? 'accent/default' : null, { name: 'Default marker' }), icon(K.toolMaster(t[0], 20), null, 20), txt(t[1], 'Body', 'text/primary', { grow: true }), txt(t[2], 'Mono Small', 'text/tertiary')]);
 D1.toolList = rows => { const c = col({ name: 'List', pad: 'pad/menu', gap: 1, radius: 'radius/control', fill: 'bg/field', stroke: 'border/subtle', clip: true }, rows); markGrow(c, true, true); return c; };
 D1.customizeTools = () => {
   const cap = s => txt(s, 'Overline', 'text/tertiary');

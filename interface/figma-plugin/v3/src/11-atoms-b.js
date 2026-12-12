@@ -73,7 +73,7 @@ function nf3AtomsB() {
   }));
   { const k = NF.atoms['Tooltip']; const a = k.addComponentProperty('Label', 'TEXT', 'Selection tool'); k.findOne(n => n.name === 'Label').componentPropertyReferences = { characters: a };
     const b = k.addComponentProperty('Shortcut', 'TEXT', 'V'); const c = k.addComponentProperty('Show shortcut', 'BOOLEAN', true); k.findOne(n => n.name === 'Shortcut').componentPropertyReferences = { characters: b, visible: c }; }
-  made.push(nf3Slot(shelf, 'Tool Button', 'Side = size/tool. Normal shows the 20 px master, Compact and Classic Flash the 16 px master (density booleans show/tool-20, show/tool-16).', slot => {
+  made.push(nf3Slot(shelf, 'Tool Button', 'Side = size/tool. Normal and Compact show the 20 px master, Classic Flash the 16 px master (density booleans show/tool-20, show/tool-16).', slot => {
     const vs = [];
     for (const state of ['Default', 'Hover', 'Selected', 'Disabled']) {
       const fg = state === 'Selected' ? 'accent/default' : state === 'Disabled' ? 'text/disabled' : 'text/secondary';

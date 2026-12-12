@@ -12,7 +12,15 @@ pub const NOT_AVAILABLE: &str = "Not available yet";
 /// **disabled** control. Enabled controls are returned untouched (they keep their own tooltip).
 pub fn not_available(response: Response, label: &str) -> Response {
     let ctx = response.ctx.clone();
-    if response.enabled() || !response.contains_pointer() || ctx.input(|i| i.pointer.any_down()) {
+    if response.enabled() {
+        return response;
+    }
+    // Assistive technology must get the same explanation without hovering.
+    ctx.accesskit_node_builder(response.id, |node| {
+        node.set_disabled();
+        node.set_description(NOT_AVAILABLE);
+    });
+    if !response.contains_pointer() || ctx.input(|i| i.pointer.any_down()) {
         return response;
     }
     let delay = ctx.style().interaction.tooltip_delay as f64;

@@ -1076,6 +1076,20 @@ pub fn paint_frame_label(
     text: &str,
     max_right: f32,
 ) {
+    paint_frame_label_with_selection(painter, ctx, cell, kind, text, max_right, None);
+}
+
+/// Render the flag, comment or anchor and its text in the inverse marker colour only
+/// over selected cells. The selection can start or end partway through a glyph.
+pub fn paint_frame_label_with_selection(
+    painter: &Painter,
+    ctx: &egui::Context,
+    cell: Rect,
+    kind: FrameLabelKind,
+    text: &str,
+    max_right: f32,
+    selection: Option<Rect>,
+) {
     let p = palette(ctx);
     let color = match kind {
         FrameLabelKind::Label => p.timeline_label,
@@ -1085,8 +1099,38 @@ pub fn paint_frame_label(
     // The 27 pt label starts 1 pt after the keyframe cell and sits at the top of the row: icon at
     // (1, 3), text (Mono Small 11/14) at (11, 1), Anchor text at (12, 1).
     let o = egui::pos2(cell.right() + 1.0, cell.top());
-    let clip = Rect::from_min_max(o, egui::pos2(max_right, cell.bottom()));
-    let painter = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+    let clip =
+        Rect::from_min_max(o, egui::pos2(max_right, cell.bottom())).intersect(painter.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let paint = |left: f32, right: f32, fg| {
+        if right > left {
+            let mut strip = clip;
+            strip.min.x = left;
+            strip.max.x = right;
+            paint_label_content(&painter.with_clip_rect(strip), o, kind, text, fg);
+        }
+    };
+    if let Some(selected) = selection
+        .map(|r| r.intersect(clip))
+        .filter(Rect::is_positive)
+    {
+        paint(clip.left(), selected.left(), color);
+        paint(selected.left(), selected.right(), p.timeline_marker_inverse);
+        paint(selected.right(), clip.right(), color);
+    } else {
+        paint(clip.left(), clip.right(), color);
+    }
+}
+
+fn paint_label_content(
+    painter: &Painter,
+    o: egui::Pos2,
+    kind: FrameLabelKind,
+    text: &str,
+    color: Color32,
+) {
     let at = |x: f32, y: f32| o + egui::vec2(1.0 + x, 3.0 + y);
     let line = |w: f32| Stroke::new(w, color);
     match kind {
@@ -1280,6 +1324,16 @@ pub fn paint_playhead(
 ) {
     let p = palette(ctx);
     let cx = x + geo.frame_width / 2.0;
+    let visible = ruler.intersect(painter.clip_rect());
+    if !visible.is_positive() || cx < visible.left() || cx > visible.right() {
+        return;
+    }
+    // Only the badges move at an edge. Their shared stem stays on the exact frame.
+    let badge_center = |width: f32| {
+        let half = 0.5 * width.min(visible.width());
+        let left = visible.left() + half;
+        cx.clamp(left, (visible.right() - half).max(left))
+    };
     // Frame chip: Mono 11/14 on the ruler digits' top line (1 pt padding), 3 pt sides, min width 20,
     // radius 4. Time chip: quiet 13 pt chip at the top of the seconds row.
     let mono = crate::typography::font(TextStyle::MonoSmall);
@@ -1289,9 +1343,10 @@ pub fn paint_playhead(
         .size()
         .x;
     let digits_top = ruler_digits_top(ruler, time.is_some());
+    let width = (text_w + 6.0).max(20.0).min(visible.width());
     let chip = Rect::from_min_size(
-        egui::pos2(cx - (text_w + 6.0).max(20.0) / 2.0, digits_top - 1.0),
-        egui::vec2((text_w + 6.0).max(20.0), 16.0),
+        egui::pos2(badge_center(width) - width / 2.0, digits_top - 1.0),
+        egui::vec2(width, 16.0),
     );
     painter.vline(
         cx,
@@ -1300,7 +1355,7 @@ pub fn paint_playhead(
     );
     painter.rect_filled(chip, cr(4.0), p.timeline_playhead);
     painter.text(
-        egui::pos2(cx, chip.top() + 1.0),
+        egui::pos2(chip.center().x, chip.top() + 1.0),
         egui::Align2::CENTER_TOP,
         label,
         mono,
@@ -1312,9 +1367,10 @@ pub fn paint_playhead(
             .layout_no_wrap(t.to_owned(), small.clone(), p.timeline_playhead)
             .size()
             .x;
+        let width = (tw + 8.0).min(visible.width());
         let tchip = Rect::from_center_size(
-            egui::pos2(cx, ruler.top() + 6.5),
-            egui::vec2(tw + 8.0, 13.0),
+            egui::pos2(badge_center(width), ruler.top() + 6.5),
+            egui::vec2(width, 13.0),
         );
         painter.rect_filled(tchip, cr(3.0), p.bg_panel);
         painter.rect_stroke(

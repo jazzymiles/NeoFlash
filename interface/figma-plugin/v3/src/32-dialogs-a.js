@@ -14,7 +14,7 @@ D1.token = t => row({ name: 'Token / ' + t[0], w: 'fill', h: 'size/swatch', gap:
 D1.codeSample = () => {
   const L = [['1', null, '// orbit setup', 'syntax/comment'], ['2', 'breakpoint', 'var speed:Number = 2.5;', 'syntax/keyword'], ['3', null, 'animator.play();', 'syntax/function'],
     ['4', 'warning', '<Keyframe index="0"/>', 'syntax/tag'], ['5', 'error', 'mc.rotation += speed;', 'text/primary']];
-  const mark = { breakpoint: 'syntax/breakpoint', warning: 'warning/default', error: 'danger/default' };
+  const mark = { breakpoint: 'syntax/breakpoint', warning: 'syntax/warning', error: 'syntax/error' };
   return col({ name: 'Preview', w: 'fill', pad: [6, 0], radius: 'radius/control', fill: 'bg/field', stroke: 'border/subtle', clip: true }, L.map(l =>
     row({ name: 'Line ' + l[0], w: 'fill', gap: 'gap/inline', pad: [0, 8, 0, 4] }, [
       row({ name: 'Gutter', w: 30, gap: 2, justify: 'MAX' }, [l[1] ? icon(l[1], mark[l[1]], 12) : null, txt(l[0], 'Mono Small', 'text/tertiary')]),
@@ -88,15 +88,15 @@ D1.prefPages = {
     S.group('Recognition')].concat(['Connect lines', 'Smooth curves', 'Lines', 'Shapes', 'Click accuracy'].map(l => K.formRow(l, [K.select('Normal', { w: 'width/field-m' })])), [
     S.group('Snapping'),
     K.formRow('Tolerance', [K.num('', '8', 'px', { w: 'width/field-s', stepper: true })]),
-    K.formRow('Snap', [K.check('Snap to pixels', false), K.check('Snap align', true, D1.off)])]),
+    K.formRow('Snap', [K.check('Snap to pixels', false), K.check('Snap align', false, D1.off)])]),
   Clipboard: () => [S.group('Copying'),
     K.formRow('Bitmaps', [K.select('Match screen (144 ppi)', { w: 'width/field-l', state: 'Disabled' })]),
     K.formRow('Gradients', [K.select('Normal', { w: 'width/field-m', state: 'Disabled' })]),
-    K.formRow('Other apps', [K.check('Copy as SVG to other apps', true, D1.off), K.check('Keep layer names', true, D1.off)]),
+    K.formRow('Other apps', [K.check('Copy as SVG to other apps', false, D1.off), K.check('Keep layer names', false, D1.off)]),
     S.group('Pasting'),
     K.formRow('Default paste', [K.seg(['In centre', 'In place'], 0)]),
     K.formRow('Vectors', [K.check('Import vector paste as editable paths', true)]),
-    K.formRow('Bitmaps', [K.check('Ask before pasting large bitmaps', true, D1.off)])],
+    K.formRow('Bitmaps', [K.check('Ask before pasting large bitmaps', false, D1.off)])],
   Shortcuts: () => D1.shortcutsPage(),
   Publish: () => [S.group('Target'),
     K.formRow('Default target', [K.select('HTML5 · Rust / WebAssembly', { w: 'width/field-l' })]),
@@ -148,7 +148,7 @@ async function nf3BuildDialogsA() {
   const two = (a, b) => [row({ gap: 40, align: 'MIN' }, [D1.preferences(a), D1.preferences(b)])];
   out.push(nfBoard(page, 'Dialog / Preferences — Code editor, Timeline', 'Same shell and form grid as General. Code editor: Size and Line share the Font row, the 13 syntax colours are one compact two-column list beside the sample, Reset colours sits under the list. Options are checkboxes; controls that are not available yet stay in place, disabled.',
     two('Code editor', 'Timeline'), { noteW: 1100 }));
-  out.push(nfBoard(page, 'Dialog / Preferences — Drawing, Clipboard', 'Every option has a row label in the label column; the five Recognition selects share one width. Nothing removed against v2.25.',
+  out.push(nfBoard(page, 'Dialog / Preferences — Drawing, Clipboard', 'Recognition options use equal widths. Unavailable controls remain visible and unchecked. Hovering shows “Not available yet”.',
     two('Drawing', 'Clipboard'), { noteW: 1100 }));
   out.push(nfBoard(page, 'Dialog / Preferences — Shortcuts, Publish', 'Shortcuts: set select with Duplicate / Rename / Delete in the page header row, search and filters in the second row, one size/row per command (name · conflict badge · key caps) in a list that fills the page, Reset command and Export as HTML… under the list. Publish: Audio and Acceleration are two rows of the form grid, each with its label in the label column.',
     two('Shortcuts', 'Publish'), { noteW: 1100 }));

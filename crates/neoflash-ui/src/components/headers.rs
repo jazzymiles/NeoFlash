@@ -718,7 +718,7 @@ impl<'a> DocumentTab<'a> {
                 ui.painter(),
                 ui.ctx(),
                 icon_rect,
-                i16::NEW_FILE,
+                i16::DOCUMENT,
                 if enabled {
                     p.text_secondary
                 } else {

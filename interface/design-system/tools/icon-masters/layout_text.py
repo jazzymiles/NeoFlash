@@ -128,6 +128,29 @@ def _(g):
     g.rect(4, 9, 12, 11, fill=True)
 
 
+def _gap(g, vertical):
+    # Dimension line between two boundaries, as opposed to distributing several objects.
+    arm = 1.25 if g.s == 12 else 2
+    if vertical:
+        g.line(2.5, 2.5, 13.5, 2.5)
+        g.line(2.5, 13.5, 13.5, 13.5)
+        g.arrow(8.5, 4.5, 8.5, 11.5, arm)
+        g.chevron(8.5, 4.5, 'u', arm)
+    else:
+        g.line(2.5, 2.5, 2.5, 13.5)
+        g.line(13.5, 2.5, 13.5, 13.5)
+        g.arrow(4.5, 8.5, 11.5, 8.5, arm)
+        g.chevron(4.5, 8.5, 'l', arm)
+
+
+@icon('gap-h')
+def _(g): _gap(g, False)
+
+
+@icon('gap-v')
+def _(g): _gap(g, True)
+
+
 @icon('match-both')
 def _(g):
     g.rect(2.5, 2.5, 9.5, 9.5, 1)
@@ -136,16 +159,14 @@ def _(g):
 
 @icon('match-h')
 def _(g):
-    g.rect(2.5, 2.5, 6.5, 13.5, 1)
-    g.rect(9.5, 2.5, 13.5, 13.5, 1)
+    g.rect(2.5, 2.5, 4.5 if g.s == 12 else 5.5, 13.5, 1)
+    g.rect(8.5, 2.5, 13.5, 13.5, 1)
 
 
 @icon('match-w')
 def _(g):
-    g.rect(2.5, 2.5, 13.5, 6.5, 1)
-    g.rect(2.5, 9.5, 13.5, 13.5, 1)
-
-
+    g.rect(2.5, 2.5, 13.5, 4.5 if g.s == 12 else 5.5, 1)
+    g.rect(2.5, 8.5, 13.5, 13.5, 1)
 
 
 # ── flip ─────────────────────────────────────────────────────────────────────────────────────────
@@ -280,11 +301,17 @@ def _(g):
 
 @icon('letter-spacing')
 def _(g):
-    _A(g, 6, 3.5, 10.5, 2.5, 8.5, 1.5)
-    g.line(12.5, 3.5, 12.5, 10.5)
-    g.line(2.5, 13.5, 13.5, 13.5)
-    g.chevron(2.5, 13.5, 'l', 1.5)
-    g.chevron(13.5, 13.5, 'r', 1.5)
+    if g.s == 12:
+        with g.native():
+            _A(g, 4, 1.5, 6.5, 2, 5.5, 1.5)
+            g.line(9.5, 1.5, 9.5, 6.5)
+            g.arrow(1.5, 9.5, 10.5, 9.5, 1.25)
+            g.chevron(1.5, 9.5, 'l', 1.25)
+        return
+    _A(g, 6, 2.5, 9.5, 2.5, 7.5, 1.5)
+    g.line(12.5, 2.5, 12.5, 9.5)
+    g.arrow(2.5, 12.5, 13.5, 12.5, 1.5)
+    g.chevron(2.5, 12.5, 'l', 1.5)
 
 
 # ── text ─────────────────────────────────────────────────────────────────────────────────────────
@@ -309,6 +336,10 @@ def _(g):
 
 @icon('font')
 def _(g):
+    if g.s == 12:
+        with g.native():
+            _A(g, 6, 2, 10, 3.5, 7.5, 2.4)
+        return
     _A(g, 5.5, 3.5, 13.5, 3.5, 10.5, 2)
     g.line(10.5, 5.5, 10.5, 13.5)
     g.circle(12.5, 11.5, 2)
@@ -371,37 +402,42 @@ def _(g):
     g.arrow(3.5, 12.5, 13.5, 12.5, 2)
 
 
-def _vertical(g, up, mirror=False):
-    """T with the reading arrow beside it (on the right; mirrored: on the left)."""
-    if g.s == 12:
-        with g.native():                          # 12 px: narrower T and a smaller head keep them apart
-            m = (lambda x: 12 - x) if mirror else (lambda x: x)
-            g.line(m(1.5), 2.5, m(5.5), 2.5)
-            g.line(m(3.5), 2.5, m(3.5), 9.5)
-            if up:
-                g.arrow(m(9.5), 10.5, m(9.5), 1.5, 1.5)
-            else:
-                g.arrow(m(9.5), 1.5, m(9.5), 10.5, 1.5)
-        return
-    g.axis(8.5, 8.5)
-    with g.flip(8.5, mirror):
-        _T(g, 5.5, 3.5, 12.5, 3)                  # one clear pixel between the bar and the arrowhead
-        if up:
-            g.arrow(12.5, 13.5, 12.5, 2.5, 2)
-        else:
-            g.arrow(12.5, 2.5, 12.5, 13.5, 2)
+def _vertical(g, rtl):
+    # Three glyphs per column, arrow for column order. Both columns read downwards.
+    with g.native():
+        c = g.s / 2
+        w, h, stride, y, tip, arm = {
+            12: (2, 2, 3, 6.5, 8, 1.5),
+            16: (2, 2, 4, 8.5, 11, 2),
+            20: (3, 3, 5, 10.25, 13, 2.5),
+        }[g.s]
+        inset = 1 if g.s == 12 else 2
+        for x in (inset, g.s - w - inset):
+            for center in (c - stride, c, c + stride):
+                g.rect(x, center - h / 2, x + w, center + h / 2, fill=True)
+        with g.flip(c, rtl):
+            g.arrow(g.s - tip, y, tip, y, arm)
 
 
 @icon('text-orientation-vertical-ltr')
-def _(g): _vertical(g, True)
+def _(g): _vertical(g, False)
 
 
 @icon('text-orientation-vertical-rtl')
-def _(g): _vertical(g, False, mirror=True)
+def _(g): _vertical(g, True)
 
 
 @icon('text-orientation')
-def _(g): _vertical(g, False)
+def _(g):
+    # The generic orientation control still depicts vertical reading within one column.
+    if g.s == 12:
+        with g.native():
+            _T(g, 3.5, 2.5, 9.5, 2)
+            g.arrow(9.5, 1.5, 9.5, 10.5, 1.5)
+        return
+    g.axis(8.5, 8.5)
+    _T(g, 5.5, 3.5, 12.5, 3)
+    g.arrow(12.5, 2.5, 12.5, 13.5, 2)
 
 
 def _direction(g):

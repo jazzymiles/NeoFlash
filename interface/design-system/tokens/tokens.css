@@ -66,18 +66,19 @@
   --nf-color-timeline-onion: #6c93ff;
   --nf-color-syntax-keyword: #c6a0f6;
   --nf-color-syntax-type: #8bd5ca;
-  --nf-color-syntax-comment: #6e7891;
+  --nf-color-syntax-comment: #929eb8;
   --nf-color-syntax-number: #f5a97f;
   --nf-color-syntax-tag: #7dc4e4;
   --nf-color-syntax-attr: #eed49f;
   --nf-color-guide: #2ec4e6;
   --nf-color-guide-selected: #8be7fb;
   --nf-color-stage-grid: #ffffff;
-  --nf-color-syntax-error: #ff6b6b;
+  --nf-color-syntax-error: #ff8484;
   --nf-color-syntax-warning: #f5b94a;
   --nf-color-syntax-breakpoint: #ff9a5c;
-  --nf-color-syntax-selection: #2a3a63;
+  --nf-color-syntax-selection: #233355;
   --nf-color-syntax-current-line: #171c27;
+  --nf-color-syntax-identifier: #9cdcfe;
 }
 
 [data-theme="light"] {
@@ -105,7 +106,7 @@
   --nf-color-brand-orange: #e8731f;
   --nf-color-danger-default: #d32626;
   --nf-color-danger-subtle: #fde8e8;
-  --nf-color-success-default: #147d4f;
+  --nf-color-success-default: #0f6e45;
   --nf-color-warning-default: #9e5e00;
   --nf-color-warning-subtle: #fef3d6;
   --nf-color-layer-green: #168a57;
@@ -116,8 +117,8 @@
   --nf-color-timeline-line: #e8ebf2;
   --nf-color-timeline-row-selected: #e8eeff;
   --nf-color-timeline-playhead: #e5334a;
-  --nf-color-syntax-function: #2f5bd8;
-  --nf-color-syntax-string: #3d7a2a;
+  --nf-color-syntax-function: #224dc5;
+  --nf-color-syntax-string: #306521;
   --nf-color-overlay: #10131a66;
   --nf-color-tooltip-bg: #171b26;
   --nf-color-timeline-empty: #ffffff;
@@ -134,20 +135,21 @@
   --nf-color-timeline-comment: #168a57;
   --nf-color-timeline-folder: #e6e9f0;
   --nf-color-timeline-onion: #3c6bf0;
-  --nf-color-syntax-keyword: #7e3fc2;
-  --nf-color-syntax-type: #0b7f72;
-  --nf-color-syntax-comment: #8a93a6;
-  --nf-color-syntax-number: #b5521b;
-  --nf-color-syntax-tag: #0b6e99;
-  --nf-color-syntax-attr: #8a6500;
+  --nf-color-syntax-keyword: #7036af;
+  --nf-color-syntax-type: #076354;
+  --nf-color-syntax-comment: #515e73;
+  --nf-color-syntax-number: #994111;
+  --nf-color-syntax-tag: #075879;
+  --nf-color-syntax-attr: #765600;
   --nf-color-guide: #0b93bf;
   --nf-color-guide-selected: #05698a;
   --nf-color-stage-grid: #1b2233;
-  --nf-color-syntax-error: #d92d2d;
-  --nf-color-syntax-warning: #b26a00;
-  --nf-color-syntax-breakpoint: #e8731f;
+  --nf-color-syntax-error: #b5222f;
+  --nf-color-syntax-warning: #905600;
+  --nf-color-syntax-breakpoint: #b85108;
   --nf-color-syntax-selection: #d5e2ff;
   --nf-color-syntax-current-line: #f2f5fb;
+  --nf-color-syntax-identifier: #1e3a8a;
 }
 
 [data-theme="mid-neutral-gray"] {
@@ -175,7 +177,7 @@
   --nf-color-brand-orange: #d98a4c;
   --nf-color-danger-default: #fff5f4;
   --nf-color-danger-subtle: #755555;
-  --nf-color-success-default: #54b370;
+  --nf-color-success-default: #bcf8cb;
   --nf-color-warning-default: #fff5e0;
   --nf-color-warning-subtle: #766a45;
   --nf-color-layer-green: #54b370;
@@ -186,8 +188,8 @@
   --nf-color-timeline-line: #7c7c7c;
   --nf-color-timeline-row-selected: #7a7a7a;
   --nf-color-timeline-playhead: #e05a57;
-  --nf-color-syntax-function: #3f6f9f;
-  --nf-color-syntax-string: #4f7f3a;
+  --nf-color-syntax-function: #c8dbff;
+  --nf-color-syntax-string: #cdf6b8;
   --nf-color-overlay: #10131a66;
   --nf-color-tooltip-bg: #2a2a2a;
   --nf-color-timeline-empty: #707070;
@@ -204,20 +206,21 @@
   --nf-color-timeline-comment: #237a3b;
   --nf-color-timeline-folder: #e1e1e1;
   --nf-color-timeline-onion: #3f6f9f;
-  --nf-color-syntax-keyword: #77539b;
-  --nf-color-syntax-type: #3f7c73;
-  --nf-color-syntax-comment: #777777;
-  --nf-color-syntax-number: #b86a32;
-  --nf-color-syntax-tag: #3f6f9f;
-  --nf-color-syntax-attr: #8a6a00;
+  --nf-color-syntax-keyword: #efdaff;
+  --nf-color-syntax-type: #a3f6e8;
+  --nf-color-syntax-comment: #dbdbdb;
+  --nf-color-syntax-number: #ffdfbb;
+  --nf-color-syntax-tag: #b1efff;
+  --nf-color-syntax-attr: #fff0b0;
   --nf-color-guide: #0b93bf;
   --nf-color-guide-selected: #05698a;
   --nf-color-stage-grid: #888888;
-  --nf-color-syntax-error: #b83a34;
-  --nf-color-syntax-warning: #9a7400;
-  --nf-color-syntax-breakpoint: #c56f2b;
-  --nf-color-syntax-selection: #d8d8d8;
-  --nf-color-syntax-current-line: #e1e1e1;
+  --nf-color-syntax-error: #ffe6e6;
+  --nf-color-syntax-warning: #ffecba;
+  --nf-color-syntax-breakpoint: #ffbd83;
+  --nf-color-syntax-selection: #34445b;
+  --nf-color-syntax-current-line: #414141;
+  --nf-color-syntax-identifier: #c8ecff;
 }
 
 [data-theme="dark-graphite"] {
@@ -245,7 +248,7 @@
   --nf-color-brand-orange: #d9854a;
   --nf-color-danger-default: #f47b75;
   --nf-color-danger-subtle: #3a1f1f;
-  --nf-color-success-default: #26a546;
+  --nf-color-success-default: #59c480;
   --nf-color-warning-default: #c0a000;
   --nf-color-warning-subtle: #3a3315;
   --nf-color-layer-green: #25a044;
@@ -256,8 +259,8 @@
   --nf-color-timeline-line: #2a2a2a;
   --nf-color-timeline-row-selected: #223242;
   --nf-color-timeline-playhead: #d14745;
-  --nf-color-syntax-function: #4a88bd;
-  --nf-color-syntax-string: #70a75a;
+  --nf-color-syntax-function: #78b9fa;
+  --nf-color-syntax-string: #97c97c;
   --nf-color-overlay: #000000b3;
   --nf-color-tooltip-bg: #d0d0d0;
   --nf-color-timeline-empty: #1b1b1b;
@@ -274,18 +277,19 @@
   --nf-color-timeline-comment: #25a044;
   --nf-color-timeline-folder: #252525;
   --nf-color-timeline-onion: #3a78b2;
-  --nf-color-syntax-keyword: #8b6bb5;
-  --nf-color-syntax-type: #4e9d91;
-  --nf-color-syntax-comment: #747474;
-  --nf-color-syntax-number: #c46f3a;
-  --nf-color-syntax-tag: #3a78b2;
-  --nf-color-syntax-attr: #c0a000;
+  --nf-color-syntax-keyword: #c69feb;
+  --nf-color-syntax-type: #6ec8b9;
+  --nf-color-syntax-comment: #abb3b9;
+  --nf-color-syntax-number: #f3a570;
+  --nf-color-syntax-tag: #71bdf0;
+  --nf-color-syntax-attr: #e4c04b;
   --nf-color-guide: #3a78b2;
   --nf-color-guide-selected: #72a9c5;
   --nf-color-stage-grid: #484848;
-  --nf-color-syntax-error: #f47b75;
-  --nf-color-syntax-warning: #c0a000;
-  --nf-color-syntax-breakpoint: #d9854a;
+  --nf-color-syntax-error: #f98c85;
+  --nf-color-syntax-warning: #eac260;
+  --nf-color-syntax-breakpoint: #e89855;
   --nf-color-syntax-selection: #233a52;
   --nf-color-syntax-current-line: #292929;
+  --nf-color-syntax-identifier: #7ec4eb;
 }

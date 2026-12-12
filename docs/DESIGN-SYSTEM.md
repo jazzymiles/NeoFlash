@@ -1,17 +1,13 @@
-# NeoFlash UI design system (NF v3)
+# NeoFlash UI design system (NF v3.1)
 
-This is the design system of the NeoFlash authoring UI. **v3** (2026-11-18, owner-requested) is the current
-reference: an evolution of NF2 that keeps its four palettes, Inter / Roboto Mono type scale and icon masters and
-replaces the metrics, the atoms and the composition rules. NF2 names (`NF2 · Tokens`, `NF2/*` text styles,
-`NF2 Icon/*`) stay as the token namespace. The v2.25 Figma pages and exports are the frozen previous reference.
-The design system is **locked** outside an explicit owner-authorized design delivery: implementation agents use it
-and never improvise changes (AGENTS.md › "Design system (NF2) — locked"; requests go to
-[NF2-REQUESTS.md](NF2-REQUESTS.md)).
+**NF 3.1** keeps the three density profiles, four palettes, Inter and Roboto Mono type scale and the
+existing NF2 token namespace. It uses the [Figma reference file](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=533-6428).
+The design system is **locked** outside an explicit owner-authorized design delivery. Use existing
+components and record requests in [NF2-REQUESTS.md](NF2-REQUESTS.md).
 
-> **Reading order.** [v3](#v3--density-aware-atoms-and-stable-layouts) below overrides every size, spacing and
-> composition statement in the v2.25 sections that follow; colours, typography, icons, contrast, accessibility and
-> behaviour contracts of v2.25 still apply. The exported outlines and PNG references under
-> `interface/design-system/exports` are v2.25 (Comfortable sizes) until the owner re-exports the v3 pages.
+Read [v3](#v3--density-aware-atoms-and-stable-layouts) first. Its metrics and composition supersede the
+v2.25 material below. The v2.25 dump, outlines and archival screenshots retain their original values.
+The current SVG masters, generated palette and 3.1 reference pages include the corrections described here.
 
 | What | Where |
 | --- | --- |
@@ -53,8 +49,8 @@ from `neoflash-ui`, which `build.rs` generates from the exported files. Exact ga
 5. **One row per record.** A colour, a shortcut, a publish target, a layer, an API member: one row of `control()`
    or `row()` height with its actions at the end.
 6. **Accent discipline.** One Primary button per surface. Accent marks selection, the active tool or tab, a toggle
-   that is on, and keyboard focus — nothing else. Form options are checkboxes; a switch is only for an application
-   state that applies at once (Autosave, Snapping).
+   that is on, and keyboard focus — nothing else. Use checkboxes for staged options, including Autosave.
+   Reserve switches for immediately applied changes such as Snapping.
 7. **Features are never removed** by a layout change; they move to an icon button or a ⋯ menu.
 
 ### Density table
@@ -107,22 +103,41 @@ them; layout code calls the functions. The `pub const` metrics are the Normal va
 | Tools | No title in a narrow header (grip + ⋯ only); the grid has no holes; the options block has a fixed height, so the palette never resizes when another tool is selected. | `panels/tools.rs`, `components/headers.rs` |
 | Stage toolbar | One height (`zoom_control()`), fixed 44 pt percent cell, collapsed state expands away from a fixed anchor. | `components/surface.rs`, `shell.rs` |
 | Publish settings | `dialog_xl()` × `dialog_l_height()` for every target. Sidebar: Profile select + ⋯ (Duplicate, Import JSON…, Export JSON…), target rows with checkboxes. Page: label-column grid; one shared Output row (`path │ Browse…`). Footer: summary · Cancel · OK · Publish. | `panels/publish_settings.rs` |
-| Preferences | `dialog_l()` × `dialog_l_height()` for every category. Category list, label-column grid, checkboxes for options (switch only for Autosave). | `panels/preferences.rs` |
+| Preferences | `dialog_l()` × `dialog_l_height()` for every category. Category list, label-column grid, Autosave checkbox with a minutes field. Save applies the draft and Cancel discards it. | `panels/preferences.rs` |
 | Scripting Reference | `reference_width()` × `dialog_xl_height()`. Always exactly one language (defaults to the project language). `API` tab: packages and classes · members with support status · member detail (signature, parameters, status in NeoFlash, example, Insert at cursor). `Guides` tab: plain articles with an outline. No tags, no "all languages". | `panels/help_as_reference.rs`, `panels/help_manual.rs` |
 | UI Layout Studio (owner tool) | One toolbar row in groups, fixed columns, the selected panel previewed in all three densities, spacing picked from the density system. | `panels/ui_studio/` |
 
+### NF 3.1 editor behaviour
+
+- Search, Select and editable fields expose a named keyboard target on the interactive node. Clear and
+  stepper buttons keep their own names. Tab skips decoration and the menu background.
+- Density updates the draft defaults in Preferences. Subsequent choices such as a Short Timeline row
+  take precedence. Unavailable options explain their state on hover and through accessibility metadata.
+- The default bottom dock occupies 300 pt including the splitter in each density. Nested side panels
+  collapse to headers when their contents no longer fit, preserving the user's preferred split.
+- Stage Fit leaves room for floating controls. The Library counts file resources when deciding whether
+  to show an empty state. Time and frame badges stay within the ruler while the stem tracks the frame.
+  Range selection preserves the distinction between labels and comments.
+- Output caches measured line offsets for the current text, width, density and pixel scale. A wrapped
+  message takes the same space on and off screen. Code and diagnostic text use semantic colours on
+  the editor background, current line and selection, with a minimum 4.5:1 contrast in all four themes.
+- Icons distinguish an existing document from New, distribution from a specific gap and vertical
+  column order from line direction. The 12, 16 and 20 px grids have separate masters. Cursors use a
+  24 px canvas and retain their active points. Windows uses the same inset for
+  both the window bitmap and application icon.
+
 ### Figma
 
-- Pages: `v3 · Concept` (principles and the three paradigms side by side), `v3 · Atoms` (component sets `NF3/<Atom>`
-  and the icon shelves), one reference page per combination `v3 · <Density> · <Theme>` (12 pages; the master is
-  `v3 · Normal · Light`, the others are copies with two explicit variable modes), and `v3 · Builder source`.
-- Variables: colours stay in `NF2 · Tokens` (Dark, Light, Mid · Neutral Gray, Dark · Graphite); sizes live in
-  `NF3 · Density` (Normal, Compact, Classic Flash). Every atom binds its sizes and colours to them, so any board
-  shows any of the twelve combinations by switching two modes.
-- The v3 pages are generated: [`interface/figma-plugin/v3`](../interface/figma-plugin/v3/README.md) holds the builder
-  (core, atoms, kit, surfaces) and an offline mock harness. Change a surface by editing its builder and re-running
-  it; do not hand-edit generated boards.
-- The board `Dialog / Help — Flash 8 study (not implemented)` is a design study only.
+- `v3.1 · Icons & cursors` groups the revised symbols, full library and cursor previews.
+  `v3.1 · Concept` includes the controls matrix. The twelve `v3.1 · <Density> · <Theme>` pages
+  use Normal, Compact and Classic Flash with Light, Dark, Mid Neutral Gray and Dark Graphite.
+  `v3 · Atoms` contains the shared live components, including the additional icon and cursor shelf.
+  Earlier pages still refer to shared assets. Use version history for the original appearance.
+- Semantic colours live in `NF2 · Tokens`. The current editor palette overlay is
+  `interface/design-system/tokens/editor-colors.json`. Size variables live in `NF3 · Density`.
+- The [Figma builder](../interface/figma-plugin/v3/README.md) contains the source, local test harness
+  and versioned export instructions. Local exports live under `interface/design-system/exports/v3/3.1`.
+- The board `Dialog / Help — Flash 8 study (not implemented)` remains a design study.
 
 ## Rules
 
@@ -173,7 +188,7 @@ crates/neoflash-ui              NF2 for egui — no engine dependency
   theme.rs       Theme, install(), apply_visuals(), palette(), focus_ring(), keyboard_focus(); NF2 scrollbars
   typography.rs  bundled Inter 4.1 + Roboto Mono (OFL) + NF2 Symbols fallback (▸ ◂ ▾ ▴, generated by
                  scripts/make-nf2-symbols-font.py), rich(), rich_block(), font(), format_line(), format()
-  icons.rs       i12::*, i16::*, i20::* (703 constructed masters: 302 glyph names on the 12 / 16 / 20 grids)
+  icons.rs       i12::*, i16::*, i20::* (709 constructed masters, 305 glyph names on the 12 / 16 / 20 grids)
                  → tinted textures; paint(), paint_sized() (size-matched master), show()
   cursors.rs     39 cursors with hotspots; show() paints over the canvas, system_fallback()
   components/    see "Component catalogue"
@@ -345,7 +360,7 @@ Text contrast measured from the current `tokens.json`:
 | --- | --- | --- |
 | `text/primary`, `text/secondary` | ≥ 4.5:1 on app, panel, raised, field, hover and selected | `text/primary` ≥ 4.5:1 everywhere; `text/secondary` 4.16 on raised |
 | `text/tertiary` | ≥ 4.5:1 on app, panel, raised and field; ≥ 3:1 on hover and selected | ≥ 4.5:1 on all six surfaces (4.98 on panel, 4.55 on raised) |
-| `accent/default`, `danger/default`, `warning/default`, `success/default` | ≥ 4.5:1 on app, panel, raised and field; ≥ 3:1 on hover and selected | not guaranteed (`success/default` 1.9–3.1) |
+| `accent/default`, `danger/default`, `warning/default`, `success/default` | ≥ 4.5:1 on app, panel, raised and field; ≥ 3:1 on hover and selected | varies by surface, see the separate editor text contract above |
 
 These colours never carry meaning alone: an error, warning or success state always has an icon and text.
 
@@ -364,13 +379,12 @@ surfaces; run it after any change to a background, border or text token.
 
 | Finding | State |
 | --- | --- |
-| Mid Neutral Gray has no red / amber semantics | `danger/default #FFF5F4`, `warning/default #FFF5E0` and `timeline/label #FFF5F4` are near-white and cannot be told apart from `text/primary #F4F4F4`. The owner kept the palette for Beta 1; it is a known limit of this theme. |
+| Mid Neutral Gray uses near-white status colours outside the code editor | `danger/default #FFF5F4`, `warning/default #FFF5E0` and `timeline/label #FFF5F4` are near-white and cannot be told apart from `text/primary #F4F4F4`. The owner kept the palette for Beta 1; it is a known limit of this theme. |
 | Control boundaries | `border/default` against `bg/field` / `bg/panel` is 1.39–2.02:1 in all four themes (WCAG 1.4.11 asks 3:1). Accepted: a field is identified by its fill, label and border together, and keyboard focus adds the 2 pt ring. |
 | Idle scrollbar thumb (`text/disabled` on `bg/hover`) ≈ 1.7–1.8:1 (3.8:1 in Mid Neutral Gray) | Accepted: a quiet 4 pt floating thumb; hover and drag reach ≥ 3:1. |
-| Stacked side dock | Decided in R-077: the second group keeps a useful minimum (Library 245 / 213 / 185 pt by density) or collapses to its header. Implementation pending. |
-| Minimum window 1024 × 720 | Decided in R-078 (Stage row ≥ 360 pt, pinned Tools block with "…" overflow, workspace select 132–180 pt). Reference screen `NF2 / Editor — Main — 1024 × 720` is drawn in four themes (`editor-main-1024x720` in the export manifest); implementation and the PNG export are pending. |
-| `editor-main` export predates v2.25 details | Decided in R-087. The Figma screens now show the label "Classic", the Scene selector, three dock tabs, two-column Tools and the Mode / Solo layer columns; Properties ▸ Publish settings… is added to the product. PNG export pending. |
-| §3.2 says "field rows gap 8", outlines use 12 in the inspector | The editor follows the outlines (inspector 12, Library 8). |
+| Stacked side dock | Each group keeps its minimum content height or collapses to a header. Nested splits follow the same rule and restore the saved ratio. |
+| Minimum window 1024 × 720 | Stage Fit reserves space for the scene selector. Pinned tools remain visible and extra tools move into the overflow menu. The 3.1 reference provides all twelve combinations. |
+| Inspector spacing | Use the density table above for inspector and Library rows. |
 
 ### Accessibility acceptance matrix (R-057)
 

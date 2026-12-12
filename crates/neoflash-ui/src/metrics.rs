@@ -94,7 +94,7 @@ density_metrics! {
     dialog_header = DIALOG_HEADER, 40.0, 34.0;
     /// Minimum hit area of any control.
     min_hit = MIN_HIT, 24.0, 24.0;
-    /// Tool glyph: the 20 px master in Normal, the 16 px master in Compact and Classic Flash.
+    /// Tool glyph: the 20 px master in Normal and Compact, the 16 px master in Classic Flash.
     icon_tool = ICON_TOOL, 20.0, 16.0;
     /// Top bar (`size/top-bar`).
     top_bar = TOP_BAR, 34.0, 30.0;
@@ -104,6 +104,9 @@ density_metrics! {
     tools_two_columns = TOOLS_TWO_COLUMNS, 72.0, 61.0;
     /// Tool button side (`size/tool`).
     tool_button = TOOL_BUTTON, 28.0, 24.0;
+    /// Spacing between tool cells and padding around palette blocks.
+    tool_gap = 2.0, 2.0, 1.0;
+    tools_pad = 6.0, 6.0, 5.0;
     /// Inspector: default and minimum width of the right dock (`width/inspector`).
     inspector = INSPECTOR, 264.0, 248.0;
     /// Timeline controls row (`size/timeline-controls`).
@@ -176,7 +179,7 @@ density_metrics! {
     radius_xl = 12.0, 10.0, 8.0;
 }
 
-/// Default layer-row height of the current density (Normal 22 / Short 18 / Compact 16 presets).
+/// Default layer-row height of the current density (Normal 24 / Short 20 / Compact 18 presets).
 pub fn default_layer_row() -> f32 {
     density().pick(LAYER_ROW, LAYER_ROW_SHORT, LAYER_ROW_COMPACT)
 }
@@ -240,10 +243,14 @@ pub const TOOLS_RAIL: f32 = 44.0;
 pub const TOOLS_TWO_COLUMNS: f32 = 80.0;
 pub const TOOL_BUTTON: f32 = 32.0;
 pub const INSPECTOR: f32 = 288.0;
+/// Initial dock height including its splitter, shared by all profiles. Resizing is persistent.
 pub const BOTTOM_DOCK: f32 = 300.0;
 pub const TIMELINE_CONTROLS: f32 = 38.0;
 /// Floating stage chrome: breadcrumb height, Stage toolbar height.
 pub const BREADCRUMB: f32 = 30.0;
+/// Minimum workspace around the page at automatic Fit, before floating controls are considered.
+pub const STAGE_FIT_MARGIN: f32 = 30.0;
+pub const STAGE_BREADCRUMB_PADDING: i8 = 3;
 pub const ZOOM_CONTROL: f32 = 34.0;
 pub const STAGE_RULER: f32 = 18.0;
 

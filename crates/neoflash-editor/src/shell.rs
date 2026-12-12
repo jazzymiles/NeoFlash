@@ -228,6 +228,24 @@ impl Editor {
         }
     }
 
+    /// Fit keeps the document centred without encoding an automatic offset as a manual pan.
+    pub(crate) fn stage_fit_size(&self, canvas: Vec2) -> Vec2 {
+        use neoflash_ui::metrics as m;
+        let mut margin = Vec2::splat(m::STAGE_FIT_MARGIN);
+        if self.workspace.stage_toolbar != crate::workspace::StageToolbarMode::EditBar {
+            let ruler = if self.stage_view.prefs.rulers {
+                nf::canvas::RULER
+            } else {
+                0.
+            };
+            let top =
+                ruler + space::s3() + m::control() + 2. * f32::from(m::STAGE_BREADCRUMB_PADDING);
+            let bottom = space::s4() + m::zoom_control();
+            margin.y = margin.y.max(top.max(bottom) + space::s1());
+        }
+        (canvas - margin * 2.).max(Vec2::splat(1.))
+    }
+
     /// Stage chrome (R-053): breadcrumb + drafting actions, stage size badge and the Stage toolbar
     /// (zoom, fit, rulers / guides / grid / snap, view settings) in its Floating, Collapsed or Edit bar
     /// state. In the Edit bar state everything sits in the bar above the canvas (see [`Self::stage_edit_bar`]).
@@ -255,7 +273,9 @@ impl Editor {
                 nf::Surface::Floating
                     .frame(&ctx)
                     .corner_radius(neoflash_ui::tokens::radius::lg())
-                    .inner_margin(egui::Margin::same(3))
+                    .inner_margin(egui::Margin::same(
+                        neoflash_ui::metrics::STAGE_BREADCRUMB_PADDING,
+                    ))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| self.stage_breadcrumb_row(ui));
                     });

@@ -33,7 +33,7 @@ M3.FLYOUTS = [
   ['Shapes', [['rect', 'Rectangle tool', 'R'], ['oval', 'Oval tool', 'O'], ['tool-polystar', 'PolyStar tool', '']]],
   ['Drawing', [['pencil', 'Pencil tool', 'Y'], ['brush', 'Brush tool', 'B']]],
   ['Fill', [['bucket', 'Paint Bucket tool', 'K'], ['tool-ink', 'Ink Bottle tool', 'S']]],
-  ['View', [['hand', 'Hand tool', 'H'], ['zoomin', 'Zoom tool', 'Z']]],
+  ['View', [['hand', 'Hand tool', 'H'], ['tool-zoom', 'Zoom tool', 'Z']]],
 ];
 // Tools outside the default rail: they get a flyout only when the user puts them into one slot in Customize tools.
 M3.FLYOUTS_CUSTOM = [

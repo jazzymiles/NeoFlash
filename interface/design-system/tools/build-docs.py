@@ -58,6 +58,18 @@ for theme in THEMES:
         )
 
 
+# Live NF 3.1 overrides. Keep the historical component dump intact.
+with open(os.path.join(ROOT, 'tokens', 'editor-colors.json')) as source:
+    for name, palette in json.load(source).items():
+        if name not in TOK:
+            if name != 'color/syntax/identifier':
+                raise ValueError(f'Unexpected NF colour {name}')
+            TOK[name] = {'name': name, 'type': 'COLOR', 'values': {}}
+            NF2['variables'].append(TOK[name])
+        for theme in THEMES:
+            TOK[name]['values'][theme['mode']] = palette[theme['token_key']]
+
+
 def theme_label(theme, lang):
     return theme[lang]
 

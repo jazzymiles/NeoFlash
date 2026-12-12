@@ -1066,6 +1066,40 @@ fn t381_tightened_snap_accuracies_grid_cell_cap_empty_mc_snap_and_non_intrusive_
 }
 
 #[test]
+fn stage_auto_fit_keeps_the_floating_scene_selector_clear_of_artwork() {
+    use crate::workspace::StageToolbarMode;
+    let ctx = egui::Context::default();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    editor.project.width = 960;
+    editor.project.height = 540;
+    editor.workspace.stage_toolbar = StageToolbarMode::Collapsed;
+    for rulers in [true, false] {
+        editor.stage_view.prefs.rulers = rulers;
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(650., 360.))),
+                    ..Default::default()
+                },
+                |ctx| editor.stage(ctx),
+            );
+        }
+        let pill = ctx
+            .memory(|m| m.area_rect(egui::Id::new("stage-breadcrumb")))
+            .unwrap();
+        let page = Rect::from_min_size(
+            editor.stage_view.origin,
+            Vec2::new(960., 540.) * editor.zoom,
+        );
+        assert!(
+            !pill.intersects(page),
+            "rulers {rulers}: {pill:?} over {page:?}"
+        );
+        assert_eq!(editor.pan, Vec2::ZERO);
+    }
+}
+
+#[test]
 fn t295_stage_auto_fit_tracks_resize_stops_on_manual_zoom_pan_and_resumes_on_fit() {
     let ctx = egui::Context::default();
     let mut editor = Editor::from_project(&ctx, Project::blank());

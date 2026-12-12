@@ -1,3 +1,10 @@
 <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M 3.5 3.5 L 16.5 3.5 L 16.5 16.5 L 3.5 16.5 Z" fill="#9AA3B6"/>
+<path d="M 4.5 3.25 L 15.5 3.25 C 16.19 3.25 16.75 3.81 16.75 4.5 L 16.75 15.5 C 16.75 16.19 16.19 16.75 15.5 16.75 L 4.5 16.75 C 3.81 16.75 3.25 16.19 3.25 15.5 L 3.25 4.5 C 3.25 3.81 3.81 3.25 4.5 3.25 Z" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke="#9AA3B6"/>
+<path d="M 4.5 3.25 L 15.5 3.25 C 16.19 3.25 16.75 3.81 16.75 4.5 L 16.75 15.5 C 16.75 16.19 16.19 16.75 15.5 16.75 L 4.5 16.75 C 3.81 16.75 3.25 16.19 3.25 15.5 L 3.25 4.5 C 3.25 3.81 3.81 3.25 4.5 3.25 Z" fill="url(#nf_gradient_20)"/>
+<defs>
+<linearGradient id="nf_gradient_20" x1="3.25" y1="0" x2="16.75" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#9AA3B6"/>
+<stop offset="1" stop-color="#9AA3B6" stop-opacity="0.05"/>
+</linearGradient>
+</defs>
 </svg>

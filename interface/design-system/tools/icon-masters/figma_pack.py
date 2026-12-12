@@ -8,7 +8,7 @@ Each chunk is pasted into one Figma `use_figma` call as `const D=<chunk>;const H
 below. The runner verifies the checksum before touching anything, finds each component by name on the page
 `v3 · Atoms` (386:36), replaces its children with the vectors of the master, keeps the component ID, binds
 strokes and fills to `color/text/secondary` (VariableID:1:8692) and sets SCALE constraints. Give names to sync
-only the icons that changed. `gradient-transform` travels as a whole SVG (it has a gradient fill).
+only the icons that changed. Gradient masters travel as whole SVGs to preserve their stops.
 `--runner` prints the runner.
 """
 import re, glob, os, json, sys
@@ -67,7 +67,7 @@ items = []
 for g in (12, 16, 20):
     for f in sorted(glob.glob('%s/%d/*.svg' % (E, g))):
         s = open(f).read(); name = os.path.basename(f)[:-4]
-        if name == 'gradient-transform':
+        if name in ('gradient', 'gradient-transform'):
             items.append([g, name, 'RAW', s.replace('\n', '')]); continue
         st = re.search(r'<path d="([^"]+)" stroke-width', s); fi = re.search(r'<path d="([^"]+)" fill=', s)
         items.append([g, name, compact(st.group(1)) if st else '', compact(fi.group(1)) if fi else ''])

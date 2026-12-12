@@ -4,6 +4,31 @@ Builds the NF3 pages of the NeoFlash Figma file (`BUz3pseopiuOg2Uiy3Fog7`) from 
 collection, the atoms (component sets `NF3/<Atom>`), and every reference board (screens, panels, dialogs, menus).
 The sources are plain Figma Plugin API scripts in `src/`, concatenated in file-name order.
 
+## Updating the 3.1 reference
+
+The incremental builder targets the original NeoFlash file and existing `v3 · Atoms` page.
+It preserves the component IDs of the revised symbols. The full v3 rebuild described below
+is separate and replaces existing pages.
+
+From the repository root, build the local plugin and run its loopback receiver.
+
+```sh
+python3 interface/figma-plugin/v3/update/build.py
+node --check interface/figma-plugin/v3/update/code.js
+python3 interface/design-system/tools/receiver.py interface/design-system/exports/v3/3.1 8765
+```
+
+In Figma Desktop import `update/manifest.json` as a development plugin. Open the design file,
+run *NeoFlash 3.1 · Design sync*, review the preflight and select **Apply & export**.
+Stop the receiver once the plugin displays the final count. Run
+`python3 -B interface/figma-plugin/v3/update/verify.py` from the repository root.
+Each mode includes PNGs of every board. The master, concept and icon sheets also include
+SVGs. All 709 icons and 39 cursors are exported individually as SVGs.
+The plugin transmits exports only to localhost.
+The manifest records page and component IDs, colours, densities and the revision.
+A completed page is reused on subsequent exports. The local icon generators remain the source
+for the application's SVGs because Figma may rewrite strokes as outlines.
+
 ## Design rules the builder encodes
 
 1. **Density is a property of every atom.** Heights, paddings, gaps, radii, toggle sizes, label columns and default

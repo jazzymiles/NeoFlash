@@ -87,7 +87,7 @@ fn tokens_rs(tokens: &Value) -> String {
     .unwrap();
     writeln!(
         s,
-        "#[derive(Clone, Copy, Debug, PartialEq)]\npub struct Palette {{"
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub struct Palette {{"
     )
     .unwrap();
     for (path, _) in &fields {

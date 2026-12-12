@@ -54,20 +54,6 @@ impl Default for ProjectPanelState {
     }
 }
 
-fn resource_icon(mime: &str) -> neoflash_ui::Icon {
-    if mime.starts_with("audio/") {
-        i16::SOUND
-    } else if mime.starts_with("image/") {
-        i16::BITMAP
-    } else if mime.starts_with("video/") {
-        i16::VIDEO
-    } else if mime.starts_with("font/") {
-        i16::TEXT
-    } else {
-        i16::NEW_FILE
-    }
-}
-
 fn valid_source_path(path: &str) -> bool {
     let has_ext = [".as", ".js", ".ts"]
         .iter()
@@ -608,7 +594,7 @@ impl Editor {
                             == Some(ProjectSelection::Resource(res.id.clone()));
                         let row = c::TreeItem::new(
                             leaf,
-                            c::TreeItemType::Symbol(resource_icon(&res.media_type)),
+                            c::TreeItemType::Symbol(crate::resources::media_icon(&res.media_type)),
                         )
                         .depth(1)
                         .selected(selected)
@@ -623,7 +609,7 @@ impl Editor {
                 // ── <document>.nflash ──
                 if query.is_empty() || doc_row_label.to_lowercase().contains(&query) {
                     let doc_row =
-                        c::TreeItem::new(&doc_row_label, c::TreeItemType::Symbol(i16::NEW_FILE))
+                        c::TreeItem::new(&doc_row_label, c::TreeItemType::Symbol(i16::DOCUMENT))
                             .selected(
                                 self.project_panel.selected == Some(ProjectSelection::Document),
                             )

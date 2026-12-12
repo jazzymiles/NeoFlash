@@ -38,42 +38,8 @@ pub(crate) enum Icon {
     ChevronRight,
 }
 
-const GRADIENT_TRANSFORM_16: neoflash_ui::Icon = neoflash_ui::Icon {
-    size: 16,
-    name: "gradient-transform",
-    svg: r##"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-<defs>
-<linearGradient id="gt16" x1="2" y1="8" x2="14" y2="8" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#9AA3B6" stop-opacity="1"/>
-<stop offset="0.5" stop-color="#9AA3B6" stop-opacity="0.48"/>
-<stop offset="1" stop-color="#9AA3B6" stop-opacity="0.02"/>
-</linearGradient>
-</defs>
-<rect x="2" y="4" width="12" height="8" fill="url(#gt16)"/>
-<rect x="1.5" y="3.5" width="13" height="9" stroke="#9AA3B6" stroke-width="1"/>
-</svg>"##,
-};
-
-const TOOL_GRADIENT_TRANSFORM_20: neoflash_ui::Icon = neoflash_ui::Icon {
-    size: 20,
-    name: "tool-gradient-transform",
-    svg: r##"<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-<defs>
-<linearGradient id="gt20" x1="3" y1="10" x2="17" y2="10" gradientUnits="userSpaceOnUse">
-<stop offset="0" stop-color="#9AA3B6" stop-opacity="1"/>
-<stop offset="0.5" stop-color="#9AA3B6" stop-opacity="0.48"/>
-<stop offset="1" stop-color="#9AA3B6" stop-opacity="0.02"/>
-</linearGradient>
-</defs>
-<rect x="3" y="5" width="14" height="10" fill="url(#gt20)"/>
-<rect x="2.5" y="4.5" width="15" height="11" stroke="#9AA3B6" stroke-width="1"/>
-</svg>"##,
-};
-
 impl Icon {
-    /// The tool glyph for the current density: the 20 px tool master in Normal, the 16 px master in
-    /// Compact and Classic Flash (`icon_tool()`), so tool icons are drawn at their own grid, never
-    /// scaled (R-056).
+    /// Normal and Compact have a 20 pt tool grid, Classic Flash uses 16 pt.
     pub(crate) fn tool_glyph(self) -> neoflash_ui::Icon {
         let large = neoflash_ui::metrics::icon_tool() >= 20.0;
         match self {
@@ -101,7 +67,7 @@ impl Icon {
             Self::Eraser => pick(i16::ERASER, i20::TOOL_ERASER),
             Self::Lasso => pick(i16::LASSO, i20::TOOL_LASSO),
             Self::Hand => pick(i16::HAND, i20::TOOL_HAND),
-            Self::Gradient => pick(GRADIENT_TRANSFORM_16, TOOL_GRADIENT_TRANSFORM_20),
+            Self::Gradient => pick(i16::GRADIENT_TRANSFORM, i20::GRADIENT_TRANSFORM),
             Self::Rectangle => pick(i16::RECT, i20::TOOL_RECT),
             Self::Ellipse => pick(i16::OVAL, i20::TOOL_OVAL),
             Self::PolyStar => pick(i16::TOOL_POLYSTAR, i20::TOOL_POLYSTAR),
@@ -130,12 +96,12 @@ pub(crate) fn paint_icon(p: &Painter, rect: Rect, icon: Icon, stroke: Stroke) {
     if !size.is_finite() || size <= 0. {
         return;
     }
-    let nf = icon.nf2(size >= neoflash_ui::metrics::icon_tool());
+    let nf = icon.nf2(size >= neoflash_ui::metrics::ICON_TOOL);
     let side = [nf.side(), 16.0, 12.0]
         .into_iter()
         .find(|&s| s <= size)
         .unwrap_or(size);
-    neoflash_ui::icons::paint_sized(p, p.ctx(), rect, nf.at(side), side, stroke.color);
+    neoflash_ui::icons::paint_sized(p, p.ctx(), rect, nf, side, stroke.color);
 }
 
 pub(crate) fn menu_style(style: &mut egui::Style) {
@@ -532,315 +498,47 @@ pub(crate) enum ToolModifierGlyph {
     MagicWandSettings,
 }
 
-fn paint_dropdown_corner(p: &Painter, pt: impl Fn(f32, f32) -> Pos2, color: egui::Color32) {
-    p.add(egui::Shape::convex_polygon(
-        vec![pt(11.8, 14.2), pt(14.5, 14.2), pt(14.5, 11.5)],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-pub(crate) fn paint_tool_modifier_glyph(
-    p: &Painter,
-    rect: Rect,
-    glyph: ToolModifierGlyph,
-    color: egui::Color32,
-) {
-    // Drawn at the tool glyph size of the current density, like the icon masters next to it.
-    let size = rect
-        .width()
-        .min(rect.height())
-        .min(neoflash_ui::metrics::icon_tool());
-    if !size.is_finite() || size <= 0.0 {
-        return;
+impl ToolModifierGlyph {
+    /// Keep a stable shape for the command even when two current values look identical
+    /// (e.g. a 26 px brush and a round nib). Each brush paint mode has its own drawing.
+    pub(crate) fn master(self) -> neoflash_ui::Icon {
+        use neoflash_core::BrushPaintMode as Paint;
+        use neoflash_ui::icons::i16;
+        match self {
+            Self::ObjectDrawing => i16::MOD_OBJECT_DRAWING,
+            Self::GapSize(_) => i16::MOD_GAP_SIZE,
+            Self::BrushMode(mode) => match mode {
+                Paint::PaintNormal => i16::MOD_BRUSH_NORMAL,
+                Paint::PaintFills => i16::MOD_BRUSH_PAINT_FILLS,
+                Paint::PaintBehind => i16::MOD_BRUSH_PAINT_BEHIND,
+                Paint::PaintSelection => i16::MOD_BRUSH_PAINT_SELECTION,
+                Paint::PaintInside => i16::MOD_BRUSH_PAINT_INSIDE,
+            },
+            Self::BrushSize(_) => i16::MOD_BRUSH_SIZE,
+            Self::BrushShape(_) => i16::MOD_BRUSH_SHAPE,
+            Self::EraserMode(_) => i16::MOD_ERASER_MODE,
+            Self::Faucet => i16::MOD_FAUCET,
+            Self::EraserSize(_, _) => i16::MOD_ERASER_SIZE,
+            Self::TouchSelects => i16::MOD_TOUCH_SELECTS,
+            Self::SliceMergeFills => i16::MOD_SLICE_MERGE_FILLS,
+            Self::LassoPolygon => i16::MOD_LASSO_POLYGON,
+            Self::MagicWand => i16::MOD_MAGIC_WAND,
+            Self::MagicWandSettings => i16::MOD_SETTINGS,
+        }
     }
-    let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(size));
-    let pt = |x: f32, y: f32| -> Pos2 {
-        Pos2::new(
-            box_rect.left() + (x / 16.0) * box_rect.width(),
-            box_rect.top() + (y / 16.0) * box_rect.height(),
-        )
-    };
-    let scale = box_rect.width() / 16.0;
-    let stroke = Stroke::new(1.25 * scale, color);
-    let thin = Stroke::new(scale, color);
-    match glyph {
-        ToolModifierGlyph::ObjectDrawing => {
-            // Classic Flash Object Drawing (J): circle inside a bounding box with 4 corner handles.
-            let outer = Rect::from_min_max(pt(2.5, 2.5), pt(13.5, 13.5));
-            p.rect_stroke(outer, 0.0, thin, egui::StrokeKind::Inside);
-            for (hx, hy) in [(2.5, 2.5), (13.5, 2.5), (13.5, 13.5), (2.5, 13.5)] {
-                p.rect_filled(
-                    Rect::from_center_size(pt(hx, hy), Vec2::splat(2.2 * scale)),
-                    0.0,
-                    color,
-                );
+
+    /// The flyout's current value also appears in the tooltip and the accessibility tree.
+    fn menu_value(self) -> Option<String> {
+        match self {
+            Self::GapSize(mode) => Some(mode.label().to_owned()),
+            Self::BrushMode(mode) => Some(mode.label().to_owned()),
+            Self::BrushSize(px) => Some(format!("{px} px")),
+            Self::BrushShape(shape) => Some(shape.label().to_owned()),
+            Self::EraserMode(mode) => Some(mode.label().to_owned()),
+            Self::EraserSize(px, shape) => {
+                Some(format!("{px} px · {}", shape.brush_shape().label()))
             }
-            p.circle_stroke(pt(8.0, 8.0), 3.4 * scale, stroke);
-        }
-        ToolModifierGlyph::GapSize(mode) => {
-            // Circle contour with a gap in the top-right quadrant proportional to GapCloseMode.
-            let gap_half_rad = match mode {
-                crate::authoring_tools::GapCloseMode::None => 0.0_f32,
-                crate::authoring_tools::GapCloseMode::Small => 0.24_f32,
-                crate::authoring_tools::GapCloseMode::Medium => 0.50_f32,
-                crate::authoring_tools::GapCloseMode::Large => 0.82_f32,
-            };
-            let center = pt(7.6, 7.8);
-            let r = 4.6 * scale;
-            if gap_half_rad <= 0.01 {
-                p.circle_stroke(center, r, stroke);
-            } else {
-                let gap_center = -std::f32::consts::FRAC_PI_4;
-                let a0 = gap_center + gap_half_rad;
-                let a1 = gap_center + std::f32::consts::TAU - gap_half_rad;
-                let steps = 20;
-                let pts: Vec<Pos2> = (0..=steps)
-                    .map(|i| {
-                        let t = i as f32 / steps as f32;
-                        let a = a0 + (a1 - a0) * t;
-                        Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
-                    })
-                    .collect();
-                p.add(egui::Shape::line(pts, stroke));
-            }
-            paint_dropdown_corner(p, pt, color);
-        }
-        ToolModifierGlyph::BrushMode(mode) => {
-            let back_rect = Rect::from_min_max(pt(2.4, 2.6), pt(9.8, 10.0));
-            let front_center = pt(9.8, 9.6);
-            let front_r = 3.4 * scale;
-            match mode {
-                neoflash_core::BrushPaintMode::PaintNormal => {
-                    p.rect_stroke(back_rect, 0.0, thin, egui::StrokeKind::Inside);
-                    p.circle_filled(front_center, front_r, color);
-                }
-                neoflash_core::BrushPaintMode::PaintFills => {
-                    p.rect_filled(back_rect, 0.0, color.gamma_multiply(0.35));
-                    p.rect_stroke(back_rect, 0.0, thin, egui::StrokeKind::Inside);
-                    p.circle_stroke(front_center, front_r, stroke);
-                }
-                neoflash_core::BrushPaintMode::PaintBehind => {
-                    p.circle_filled(pt(6.2, 6.2), front_r, color.gamma_multiply(0.45));
-                    let fg_rect = Rect::from_min_max(pt(6.0, 6.0), pt(13.0, 13.0));
-                    p.rect_stroke(fg_rect, 0.0, stroke, egui::StrokeKind::Inside);
-                }
-                neoflash_core::BrushPaintMode::PaintSelection => {
-                    p.rect_stroke(back_rect, 0.0, stroke, egui::StrokeKind::Inside);
-                    p.line_segment([pt(3.4, 6.3), pt(8.8, 6.3)], thin);
-                    p.circle_filled(front_center, front_r * 0.85, color);
-                }
-                neoflash_core::BrushPaintMode::PaintInside => {
-                    let outer = Rect::from_min_max(pt(2.6, 2.6), pt(12.6, 12.6));
-                    p.rect_stroke(outer, 0.0, stroke, egui::StrokeKind::Inside);
-                    p.circle_filled(pt(7.6, 7.6), 2.8 * scale, color);
-                }
-            }
-            paint_dropdown_corner(p, pt, color);
-        }
-        ToolModifierGlyph::BrushSize(px) => {
-            let norm = ((px - 1.0) / 40.0).clamp(0.0, 1.0);
-            let r = (1.4 + norm * 3.8) * scale;
-            p.circle_filled(pt(7.6, 7.8), r, color);
-            paint_dropdown_corner(p, pt, color);
-        }
-        ToolModifierGlyph::BrushShape(shape) => {
-            use neoflash_ui::components::BrushShapeKind as S;
-            let c = pt(7.6, 7.8);
-            match shape {
-                S::Round => {
-                    p.circle_filled(c, 3.8 * scale, color);
-                }
-                S::OvalH => {
-                    p.rect_filled(
-                        Rect::from_center_size(c, Vec2::new(8.4 * scale, 4.2 * scale)),
-                        2.1 * scale,
-                        color,
-                    );
-                }
-                S::OvalV => {
-                    p.rect_filled(
-                        Rect::from_center_size(c, Vec2::new(4.2 * scale, 8.4 * scale)),
-                        2.1 * scale,
-                        color,
-                    );
-                }
-                S::Square => {
-                    p.rect_filled(
-                        Rect::from_center_size(c, Vec2::splat(7.2 * scale)),
-                        0.0,
-                        color,
-                    );
-                }
-                S::RectH => {
-                    p.rect_filled(
-                        Rect::from_center_size(c, Vec2::new(8.4 * scale, 3.6 * scale)),
-                        0.0,
-                        color,
-                    );
-                }
-                S::RectV => {
-                    p.rect_filled(
-                        Rect::from_center_size(c, Vec2::new(3.6 * scale, 8.4 * scale)),
-                        0.0,
-                        color,
-                    );
-                }
-                S::Slash => {
-                    p.line_segment(
-                        [pt(4.2, 11.4), pt(11.0, 4.2)],
-                        Stroke::new(2.2 * scale, color),
-                    );
-                }
-                S::Backslash => {
-                    p.line_segment(
-                        [pt(4.2, 4.2), pt(11.0, 11.4)],
-                        Stroke::new(2.2 * scale, color),
-                    );
-                }
-            }
-            paint_dropdown_corner(p, pt, color);
-        }
-        ToolModifierGlyph::EraserMode(mode) => {
-            use crate::authoring_tools::EraserMode as E;
-            let box_r = Rect::from_min_max(pt(2.6, 3.0), pt(12.2, 12.2));
-            match mode {
-                E::StrokeSegments => {
-                    p.rect_filled(box_r.shrink(1.5 * scale), 0.0, color.gamma_multiply(0.35));
-                    p.rect_stroke(box_r, 0.0, stroke, egui::StrokeKind::Inside);
-                }
-                E::Fills => {
-                    p.rect_filled(box_r.shrink(1.5 * scale), 0.0, color);
-                }
-                E::Strokes => {
-                    p.rect_stroke(box_r, 0.0, stroke, egui::StrokeKind::Inside);
-                }
-                E::Objects => {
-                    p.rect_stroke(box_r, 0.0, thin, egui::StrokeKind::Inside);
-                    p.line_segment([pt(3.6, 4.0), pt(11.2, 11.2)], thin);
-                }
-                E::SelectedFills => {
-                    p.rect_filled(box_r.shrink(1.5 * scale), 0.0, color.gamma_multiply(0.55));
-                    p.line_segment([pt(4.0, 7.6), pt(10.8, 7.6)], thin);
-                }
-                E::Inside => {
-                    p.rect_stroke(box_r, 0.0, thin, egui::StrokeKind::Inside);
-                    p.rect_filled(box_r.shrink(2.8 * scale), 0.0, color);
-                }
-            }
-            paint_dropdown_corner(p, pt, color);
-        }
-        ToolModifierGlyph::Faucet => {
-            // Classic Flash Faucet (Кран): T-valve on top, horizontal pipe, downward spout, and water drop.
-            p.line_segment([pt(5.0, 2.8), pt(10.6, 2.8)], stroke);
-            p.line_segment([pt(7.8, 2.8), pt(7.8, 5.6)], stroke);
-            p.line_segment(
-                [pt(2.6, 5.6), pt(11.4, 5.6)],
-                Stroke::new(1.8 * scale, color),
-            );
-            p.line_segment(
-                [pt(11.4, 5.6), pt(11.4, 9.2)],
-                Stroke::new(1.8 * scale, color),
-            );
-            p.circle_filled(pt(11.4, 12.4), 1.5 * scale, color);
-        }
-        ToolModifierGlyph::EraserSize(px, shape) => {
-            let norm = ((px - 2.0) / 46.0).clamp(0.0, 1.0);
-            let r = (1.6 + norm * 3.6) * scale;
-            let c = pt(7.6, 7.8);
-            match shape {
-                crate::authoring_tools::EraserShape::Round => {
-                    p.circle_stroke(c, r, stroke);
-                }
-                crate::authoring_tools::EraserShape::Square => {
-                    p.rect_stroke(
-                        Rect::from_center_size(c, Vec2::splat(r * 2.0)),
-                        0.0,
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            }
-            paint_dropdown_corner(p, pt, color);
-        }
-        ToolModifierGlyph::TouchSelects => {
-            let shape_r = Rect::from_min_max(pt(7.2, 3.0), pt(13.4, 9.2));
-            p.rect_filled(shape_r, 0.0, color.gamma_multiply(0.35));
-            p.rect_stroke(shape_r, 0.0, thin, egui::StrokeKind::Inside);
-            let sel_r = Rect::from_min_max(pt(2.4, 6.8), pt(9.4, 13.4));
-            p.rect_stroke(sel_r, 0.0, stroke, egui::StrokeKind::Inside);
-        }
-        ToolModifierGlyph::SliceMergeFills => {
-            // Polygon lasso contour slicing across a filled shape.
-            let poly = [pt(2.4, 11.8), pt(5.8, 3.2), pt(13.4, 5.6), pt(10.6, 13.2)];
-            for i in 0..4 {
-                p.line_segment([poly[i], poly[(i + 1) % 4]], stroke);
-                p.rect_filled(
-                    Rect::from_center_size(poly[i], Vec2::splat(2.0 * scale)),
-                    0.0,
-                    color,
-                );
-            }
-        }
-        ToolModifierGlyph::LassoPolygon => {
-            // Classic Flash Polygon Lasso modifier: angular straight-segment lasso loop.
-            let pts = [
-                pt(2.5, 11.5),
-                pt(4.5, 3.0),
-                pt(12.8, 4.2),
-                pt(13.5, 10.5),
-                pt(8.2, 13.4),
-            ];
-            for i in 0..pts.len() {
-                p.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
-            }
-        }
-        ToolModifierGlyph::MagicWand => {
-            // Classic Flash Magic Wand modifier: diagonal wand with sparkles at tip.
-            p.line_segment(
-                [pt(3.0, 13.0), pt(10.5, 5.5)],
-                Stroke::new(1.6 * scale, color),
-            );
-            let tip = pt(11.4, 4.6);
-            for (dx, dy) in [
-                (0.0, -2.6),
-                (0.0, 2.6),
-                (-2.6, 0.0),
-                (2.6, 0.0),
-                (-1.8, -1.8),
-                (1.8, -1.8),
-                (-1.8, 1.8),
-                (1.8, 1.8),
-            ] {
-                p.line_segment(
-                    [
-                        tip + Vec2::new(dx * 0.45, dy * 0.45) * scale,
-                        tip + Vec2::new(dx, dy) * scale,
-                    ],
-                    thin,
-                );
-            }
-        }
-        ToolModifierGlyph::MagicWandSettings => {
-            // Magic Wand + small settings gear/sliders indicator in bottom-right.
-            p.line_segment(
-                [pt(2.6, 12.6), pt(9.2, 6.0)],
-                Stroke::new(1.5 * scale, color),
-            );
-            let tip = pt(10.0, 5.2);
-            for (dx, dy) in [(0.0, -2.2), (0.0, 2.2), (-2.2, 0.0), (2.2, 0.0)] {
-                p.line_segment(
-                    [
-                        tip + Vec2::new(dx * 0.4, dy * 0.4) * scale,
-                        tip + Vec2::new(dx, dy) * scale,
-                    ],
-                    thin,
-                );
-            }
-            p.line_segment([pt(8.5, 11.2), pt(14.0, 11.2)], thin);
-            p.line_segment([pt(8.5, 13.4), pt(14.0, 13.4)], thin);
-            p.circle_filled(pt(10.5, 11.2), 1.1 * scale, color);
-            p.circle_filled(pt(12.4, 13.4), 1.1 * scale, color);
+            _ => None,
         }
     }
 }
@@ -852,34 +550,21 @@ pub(crate) fn tool_modifier_button(
     enabled: bool,
     label: &str,
 ) -> Response {
-    ui.add_enabled_ui_semantic(enabled, |ui| {
-        let p = neoflash_ui::palette(ui.ctx());
-        let side = neoflash_ui::metrics::tool_button();
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-        let s = neoflash_ui::components::State::of(ui, &response);
-        let (bg, fg) = match (selected, s.enabled, s.hovered) {
-            (_, false, _) => (egui::Color32::TRANSPARENT, p.text_disabled),
-            (true, _, _) => (p.accent_subtle, p.accent_default),
-            (false, _, true) => (p.bg_hover, p.text_primary),
-            (false, _, false) => (egui::Color32::TRANSPARENT, p.text_secondary),
-        };
-        let r = neoflash_ui::tokens::radius::md();
-        if ui.is_rect_visible(rect) {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(r as u8), bg);
-            paint_tool_modifier_glyph(ui.painter(), rect, glyph, fg);
-            if s.focused {
-                neoflash_ui::theme::focus_ring(ui, rect, r);
-            }
-        }
-        response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Button, s.enabled, label);
-            info.selected = Some(selected);
-            info
+    let value = glyph.menu_value();
+    let tooltip = value.as_ref().map(|value| format!("{label} · {value}"));
+    let icon = glyph.master().at(neoflash_ui::metrics::icon_tool());
+    let button =
+        neoflash_ui::components::ToolButton::new(icon, tooltip.as_deref().unwrap_or(label))
+            .selected(selected)
+            .flyout(value.is_some());
+    let response = ui.add_enabled_semantic(enabled, button);
+    if let Some(value) = value {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_label(label);
+            node.set_value(value);
         });
-        neoflash_ui::components::tooltip(response, label, None)
-    })
-    .inner
+    }
+    response
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -909,191 +594,54 @@ pub(crate) enum TextPropertyGlyph {
     BackgroundFill,
 }
 
+impl TextPropertyGlyph {
+    fn master(self) -> neoflash_ui::Icon {
+        use neoflash_ui::icons::i16;
+        match self {
+            Self::OrientationHorizontal => i16::TEXT_ORIENTATION_HORIZONTAL,
+            Self::OrientationVerticalLtr => i16::TEXT_ORIENTATION_VERTICAL_LTR,
+            Self::OrientationVerticalRtl => i16::TEXT_ORIENTATION_VERTICAL_RTL,
+            Self::Underline => i16::TEXT_UNDERLINE,
+            Self::Strikethrough => i16::TEXT_STRIKETHROUGH,
+            Self::Superscript => i16::SUPERSCRIPT,
+            Self::Subscript => i16::SUBSCRIPT,
+            Self::AlignLeft => i16::TALIGN_LEFT,
+            Self::AlignCenter => i16::TALIGN_CENTER,
+            Self::AlignRight => i16::TALIGN_RIGHT,
+            Self::JustifyLastLeft => i16::TALIGN_JUSTIFY,
+            Self::JustifyAll => i16::TALIGN_JUSTIFY_ALL,
+            Self::BulletList => i16::TEXT_BULLETS,
+            Self::DirectionLtr => i16::TEXT_DIRECTION_LTR,
+            Self::DirectionRtl => i16::TEXT_DIRECTION_RTL,
+            Self::VerticalAlignTop => i16::TEXT_VALIGN_TOP,
+            Self::VerticalAlignCenter => i16::TEXT_VALIGN_CENTER,
+            Self::VerticalAlignBottom => i16::TEXT_VALIGN_BOTTOM,
+            Self::VerticalAlignJustify => i16::TEXT_VALIGN_JUSTIFY,
+            Self::ColumnsCount => i16::TEXT_COLUMNS,
+            Self::ColumnGutter => i16::TEXT_GUTTER,
+            Self::BorderStroke => i16::TEXT_BORDER,
+            Self::BackgroundFill => i16::TEXT_BACKGROUND,
+        }
+    }
+}
+
 pub(crate) fn paint_text_property_glyph(
     p: &Painter,
     rect: Rect,
     glyph: TextPropertyGlyph,
     color: egui::Color32,
 ) {
-    let side = rect.width().min(rect.height()).min(16.0);
-    if !side.is_finite() || side <= 0.0 {
+    let available = rect.width().min(rect.height());
+    if !available.is_finite() || available <= 0.0 {
         return;
     }
-    let r = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    // Reuse approved NF2 optical masters whenever the requested text role already exists. Keep
-    // the local painter only for Flash text roles that do not yet have a 12/16 pt master; R-066
-    // tracks those missing masters for the design/Figma source.
-    let approved = match glyph {
-        TextPropertyGlyph::Superscript => Some(neoflash_ui::icons::i16::SUPERSCRIPT),
-        TextPropertyGlyph::Subscript => Some(neoflash_ui::icons::i16::SUBSCRIPT),
-        TextPropertyGlyph::AlignLeft => Some(neoflash_ui::icons::i16::TALIGN_LEFT),
-        TextPropertyGlyph::AlignCenter => Some(neoflash_ui::icons::i16::TALIGN_CENTER),
-        TextPropertyGlyph::AlignRight => Some(neoflash_ui::icons::i16::TALIGN_RIGHT),
-        TextPropertyGlyph::JustifyLastLeft => Some(neoflash_ui::icons::i16::TALIGN_JUSTIFY),
-        TextPropertyGlyph::BorderStroke => Some(neoflash_ui::icons::i16::TEXT_BORDER),
-        _ => None,
+    let icon = glyph.master();
+    let side = if available >= icon.side() {
+        icon.side()
+    } else {
+        available.min(12.0)
     };
-    if let Some(icon) = approved {
-        neoflash_ui::icons::paint_sized(p, p.ctx(), r, icon, side, color);
-        return;
-    }
-    let scale = side / 16.0;
-    let pt = |x: f32, y: f32| Pos2::new(r.left() + x * scale, r.top() + y * scale);
-    let stroke = Stroke::new((1.35 * scale).max(1.0), color);
-    let thin = Stroke::new((1.1 * scale).max(0.9), color);
-    let bold = Stroke::new((1.7 * scale).max(1.2), color);
-
-    let draw_t = |p: &Painter, cx: f32, top_y: f32, bot_y: f32, half_w: f32| {
-        p.line_segment([pt(cx - half_w, top_y), pt(cx + half_w, top_y)], bold);
-        p.line_segment([pt(cx, top_y), pt(cx, bot_y)], bold);
-        // Small serifs on the T crossbar and stem foot like Flash CS5
-        p.line_segment([pt(cx - half_w, top_y), pt(cx - half_w, top_y + 1.5)], thin);
-        p.line_segment([pt(cx + half_w, top_y), pt(cx + half_w, top_y + 1.5)], thin);
-        p.line_segment([pt(cx - 1.6, bot_y), pt(cx + 1.6, bot_y)], thin);
-    };
-
-    match glyph {
-        TextPropertyGlyph::OrientationHorizontal => {
-            draw_t(p, 5.5, 3.2, 10.2, 3.2);
-            p.line_segment([pt(3.0, 12.8), pt(13.0, 12.8)], thin);
-            p.line_segment([pt(10.6, 10.8), pt(13.0, 12.8)], thin);
-            p.line_segment([pt(10.6, 14.4), pt(13.0, 12.8)], thin);
-        }
-        TextPropertyGlyph::OrientationVerticalLtr => {
-            draw_t(p, 9.8, 3.2, 10.2, 3.0);
-            p.line_segment([pt(4.0, 2.8), pt(4.0, 13.2)], thin);
-            p.line_segment([pt(2.3, 10.8), pt(4.0, 13.2)], thin);
-            p.line_segment([pt(5.7, 10.8), pt(4.0, 13.2)], thin);
-        }
-        TextPropertyGlyph::OrientationVerticalRtl => {
-            draw_t(p, 6.2, 3.2, 10.2, 3.0);
-            p.line_segment([pt(12.2, 2.8), pt(12.2, 13.2)], thin);
-            p.line_segment([pt(10.5, 10.8), pt(12.2, 13.2)], thin);
-            p.line_segment([pt(13.9, 10.8), pt(12.2, 13.2)], thin);
-        }
-        TextPropertyGlyph::Underline => {
-            draw_t(p, 8.0, 3.0, 11.2, 4.0);
-            p.line_segment([pt(3.2, 13.4), pt(12.8, 13.4)], stroke);
-        }
-        TextPropertyGlyph::Strikethrough => {
-            draw_t(p, 8.0, 3.0, 12.2, 4.0);
-            p.line_segment([pt(2.6, 7.8), pt(13.4, 7.8)], stroke);
-        }
-        TextPropertyGlyph::Superscript => {
-            draw_t(p, 6.2, 4.4, 12.6, 3.4);
-            // Superscript "1" at top-right
-            p.line_segment([pt(11.4, 3.6), pt(12.6, 2.6)], thin);
-            p.line_segment([pt(12.6, 2.6), pt(12.6, 7.4)], stroke);
-            p.line_segment([pt(11.4, 7.4), pt(13.8, 7.4)], thin);
-        }
-        TextPropertyGlyph::Subscript => {
-            draw_t(p, 6.2, 3.2, 11.4, 3.4);
-            // Subscript "1" at bottom-right
-            p.line_segment([pt(11.4, 9.6), pt(12.6, 8.6)], thin);
-            p.line_segment([pt(12.6, 8.6), pt(12.6, 13.4)], stroke);
-            p.line_segment([pt(11.4, 13.4), pt(13.8, 13.4)], thin);
-        }
-        TextPropertyGlyph::AlignLeft => {
-            for (y, w) in [(3.5, 10.5), (6.5, 7.5), (9.5, 9.5), (12.5, 6.0)] {
-                p.line_segment([pt(2.5, y), pt(2.5 + w, y)], stroke);
-            }
-        }
-        TextPropertyGlyph::AlignCenter => {
-            for (y, w) in [(3.5, 10.6), (6.5, 7.0), (9.5, 9.6), (12.5, 5.6)] {
-                let x0 = 8.0 - w * 0.5;
-                p.line_segment([pt(x0, y), pt(x0 + w, y)], stroke);
-            }
-        }
-        TextPropertyGlyph::AlignRight => {
-            for (y, w) in [(3.5, 10.5), (6.5, 7.5), (9.5, 9.5), (12.5, 6.0)] {
-                p.line_segment([pt(13.5 - w, y), pt(13.5, y)], stroke);
-            }
-        }
-        TextPropertyGlyph::JustifyLastLeft => {
-            for y in [3.5, 6.5, 9.5] {
-                p.line_segment([pt(2.5, y), pt(13.5, y)], stroke);
-            }
-            p.line_segment([pt(2.5, 12.5), pt(8.5, 12.5)], stroke);
-        }
-        TextPropertyGlyph::JustifyAll => {
-            for y in [3.5, 6.5, 9.5, 12.5] {
-                p.line_segment([pt(2.5, y), pt(13.5, y)], stroke);
-            }
-        }
-        TextPropertyGlyph::BulletList => {
-            for y in [4.0, 8.0, 12.0] {
-                p.circle_filled(pt(3.5, y), (1.1 * scale).max(1.0), color);
-                p.line_segment([pt(6.2, y), pt(13.5, y)], stroke);
-            }
-        }
-        TextPropertyGlyph::DirectionLtr => {
-            p.line_segment([pt(3.0, 4.5), pt(10.0, 4.5)], stroke);
-            p.line_segment([pt(3.0, 7.5), pt(8.5, 7.5)], stroke);
-            p.line_segment([pt(3.0, 11.8), pt(13.0, 11.8)], stroke);
-            p.line_segment([pt(10.4, 9.6), pt(13.0, 11.8)], thin);
-            p.line_segment([pt(10.4, 14.0), pt(13.0, 11.8)], thin);
-        }
-        TextPropertyGlyph::DirectionRtl => {
-            p.line_segment([pt(6.0, 4.5), pt(13.0, 4.5)], stroke);
-            p.line_segment([pt(7.5, 7.5), pt(13.0, 7.5)], stroke);
-            p.line_segment([pt(3.0, 11.8), pt(13.0, 11.8)], stroke);
-            p.line_segment([pt(5.6, 9.6), pt(3.0, 11.8)], thin);
-            p.line_segment([pt(5.6, 14.0), pt(3.0, 11.8)], thin);
-        }
-        TextPropertyGlyph::VerticalAlignTop => {
-            let box_r = Rect::from_min_max(pt(2.2, 2.2), pt(13.8, 13.8));
-            p.rect_stroke(box_r, 1.0, thin, egui::StrokeKind::Inside);
-            p.line_segment([pt(4.2, 4.8), pt(11.8, 4.8)], stroke);
-            p.line_segment([pt(4.2, 7.4), pt(9.8, 7.4)], stroke);
-        }
-        TextPropertyGlyph::VerticalAlignCenter => {
-            let box_r = Rect::from_min_max(pt(2.2, 2.2), pt(13.8, 13.8));
-            p.rect_stroke(box_r, 1.0, thin, egui::StrokeKind::Inside);
-            p.line_segment([pt(4.2, 6.7), pt(11.8, 6.7)], stroke);
-            p.line_segment([pt(4.2, 9.3), pt(9.8, 9.3)], stroke);
-        }
-        TextPropertyGlyph::VerticalAlignBottom => {
-            let box_r = Rect::from_min_max(pt(2.2, 2.2), pt(13.8, 13.8));
-            p.rect_stroke(box_r, 1.0, thin, egui::StrokeKind::Inside);
-            p.line_segment([pt(4.2, 8.6), pt(11.8, 8.6)], stroke);
-            p.line_segment([pt(4.2, 11.2), pt(9.8, 11.2)], stroke);
-        }
-        TextPropertyGlyph::VerticalAlignJustify => {
-            let box_r = Rect::from_min_max(pt(2.2, 2.2), pt(13.8, 13.8));
-            p.rect_stroke(box_r, 1.0, thin, egui::StrokeKind::Inside);
-            p.line_segment([pt(4.2, 4.8), pt(11.8, 4.8)], stroke);
-            p.line_segment([pt(4.2, 8.0), pt(11.8, 8.0)], stroke);
-            p.line_segment([pt(4.2, 11.2), pt(11.8, 11.2)], stroke);
-        }
-        TextPropertyGlyph::ColumnsCount => {
-            let c1 = Rect::from_min_max(pt(2.2, 2.6), pt(7.2, 13.4));
-            let c2 = Rect::from_min_max(pt(8.8, 2.6), pt(13.8, 13.4));
-            p.rect_stroke(c1, 0.5, thin, egui::StrokeKind::Inside);
-            p.rect_stroke(c2, 0.5, thin, egui::StrokeKind::Inside);
-        }
-        TextPropertyGlyph::ColumnGutter => {
-            let c1 = Rect::from_min_max(pt(1.8, 2.6), pt(5.4, 13.4));
-            let c2 = Rect::from_min_max(pt(10.6, 2.6), pt(14.2, 13.4));
-            p.rect_stroke(c1, 0.5, thin, egui::StrokeKind::Inside);
-            p.rect_stroke(c2, 0.5, thin, egui::StrokeKind::Inside);
-            p.line_segment([pt(6.2, 8.0), pt(9.8, 8.0)], thin);
-            p.line_segment([pt(7.4, 6.5), pt(6.2, 8.0)], thin);
-            p.line_segment([pt(7.4, 9.5), pt(6.2, 8.0)], thin);
-            p.line_segment([pt(8.6, 6.5), pt(9.8, 8.0)], thin);
-            p.line_segment([pt(8.6, 9.5), pt(9.8, 8.0)], thin);
-        }
-        TextPropertyGlyph::BorderStroke => {
-            p.line_segment([pt(4.0, 11.5), pt(11.5, 4.0)], stroke);
-            p.line_segment([pt(2.5, 13.5), pt(13.5, 13.5)], bold);
-        }
-        TextPropertyGlyph::BackgroundFill => {
-            let bucket = [pt(4.5, 7.5), pt(8.5, 3.5), pt(12.2, 7.2), pt(8.2, 11.2)];
-            for i in 0..4 {
-                p.line_segment([bucket[i], bucket[(i + 1) % 4]], thin);
-            }
-            p.circle_filled(pt(12.8, 11.5), (1.3 * scale).max(1.0), color);
-        }
-    }
+    neoflash_ui::icons::paint_sized(p, p.ctx(), rect, icon, side, color);
 }
 
 pub(crate) fn text_property_icon_button(
@@ -1175,7 +723,8 @@ pub(crate) fn hover_tooltip(
 
 pub(crate) fn text_property_badge(ui: &mut egui::Ui, glyph: TextPropertyGlyph, tooltip_text: &str) {
     let p = neoflash_ui::palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(neoflash_ui::metrics::ICON_UI), Sense::hover());
     if ui.is_rect_visible(rect) {
         paint_text_property_glyph(ui.painter(), rect, glyph, p.text_secondary);
     }
@@ -1288,6 +837,27 @@ mod tests {
     use super::*;
     use eframe::egui::{Color32, Shape};
     #[test]
+    fn modifier_masters_stay_distinct_at_matching_brush_sizes() {
+        use neoflash_ui::{components::BrushShapeKind, icons::i16};
+        let shape = ToolModifierGlyph::BrushShape(BrushShapeKind::Round);
+        assert_eq!(shape.master(), i16::MOD_BRUSH_SHAPE);
+        assert_eq!(shape.menu_value().as_deref(), Some("Round"));
+        for px in [12.0, 24.0, 26.0, 48.0, 200.0] {
+            let size = ToolModifierGlyph::BrushSize(px);
+            assert_eq!(size.master(), i16::MOD_BRUSH_SIZE);
+            assert_eq!(size.menu_value(), Some(format!("{px} px")));
+            for grid in [16.0, 20.0] {
+                assert_ne!(size.master().at(grid).svg, shape.master().at(grid).svg);
+            }
+        }
+        let modes: std::collections::HashSet<_> = neoflash_core::BrushPaintMode::ALL
+            .into_iter()
+            .map(|mode| ToolModifierGlyph::BrushMode(mode).master().name)
+            .collect();
+        assert_eq!(modes.len(), neoflash_core::BrushPaintMode::ALL.len());
+    }
+
+    #[test]
     fn icon_roles_map_to_distinct_nf2_icons_and_paint_inside_their_rect() {
         let icons = [
             Icon::Select,
@@ -1363,6 +933,9 @@ mod tests {
             ToolModifierGlyph::GapSize(crate::authoring_tools::GapCloseMode::None),
             ToolModifierGlyph::GapSize(crate::authoring_tools::GapCloseMode::Medium),
             ToolModifierGlyph::BrushMode(neoflash_core::BrushPaintMode::PaintNormal),
+            ToolModifierGlyph::BrushMode(neoflash_core::BrushPaintMode::PaintBehind),
+            ToolModifierGlyph::BrushMode(neoflash_core::BrushPaintMode::PaintFills),
+            ToolModifierGlyph::BrushMode(neoflash_core::BrushPaintMode::PaintSelection),
             ToolModifierGlyph::BrushMode(neoflash_core::BrushPaintMode::PaintInside),
             ToolModifierGlyph::BrushSize(12.0),
             ToolModifierGlyph::BrushShape(neoflash_ui::components::BrushShapeKind::Round),
@@ -1379,18 +952,34 @@ mod tests {
             ToolModifierGlyph::MagicWand,
             ToolModifierGlyph::MagicWandSettings,
         ] {
-            let output = ctx.run(Default::default(), |ctx| {
-                let p = ctx.layer_painter(egui::LayerId::background());
-                paint_tool_modifier_glyph(&p, rect, glyph, Color32::WHITE);
-            });
-            assert!(!output.shapes.is_empty(), "{glyph:?} paints");
-            for shape in &output.shapes {
-                assert!(
-                    rect.expand(1.)
-                        .contains_rect(shape.shape.visual_bounding_rect())
-                );
+            for size in [12, 16, 20] {
+                assert_eq!(glyph.master().at(size as f32).size, size, "{glyph:?}");
             }
+            let mut button = Rect::NOTHING;
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    button = tool_modifier_button(ui, glyph, false, true, "Modifier").rect;
+                });
+            });
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|item| matches!(&item.shape, Shape::Mesh(_))
+                        && button.contains_rect(item.shape.visual_bounding_rect())),
+                "{glyph:?} paints a master"
+            );
+            assert_eq!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|item| matches!(&item.shape, Shape::Path(_))
+                        && button.contains_rect(item.shape.visual_bounding_rect())),
+                glyph.menu_value().is_some(),
+                "{glyph:?} flyout"
+            );
         }
+        let mut text_icons = std::collections::HashSet::new();
         for text_glyph in [
             TextPropertyGlyph::OrientationHorizontal,
             TextPropertyGlyph::OrientationVerticalLtr,
@@ -1420,7 +1009,18 @@ mod tests {
                 let p = ctx.layer_painter(egui::LayerId::background());
                 paint_text_property_glyph(&p, rect, text_glyph, Color32::WHITE);
             });
-            assert!(!output.shapes.is_empty(), "{text_glyph:?} paints");
+            assert!(
+                text_icons.insert(text_glyph.master().name),
+                "{text_glyph:?} needs a distinct master"
+            );
+            assert_eq!(text_glyph.master().at(12.0).size, 12);
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|item| matches!(&item.shape, Shape::Mesh(_))),
+                "{text_glyph:?} paints a master"
+            );
             for shape in &output.shapes {
                 assert!(
                     rect.expand(1.)
@@ -1428,7 +1028,16 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            Icon::Gradient.nf2(false),
+            neoflash_ui::icons::i16::GRADIENT_TRANSFORM
+        );
+        assert_eq!(
+            Icon::Gradient.nf2(true),
+            neoflash_ui::icons::i20::GRADIENT_TRANSFORM
+        );
         for icon in [
+            Icon::Gradient,
             Icon::Bone,
             Icon::Bind,
             Icon::Puppet,

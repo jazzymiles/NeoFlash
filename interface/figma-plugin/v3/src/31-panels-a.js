@@ -31,13 +31,13 @@ P2.orbit = d => {
 };
 // ---- Library
 P2.LIB = [['orbit', 'movieclip', 1], ['planet', 'graphic'], ['cta_btn', 'button-symbol'], ['texture.png', 'bitmap'], ['music.mp3', 'sound-file'], ['Inter Regular', 'font']];
-P2.library = () => K.panel('Library', {}, [
+P2.library = (items = P2.LIB) => K.panel('Library', {}, [
   P2.body([K.line([K.select('Ideas in motion.nfl'), K.ibtn('pin', { kind: 'Outlined' })]),
-    row({ name: 'Preview', w: 'fill', h: 96, fill: '#141926', radius: 'radius/control', justify: 'CENTER' }, [P2.orbit(72)]),
+    row({ name: 'Preview', w: 'fill', h: 96, fill: '#141926', radius: 'radius/control', justify: 'CENTER' }, items === P2.LIB ? [P2.orbit(72)] : []),
     K.search('Search library'),
-    K.line([K.small('7 items', null, { grow: true }), K.ibtn('chevdown')])]),
+    K.line([K.small(items.length + ' items', null, { grow: true }), K.ibtn('chevdown')])]),
   divider(),
-  P2.list([K.tree('Library root', { chev: true, icon: 'folderopen' })].concat(P2.LIB.map(i => K.tree(i[0], { level: 1, icon: i[1], state: i[2] ? 'Selected' : 'Default' })))),
+  P2.list([K.tree('Library root', { chev: true, icon: 'folderopen' })].concat(items.map(i => K.tree(i[0], { level: 1, icon: i[1], state: i[2] ? 'Selected' : 'Default' })))),
   P2.foot([K.ibtn('plus'), K.ibtn('folderplus'), K.ibtn('settings'), spacer(), K.ibtn('trash')]),
 ]);
 // ---- Color
@@ -103,7 +103,8 @@ P2.align = () => K.panel('Align', {}, [
   P2.body([K.line([K.t('Align to', null, null, { grow: true }), K.seg(['Selection', 'Stage'], 0)])]),
   K.section('Align'), K.body([K.line([P2.igroup(['align-left', 'align-hcenter', 'align-right']), P2.igroup(['align-top', 'align-vmiddle', 'align-bottom'])])]),
   K.section('Distribute'), K.body([K.line([P2.igroup(['dist-left', 'dist-hcenter', 'dist-right']), P2.igroup(['dist-top', 'dist-vmiddle', 'dist-bottom'])])]),
-  K.section('Spacing'), K.body([K.line([P2.igroup(['space-h', 'space-v']), K.num('Gap', '16', 'px')])]),
+  K.section('Spacing'), K.body([K.line([P2.igroup(['space-h', 'space-v']), K.num('Gap', '16', 'px')]),
+    K.line([P2.igroup(['gap-h', 'gap-v']), K.small('Apply the gap')])]),
   K.section('Match size'), K.body([K.line([P2.igroup(['match-w', 'match-h', 'match-both'])])]),
 ]);
 P2.transform = () => K.panel('Transform', {}, [
@@ -139,19 +140,20 @@ P2.project = () => K.panel('Project', {}, [
   P2.body([K.select('Ideas in motion (project)'), K.search('Find file')]),
   P2.list([K.tree('src', { chev: true, icon: 'folderopen' }), K.tree('com/neoflash', { level: 1, chev: true, icon: 'folderopen' }),
     K.tree('Orbit.as', { level: 2, icon: 'file-code', state: 'Selected', meta: '●' }), K.tree('Planet.as', { level: 2, icon: 'file-code' }), K.tree('Main.as', { level: 2, icon: 'file-code' }),
-    K.tree('assets', { chev: false }), K.tree('publish', { chev: false }), K.tree('ideas.nfl', { icon: 'film' }), K.tree('project.json', { icon: 'settings' })]),
+    K.tree('assets', { chev: true, icon: 'folderopen' }), K.tree('music.mp3', { level: 1, icon: 'sound-file' }), K.tree('publish', { chev: false }), K.tree('ideas.nfl', { icon: 'document' }), K.tree('project.json', { icon: 'settings' })]),
   P2.foot([K.ibtn('new-file'), K.ibtn('folderplus'), K.ibtn('settings'), K.ibtn('trash'), spacer(), K.btn('Publish')]),
   P2.note('● unsaved changes · Orbit.as is linked to symbol "orbit"'),
 ]);
 async function nf3BuildPanelsA() {
   nf3MoreVars();
   const page = await nfMaster(), out = [];
-  out.push(nfBoard(page, 'Panel / Library', 'Inspector width (was 300 pt). Library select with Pin, preview, search and the item count with its sort control stay in this order; tree rows are size/row; New symbol, New folder, Properties and Delete in the footer.', [P2.library()], { noteW: 420 }));
+  out.push(nfBoard(page, 'Panel / Library', 'The count includes symbols, folders and imported resources. Sound files remain visible even in a library without symbols or folders.',
+    [P2.states([P2.state('Mixed library', P2.library()), P2.state('Audio resources', P2.library([['loop.wav', 'sound-file'], ['click.wav', 'sound-file']]))])], { noteW: 600 }));
   out.push(nfBoard(page, 'Panel / Color', 'Three fill types side by side: the header, the Fill / Stroke wells with Default, None and Swap, the Type select and the Stroke section never move. RGB / HSB and #HEX with alpha share one row; R G B are three equal fields. Gradient: Overflow as an icon group, Linear RGB as a checkbox under the gradient bar. Bitmap fill: Lock fill is a checkbox.',
     [P2.states([P2.state('Solid colour', P2.color('Solid colour')), P2.state('Radial gradient', P2.color('Radial gradient')), P2.state('Bitmap fill', P2.color('Bitmap fill'))])], { noteW: 860 }));
   out.push(nfBoard(page, 'Menu / Color panel', 'The two open menus of the Color panel. The type menu is checkable, so every item has the check column.', [P2.states(P2.colorMenus())], { noteW: 460 }));
   out.push(nfBoard(page, 'Panel / Swatches', 'Current colour row (swatch · #HEX with alpha · None · Eyedropper · System picker), then collapsible Recent, Document (+ adds the current colour), Palette and Gradients, then the shared Used colours section (R-106). Replace colour across project and Import palette… live in the ⋯ menu.', [P2.swatches()], { noteW: 420 }));
-  out.push(nfBoard(page, 'Panel / Align', 'Align to stays on top as a segmented choice; Align, Distribute, Spacing and Match size are sections with joined icon groups; Gap is a labelled field.', [P2.align()], { noteW: 420 }));
+  out.push(nfBoard(page, 'Panel / Align', 'The first Spacing row distributes objects within their current bounds. The second row applies the entered gap horizontally or vertically.', [P2.align()], { noteW: 420 }));
   out.push(nfBoard(page, 'Panel / Transform', 'Two equal columns in every row. The two constrain toggles moved into the section headers (Position and size, Scale); rotate, flip and Reset transform sit in the footer.', [P2.transform()], { noteW: 420 }));
   out.push(nfBoard(page, 'Panel / Info', 'Read-only geometry as two equal columns (W · X, H · Y), the registration picker in its own row, Cursor and Colour readouts as sections so the monospaced values never truncate.', [P2.info()], { noteW: 420 }));
   out.push(nfBoard(page, 'Panel / History', 'One row per step at size/row; the check column marks the current state, undone steps are disabled. Undo, Redo and Clear history in the footer.', [P2.history()], { noteW: 420 }));

@@ -20,12 +20,10 @@ fn inside<R>(ui: &mut Ui, rect: Rect, content: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// Shared frame of every field: `bg/field`, 1 px border, 2 px accent border when focused.
-fn frame(ui: &Ui, rect: Rect, s: State, editing: bool) {
+fn frame(ui: &Ui, rect: Rect, s: State) {
     let p = palette(ui.ctx());
     let (bg, border, w) = if !s.enabled {
         (p.bg_panel, p.border_subtle, 1.0)
-    } else if editing {
-        (p.bg_field, p.border_focus, 2.0)
     } else if s.hovered {
         (p.bg_field, p.border_strong, 1.0)
     } else {
@@ -38,6 +36,32 @@ fn frame(ui: &Ui, rect: Rect, s: State, editing: bool) {
         Stroke::new(w, border),
         StrokeKind::Inside,
     );
+}
+
+/// TextEdit owns focus, the current text and the selection. Name that node, keeping
+/// the field's whole visible frame as its bounds, including any inline caption.
+/// Paint after TextEdit has received Tab so focus is visible on the first frame.
+fn edit_feedback(ui: &Ui, edit: &Response, label: &str, rect: Rect, compact: bool) {
+    ui.ctx().accesskit_node_builder(edit.id, |node| {
+        node.set_label(label);
+        node.set_bounds(egui::accesskit::Rect {
+            x0: rect.left().into(),
+            y0: rect.top().into(),
+            x1: rect.right().into(),
+            y1: rect.bottom().into(),
+        });
+    });
+    if edit.has_focus() && edit.enabled() {
+        crate::theme::reveal_focus_vertically(ui, edit);
+        if !compact {
+            ui.painter().rect_stroke(
+                rect,
+                cr(radius::md()),
+                Stroke::new(crate::metrics::FOCUS_RING, palette(ui.ctx()).border_focus),
+                StrokeKind::Inside,
+            );
+        }
+    }
 }
 
 /// Side of the 12 px glyphs inside fields (select chevron, stepper chevrons, clear ×).
@@ -150,10 +174,10 @@ impl Widget for Field<'_> {
             }
         };
         let mut changed = false;
-        let focused = ui.memory(|m| m.has_focus(edit_id));
+        let editing = ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id));
         let s = State::of(ui, &response);
         if !self.frameless {
-            frame(ui, rect, s, focused);
+            frame(ui, rect, s);
         }
 
         // Prefix: drag to scrub.
@@ -164,7 +188,12 @@ impl Widget for Field<'_> {
                 egui::pos2(rect.left(), rect.top()),
                 egui::pos2(x + g.size().x + space::s1(), rect.bottom()),
             );
-            let scrub = ui.interact(prefix_rect, id.with("scrub"), Sense::drag());
+            // The value editor handles keyboard stepping. Scrubbing is a pointer gesture.
+            let scrub = ui.interact(
+                prefix_rect,
+                id.with("scrub"),
+                Sense::drag() - Sense::focusable_noninteractive(),
+            );
             if scrub.hovered() || scrub.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
@@ -196,7 +225,7 @@ impl Widget for Field<'_> {
                 text: fmt(*self.value),
                 before: *self.value,
             });
-        if !focused {
+        if !editing {
             draft = Draft {
                 text: fmt(*self.value),
                 before: *self.value,
@@ -246,6 +275,7 @@ impl Widget for Field<'_> {
                 let glyph = Rect::from_center_size(centre, egui::vec2(MARK, MARK));
                 icons::paint_sized(ui.painter(), ui.ctx(), glyph, icon, MARK, c);
                 a11y(&b, egui::WidgetType::Button, name, None);
+                crate::theme::focus_ring_inside(ui, &b, radius::sm());
                 if b.clicked() {
                     let k = if ui.input(|i| i.modifiers.shift) {
                         10.0
@@ -274,6 +304,7 @@ impl Widget for Field<'_> {
             };
             icons::paint_sized(ui.painter(), ui.ctx(), btn, i16::CHEVDOWN, MARK, c);
             a11y(&b, egui::WidgetType::ComboBox, "Presets", None);
+            crate::theme::focus_ring_inside(ui, &b, radius::sm());
             let picked = super::menu::popup_below(&b, crate::metrics::field_s(), |ui| {
                 let mut picked = None;
                 for v in self.presets {
@@ -293,6 +324,10 @@ impl Widget for Field<'_> {
         } else {
             p.text_disabled
         };
+        if changed {
+            // A stepper click or preset selection supersedes any previous draft.
+            draft.text = fmt(*self.value);
+        }
         let edit = inside(ui, value_rect, |ui| {
             edit_style(ui, fg);
             ui.add(
@@ -307,12 +342,11 @@ impl Widget for Field<'_> {
             )
         });
         if edit.has_focus() {
-            let (up, down, shift, esc) = ui.input(|i| {
+            let (up, down, shift) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::ArrowUp),
                     i.key_pressed(egui::Key::ArrowDown),
                     i.modifiers.shift,
-                    i.key_pressed(egui::Key::Escape),
                 )
             });
             let k = if shift { 10.0 } else { 1.0 };
@@ -322,15 +356,13 @@ impl Widget for Field<'_> {
                 draft.text = fmt(*self.value);
                 changed = true;
             }
-            if esc {
-                *self.value = draft.before;
-                draft.text = fmt(draft.before);
-                changed = true;
-                edit.surrender_focus();
-            }
         }
         if edit.lost_focus() {
-            if let Some(v) = parse_number(&draft.text) {
+            // egui removes focus on Escape before widgets run in this pass.
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                changed |= *self.value != draft.before;
+                *self.value = draft.before;
+            } else if let Some(v) = parse_number(&draft.text) {
                 let v = clamp(v);
                 if v != *self.value {
                     *self.value = v;
@@ -339,19 +371,24 @@ impl Widget for Field<'_> {
             }
             draft.text = fmt(*self.value);
         }
+        edit_feedback(ui, &edit, self.label, rect, false);
+        ui.ctx().accesskit_node_builder(edit.id, |node| {
+            node.set_role(egui::accesskit::Role::SpinButton);
+            node.set_numeric_value(*self.value);
+            node.set_numeric_value_step(self.step);
+            node.set_value(draft.text.as_str());
+            if lo != f64::MIN {
+                node.set_min_numeric_value(lo);
+            }
+            if hi != f64::MAX {
+                node.set_max_numeric_value(hi);
+            }
+        });
         ui.data_mut(|d| d.insert_temp(id, draft));
         let mut response = response | edit;
         if changed {
             response.mark_changed();
         }
-        let value = *self.value;
-        let enabled = response.enabled();
-        response.widget_info(|| {
-            let mut info =
-                egui::WidgetInfo::labeled(egui::WidgetType::DragValue, enabled, self.label);
-            info.value = Some(value);
-            info
-        });
         response
     }
 }
@@ -435,8 +472,7 @@ impl Widget for TextField<'_> {
         let width = self.width.unwrap_or(ui.available_width());
         let height = self.compact.unwrap_or_else(crate::metrics::control);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-        let edit_id = response.id.with("edit");
-        let focused = ui.memory(|m| m.has_focus(edit_id));
+        let edit_id = Self::edit_id(response.id);
         let pad = if self.compact.is_some() {
             ui.painter().rect_filled(rect, cr(radius::sm()), p.bg_field);
             ui.painter().rect_stroke(
@@ -447,7 +483,7 @@ impl Widget for TextField<'_> {
             );
             space::s1()
         } else {
-            frame(ui, rect, State::of(ui, &response), focused);
+            frame(ui, rect, State::of(ui, &response));
             space::s3()
         };
         let mut x = rect.left() + pad;
@@ -485,9 +521,8 @@ impl Widget for TextField<'_> {
                     .vertical_align(egui::Align::Center),
             )
         });
-        let response = response | edit;
-        a11y(&response, egui::WidgetType::TextEdit, self.label, None);
-        response
+        edit_feedback(ui, &edit, self.label, rect, self.compact.is_some());
+        response | edit
     }
 }
 
@@ -518,9 +553,18 @@ impl Widget for Search<'_> {
         let width = self.width.unwrap_or(ui.available_width());
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, crate::metrics::control()), Sense::hover());
-        let edit_id = response.id.with("edit");
-        let focused = ui.memory(|m| m.has_focus(edit_id));
-        frame(ui, rect, State::of(ui, &response), focused);
+        let edit_id = TextField::edit_id(response.id);
+        // Escape clears egui focus before layout. Only consume it for a filled,
+        // focused search; a second Escape remains available to the enclosing surface.
+        let escape = ui.is_enabled()
+            && !self.text.is_empty()
+            && ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape {
+            self.text.clear();
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+        frame(ui, rect, State::of(ui, &response));
         let icon_rect = Rect::from_center_size(
             egui::pos2(rect.left() + space::s3() + 8.0, rect.center().y),
             egui::vec2(16.0, 16.0),
@@ -557,7 +601,16 @@ impl Widget for Search<'_> {
                     .vertical_align(egui::Align::Center),
             )
         });
+        let name = if self.hint.is_empty() {
+            "Search"
+        } else {
+            self.hint
+        };
+        edit_feedback(ui, &edit, name, rect, false);
         let mut response = response | edit;
+        if escape {
+            response.mark_changed();
+        }
         if !self.text.is_empty() {
             let side = crate::metrics::control().min(20.0);
             let cr_ = Rect::from_center_size(
@@ -571,14 +624,17 @@ impl Widget for Search<'_> {
                 p.text_tertiary
             };
             icons::paint_sized(ui.painter(), ui.ctx(), cr_, i16::X, MARK, c);
+            a11y(&clear, egui::WidgetType::Button, "Clear search", None);
+            crate::theme::focus_ring_inside(ui, &clear, radius::sm());
             let clear = super::display::tooltip(clear, "Clear search", Some("Esc"));
-            let esc = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if clear.clicked() || esc {
+            if clear.clicked() {
                 self.text.clear();
+                ui.memory_mut(|m| m.request_focus(edit_id));
+                ui.ctx()
+                    .accesskit_node_builder(edit_id, |node| node.set_value(""));
                 response.mark_changed();
             }
         }
-        a11y(&response, egui::WidgetType::TextEdit, self.hint, None);
         response
     }
 }
@@ -635,9 +691,10 @@ impl<'a> Select<'a> {
         let width = self
             .width
             .unwrap_or_else(|| ui.available_width().min(crate::metrics::field_m()));
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(width, crate::metrics::control()), Sense::click());
-        let response = ui.interact(rect, ui.id().with(self.id_salt), Sense::click()) | response;
+        // Layout must not register an extra keyboard stop ahead of the stable popup ID.
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, crate::metrics::control()), Sense::hover());
+        let response = ui.interact(rect, ui.id().with(self.id_salt), Sense::click());
         let s = State::of(ui, &response);
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
         let (bg, border) = if !s.enabled {
@@ -715,6 +772,10 @@ impl<'a> Select<'a> {
         let name = Self::accessible_name(self.prefix, self.label);
         a11y(&response, egui::WidgetType::ComboBox, &name, None);
         let inner = super::menu::popup_below(&response, width, menu);
+        let expanded =
+            egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
         (response, inner)
     }
 
@@ -778,7 +839,7 @@ impl<'a> ColorField<'a> {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(width, crate::metrics::control()), Sense::hover());
         let id = response.id;
-        frame(ui, rect, State::of(ui, &response), false);
+        frame(ui, rect, State::of(ui, &response));
         // The chip sits the same distance from the left, top and bottom edges.
         let side = crate::metrics::swatch();
         let inset = ((rect.height() - side) / 2.0).round();
@@ -788,6 +849,7 @@ impl<'a> ColorField<'a> {
         if chip.has_focus() && crate::theme::keyboard_focus(ui, &chip) {
             crate::theme::focus_ring(ui, sw, radius::sm());
         }
+        a11y(&chip, egui::WidgetType::ColorButton, self.label, None);
         let swatch_clicked = super::display::tooltip(chip, "Open colour picker", None).clicked();
         let alpha_w = crate::metrics::field_num();
         let hex_rect = Rect::from_min_max(
@@ -817,6 +879,13 @@ impl<'a> ColorField<'a> {
                     .vertical_align(egui::Align::Center),
             )
         });
+        edit_feedback(
+            ui,
+            &hex_resp,
+            &format!("{} hex", self.label),
+            hex_rect,
+            false,
+        );
         if hex_resp.lost_focus()
             && let Some(c) = parse_hex(&hex)
         {
@@ -853,7 +922,6 @@ impl<'a> ColorField<'a> {
         if changed {
             response.mark_changed();
         }
-        a11y(&response, egui::WidgetType::ColorButton, self.label, None);
         ColorFieldResponse {
             response,
             swatch_clicked,

@@ -2261,7 +2261,7 @@ impl Editor {
                     |ui, width| style_select(ui, width, style, &mut picked_style),
                     |ui, width| {
                         ui.add(
-                            nf::Field::new(&mut alpha_pct, "Opacity")
+                            nf::Field::new(&mut alpha_pct, "Opacity percent")
                                 .prefix("α")
                                 .unit("%")
                                 .decimals(0)

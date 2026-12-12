@@ -111,7 +111,7 @@ P1.propsSelection = () => P1.panel([
 
 // ---- Document: Publish section, script-language states
 P1.propsScript = other => P1.panel([
-  S.typeHeader('file-code', 'Document', 'Ideas in motion'),
+  S.typeHeader('document', 'Document', 'Ideas in motion'),
   K.section('Document', false),
   K.section('Publish'),
   K.body([K.line([K.badge('HTML5 · Rust / WebAssembly', 'Accent')]), K.select('TypeScript', { label: 'Script' }), K.check('Also compile JavaScript', true),

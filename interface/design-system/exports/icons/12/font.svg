@@ -1,3 +1,3 @@
 <svg width="12" height="12" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M 2 10.5 L 4.5 2.5 L 7 10.5 M 2.5 7.5 L 6.5 7.5 M 7.5 4.5 L 7.5 10.5 M 10.5 9 C 10.5 9.828 9.828 10.5 9 10.5 C 8.172 10.5 7.5 9.828 7.5 9 C 7.5 8.172 8.172 7.5 9 7.5 C 9.828 7.5 10.5 8.172 10.5 9 Z" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke="#9AA3B6"/>
+<path d="M 2.5 10 L 6 2 L 9.5 10 M 3.6 7.5 L 8.4 7.5" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke="#9AA3B6"/>
 </svg>

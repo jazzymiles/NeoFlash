@@ -14,6 +14,16 @@ const ROWS: [f32; 6] = [14.0, 18.0, 28.0, 44.0, 56.0, 84.0];
 const FRAMES: [f32; 5] = [6.0, 9.0, 12.0, 16.0, 22.0];
 
 fn shapes(theme_: Theme, paint: impl Fn(&egui::Painter, &egui::Context)) -> Vec<Shape> {
+    clipped_shapes(theme_, paint)
+        .into_iter()
+        .map(|c| c.shape)
+        .collect()
+}
+
+fn clipped_shapes(
+    theme_: Theme,
+    paint: impl Fn(&egui::Painter, &egui::Context),
+) -> Vec<egui::epaint::ClippedShape> {
     let ctx = egui::Context::default();
     ctx.set_fonts(typography::font_definitions());
     theme::install(&ctx, theme_);
@@ -30,7 +40,7 @@ fn shapes(theme_: Theme, paint: impl Fn(&egui::Painter, &egui::Context)) -> Vec<
             ));
             paint(&painter, ctx);
         });
-        out = full.shapes.into_iter().map(|c| c.shape).collect();
+        out = full.shapes;
     }
     out
 }
@@ -314,6 +324,100 @@ fn frame_labels_sit_at_the_top_after_the_keyframe_cell() {
                     .expect("icon left");
                 assert!(icon_left - cell.right() >= 1.0 && icon_left - cell.right() <= 3.5);
             }
+        }
+    }
+}
+
+#[test]
+fn timeline_labels_follow_the_selected_cells_even_mid_word() {
+    let g = geo(12., 24.);
+    let row = row(24.);
+    for theme in Theme::ALL {
+        let p = theme.palette();
+        for (kind, normal) in [
+            (FrameLabelKind::Label, p.timeline_label),
+            (FrameLabelKind::Comment, p.timeline_comment),
+            (FrameLabelKind::Anchor, p.timeline_marker),
+        ] {
+            for selection in [g.span(row, 1, 10), g.span(row, 4, 5)] {
+                let shapes = clipped_shapes(theme, |painter, ctx| {
+                    tl::paint_frame_label_with_selection(
+                        painter,
+                        ctx,
+                        g.cell(row, 1),
+                        kind,
+                        "introduction",
+                        g.frame_x(11),
+                        Some(selection),
+                    )
+                });
+                let mut strips = Vec::new();
+                for s in shapes {
+                    if let Shape::Text(t) = s.shape {
+                        assert_eq!(t.galley.text(), "introduction");
+                        strips.push((s.clip_rect, t.galley.job.sections[0].format.color));
+                    }
+                }
+                let ink_at = |x: f32| {
+                    let mut hits = strips
+                        .iter()
+                        .filter(|(clip, _)| clip.contains(Pos2::new(x, row.top() + 6.)));
+                    let color = hits.next().expect("text coverage").1;
+                    assert!(hits.next().is_none(), "no overlapping paint");
+                    color
+                };
+                for x in [126., 142., 171.] {
+                    let expected = if selection.x_range().contains(x) {
+                        p.timeline_marker_inverse
+                    } else {
+                        normal
+                    };
+                    assert_eq!(ink_at(x), expected, "{theme:?} {kind:?} at {x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn timeline_playhead_badges_fit_both_edges_without_displacing_the_stem() {
+    let ruler = Rect::from_min_size(Pos2::new(100., 0.), egui::vec2(600., 32.));
+    let full = Rect::from_min_max(ruler.min, Pos2::new(ruler.right(), 300.));
+    for width in FRAMES {
+        let g = geo(width, 24.);
+        for x in [ruler.left(), ruler.right() - width] {
+            let result = shapes(Theme::Dark, |p, ctx| {
+                tl::paint_playhead(p, ctx, full, ruler, &g, x, 1, Some("0.00s"));
+            });
+            let mut labels = 0;
+            let mut badges = Vec::new();
+            let mut stem = false;
+            for shape in result {
+                match shape {
+                    Shape::LineSegment { points, .. } => {
+                        assert!(points.iter().all(|p| close(p.x, x + width / 2.)));
+                        stem = true;
+                    }
+                    Shape::Rect(r) => {
+                        assert!(r.rect.left() >= ruler.left() && r.rect.right() <= ruler.right());
+                        if r.fill != egui::Color32::TRANSPARENT {
+                            badges.push(r.rect);
+                        } else {
+                            // The time chip has a separate inside stroke over its fill.
+                            assert!(badges.contains(&r.rect));
+                        }
+                    }
+                    Shape::Text(t) => {
+                        assert!(
+                            t.pos.x >= ruler.left() && t.pos.x + t.galley.size().x <= ruler.right()
+                        );
+                        labels += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(stem);
+            assert_eq!((labels, badges.len()), (2, 2));
         }
     }
 }

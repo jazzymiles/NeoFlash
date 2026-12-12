@@ -117,12 +117,19 @@ def _(g): _edge(g, False)
 def _(g): _edge(g, True)
 
 
+def _step(g, reverse):
+    # A single timeline frame. The transport's stop bars belong to First / Last.
+    g.rect(2.5, 2.5, 13.5, 13.5, 1.5)
+    with g.flip(on=reverse):
+        g.tri(11, 8, 'r', 3, 5)
+
+
 @icon('stepback')
-def _(g): g.tri(5, 8, 'l', 5, 6)
+def _(g): _step(g, True)
 
 
 @icon('stepfwd')
-def _(g): g.tri(11, 8, 'r', 5, 6)
+def _(g): _step(g, False)
 
 
 @icon('debug-continue')
@@ -159,8 +166,11 @@ def _(g):
 @icon('step-over')
 def _(g):
     g.axis(8.5, 8.5)
-    g.arc(8.5, 9.5, 4, 180, 360)
-    g.chevron(12.5, 9.5, 'd', 2)
+    # Reserve room for the right arm while keeping the breakpoint on the common axis.
+    with g.native():
+        cx, cy, r, tip, arm = (5.5, 4.5, 3, 6.5, 1.5) if g.s == 12 else (7.5, 7.5, 5, 9.5, 2)
+        g.path([('M', cx - r, tip), ('A', cx, cy, r, 180, 360), ('L', cx + r, tip)])
+        g.chevron(cx + r, tip, 'd', arm)
     g.dot(8.5, 13.5, 1.5)
 
 

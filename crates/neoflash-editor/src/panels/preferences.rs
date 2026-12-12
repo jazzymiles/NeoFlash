@@ -3,7 +3,7 @@
 //!
 //! One size for every category (`dialog_l()` × `dialog_l_height()` of the density): a category
 //! sidebar, one scrolling page on the form grid (label column + controls at their natural width)
-//! and a one-row footer. Options are checkboxes; only Autosave is a switch.
+//! and a one-row footer. Staged options, including Autosave, are checkboxes.
 //!
 //! Values are editor preferences (`WorkspacePrefs`), never document data. Edits live on a draft:
 //! the theme previews live while the dialog is open; `Save` / `Enter` applies and persists the draft,
@@ -242,13 +242,21 @@ impl PreferencesDraft {
         }
     }
 
+    /// Apply the row preset when the profile changes, so subsequent Timeline edits take precedence.
+    pub(crate) fn set_density(&mut self, density: crate::workspace::DensityPref) {
+        if self.density != density {
+            self.density = density;
+            self.timeline.set_density_rows(density);
+        }
+    }
+
     /// `Reset to defaults` restores the current page only; pages without wired settings have none.
     fn reset_page(&mut self) {
         let defaults = WorkspacePrefs::default();
         match self.page {
             PAGE_GENERAL => {
                 self.theme = defaults.theme;
-                self.density = defaults.density;
+                self.set_density(defaults.density);
                 self.ui_scale = defaults.ui_scale;
                 self.undo_levels = defaults.undo_levels as f64;
                 self.shift_select = defaults.shift_select;
@@ -339,9 +347,16 @@ fn option(ui: &mut Ui, value: &mut bool, label: &str) {
 }
 
 /// Checkbox of an option that is not wired yet; call inside [`disabled`].
-fn fixed_option(ui: &mut Ui, on: bool, label: &str) {
-    let mut value = on;
-    ui.add(c::Checkbox::new(&mut value, label));
+fn fixed_option(ui: &mut Ui, label: &str) {
+    let mut value = false;
+    c::not_available(ui.add(c::Checkbox::new(&mut value, label)), label);
+}
+
+fn fixed_select(ui: &mut Ui, label: &str, width: f32) {
+    let (response, _) = c::Select::new(ui.next_auto_id(), label)
+        .width(width)
+        .show(ui, |_| {});
+    c::not_available(response, label);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,16 +450,14 @@ impl Editor {
             w.undo_levels = draft.undo_levels.round().clamp(1.0, 10_000.0) as u32;
         }
         w.shift_select = draft.shift_select;
+        if draft.density != w.density {
+            w.set_density(draft.density);
+        }
         w.timeline.preview = draft.timeline.preview;
         w.timeline.short_rows = draft.timeline.short_rows;
         w.timeline.compact_rows = draft.timeline.compact_rows;
         w.timeline.show_seconds = draft.timeline.show_seconds;
         w.timeline.snap_playhead = draft.timeline.snap_playhead;
-        // A new density brings its own layer-row preset and layer-column width (after the
-        // Timeline page's row choice, which still described the previous profile).
-        if draft.density != w.density {
-            w.set_density(draft.density);
-        }
         w.onion_range = draft.onion.map(|n| {
             if n.is_finite() {
                 n.round().clamp(0.0, 100.0) as u32
@@ -664,12 +677,14 @@ fn prefs_general(ui: &mut Ui, draft: &mut PreferencesDraft) {
         });
     });
     row(ui, "Density", |ui| {
+        let mut density = draft.density;
         c::Segmented::show(
             ui,
-            &mut draft.density,
+            &mut density,
             &crate::workspace::DensityPref::ALL.map(|d| (d, d.label())),
             false,
         );
+        draft.set_density(density);
     });
     row(ui, "UI scale", |ui| {
         c::Select::options(
@@ -692,14 +707,15 @@ fn prefs_general(ui: &mut Ui, draft: &mut PreferencesDraft) {
             .into_iter()
             .enumerate()
             {
-                ui.add(c::SwatchCell {
+                let response = ui.add(c::SwatchCell {
                     color,
                     selected: i == 0,
                 });
+                c::not_available(response, "Accent colour");
             }
         });
         row(ui, "Language", |ui| {
-            select(ui, "English", metrics::field_m())
+            fixed_select(ui, "English", metrics::field_m())
         });
     });
     section(ui, "Workspace");
@@ -724,8 +740,7 @@ fn prefs_general(ui: &mut Ui, draft: &mut PreferencesDraft) {
         );
     });
     row(ui, "Autosave", |ui| {
-        // Autosave applies at once, so it is the one switch of the dialog.
-        ui.add(c::Switch::new(&mut draft.general.autosave, "Every"));
+        option(ui, &mut draft.general.autosave, "Every");
         let mut minutes = f64::from(draft.general.autosave_minutes);
         ui.add_enabled(
             draft.general.autosave,
@@ -755,7 +770,7 @@ fn prefs_general(ui: &mut Ui, draft: &mut PreferencesDraft) {
     });
     disabled(ui, |ui| {
         row(ui, "Highlight", |ui| {
-            select(ui, "Layer colour", metrics::field_m())
+            fixed_select(ui, "Layer colour", metrics::field_m())
         })
     });
 }
@@ -894,9 +909,9 @@ fn prefs_code_editor(ui: &mut Ui, draft: &mut PreferencesDraft) {
     section(ui, "Colour scheme");
     row(ui, "Scheme", |ui| {
         disabled(ui, |ui| {
-            select(ui, "Scheme: NF2 Night", metrics::field_m());
-            let _ = ui.add(c::Button::ghost("Duplicate"));
-            let _ = ui.add(c::Button::ghost("Import…"));
+            fixed_select(ui, "Scheme: NF2 Night", metrics::field_m());
+            c::not_available(ui.add(c::Button::ghost("Duplicate")), "Duplicate scheme");
+            c::not_available(ui.add(c::Button::ghost("Import…")), "Import scheme");
         });
     });
     row(ui, "Syntax colours", |ui| {
@@ -1336,7 +1351,7 @@ fn prefs_timeline(ui: &mut Ui, draft: &mut PreferencesDraft) {
     });
     disabled(ui, |ui| {
         row(ui, "Scenes", |ui| {
-            fixed_option(ui, false, "Named anchor on each scene")
+            fixed_option(ui, "Named anchor on each scene")
         });
     });
     section(ui, "Onion skin defaults");
@@ -1362,15 +1377,17 @@ fn prefs_timeline(ui: &mut Ui, draft: &mut PreferencesDraft) {
     disabled(ui, |ui| {
         row(ui, "Tint", |ui| {
             caption(ui, "Before");
-            ui.add(c::SwatchCell {
+            let before = ui.add(c::SwatchCell {
                 color: nf.layer_blue,
                 selected: true,
             });
+            c::not_available(before, "Tint before");
             caption(ui, "After");
-            ui.add(c::SwatchCell {
+            let after = ui.add(c::SwatchCell {
                 color: nf.layer_green,
                 selected: false,
             });
+            c::not_available(after, "Tint after");
         });
     });
     row(ui, "Opacity falloff", |ui| {
@@ -1435,11 +1452,7 @@ fn prefs_drawing(ui: &mut Ui, draft: &mut PreferencesDraft) {
     section(ui, "Pen tool");
     row(ui, "Pen", |ui| {
         option(ui, &mut draft.drawing.pen_preview, "Show pen preview");
-        let mut solid_points = false;
-        ui.add_enabled(
-            false,
-            c::Checkbox::new(&mut solid_points, "Show solid points"),
-        );
+        disabled(ui, |ui| fixed_option(ui, "Show solid points"));
     });
     row(ui, "Cursors", |ui| {
         option(ui, &mut draft.drawing.precise_cursors, "Precise cursors");
@@ -1506,8 +1519,7 @@ fn prefs_drawing(ui: &mut Ui, draft: &mut PreferencesDraft) {
     });
     row(ui, "Snap", |ui| {
         option(ui, &mut draft.pixels_snap, "Snap to pixels");
-        let mut snap_align = true;
-        ui.add_enabled(false, c::Checkbox::new(&mut snap_align, "Snap align"));
+        disabled(ui, |ui| fixed_option(ui, "Snap align"));
     });
 }
 
@@ -1552,7 +1564,7 @@ fn prefs_text(ui: &mut Ui, draft: &mut PreferencesDraft) {
     });
     disabled(ui, |ui| {
         row(ui, "Anti-alias", |ui| {
-            select(ui, "For readability", metrics::field_l())
+            fixed_select(ui, "For readability", metrics::field_l())
         });
     });
     row(ui, "Substitution", |ui| {
@@ -1567,15 +1579,15 @@ fn prefs_text(ui: &mut Ui, draft: &mut PreferencesDraft) {
     section(ui, "Behaviour");
     disabled(ui, |ui| {
         row(ui, "Fonts", |ui| {
-            fixed_option(ui, true, "Embed used glyphs automatically")
+            fixed_option(ui, "Embed used glyphs automatically")
         });
-        row(ui, "Editing", |ui| fixed_option(ui, true, "Spell check"));
+        row(ui, "Editing", |ui| fixed_option(ui, "Spell check"));
         row(ui, "Vertical text", |ui| {
-            fixed_option(ui, false, "Right-to-left flow");
-            fixed_option(ui, true, "No kerning");
+            fixed_option(ui, "Right-to-left flow");
+            fixed_option(ui, "No kerning");
         });
         row(ui, "Input method", |ui| {
-            select(ui, "System default", metrics::field_l())
+            fixed_select(ui, "System default", metrics::field_l())
         });
     });
 }
@@ -1584,14 +1596,14 @@ fn prefs_clipboard(ui: &mut Ui, draft: &mut PreferencesDraft) {
     section(ui, "Copying");
     disabled(ui, |ui| {
         row(ui, "Bitmaps", |ui| {
-            select(ui, "Match screen (144 ppi)", metrics::field_l())
+            fixed_select(ui, "Match screen (144 ppi)", metrics::field_l())
         });
         row(ui, "Gradients", |ui| {
-            select(ui, "Normal", metrics::field_m())
+            fixed_select(ui, "Normal", metrics::field_m())
         });
         row(ui, "Other apps", |ui| {
-            fixed_option(ui, true, "Copy as SVG to other apps");
-            fixed_option(ui, true, "Keep layer names");
+            fixed_option(ui, "Copy as SVG to other apps");
+            fixed_option(ui, "Keep layer names");
         });
     });
     section(ui, "Pasting");
@@ -1612,7 +1624,7 @@ fn prefs_clipboard(ui: &mut Ui, draft: &mut PreferencesDraft) {
     });
     disabled(ui, |ui| {
         row(ui, "Bitmaps", |ui| {
-            fixed_option(ui, true, "Ask before pasting large bitmaps")
+            fixed_option(ui, "Ask before pasting large bitmaps")
         });
     });
 }
@@ -3027,6 +3039,108 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("expected enabled control `{label}`"));
         egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    }
+
+    #[test]
+    fn preferences_density_preserves_subsequent_rows_and_stages_autosave() {
+        use crate::workspace::DensityPref;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::from_project(&ctx, Project::blank());
+        editor.open_preferences(PAGE_GENERAL);
+        let mut draft = editor.preferences.take().unwrap();
+        draft.set_density(DensityPref::ClassicFlash);
+        assert!(draft.timeline.compact_rows && !draft.timeline.short_rows);
+        draft.timeline.short_rows = true;
+        draft.timeline.compact_rows = false;
+        draft.general.autosave = !editor.workspace.general.autosave;
+        assert_ne!(draft.general.autosave, editor.workspace.general.autosave);
+        editor.save_preferences(&ctx, &draft);
+        assert_eq!(editor.workspace.density, DensityPref::ClassicFlash);
+        assert!(editor.workspace.timeline.short_rows && !editor.workspace.timeline.compact_rows);
+        assert_eq!(draft.general.autosave, editor.workspace.general.autosave);
+        editor.open_preferences(PAGE_TIMELINE);
+        let reopened = editor.preferences.as_mut().unwrap();
+        assert!(reopened.timeline.short_rows && !reopened.timeline.compact_rows);
+        reopened.set_density(DensityPref::Comfortable);
+        reopened.general.autosave = !draft.general.autosave;
+        editor.preferences = None;
+        editor.apply_density(&ctx);
+        assert_eq!(editor.workspace.density, DensityPref::ClassicFlash);
+        assert!(editor.workspace.timeline.short_rows && !editor.workspace.timeline.compact_rows);
+        assert_eq!(draft.general.autosave, editor.workspace.general.autosave);
+        metrics::set_density(Default::default());
+    }
+
+    #[test]
+    fn preferences_unavailable_options_explain_their_state_on_hover_and_in_accesskit() {
+        use egui::accesskit::{Role, Toggled};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut editor = Editor::from_project(&ctx, Project::blank());
+        editor.open_preferences(PAGE_GENERAL);
+        let mut draft = editor.preferences.take().unwrap();
+        let mut time = 0.;
+        let mut render = |page, events| {
+            time += 1.;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(780., 800.),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| match page {
+                        PAGE_DRAWING => prefs_drawing(ui, &mut draft),
+                        PAGE_TEXT => prefs_text(ui, &mut draft),
+                        PAGE_CLIPBOARD => prefs_clipboard(ui, &mut draft),
+                        _ => prefs_general(ui, &mut draft),
+                    });
+                },
+            )
+        };
+        let general = render(PAGE_GENERAL, vec![]);
+        assert!(
+            general
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .any(|(_, n)| n.label() == Some("Every")
+                    && n.role() == Role::CheckBox
+                    && !n.is_disabled())
+        );
+        for (page, label) in [
+            (PAGE_DRAWING, "Show solid points"),
+            (PAGE_DRAWING, "Snap align"),
+            (PAGE_TEXT, "Spell check"),
+            (PAGE_TEXT, "Embed used glyphs automatically"),
+            (PAGE_CLIPBOARD, "Ask before pasting large bitmaps"),
+        ] {
+            let out = render(page, vec![]);
+            let (_, node) = out
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap();
+            assert!(node.is_disabled());
+            assert_eq!(node.description(), Some(c::NOT_AVAILABLE));
+            assert_eq!(node.toggled(), Some(Toggled::False));
+            let b = node.bounds().unwrap();
+            let target = egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+            render(page, vec![egui::Event::PointerMoved(target)]);
+            let hovered = render(page, vec![]);
+            assert!(hovered.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text().starts_with(label) && t.galley.text().ends_with(c::NOT_AVAILABLE)
+            )), "missing disabled reason for {label}");
+        }
     }
 
     #[test]

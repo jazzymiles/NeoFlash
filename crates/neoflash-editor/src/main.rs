@@ -250,7 +250,7 @@ fn t289_native_build_includes_linux_primary_and_fallback_backends() {
 ///
 /// eframe replaces the Dock icon with its own default at runtime unless an icon is supplied. Inside a macOS `.app`
 /// the bundle icon must win (it carries the light/dark/tinted variants), so the empty icon is passed, which eframe
-/// treats as "leave the application icon alone". Unbundled runs and other platforms use the light PNG.
+/// treats as "leave the application icon alone". The Windows window uses the same inset as its ICO.
 fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
     let in_app_bundle = cfg!(target_os = "macos")
         && std::env::current_exe()
@@ -260,8 +260,12 @@ fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
         return std::sync::Arc::new(eframe::egui::IconData::default());
     }
     std::sync::Arc::new(
-        eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon/window-icon.png"))
-            .unwrap_or_default(),
+        eframe::icon_data::from_png_bytes(if cfg!(target_os = "windows") {
+            include_bytes!("../assets/app-icon/windows/window-icon.png")
+        } else {
+            include_bytes!("../assets/app-icon/window-icon.png")
+        })
+        .unwrap_or_default(),
     )
 }
 

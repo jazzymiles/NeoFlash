@@ -193,6 +193,7 @@ pub(crate) fn side_dock_content_limits(
 fn nested_limits(
     node: &FloatingNode,
     direction: SplitAxis,
+    divider: f32,
     measure: impl Fn(&DockGroup) -> Option<(f32, f32)> + Copy,
 ) -> Option<(f32, f32)> {
     match node {
@@ -203,11 +204,11 @@ fn nested_limits(
             second,
             ..
         } => {
-            let first = nested_limits(first, direction, measure);
-            let second = nested_limits(second, direction, measure);
+            let first = nested_limits(first, direction, divider, measure);
+            let second = nested_limits(second, direction, divider, measure);
             match (first, second) {
                 (Some(a), Some(b)) if *axis == direction => {
-                    Some((a.0 + b.0 + SPLITTER, a.1 + b.1 + SPLITTER))
+                    Some((a.0 + b.0 + divider, a.1 + b.1 + divider))
                 }
                 (Some(a), Some(b)) => Some((a.0.max(b.0), a.1.max(b.1))),
                 (a, b) => a.or(b),
@@ -867,7 +868,10 @@ impl Editor {
         group: &DockGroup,
         rect: egui::Rect,
     ) {
-        self.paint_dock_group_contents(parent, surface, group, (edge, rect), None, false);
+        let collapsed = surface == DockSurface::Main
+            && edge.vertical()
+            && rect.height() <= neoflash_ui::metrics::panel_header() + f32::EPSILON;
+        self.paint_dock_group_contents(parent, surface, group, (edge, rect), None, collapsed);
     }
 
     fn paint_dock_group_contents(
@@ -1468,7 +1472,7 @@ impl Editor {
     }
 
     fn main_node_limits(&self, node: &FloatingNode, axis: SplitAxis) -> Option<(f32, f32)> {
-        nested_limits(node, axis, |group| {
+        nested_limits(node, axis, SPLITTER, |group| {
             group
                 .tabs
                 .iter()
@@ -1486,6 +1490,19 @@ impl Editor {
                 })
                 .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
         })
+    }
+
+    /// Header-only side branches share a row across columns and stack without grips.
+    fn collapsed_node_height(&self, node: &FloatingNode) -> f32 {
+        let h = neoflash_ui::metrics::panel_header();
+        nested_limits(node, SplitAxis::Vertical, 0., |group| {
+            group
+                .tabs
+                .iter()
+                .any(|p| self.workspace.is_panel_visible(*p))
+                .then_some((h, h))
+        })
+        .map_or(0., |size| size.0)
     }
 
     fn dock_node_visible(&self, node: &FloatingNode) -> bool {
@@ -1558,13 +1575,38 @@ impl Editor {
                 // Keep both child rectangles inside their parent even then.
                 let grip = SPLITTER.min((extent - 2.).max(0.));
                 let space = extent - grip;
+                // R-077 also applies when either sibling is itself a split. Keep the saved
+                // ratio intact, so restoring the window restores the user's layout.
+                let side = location.0 == DockSurface::Main && location.1.vertical();
+                if side && vertical && first_min + second_min > space {
+                    let a = self.collapsed_node_height(first);
+                    let b = self.collapsed_node_height(second);
+                    let first_height = if extent < a + b {
+                        extent * (a / (a + b))
+                    } else if *ratio >= 0.5 {
+                        extent - b
+                    } else {
+                        a
+                    };
+                    let boundary = rect.top() + first_height;
+                    let mut top = rect;
+                    top.max.y = boundary;
+                    let mut bottom = rect;
+                    bottom.min.y = boundary;
+                    path.push(false);
+                    self.dock_node_contents(ui, location, first, top, path);
+                    path.pop();
+                    path.push(true);
+                    self.dock_node_contents(ui, location, second, bottom, path);
+                    path.pop();
+                    return;
+                }
                 let (low, high) = match location.0 {
                     DockSurface::Main if first_min + second_min <= space => {
                         let low = first_min / space;
                         (low, ((space - second_min) / space).max(low))
                     }
-                    // In a smaller window both minima cannot fit. Honor the stored share
-                    // temporarily; the next larger frame recovers the preferred layout.
+                    // Across columns or in a horizontal dock, preserve their preferred shares.
                     DockSurface::Main => (0.05, 0.95),
                     DockSurface::Floating(_) => {
                         let low = (first_min / space).clamp(0.05, 0.45);
@@ -1593,6 +1635,9 @@ impl Editor {
                 path.push(true);
                 self.dock_node_contents(ui, location, second, second_rect, path);
                 path.pop();
+                if side && rect.height() <= neoflash_ui::metrics::panel_header() {
+                    return;
+                }
                 let response = match location.0 {
                     DockSurface::Main => {
                         let response = nf::tooltip(

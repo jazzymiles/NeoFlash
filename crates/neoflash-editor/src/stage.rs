@@ -964,19 +964,20 @@ impl Editor {
                 {
                     self.stage_view.auto_fit = false;
                 }
+                let fit_size = self.stage_fit_size(rect.size());
                 let stage_resized = self
                     .stage_view
                     .last_stage_size
-                    .is_none_or(|prev| (prev - rect.size()).length_sq() > 0.25);
+                    .is_none_or(|prev| (prev - fit_size).length_sq() > 0.25);
                 if self.zoom == 0. || (self.stage_view.auto_fit && stage_resized) {
-                    let fit = ((rect.width() - 60.) / size.x)
-                        .min((rect.height() - 60.) / size.y)
+                    let fit = (fit_size.x / size.x)
+                        .min(fit_size.y / size.y)
                         .clamp(MIN_STAGE_ZOOM, 2.);
                     self.zoom = fit;
                     self.pan = Vec2::ZERO;
                     self.stage_view.auto_fit = true;
                     self.stage_view.fitted_zoom = Some(fit);
-                    self.stage_view.last_stage_size = Some(rect.size());
+                    self.stage_view.last_stage_size = Some(fit_size);
                 }
                 // Tools and hover targets refine this during the frame; `show_stage_cursor` paints it.
                 self.stage_cursor = Some(crate::stage_cursor::tool_cursor_precise(

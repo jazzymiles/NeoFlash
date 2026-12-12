@@ -791,10 +791,10 @@ impl StudioPanelPreset {
 
                 let align_btns = [
                     ("Align Left", "align-left"),
-                    ("Align Center H", "align-center-h"),
+                    ("Align Center H", "align-hcenter"),
                     ("Align Right", "align-right"),
                     ("Align Top", "align-top"),
-                    ("Align Center V", "align-center-v"),
+                    ("Align Center V", "align-vmiddle"),
                     ("Align Bottom", "align-bottom"),
                 ]
                 .into_iter()
@@ -813,10 +813,10 @@ impl StudioPanelPreset {
                 .collect();
 
                 let dist_btns = [
-                    ("Distribute Left", "distribute-h"),
-                    ("Distribute Center H", "space-h"),
-                    ("Distribute Top", "distribute-v"),
-                    ("Distribute Center V", "space-v"),
+                    ("Distribute Left", "dist-left"),
+                    ("Distribute Center H", "dist-hcenter"),
+                    ("Distribute Top", "dist-top"),
+                    ("Distribute Center V", "dist-vmiddle"),
                 ]
                 .into_iter()
                 .map(|(lbl, ico)| {

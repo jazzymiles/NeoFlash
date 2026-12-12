@@ -1,12 +1,12 @@
-//! Virtualized Output panel helpers (`T-227`, `T-310`): keeps rendering `O(visible_rows)` and cache
-//! validation `O(1)` via `(instance_id, document_id, revision, filter)` when the structured log
-//! buffer grows to thousands of trace/compiler/debugger/import/export events.
+//! Virtualized Output panel. Cached log expansion and wrapped offsets have O(1) hit checks.
+//! Scrolling finds the visible slice by binary search and paints only those rows plus overscan.
 use crate::app::Editor;
 use crate::output_pipeline::{OutputLocation, OutputPipeline, ParsedOutputSearch};
 use crate::theme::{DesignUi as _, ScrollTheme as _};
-use eframe::egui::{self, Sense, Vec2};
+use eframe::egui::{self, Sense};
 use neoflash_ui::components::{self as nf, code::Severity};
 use neoflash_ui::icons::i16;
+use neoflash_ui::metrics;
 use neoflash_ui::tokens::{TextStyle, radius, space};
 use std::sync::Arc;
 
@@ -32,7 +32,17 @@ pub struct CachedOutputRow {
     pub location: Option<OutputLocation>,
 }
 
-#[derive(Clone, Default)]
+impl CachedOutputRow {
+    fn log_line(&self) -> nf::LogLine<'_> {
+        nf::LogLine {
+            severity: self.severity,
+            time: "",
+            text: &self.text,
+        }
+    }
+}
+
+#[derive(Default)]
 struct CachedOutputLines {
     pipeline_instance_id: u64,
     document_id: String,
@@ -41,6 +51,51 @@ struct CachedOutputLines {
     build_generation: u64,
     rows: Vec<CachedOutputRow>,
     visible_lines: Vec<String>,
+    layout: egui::mutex::Mutex<Option<Arc<OutputLayout>>>,
+}
+
+struct OutputLayout {
+    width: f32,
+    density: metrics::Density,
+    pixels_per_point: f32,
+    /// Boundary before each logical row, plus the total height as a sentinel.
+    offsets: Vec<f32>,
+}
+
+impl CachedOutputLines {
+    /// A new pipeline revision or filter creates a new set of rows. Resizing only invalidates
+    /// the geometry. Keep a single set of offsets so dragging a splitter cannot grow the cache.
+    fn layout(&self, ui: &egui::Ui) -> Arc<OutputLayout> {
+        let width = ui.available_width();
+        let density = metrics::density();
+        let pixels_per_point = ui.pixels_per_point();
+        if let Some(layout) = self.layout.lock().as_ref()
+            && layout.width == width
+            && layout.density == density
+            && layout.pixels_per_point == pixels_per_point
+        {
+            return Arc::clone(layout);
+        }
+        let mut offsets = Vec::with_capacity(self.rows.len() + 1);
+        let mut height = 0.0;
+        offsets.push(height);
+        for row in &self.rows {
+            height += row.log_line().height(ui);
+            offsets.push(height);
+        }
+        let layout = Arc::new(OutputLayout {
+            width,
+            density,
+            pixels_per_point,
+            offsets,
+        });
+        if self.layout.lock().replace(Arc::clone(&layout)).is_some() {
+            // egui resolves stick_to_bottom after painting. Show the adjusted viewport even
+            // when the last splitter movement is the final input event.
+            ui.ctx().request_repaint();
+        }
+        layout
+    }
 }
 
 /// Drop the cached expanded Output row vector for `session` when `Output` is cleared.
@@ -129,61 +184,44 @@ fn cached_output_lines(
         build_generation: previous_generation.wrapping_add(1),
         rows,
         visible_lines,
+        layout: Default::default(),
     });
     ctx.data_mut(|data| data.insert_temp(cache_id, Arc::clone(&cached)));
     cached
 }
 
-/// Nominal height of a single-line `NF2/LogLine` row (`Mono` line height + `S1` vertical padding).
-pub fn output_row_height() -> f32 {
-    TextStyle::Mono.spec().line_height + space::s1()
-}
-
-/// Compute the visible Output row index range (`start..end`) inside `clip_top..=clip_bottom`
-/// with `OUTPUT_OVERSCAN_ROWS` overscan margin.
-pub fn visible_output_row_range(
-    clip_top: f32,
-    clip_bottom: f32,
-    list_top: f32,
-    row_height: f32,
-    total_rows: usize,
-) -> std::ops::Range<usize> {
-    if total_rows == 0 || row_height <= 0.0 || !clip_top.is_finite() || !clip_bottom.is_finite() {
-        return 0..total_rows;
+impl OutputLayout {
+    fn visible_rows(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
+        let count = self.offsets.len() - 1;
+        let first = self.offsets[1..].partition_point(|&end| end <= top);
+        let end = self.offsets[..count].partition_point(|&start| start < bottom);
+        let start = first.saturating_sub(OUTPUT_OVERSCAN_ROWS);
+        start..(end + OUTPUT_OVERSCAN_ROWS).min(count).max(start)
     }
-    let first = ((clip_top - list_top) / row_height).floor().max(0.0) as usize;
-    let last = ((clip_bottom - list_top) / row_height).ceil().max(0.0) as usize;
-    let start = first.saturating_sub(OUTPUT_OVERSCAN_ROWS).min(total_rows);
-    let end = (last + OUTPUT_OVERSCAN_ROWS).min(total_rows).max(start);
-    start..end
 }
 
 fn show_virtualized_cached_rows(
     ui: &mut egui::Ui,
-    rows: &[CachedOutputRow],
+    cache: &CachedOutputLines,
 ) -> (OutputVirtualStats, Option<OutputLocation>) {
+    ui.spacing_mut().item_spacing.y = 0.;
+    let rows = &cache.rows;
     let total_lines = rows.len();
-    let row_h = output_row_height();
-    let list_top = ui.cursor().top();
-    let clip = ui.clip_rect();
-    let range = if total_lines > OUTPUT_VIRTUALIZATION_THRESHOLD {
-        visible_output_row_range(clip.top(), clip.bottom(), list_top, row_h, total_lines)
+    let (range, trailing_height) = if total_lines > OUTPUT_VIRTUALIZATION_THRESHOLD {
+        let layout = cache.layout(ui);
+        let list_top = ui.cursor().top();
+        let clip = ui.clip_rect();
+        let range = layout.visible_rows(clip.top() - list_top, clip.bottom() - list_top);
+        ui.add_space(layout.offsets[range.start]);
+        let trailing_height = layout.offsets[total_lines] - layout.offsets[range.end];
+        (range, trailing_height)
     } else {
-        0..total_lines
+        (0..total_lines, 0.)
     };
-    let width = ui.available_width();
-    if range.start > 0 {
-        ui.allocate_exact_size(Vec2::new(width, range.start as f32 * row_h), Sense::hover());
-    }
-    let mut drawn_rows = 0usize;
     let mut clicked_location = None;
     for (offset, row) in rows[range.clone()].iter().enumerate() {
         let row_index = range.start + offset;
-        let resp = ui.add(nf::LogLine {
-            severity: row.severity,
-            time: "",
-            text: &row.text,
-        });
+        let resp = ui.add(row.log_line());
         if let Some(loc) = row.location.as_ref().filter(|loc| loc.is_navigable())
             && ui
                 .interact(
@@ -195,17 +233,13 @@ fn show_virtualized_cached_rows(
         {
             clicked_location = Some(loc.clone());
         }
-        drawn_rows += 1;
     }
-    if range.end < total_lines {
-        let remaining = total_lines - range.end;
-        ui.allocate_exact_size(Vec2::new(width, remaining as f32 * row_h), Sense::hover());
-    }
+    ui.add_space(trailing_height);
     let stats = OutputVirtualStats {
         total_lines,
         first_row: range.start,
         last_row: range.end.saturating_sub(1),
-        drawn_rows,
+        drawn_rows: range.len(),
     };
     ui.ctx().data_mut(|d| {
         d.insert_temp(egui::Id::new("neoflash-output-virtual-stats"), stats);
@@ -213,8 +247,8 @@ fn show_virtualized_cached_rows(
     (stats, clicked_location)
 }
 
-/// Render `visible_lines` into the current vertical `ScrollArea` using exact top/bottom spacer
-/// rects once `visible_lines.len() > OUTPUT_VIRTUALIZATION_THRESHOLD`.
+/// Render `visible_lines` into the current vertical `ScrollArea` using exact top/bottom spacing
+/// once `visible_lines.len() > OUTPUT_VIRTUALIZATION_THRESHOLD`.
 #[allow(dead_code)]
 pub fn show_virtualized_output_rows(
     ui: &mut egui::Ui,
@@ -228,7 +262,11 @@ pub fn show_virtualized_output_rows(
             location: None,
         })
         .collect();
-    show_virtualized_cached_rows(ui, &rows).0
+    let cache = CachedOutputLines {
+        rows,
+        ..Default::default()
+    };
+    show_virtualized_cached_rows(ui, &cache).0
 }
 
 impl Editor {
@@ -316,7 +354,6 @@ impl Editor {
         }
         let visible_cache = visible_cache
             .unwrap_or_else(|| cached_output_lines(ui.ctx(), cache_id, &self.output, &filter));
-        let rows = &visible_cache.rows;
         let visible_lines = &visible_cache.visible_lines;
         let needle_active = !visible_cache.filter_key.is_empty();
         let p = neoflash_ui::palette(ui.ctx());
@@ -333,8 +370,7 @@ impl Editor {
                     .stick_to_bottom(!needle_active)
                     .themed()
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        let (_, jumped) = show_virtualized_cached_rows(ui, rows);
+                        let (_, jumped) = show_virtualized_cached_rows(ui, &visible_cache);
                         clicked_location = jumped;
                         if visible_lines.is_empty() {
                             ui.label(
@@ -358,5 +394,84 @@ impl Editor {
     #[cfg(test)]
     pub fn output_panel_virtualized(&mut self, ui: &mut egui::Ui) {
         self.output_panel(ui);
+    }
+}
+
+#[test]
+fn wrapped_output_scrolls_one_pixel_and_stays_at_the_bottom_on_resize() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(neoflash_ui::typography::font_definitions());
+    ctx.style_mut(|style| style.visuals.clip_rect_margin = 0.);
+    let mut output = OutputPipeline::new();
+    for i in 0..128 {
+        let suffix = "x".repeat([8, 45, 93, 62][i % 4]);
+        output.push(format!("message {i:03} {suffix}"));
+    }
+    let cache = cached_output_lines(&ctx, egui::Id::new("wrapped-output"), &output, "");
+    let last = cache.rows.len() - 1;
+    let probe = |width: f32, offset: Option<f32>, row: usize| {
+        let mut stats = OutputVirtualStats::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 144.),
+            )),
+            ..Default::default()
+        };
+        let frame = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .id_salt(offset.is_some())
+                        .stick_to_bottom(offset.is_none());
+                    if let Some(y) = offset {
+                        scroll = scroll.vertical_scroll_offset(y);
+                    }
+                    let area = scroll.show(ui, |ui| show_virtualized_cached_rows(ui, &cache).0);
+                    stats = area.inner;
+                    let total = cache.layout.lock().as_ref().unwrap().offsets[last + 1];
+                    assert_eq!(area.content_size.y, total);
+                    assert!(stats.drawn_rows <= OUTPUT_VIRTUALIZATION_THRESHOLD);
+                    if offset.is_none() {
+                        assert_eq!(area.state.offset.y + area.inner_rect.height(), total);
+                    }
+                });
+        });
+        let y = frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == cache.rows[row].text => Some(t.pos.y),
+            _ => None,
+        });
+        (stats, y)
+    };
+
+    let layout = || Arc::clone(cache.layout.lock().as_ref().unwrap());
+    probe(320., Some(0.), 0);
+    let narrow = layout();
+    assert!(narrow.offsets[2] - narrow.offsets[1] > narrow.offsets[1]);
+    // Cross a real row boundary. A wrapped row leaves the overscan slice at this pixel.
+    let boundary = narrow.offsets[43];
+    let (a, before) = probe(320., Some(boundary - 1.), 43);
+    let (b, after) = probe(320., Some(boundary), 43);
+    assert_eq!(a.first_row + 1, b.first_row);
+    assert_eq!(before.unwrap() - after.unwrap(), 1.);
+    assert!(Arc::ptr_eq(&narrow, &layout()), "scrolling reuses offsets");
+
+    // egui updates stick_to_bottom at the end of the layout pass. Inspect the next paint.
+    for width in [320., 520., 320.] {
+        probe(width, None, last);
+        let (stats, y) = probe(width, None, last);
+        let resized = layout();
+        assert_eq!(stats.last_row, last);
+        assert_eq!(resized.width, width);
+        if width == 520. {
+            assert!(resized.offsets[last + 1] < narrow.offsets[last + 1]);
+        } else {
+            assert_eq!(resized.offsets, narrow.offsets);
+        }
+        let last_height = resized.offsets[last + 1] - resized.offsets[last];
+        assert_eq!(y.unwrap(), 144. - last_height + space::s1() / 2.);
     }
 }

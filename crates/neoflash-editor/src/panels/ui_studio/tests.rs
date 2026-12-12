@@ -2,6 +2,46 @@ use super::*;
 use eframe::egui::Color32;
 
 #[test]
+fn align_preset_keeps_alignment_distribution_and_spacing_distinct() {
+    use super::hierarchy::resolve_icon_by_name;
+    fn find_icon(node: &UiStudioNode, label: &str) -> Option<neoflash_ui::Icon> {
+        if node.label == label
+            && let UiNodeKind::IconButton { icon_name, .. } = &node.kind
+        {
+            return Some(resolve_icon_by_name(icon_name));
+        }
+        node.children
+            .iter()
+            .find_map(|child| find_icon(child, label))
+    }
+    let doc = StudioPanelPreset::AlignAndTransform.build_document();
+    for (command, master) in [
+        ("Align Center H", i16::ALIGN_HCENTER),
+        ("Align Center V", i16::ALIGN_VMIDDLE),
+        ("Distribute Left", i16::DIST_LEFT),
+        ("Distribute Center H", i16::DIST_HCENTER),
+        ("Distribute Top", i16::DIST_TOP),
+        ("Distribute Center V", i16::DIST_VMIDDLE),
+    ] {
+        assert_eq!(find_icon(&doc.root, command), Some(master), "{command}");
+    }
+    for (name, master) in [
+        ("align-center-h", i16::ALIGN_HCENTER),
+        ("align-center-v", i16::ALIGN_VMIDDLE),
+        ("distribute-h", i16::DIST_LEFT),
+        ("distribute-v", i16::DIST_TOP),
+        ("space-h", i16::SPACE_H),
+        ("space-v", i16::SPACE_V),
+        ("match-width", i16::MATCH_W),
+        ("match-height", i16::MATCH_H),
+        ("ink", i16::TOOL_INK),
+        ("zoom", i16::TOOL_ZOOM),
+    ] {
+        assert_eq!(resolve_icon_by_name(name), master, "{name}");
+    }
+}
+
+#[test]
 fn percent_and_px_sizing_and_track_resolution_are_exact() {
     let box_pct = UiBoxConstraints {
         width: UiSizeUnit::Percent(50.0),

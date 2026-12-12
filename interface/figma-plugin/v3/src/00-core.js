@@ -146,7 +146,9 @@ function tint(inst, color, comp) {
     const m = ms && ms[i] ? ms[i] : n;
     const hasS = m.strokes && m.strokes.some(f => f.visible !== false);
     const hasF = m.fills !== figma.mixed && m.fills && m.fills.some(f => f.visible !== false && (f.opacity == null || f.opacity > 0.01));
-    n.strokes = hasS ? [p] : []; n.fills = hasF ? [p] : [];
+    // Gradient swatches keep their ramp when the selected tool changes tint.
+    n.strokes = hasS ? [p] : [];
+    n.fills = hasF ? m.fills.map(f => f.type === 'SOLID' ? p : f) : [];
   });
   return inst;
 }

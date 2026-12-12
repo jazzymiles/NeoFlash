@@ -72,9 +72,9 @@ SC.span = s => {
     const d = row({ name: 'Dashes', gap: 3, clip: true }, Array.from({ length: 48 }, () => rect(4, 1, m)));
     markGrow(d, true, false); kids.push(d);
   } else {
-    if (o.label) kids.push(icon('flag', 'timeline/label', 12), txt(o.label, 'Mono Small', 'timeline/label'));
-    if (o.comment) kids.push(txt('// ' + o.comment, 'Mono Small', 'timeline/comment'));
-    if (o.anchor) kids.push(icon('anchor', m, 12), txt(o.anchor, 'Mono Small', 'text/primary'));
+    if (o.label) kids.push(icon('flag', kind === 'selected' ? m : 'timeline/label', 12), txt(o.label, 'Mono Small', kind === 'selected' ? m : 'timeline/label'));
+    if (o.comment) kids.push(txt('// ' + o.comment, 'Mono Small', kind === 'selected' ? m : 'timeline/comment'));
+    if (o.anchor) kids.push(icon('anchor', m, 12), txt(o.anchor, 'Mono Small', kind === 'selected' ? m : 'text/primary'));
     for (let i = 0; i < (o.props || 0); i++) kids.push(spacer(), P2.key(m));
     if (o.end) kids.push(spacer(), rect(4, 7, null, { name: 'Span end', stroke: m }));
   }
@@ -123,7 +123,7 @@ SC.rows = hand => [
   ['music.mp3', { icon: 'sound', mode: false }, [[120, 'sound']]]];
 // Timeline at the minimum window width: the zoom slider and Centre playhead leave the controls row (they are in the
 // "more" menu there, the first two steps of the hide-by-priority order).
-SC.narrowTimeline = () => { const tl = S.timeline(), c = tl.children[1].children, slider = c[c.length - 2], centre = c[c.length - 3]; slider.remove(); centre.remove(); return tl; };
+SC.narrowTimeline = () => { const tl = S.timeline({ h: 'fill' }), c = tl.children[1].children, slider = c[c.length - 2], centre = c[c.length - 3]; slider.remove(); centre.remove(); return tl; };
 // The Actions panel as a bottom-dock tab, scrolled to lines 13–20 so the code hint and the error peek are in view.
 SC.actionsDock = h => {
   const p = SC.retab(P2.actions('full'), [['Timeline', 'film'], ['Actions', 'code'], 'Output', 'Compiler errors'], 1);
@@ -152,7 +152,7 @@ SC.shell = o => {
   if (list.length === 1) groups.push(row({ name: 'Collapsed group', w: 'fill', h: 'size/tab', pad: [0, 4, 0, 'pad/panel'], fill: 'bg/panel', stroke: 'border/subtle', sides: [1, 0, 0, 0] },
     [txt('Library', 'Body Strong', 'text/primary', { grow: true }), K.ibtn('chevup'), K.ibtn('more')]));
   const dock = col({ name: 'Right dock', w: 'width/inspector', stroke: 'border/subtle', sides: [0, 0, 0, 1], clip: true }, groups); markGrow(dock, false, true);
-  const mid = row({ name: 'Workspace', w: 'fill', align: 'MIN' }, [stage, dock]); markGrow(mid, true, true);
+  const mid = row({ name: 'Workspace', w: 'fill', h: o.stageH || 'fill', align: 'MIN' }, [stage, dock]);
   const bar = S.menuBar(), status = S.statusBar(), bottom = o.bottom || S.timeline();
   const root = col({ name: 'Editor window', w: o.w || 'width/window', h: o.h || 'height/window', fill: 'bg/app', stroke: 'border/default', clip: true }, [bar, S.docTabs(), mid, bottom, status]);
   return { root, stage, dock, mid, bar, status, bottom, o, W: o.w || 1440, H: o.h || 900 };
@@ -160,7 +160,9 @@ SC.shell = o => {
 // Rulers, artwork, scene pill, Tools and Stage toolbar, as S.shellChrome. Returns the measured Stage: { W, H, X, Y (in the window), rail, pill, bar, RW, RH }.
 SC.chrome = sh => {
   const o = sh.o, st = sh.stage, R = 18;
-  const W = SC.real(st.width, 200, sh.W - 264), H = SC.real(st.height, 150, sh.H - 88 - (o.bottomH || 248));
+  const W = SC.real(st.width, 200, sh.W - NF3_DENSITY['width/inspector'][0]);
+  const H = o.stageH || SC.real(st.height, 150, sh.H - NF3_DENSITY['size/top-bar'][0] - NF3_DENSITY['size/tab'][0]
+    - NF3_DENSITY['size/status'][0] - (o.bottomH || NF3_DENSITY['height/bottom-dock'][0]));
   const top = abs(st, rect(W, R, 'bg/panel', { name: 'Ruler top', stroke: 'border/subtle' }), 0, 0, { horizontal: 'STRETCH', vertical: 'MIN' });
   top.setBoundVariable('height', V('size/stage-ruler'));
   const left = abs(st, rect(R, H, 'bg/panel', { name: 'Ruler left', stroke: 'border/subtle' }), 0, 0, { horizontal: 'MIN', vertical: 'STRETCH' });
@@ -169,12 +171,14 @@ SC.chrome = sh => {
   // As S.shellChrome, the rail starts under the ruler with the scene pill beside it; it keeps the tool rows that fit above a 4 pt margin.
   const rail = cols ? SC.fitTools(cols, H - ty - 4) : null;
   const x0 = rail ? R + m + SC.real(rail.width, 20, cols === 2 ? 72 : 40) + (side ? 8 : 12) : R + 12;
-  const art = o.stageArt || S.stageArt();
-  abs(st, art, side ? x0 + Math.round((W - x0 - art.width) / 2) : Math.round((W - art.width) / 2) + 9, Math.round((H - art.height) / 2) + 9, { horizontal: 'CENTER', vertical: 'CENTER' });
+  const art = o.stageArt || (o.zoom ? S.stageArt() : S.fitStageArt(side ? W - x0 : W, H, R));
+  const offset = o.stageArt || o.zoom ? 9 : 0;
+  abs(st, art, side ? x0 + Math.round((W - x0 - art.width) / 2) : Math.round((W - art.width) / 2) + offset, Math.round((H - art.height) / 2) + offset, { horizontal: 'CENTER', vertical: 'CENTER' });
   const pill = abs(st, o.crumb || S.scenePill(), x0, R + m);
   if (rail) abs(st, rail, R + m, ty);
   const bar = S.stageToolbar();
   if (o.zoom) bar.children.find(n => n.name === 'Zoom').children[0].characters = o.zoom;
+  else if (!o.stageArt) bar.children.find(n => n.name === 'Zoom').children[0].characters = Math.round(100 * art.width / 960) + '%';
   abs(st, bar, W - SC.real(bar.width, 150, 330) - 14, H - SC.real(bar.height, 10, 32) - 14, { horizontal: 'MAX', vertical: 'MAX' });
   return { W, H, R, X: 0, Y: SC.real(sh.mid.y, 1, 66), rail, pill, bar, RW: SC.real(sh.root.width, 200, sh.W), RH: SC.real(sh.root.height, 200, sh.H) };
 };
@@ -216,8 +220,8 @@ SC.symbolPicker = () => P2.popover('Symbols and scenes', {}, [
 
 async function nf3BuildScreensA() {
   const page = await nfMaster(), out = [];
-  SC.board(page, out, 'Screen / Editor — minimum window 1024 × 720', 'Smallest supported window (R-078), 1024 × 720 as literals. Dock height cap: the bottom dock keeps height/bottom-dock, which leaves a Stage row of 384 pt in Normal (422 Compact, 456 Classic Flash), above the 360 pt minimum; a taller dock is capped at window height − bars − 360. Tools overflow: the one-column rail starts under the ruler beside the scene pill, keeps the first four tools and puts the rest behind ⋯, while Hand / Zoom, the colour chips and Snap stay pinned. Stage fit: the document is shown at Fit (56 %) in the area right of the rail. The Timeline zoom slider and Centre playhead move into the ⋯ menu of the controls row at this width.',
-    SC.shell({ w: 1024, h: 720, bottom: SC.narrowTimeline(), stageArt: SC.art(0.75), zoom: '56%' }));
+  SC.board(page, out, 'Screen / Editor — minimum window 1024 × 720', 'At the smallest supported window (R-078), the Stage keeps 360 pt. The bottom dock fills the remaining height beneath the window bars. Fit reserves space for the scene selector and toolbar. Extra tools, Timeline zoom and Centre playhead move to their overflow menus.',
+    SC.shell({ w: 1024, h: 720, stageH: 360, bottom: SC.narrowTimeline() }));
   SC.board(page, out, 'Screen / Editor — Actions', 'The Actions panel is a tab of the bottom dock (380 pt here) and reuses Panel / Actions unchanged: one toolbar row, toolbox and script navigator in the sidebar, the code scrolled to the caret with the code hint and the error peek, pinned script tabs with the caret position in the footer. The Stage keeps the document at 60 %.',
     SC.shell({ bottom: SC.actionsDock(380), bottomH: 380, stageArt: SC.art(0.8), zoom: '60%' }));
   SC.board(page, out, 'Screen / Editor — Edit menu open', 'The open menu hangs under its top-bar item, which takes the selected fill; Edit ▸ Timeline opens beside its row. Both menus are the shipped Menu / File, Edit boards (Copy motion, Paste motion and Send to AI… included).',

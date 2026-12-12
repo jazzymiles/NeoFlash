@@ -431,8 +431,8 @@ impl Editor {
                         ui.spacing_mut().item_spacing.x = space::s2();
                         let apply = IconGroup {
                             items: &[
-                                (i16::SPACE_H, "Apply gap horizontally"),
-                                (i16::SPACE_V, "Apply gap vertically"),
+                                (i16::GAP_H, "Apply gap horizontally"),
+                                (i16::GAP_V, "Apply gap vertically"),
                             ],
                             selected: None,
                         }

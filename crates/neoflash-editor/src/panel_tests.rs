@@ -6505,7 +6505,11 @@ fn density_profiles_resize_chrome_and_follow_preferences_preview() {
 
     // Preferences previews the draft's density; Cancel (dropping the draft) restores the saved one.
     editor.open_preferences(0);
-    editor.preferences.as_mut().unwrap().density = DensityPref::Compact;
+    editor
+        .preferences
+        .as_mut()
+        .unwrap()
+        .set_density(DensityPref::Compact);
     editor.apply_density(&ctx);
     assert_eq!(metrics::control(), metric("control", DensityPref::Compact));
     editor.preferences = None;
@@ -6514,7 +6518,11 @@ fn density_profiles_resize_chrome_and_follow_preferences_preview() {
 
     // Save applies the profile with its layer-row preset and column width.
     editor.open_preferences(0);
-    editor.preferences.as_mut().unwrap().density = DensityPref::Comfortable;
+    editor
+        .preferences
+        .as_mut()
+        .unwrap()
+        .set_density(DensityPref::Comfortable);
     let draft = editor.preferences.take().unwrap();
     editor.save_preferences(&ctx, &draft);
     let out = run(&mut editor);
@@ -10445,7 +10453,7 @@ fn t224_dialog_keyboard_state_handles_field_focus_enter_escape_and_density_rollb
     {
         let draft = d.editor.preferences.as_mut().unwrap();
         draft.theme = ThemeMode::Light;
-        draft.density = DensityPref::ClassicFlash;
+        draft.set_density(DensityPref::ClassicFlash);
     }
     d.settle();
     assert!(
@@ -10664,6 +10672,62 @@ fn t224_inspector_tab_focus_transfer_commits_distinct_undos_and_clamps_bounds() 
     assert_eq!(prefs.video_options.width, 16);
     assert_eq!(prefs.video_options.height, 4320);
     assert_eq!(prefs.video_options.fps, 0.0);
+}
+
+#[test]
+fn nested_side_dock_restores_both_priorities_after_window_resizes() {
+    use crate::workspace::{DockDestination, DockEdge};
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut editor = Editor::from_project(&ctx, Project::demo());
+    let library = editor.workspace.dock.location(PanelId::Library).unwrap();
+    editor.workspace.dock_panel(
+        PanelId::Color,
+        DockDestination::SplitGroup {
+            area: library.edge,
+            group: library.group,
+            side: DockEdge::Right,
+        },
+    );
+    let mut time = 0.;
+    for priority in [PanelId::Properties, PanelId::Library] {
+        editor.give_dock_priority(priority);
+        let saved = editor.workspace.dock.right.root.clone().unwrap();
+        for short in [false, true, false] {
+            let size = if short {
+                Vec2::new(1024., 720.)
+            } else {
+                Vec2::new(1920., 1080.)
+            };
+            time += 0.1;
+            let out = frame(&mut editor, &ctx, size, time, vec![]);
+            let library_collapsed = short && priority == PanelId::Properties;
+            assert_eq!(
+                named_bounds(&out, "Expand Library").is_some(),
+                library_collapsed
+            );
+            assert_eq!(
+                named_bounds(&out, "Search library").is_some(),
+                !library_collapsed
+            );
+            assert_eq!(
+                named_bounds(&out, "Expand Properties").is_some(),
+                short && priority == PanelId::Library
+            );
+            let group = editor
+                .detached
+                .dock_groups
+                .iter()
+                .find(|g| g.group == library.group)
+                .unwrap();
+            if library_collapsed {
+                assert_eq!(group.rect.height(), neoflash_ui::metrics::panel_header());
+            } else {
+                assert!(group.rect.height() >= PanelId::Library.min_stacked_height() - 0.5);
+            }
+            assert_eq!(editor.workspace.dock.right.root.as_ref(), Some(&saved));
+        }
+    }
 }
 
 #[test]

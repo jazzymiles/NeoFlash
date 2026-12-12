@@ -229,6 +229,8 @@ pub fn popup_below<R>(
     content: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     egui::Popup::menu(anchor)
+        // The popup background catches clicks but Tab belongs to its menu items.
+        .sense(Sense::click() - Sense::focusable_noninteractive())
         .width(min_width)
         .gap(space::s1())
         .frame(popover_frame(&anchor.ctx))

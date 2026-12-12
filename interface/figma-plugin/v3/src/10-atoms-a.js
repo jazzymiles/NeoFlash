@@ -66,7 +66,7 @@ function nf3AtomsA() {
     return set;
   }));
   // Select
-  made.push(nf3Slot(shelf, 'Select', 'Optional label prefix. Width follows the content class of its form row, never the whole dialog.', slot => {
+  made.push(nf3Slot(shelf, 'Select', 'One keyboard stop per select. The focus ring encloses the label, value and chevron together.', slot => {
     const vs = [];
     for (const state of ['Default', 'Hover', 'Open', 'Disabled']) {
       const dis = state === 'Disabled';
@@ -80,7 +80,7 @@ function nf3AtomsA() {
     return set;
   }));
   // Search
-  made.push(nf3Slot(shelf, 'Search', null, slot => {
+  made.push(nf3Slot(shelf, 'Search', 'The text input owns its accessible name. Clear search is a separate keyboard action when the field contains text.', slot => {
     const vs = [];
     for (const state of ['Default', 'Focus']) {
       const clear = icon('x', 'text/tertiary', 12); clear.name = 'Clear'; clear.visible = false;
@@ -119,16 +119,16 @@ function nf3AtomsA() {
     return set;
   }));
   // Switch
-  made.push(nf3Slot(shelf, 'Switch', 'Only for an application-level state that applies at once (Autosave, Snapping). Never inside a form with OK / Cancel.', slot => {
+  made.push(nf3Slot(shelf, 'Switch', 'Use a switch for changes that take effect immediately, such as snapping. Use a checkbox when the change waits for Save.', slot => {
     const vs = [];
     for (const value of ['Off', 'On']) for (const state of ['Default', 'Disabled']) {
       const dis = state === 'Disabled', on = value === 'On';
       const tr = box({ name: 'Track', w: 'size/switch-w', h: 'size/switch-h', radius: 99, pad: [0, 2], justify: on ? 'MAX' : 'MIN',
         fill: dis ? 'bg/hover' : on ? 'accent/default' : 'border/strong' }, [dot('size/knob', dis ? 'text/disabled' : 'text/on-accent')]);
-      vs.push({ props: { Value: value, State: state }, node: C({ h: 'size/toggle', gap: 'gap/inline' }, [tr, txt('Autosave', 'Body', dis ? 'text/disabled' : 'text/primary', { name: 'Label' })]) });
+      vs.push({ props: { Value: value, State: state }, node: C({ h: 'size/toggle', gap: 'gap/inline' }, [tr, txt('Snapping', 'Body', dis ? 'text/disabled' : 'text/primary', { name: 'Label' })]) });
     }
     const set = makeSet('Switch', vs, slot, 360);
-    linkText(set, 'Label', 'Label', 'Autosave'); linkBool(set, 'Show label', 'Label', true);
+    linkText(set, 'Label', 'Label', 'Snapping'); linkBool(set, 'Show label', 'Label', true);
     return set;
   }));
   // Slider

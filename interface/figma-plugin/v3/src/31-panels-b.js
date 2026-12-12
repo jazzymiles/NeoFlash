@@ -84,7 +84,7 @@ P2.snippets = () => {
 // ---- Movie Explorer
 P2.explorer = () => K.panel('Movie Explorer', {}, [
   P2.body([K.line([P2.igroup(['font', 'movieclip', 'code', 'video'], [0, 1, 2]), P2.igroup(['frame', 'settings'])]), K.search('Find in movie')]),
-  P2.list([K.tree('Ideas in motion.nfl', { chev: true, icon: 'film' }), K.tree('Scene 1', { level: 1, chev: true, icon: 'scene' }), K.tree('Layer "orbit"', { level: 2, chev: true, icon: 'layer' }),
+  P2.list([K.tree('Ideas in motion.nfl', { chev: true, icon: 'document' }), K.tree('Scene 1', { level: 1, chev: true, icon: 'scene' }), K.tree('Layer "orbit"', { level: 2, chev: true, icon: 'layer' }),
     P2.deep(3, K.tree('Frame 1', { chev: true, icon: 'frame' })), P2.deep(4, K.tree('orbit_mc  ·  orbit', { icon: 'movieclip', state: 'Selected' }), true), P2.deep(4, K.tree('Actions for Frame 1', { icon: 'code' })),
     K.tree('Layer "labels"', { level: 2, chev: false, icon: 'layer' }), K.tree('Layer "music.mp3"', { level: 2, chev: false, icon: 'waveform' }), K.tree('Symbol definitions', { level: 1, chev: false, icon: 'symbol' })]),
   P2.note('Scene 1 › orbit › Frame 1 › orbit_mc', true),
@@ -98,11 +98,11 @@ P2.tr = (cells, kind) => row({ name: 'Table row', w: 'fill', h: 'size/row', pad:
   cells.map((c, i) => txt(c, kind === 'head' ? 'Small Strong' : 'Body', kind === 'head' || i ? 'text/secondary' : 'text/primary', { grow: true })));
 // ---- Output, Compiler errors
 P2.LOG = [['info', '12:04:18', 'Test Movie started · Rust/WebAssembly runtime 0.9'], ['info', '12:04:18', 'trace: NeoFlash: the stage is ready'],
-  ['warning', '12:04:19', 'Font "Inter Regular" is not embedded — fallback used'], ['error', '12:04:21', 'TypeError #1009: orbit_mc is null (Scene 1, frame 30)']];
+  ['warning', '12:04:19', 'Font "Inter Regular" is not embedded. Text on layer "Captions" may wrap differently on devices without this font.'], ['error', '12:04:21', 'TypeError #1009: orbit_mc is null (Scene 1, frame 30)']];
 P2.logRow = l => {
-  const c = l[0] === 'error' ? 'danger/default' : l[0] === 'warning' ? 'warning/default' : 'text/primary';
-  return row({ name: 'Log row', w: 'fill', h: 'size/row', pad: [0, 'pad/panel'], gap: 'gap/control' },
-    [icon(l[0], l[0] === 'info' ? 'text/tertiary' : c), l[1] ? txt(l[1], 'Mono Small', 'text/tertiary') : null, txt(l[2], 'Mono', c, { grow: true })]);
+  const c = l[0] === 'error' ? 'syntax/error' : l[0] === 'warning' ? 'syntax/warning' : 'text/primary';
+  return row({ name: 'Log row', w: 'fill', minH: 'size/row', align: 'MIN', pad: ['gap/tool', 'pad/panel'], gap: 'gap/control' },
+    [icon(l[0], l[0] === 'info' ? 'text/tertiary' : c), l[1] ? txt(l[1], 'Mono Small', 'text/tertiary') : null, txt(l[2], 'Mono', c, { grow: true, wrap: true })]);
 };
 P2.log = lines => { const c = col({ name: 'Log', pad: ['pad/menu', 0], fill: 'bg/field', clip: true }, lines.map(P2.logRow)); markGrow(c, true, true); return c; };
 P2.output = () => K.panel('Output', { tabs: ['Output', 'Compiler errors'], w: 720, h: 220 }, [
@@ -185,7 +185,7 @@ async function nf3BuildPanelsB() {
   out.push(nfBoard(page, 'Panel / Commands', 'Search with Open commands folder, the command count, the tree at size/row (was 32 pt rows), New command / New folder / Info and Reload / Delete in the footer.', [P2.commands()], { noteW: 420 }));
   out.push(nfBoard(page, 'Panel / Code snippets', 'Search, tree, then the description and code of the selected snippet; Copy on the left, the single primary action Insert at frame 1 on the right.', [P2.snippets()], { noteW: 420 }));
   out.push(nfBoard(page, 'Panel / Movie Explorer', 'The two filter groups keep their icons (text · symbols · scripts · media, and frames / layers · customise); tree at size/row, the path of the selection as the last line.', [P2.explorer()], { noteW: 420 }));
-  out.push(nfBoard(page, 'Panel / Output', 'Bottom-dock panel, 720 pt wide here. One toolbar row: Show select with its label, filter field, Copy and Clear; one log row per message at size/row.', [P2.output()], { noteW: 720 }));
+  out.push(nfBoard(page, 'Panel / Output', 'Each message starts with a severity icon. A long message wraps beneath its first line, keeping the timestamp and icon aligned with the first line.', [P2.output()], { noteW: 720 }));
   out.push(nfBoard(page, 'Panel / Compiler errors', 'One row per problem at size/control: icon · message · location · Quick fix · Go to source (was a two-line card). Counts are badges in the toolbar row.', [P2.errors()], { noteW: 720 }));
   out.push(nfBoard(page, 'Panel / Debugger', 'Toolbar in groups (run · step · breakpoints) with the paused state on the right; three fixed panes: Call stack, Variables, Watch with Breakpoints. Continue is the only primary action and now has a label.', [P2.debugger()], { noteW: 900 }));
   out.push(nfBoard(page, 'Panel / Actions', 'Toolbar in one row of size/timeline-controls, grouped by dividers: language · add / find / target · check / format / hint / debug · folding · comments · sidebar, then Script assist and Help. The first state shows the language select with the code hint and the error peek; the other three show the script-language badge, and the notice row with Mark as … when the script is not in the project language.',

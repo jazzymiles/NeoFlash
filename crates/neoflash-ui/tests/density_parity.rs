@@ -34,12 +34,18 @@ const PAIRS: &[(&str, &str)] = &[
     ("size/stage-bar", "zoom_control"),
     ("size/menu-separator", "menu_separator"),
     ("pad/field", "space_3"),
+    ("pad/menu", "space_1"),
+    ("pad/tools", "tools_pad"),
     ("pad/panel", "space_4"),
     ("pad/dialog", "space_5"),
     ("gap/control", "space_2"),
+    ("gap/inline", "space_2"),
+    ("gap/section", "space_4"),
+    ("gap/tool", "tool_gap"),
     ("gap/row", "row_gap"),
     ("radius/control", "radius_md"),
     ("radius/panel", "radius_lg"),
+    ("radius/check", "radius_sm"),
     ("width/inspector", "inspector"),
     ("width/label", "label_width"),
     ("width/dialog-label", "dialog_label"),
@@ -109,37 +115,51 @@ fn rust_metric(name: &str) -> [f32; 3] {
 
 #[test]
 fn figma_density_variables_equal_the_rust_metrics_in_every_density() {
-    let figma = figma_density();
-    assert!(
-        figma.len() >= PAIRS.len(),
-        "parsed {} variables",
-        figma.len()
-    );
+    let mut figma = figma_density();
     let mut wrong = Vec::new();
-    for (variable, metric) in PAIRS {
-        let Some(values) = figma.get(*variable) else {
-            wrong.push(format!("{variable}: missing in 05-density.js"));
+    let saved = metrics::density();
+    let derived = |f: fn() -> f32| {
+        Density::ALL.map(|density| {
+            metrics::set_density(density);
+            f()
+        })
+    };
+    let extra = [
+        ("size/layer-row", derived(metrics::default_layer_row)),
+        (
+            "width/layer-column",
+            derived(metrics::layer_column_mode_solo),
+        ),
+        (
+            "pad/button",
+            derived(neoflash_ui::components::button::button_padding),
+        ),
+        // The switch knob is inset by two points at each edge of the track.
+        ("size/knob", derived(|| metrics::switch_height() - 4.)),
+        ("height/bottom-dock", [metrics::BOTTOM_DOCK; 3]),
+        // The two fixed artboard dimensions are examples, not native window constraints.
+        ("width/window", [1440.; 3]),
+        ("height/window", [900.; 3]),
+    ];
+    metrics::set_density(saved);
+    for (variable, rust) in PAIRS
+        .iter()
+        .map(|&(name, metric)| (name, rust_metric(metric)))
+        .chain(extra)
+    {
+        let Some(values) = figma.remove(variable) else {
+            wrong.push(format!("{variable}: missing or checked twice"));
             continue;
         };
-        let rust = rust_metric(metric);
-        if *values != rust {
-            wrong.push(format!(
-                "{variable} = {values:?}, metrics::{metric} = {rust:?}"
-            ));
+        if values != rust {
+            wrong.push(format!("{variable} = {values:?}, expected {rust:?}"));
         }
     }
-    // Layer rows are the three row presets, not a density function.
-    let rows = [
-        metrics::LAYER_ROW,
-        metrics::LAYER_ROW_SHORT,
-        metrics::LAYER_ROW_COMPACT,
-    ];
-    if figma.get("size/layer-row") != Some(&rows) {
-        wrong.push(format!(
-            "size/layer-row = {:?}, layer row presets = {rows:?}",
-            figma.get("size/layer-row")
-        ));
-    }
+    wrong.extend(
+        figma
+            .keys()
+            .map(|key| format!("{key}: missing parity rule")),
+    );
     assert!(
         wrong.is_empty(),
         "Figma and Rust disagree:\n{}",

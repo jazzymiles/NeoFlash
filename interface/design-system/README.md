@@ -1,8 +1,14 @@
 # NeoFlash design system
 
-Design system, UI specification and exports of the NeoFlash animation editor. **v2.25** is the current live NF2
-reference; the detached v2.2 pages in Figma are the preserved pre-migration checkpoint.
-Source of truth: Figma file `BUz3pseopiuOg2Uiy3Fog7`.
+The current NeoFlash authoring reference is [NF 3.1](../../docs/DESIGN-SYSTEM.md).
+The [Figma file](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=533-6428)
+contains the icon library, cursor previews, components and editor layouts in three densities and four themes.
+Source SVGs are under `exports/icons` and `exports/cursors`. The current semantic palette combines
+the archived token data and `tokens/editor-colors.json`.
+
+Use the [3.1 export instructions](../figma-plugin/v3/README.md#updating-the-31-reference)
+to generate local reference files under `exports/v3/3.1`. The index lists all exported PNGs and SVGs.
+The earlier outlines, PDFs and detailed v2.25 reference remain available below.
 
 | Start here | For |
 |---|---|
@@ -14,7 +20,7 @@ Source of truth: Figma file `BUz3pseopiuOg2Uiy3Fog7`.
 | `site/` | Russian gallery pages for all four themes (self-contained, relative links; `python3 tools/build-gallery.py`) |
 | `tools/` | Export plugin, local receiver, doc and PDF build scripts (see `tools/README.md`) |
 
-Rebuild after a design change:
+To regenerate the archival documentation from a compatible export, use the following commands.
 
 ```bash
 python3 tools/receiver.py            # keep running, then run "NeoFlash Export" in Figma Desktop

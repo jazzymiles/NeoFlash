@@ -263,21 +263,7 @@ impl Editor {
                     search_edit_id = Some(edit_id);
                     tab_stops.push(edit_id);
                     if !state.query.is_empty() {
-                        let clear_id = search.id.with("clear");
-                        tab_stops.push(clear_id);
-                        ctx.accesskit_node_builder(clear_id, |node| {
-                            node.set_role(egui::accesskit::Role::Button);
-                            node.set_label("Clear search");
-                        });
-                        if let Some(clear) = ctx.read_response(clear_id)
-                            && neoflash_ui::theme::keyboard_focus(ui, &clear)
-                        {
-                            neoflash_ui::theme::focus_ring(
-                                ui,
-                                clear.rect,
-                                neoflash_ui::tokens::radius::sm(),
-                            );
-                        }
+                        tab_stops.push(search.id.with("clear"));
                     }
                     if search.changed() {
                         state.active = 0;

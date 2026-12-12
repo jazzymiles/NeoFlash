@@ -1,0 +1,20 @@
+{
+  "name": "NeoFlash 3.1 · Design sync",
+  "id": "neoflash-v31-design-local",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": [
+    "figma"
+  ],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": [
+      "none"
+    ],
+    "devAllowedDomains": [
+      "http://localhost:8765"
+    ],
+    "reasoning": "Saves NeoFlash vector and reference exports to the project's local receiver only."
+  }
+}

@@ -483,8 +483,8 @@ fn is_placeable_image(media_type: &str) -> bool {
     )
 }
 
-/// Type icon of a resource row: bitmap, sound, font, script / text, other.
-fn media_icon(media_type: &str) -> neoflash_ui::Icon {
+/// Project and Library share the same type icon for each imported resource.
+pub(crate) fn media_icon(media_type: &str) -> neoflash_ui::Icon {
     let top = media_type.split('/').next().unwrap_or("");
     match top {
         "image" => i16::BITMAP,

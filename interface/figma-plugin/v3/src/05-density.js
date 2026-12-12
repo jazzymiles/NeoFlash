@@ -12,16 +12,16 @@ const NF3_DENSITY = {
   'size/layer-row': [24, 20, 18, 'S'], 'size/timeline-ruler': [26, 22, 20, 'S'], 'size/stage-ruler': [18, 16, 16, 'S'],
   'size/stage-bar': [34, 30, 26, 'S'], 'size/menu-separator': [9, 7, 7, 'S'],
   'pad/field': [10, 8, 8, 'G'], 'pad/button': [12, 10, 10, 'G'], 'pad/panel': [14, 12, 10, 'G'], 'pad/dialog': [24, 18, 14, 'G'],
-  'pad/tools': [6, 6, 5, 'G'], 'pad/menu': [4, 4, 3, 'G'],
+  'pad/tools': [6, 6, 5, 'G'], 'pad/menu': [4, 3, 3, 'G'],
   'gap/control': [8, 6, 6, 'G'], 'gap/row': [8, 6, 5, 'G'], 'gap/section': [14, 12, 10, 'G'], 'gap/tool': [2, 2, 1, 'G'],
   'gap/inline': [8, 6, 6, 'G'],
-  'radius/control': [6, 5, 4, 'R'], 'radius/panel': [8, 8, 6, 'R'], 'radius/check': [4, 3, 3, 'R'],
+  'radius/control': [6, 5, 4, 'R'], 'radius/panel': [8, 8, 6, 'R'], 'radius/check': [4, 3, 2, 'R'],
   'width/inspector': [288, 264, 248, 'S'], 'width/label': [80, 72, 64, 'S'], 'width/dialog-label': [120, 108, 96, 'S'],
   'width/layer-column': [324, 300, 284, 'S'], 'width/num': [68, 60, 56, 'S'], 'width/tools-1': [44, 40, 34, 'S'],
   'width/tools-2': [80, 72, 61, 'S'], 'width/menu': [216, 196, 180, 'S'], 'width/sidebar': [168, 152, 140, 'S'],
   'width/dialog-s': [380, 344, 320, 'S'], 'width/dialog-m': [500, 456, 424, 'S'], 'width/dialog-l': [740, 680, 640, 'S'],
   'width/dialog-xl': [900, 840, 780, 'S'], 'height/dialog-l': [600, 520, 470, 'S'], 'height/dialog-xl': [660, 610, 570, 'S'],
-  'width/window': [1440, 1440, 1440, 'S'], 'height/window': [900, 900, 900, 'S'], 'height/bottom-dock': [248, 220, 196, 'S'],
+  'width/window': [1440, 1440, 1440, 'S'], 'height/window': [900, 900, 900, 'S'], 'height/bottom-dock': [300, 300, 300, 'S'],
 };
 async function nf3BuildDensity() {
   const cols = await figma.variables.getLocalVariableCollectionsAsync();
