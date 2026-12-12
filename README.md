@@ -48,7 +48,7 @@ Each capability group lists its user-visible functions; a group is closed only w
 | Language | Now (areas 1–6 working) | All Flash Player areas working | Partial / missing | Outside target (never in %) |
 | --- | ---: | ---: | ---: | --- |
 | ActionScript 3 — Flash Player | 1,939 of 1,939 (100.0%) | 4,162 of 4,164 (<100%) | 2 / 0 | AIR-only APIs 1,448 · Flex, components and libraries 37,990 · Platform not resolved 138 |
-| ActionScript 2 — Flash Player | 924 of 925 (99.9%) | 1,235 of 1,238 (99.8%) | 3 / 0 | AS2 UI components 1,044 · Other libraries and extensions 25 |
+| ActionScript 2 — Flash Player | 925 of 925 (100.0%) | 1,236 of 1,238 (99.8%) | 2 / 0 | AS2 UI components 1,044 · Other libraries and extensions 25 |
 
 Test-backed declaration statuses only (not an overall Flash compatibility score); last status review: 2026-12-12. Full eight-area breakdown and per-declaration provenance: [ActionScript declaration audit](docs/progress/ACTIONSCRIPT.md).
 

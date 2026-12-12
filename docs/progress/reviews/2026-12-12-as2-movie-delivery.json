@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 2,
+  "baseCatalogSha256": "3f095c3187f147f132b8a85f35547d7bba535e462dee92066cd604bc3966aba6",
+  "reviews": [
+    {
+      "id": "AS2-MOVIE-DELIVERY-20261212",
+      "date": "2026-12-12",
+      "commit": "ee847bf04b9caefd5131d319584eb20d66ab545a",
+      "title": "Load and unload linked movies with independent levels and input",
+      "summary": "AVM1 and AS2 load nested movies with first-frame parameters, independent positive levels, wheel targets and bounded video seeking. SWF publication follows recoverable literal dependencies and supports explicit project files for dynamic requests.",
+      "tests": [
+        "web/tests/swf-loader.test.cjs",
+        "web/tests/swf-avm1-classes.test.cjs",
+        "crates/neoflash-web/src/swf_loader/tests.rs",
+        "crates/neoflash-export/src/swf/companions/tests.rs",
+        "web/tests/swf-video-stream.test.cjs",
+        "crates/neoflash-script/tests/as2-project-input.mjs",
+        "crates/neoflash-editor/src/panels/publish_settings_tests.rs"
+      ],
+      "entries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "working",
+          "note": "Verified named clips, scoped nested URLs, reload, parameters, positive movie levels, input and unload. Level zero remains the publication host. Computed or opaque SWF dependencies may need explicit selection. Decoder limits apply."
+        }
+      ]
+    }
+  ]
+}

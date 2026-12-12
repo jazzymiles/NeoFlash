@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogSha256": "3f095c3187f147f132b8a85f35547d7bba535e462dee92066cd604bc3966aba6",
+  "catalogSha256": "a22beb9bc5f2e2641748055b1e9b552456af5af45934e6322e3a5236529bb104",
   "metadata": {
     "auditId": "neoflash-as-2026-10-27-f05cd2e",
     "auditedAt": "2026-10-26T23:21:26.344721+00:00",
@@ -40788,6 +40788,45 @@
             "evidenceKind": "test_backed_review"
           }
         ]
+      },
+      {
+        "id": "AS2-NESTED-SWF-20261212",
+        "title": "Resolve nested movie loads and publish child SWFs",
+        "reason": "AVM1 loads and unloads scoped child movies. HTML supports class initialization, input and short legacy video. SWF export follows nested source bundles and reports cycles or computed URLs.",
+        "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
+        "evidence": [
+          {
+            "path": "web/tests/swf-loader.test.cjs",
+            "sha256": "a779710744e14a3193421e38e0a8460efd742f3ce2b99580f862e0b65afd7931"
+          },
+          {
+            "path": "web/tests/swf-avm1-classes.test.cjs",
+            "sha256": "2a7b7d101d95a0a78ea003889a07b74f2253c6e4610e7f2eb3e151fb0d3a5147"
+          },
+          {
+            "path": "crates/neoflash-web/src/swf_loader/tests.rs",
+            "sha256": "558a8c0b8c6ab1692f94b2c054ae551b489e8109a9d0c44467b8720287555f1b"
+          },
+          {
+            "path": "crates/neoflash-export/src/swf/companions/tests.rs",
+            "sha256": "0641b7c85d3e8ec2697dbd0c27902507b2c169aef55331fdf8482ae1ce376200"
+          }
+        ],
+        "reviewedEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "scopeNote": "HTML supports nested loads, relative paths, AVM1 classes and input. Large legacy video still needs local preparation. SWF export follows literal paths through nested bundles with source scripts. Computed paths and dependencies of precompiled SWFs require separate deployment."
+          }
+        ],
+        "previousEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "ruleId": "AS2-LOCAL-SWF-VIDEO-20261212",
+            "evidenceKind": "test_backed_review"
+          }
+        ]
       }
     ],
     "normalizedReviewInputs": [
@@ -41363,6 +41402,14 @@
         "reviewIds": [
           "AS2-NESTED-SWF-20261212"
         ]
+      },
+      {
+        "path": "docs/progress/reviews/2026-12-12-as2-movie-delivery.json",
+        "sha256": "99b32f28dd9c2fc16cc06edff7b17e69617e3b0d8d3dd6b329a3e050b33786bb",
+        "baseCatalogSha256": "3f095c3187f147f132b8a85f35547d7bba535e462dee92066cd604bc3966aba6",
+        "reviewIds": [
+          "AS2-MOVIE-DELIVERY-20261212"
+        ]
       }
     ],
     "statusReviews": [
@@ -41911,21 +41958,30 @@
         "commit": "c193d209a3dfb6703aee93a3f65dbdcc080e385d",
         "path": "docs/progress/reviews/2026-12-12-as2-nested-swf.json",
         "changes": {}
+      },
+      {
+        "id": "AS2-MOVIE-DELIVERY-20261212",
+        "date": "2026-12-12",
+        "commit": "ee847bf04b9caefd5131d319584eb20d66ab545a",
+        "path": "docs/progress/reviews/2026-12-12-as2-movie-delivery.json",
+        "changes": {
+          "working": 1
+        }
       }
     ]
   },
   "summary": {
     "total": {
-      "implemented_subset": 6279,
-      "partial": 1138,
+      "implemented_subset": 6280,
+      "partial": 1137,
       "missing": 38630,
       "needs_review": 0,
       "total": 46047
     },
     "byLanguage": {
       "AS2": {
-        "implemented_subset": 1235,
-        "partial": 434,
+        "implemented_subset": 1236,
+        "partial": 433,
         "missing": 638,
         "needs_review": 0,
         "total": 2307
@@ -41975,8 +42031,8 @@
         "total": 171
       },
       "runtime": {
-        "implemented_subset": 5449,
-        "partial": 583,
+        "implemented_subset": 5450,
+        "partial": 582,
         "missing": 126,
         "needs_review": 0,
         "total": 6158
@@ -42020,8 +42076,8 @@
           "total": 10
         },
         "runtime": {
-          "implemented_subset": 905,
-          "partial": 3,
+          "implemented_subset": 906,
+          "partial": 2,
           "missing": 0,
           "needs_review": 0,
           "total": 908
@@ -183950,18 +184006,18 @@
       ]
     },
     {
-      "id": "AS2-NESTED-SWF-20261212",
-      "title": "Resolve nested movie loads and publish child SWFs",
-      "reason": "AVM1 loads and unloads scoped child movies. HTML supports class initialization, input and short legacy video. SWF export follows nested source bundles and reports cycles or computed URLs.",
+      "id": "AS2-MOVIE-DELIVERY-20261212",
+      "title": "Load and unload linked movies with independent levels and input",
+      "reason": "AVM1 and AS2 load nested movies with first-frame parameters, independent positive levels, wheel targets and bounded video seeking. SWF publication follows recoverable literal dependencies and supports explicit project files for dynamic requests.",
       "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
       "evidence": [
         {
           "path": "web/tests/swf-loader.test.cjs",
-          "sha256": "a779710744e14a3193421e38e0a8460efd742f3ce2b99580f862e0b65afd7931"
+          "sha256": "27376b8afcea943d16ccde2673f292daa71d2521732ccb0db180047e007886c5"
         },
         {
           "path": "web/tests/swf-avm1-classes.test.cjs",
-          "sha256": "2a7b7d101d95a0a78ea003889a07b74f2253c6e4610e7f2eb3e151fb0d3a5147"
+          "sha256": "9f12d69a4eb167d083fef4d19baf1b9bf58ea9ec430f259fabe5cbf4b167f40b"
         },
         {
           "path": "crates/neoflash-web/src/swf_loader/tests.rs",
@@ -183969,21 +184025,33 @@
         },
         {
           "path": "crates/neoflash-export/src/swf/companions/tests.rs",
-          "sha256": "0641b7c85d3e8ec2697dbd0c27902507b2c169aef55331fdf8482ae1ce376200"
+          "sha256": "27aaad10ae9ec3e00ad5aba55473684de098d93740a11b522ab236ac9be57ae5"
+        },
+        {
+          "path": "web/tests/swf-video-stream.test.cjs",
+          "sha256": "b9a8a22b8d99b8c6f4aed3c9385ba4b20a167f3a9e7e569fbcb77376ae97b0e1"
+        },
+        {
+          "path": "crates/neoflash-script/tests/as2-project-input.mjs",
+          "sha256": "5c24ce9135a51a4e6c18d026e1ed357784fc9f89fb3c622772fb4d48381cdaba"
+        },
+        {
+          "path": "crates/neoflash-editor/src/panels/publish_settings_tests.rs",
+          "sha256": "55b6e9f4fa2b6ac9e0c1047e6f945ed820167cc388dece59719c54dc05523b26"
         }
       ],
       "reviewedEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
-          "status": "partial",
-          "scopeNote": "HTML supports nested loads, relative paths, AVM1 classes and input. Large legacy video still needs local preparation. SWF export follows literal paths through nested bundles with source scripts. Computed paths and dependencies of precompiled SWFs require separate deployment."
+          "status": "implemented_subset",
+          "scopeNote": "Verified named clips, scoped nested URLs, reload, parameters, positive movie levels, input and unload. Level zero remains the publication host. Computed or opaque SWF dependencies may need explicit selection. Decoder limits apply."
         }
       ],
       "previousEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "ruleId": "AS2-LOCAL-SWF-VIDEO-20261212",
+          "ruleId": "AS2-NESTED-SWF-20261212",
           "evidenceKind": "test_backed_review"
         }
       ]

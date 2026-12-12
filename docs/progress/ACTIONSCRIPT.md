@@ -31,14 +31,14 @@ Outside the target and never in a percentage: AIR-only APIs 1,448 · Flex, compo
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. Mathematics and 2D geometry | 128 | 128 | 0 | 0 | 0 | 100.0% | 100.0% |
 | 2. Objects, language and collections | 281 | 281 | 0 | 0 | 0 | 100.0% | 100.0% |
-| 3. MovieClip and timeline | 123 | 122 | 1 | 0 | 0 | 99.2% | 100.0% |
+| 3. MovieClip and timeline | 123 | 123 | 0 | 0 | 0 | 100.0% | 100.0% |
 | 4. Display, events and basic input | 130 | 130 | 0 | 0 | 0 | 100.0% | 100.0% |
 | 5. Graphics, bitmaps and filters | 145 | 145 | 0 | 0 | 0 | 100.0% | 100.0% |
 | 6. Text and fonts | 118 | 118 | 0 | 0 | 0 | 100.0% | 100.0% |
 | 7. File audio and video playback | 83 | 83 | 0 | 0 | 0 | 100.0% | 100.0% |
 | 8. Services and advanced Player APIs | 230 | 228 | 2 | 0 | 0 | 99.1% | 100.0% |
-| **Now: areas 1–6** | 925 | 924 | 1 | 0 | 0 | 99.9% | 100.0% |
-| **All Flash Player areas** | 1,238 | 1,235 | 3 | 0 | 0 | 99.8% | 100.0% |
+| **Now: areas 1–6** | 925 | 925 | 0 | 0 | 0 | 100.0% | 100.0% |
+| **All Flash Player areas** | 1,238 | 1,236 | 2 | 0 | 0 | 99.8% | 100.0% |
 
 Outside the target and never in a percentage: AS2 UI components 1,044 · Other libraries and extensions 25.
 
@@ -53,7 +53,7 @@ Every documented declaration, including AIR, Flex and components, for provenance
 | AS2 | framework | 15 | 0 | 15 | 0 | 0 |
 | AS2 | language | 185 | 185 | 0 | 0 | 0 |
 | AS2 | platform_extension | 10 | 0 | 0 | 10 | 0 |
-| AS2 | runtime | 908 | 905 | 3 | 0 | 0 |
+| AS2 | runtime | 908 | 906 | 2 | 0 | 0 |
 | AS3 | component | 2,039 | 0 | 124 | 1,915 | 0 |
 | AS3 | core | 376 | 376 | 0 | 0 | 0 |
 | AS3 | framework | 35,790 | 0 | 0 | 35,790 | 0 |
@@ -67,6 +67,7 @@ Original audit `neoflash-as-2026-10-27-f05cd2e` (2026-10-26T23:21:26.344721+00:0
 
 | Review | Date | Commit | Changed entries |
 | --- | --- | --- | --- |
+| `AS2-MOVIE-DELIVERY-20261212` | 2026-12-12 | `ee847bf04b9c` | 1 → working |
 | `AS2-NESTED-SWF-20261212` | 2026-12-12 | `c193d209a3df` |  |
 | `AS2-LOCAL-SWF-VIDEO-20261212` | 2026-12-12 | `6581bc3bc417` |  |
 | `AS2-SWF-CHILDREN-20261212` | 2026-12-12 | `2fba7842cc39` |  |
@@ -13305,12 +13306,12 @@ Partial entries name their missing behavior; working entries are covered by the 
 
 Evidence: [crates/neoflash-core/src/as3_net_sys/tests.rs](../../crates/neoflash-core/src/as3_net_sys/tests.rs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/as3-player-backlog.test.cjs](../../web/tests/as3-player-backlog.test.cjs), [web/tests/as3-area8-conformance.test.cjs](../../web/tests/as3-area8-conformance.test.cjs), [web/tests/dom-layout-and-portability.test.cjs](../../web/tests/dom-layout-and-portability.test.cjs)
 
-### AS2-NESTED-SWF-20261212 — Resolve nested movie loads and publish child SWFs
+### AS2-MOVIE-DELIVERY-20261212 — Load and unload linked movies with independent levels and input
 
-AVM1 loads and unloads scoped child movies. HTML supports class initialization, input and short legacy video. SWF export follows nested source bundles and reports cycles or computed URLs.
+AVM1 and AS2 load nested movies with first-frame parameters, independent positive levels, wheel targets and bounded video seeking. SWF publication follows recoverable literal dependencies and supports explicit project files for dynamic requests.
 
 Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.
 
-- `as2:MovieClip.html#loadMovie()` — **partial**: HTML supports nested loads, relative paths, AVM1 classes and input. Large legacy video still needs local preparation. SWF export follows literal paths through nested bundles with source scripts. Computed paths and dependencies of precompiled SWFs require separate deployment.
+- `as2:MovieClip.html#loadMovie()` — **working**: Verified named clips, scoped nested URLs, reload, parameters, positive movie levels, input and unload. Level zero remains the publication host. Computed or opaque SWF dependencies may need explicit selection. Decoder limits apply.
 
-Evidence: [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/swf-avm1-classes.test.cjs](../../web/tests/swf-avm1-classes.test.cjs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [crates/neoflash-export/src/swf/companions/tests.rs](../../crates/neoflash-export/src/swf/companions/tests.rs)
+Evidence: [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/swf-avm1-classes.test.cjs](../../web/tests/swf-avm1-classes.test.cjs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [crates/neoflash-export/src/swf/companions/tests.rs](../../crates/neoflash-export/src/swf/companions/tests.rs), [web/tests/swf-video-stream.test.cjs](../../web/tests/swf-video-stream.test.cjs), [crates/neoflash-script/tests/as2-project-input.mjs](../../crates/neoflash-script/tests/as2-project-input.mjs), [crates/neoflash-editor/src/panels/publish_settings_tests.rs](../../crates/neoflash-editor/src/panels/publish_settings_tests.rs)

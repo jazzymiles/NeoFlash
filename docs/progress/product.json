@@ -2852,7 +2852,7 @@
         },
         {
           "id": "load-published-packages",
-          "title": "Load and reopen published NeoFlash HTML5 packages with loadMovie, Loader and NeoFlash.loadPublish",
+          "title": "Load HTML5 packages and nested SWFs via loadMovie, Loader and NeoFlash.loadPublish with independent AS2 levels and seekable video",
           "status": "working"
         },
         {
@@ -2870,6 +2870,9 @@
         "scripts/survey-figma-corpus.py",
         "crates/neoflash-core/src/avi.rs",
         "web/tests/load-publish-and-media.test.cjs",
+        "web/tests/swf-avm1-classes.test.cjs",
+        "web/tests/swf-video-stream.test.cjs",
+        "web/tests/swf-loader.test.cjs",
         "crates/neoflash-import/src/psd.rs",
         "crates/neoflash-import/src/sequence.rs",
         "crates/neoflash-import/src/vector_fidelity.rs",

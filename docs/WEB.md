@@ -102,6 +102,10 @@ These families use captured browser-backed adapters. AS3 supports both `new RegE
 
 For a multi-file movie, add the folder containing the child SWFs under **Local assets**. Keep the directory structure. A call to `loadMovie("parts/detail.swf", slot)` inside `chapters/start.swf` can load `chapters/parts/detail.swf`. An embedded file in the calling movie takes precedence. Use `unloadMovie(slot)` to clear just that clip. Include the nested files for an offline publication.
 
+For an overlay, call `loadMovieNum("overlays/map.swf?language=ru", 2)`. Its first AVM1 frame can read `language`. Level 2 appears above level 1 regardless of load order. Hide the overlay with `_level2._visible = false` or remove it with `unloadMovieNum(2)`. The main movie continues playing. The host keeps level 0.
+
+The preview footer shows the final size of the single HTML file or the generated folder, including its manifest. Hover the total or open **Size report** for payload details. Remotely hosted files are outside the folder total. With the Criteo preset, `--size-report` gives the ZIP size including archive headers and lists the uncompressed HTML separately.
+
 ## Local saved state
 
 Use SharedObject.getLocal for named application/game state, and call flush after meaningful changes. AS3 returns SharedObjectFlushStatus.FLUSHED; AS2 returns true. The saved-game example demonstrates both dialects and ByteArray AMF0/AMF3 object records. Reloading the same HTTP(S) publication or using Restart restores successfully saved data. Clear removes only that named record. Browser access/quota failures must be handled by project code; file/opaque origins cannot use this persistence profile. A best-effort pagehide flush is not a durability guarantee, and Restart discards unflushed changes. Explicit AMF0/AMF3 .sol exchange is available through fromSolBytes, importSolBytes and exportSolBytes.
