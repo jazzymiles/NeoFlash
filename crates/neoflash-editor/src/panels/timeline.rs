@@ -1,6 +1,6 @@
 //! Timeline panel (NF2 Timeline 2.0, reference §5). The controls bar lives in `timeline_controls.rs`;
 //! this file lays out the body: `TL Layers Header` + one `TL Layer` row per layer (280 pt column, user
-//! resizable), the `TL Ruler` (32), and the frame area painted with the `TL Grid`, `TL Span`,
+//! resizable), the one- or two-line `TL Ruler`, and the frame area painted with the `TL Grid`, `TL Span`,
 //! `TL Grid Lines`, `TL Marker` and `TL Frame Label` painters, plus `TL Playhead` and `TL Onion Range`.
 //! Frame `n` (1-based) starts at `(n − 1) × frame width`; the editor keeps 0-based frames.
 use crate::app::*;
@@ -478,9 +478,11 @@ impl Editor {
             } else {
                 self.timeline_cell
             };
-            let height = (ui.available_height() - ruler_height()).max(neoflash_ui::metrics::row());
+            let show_seconds = view.show_seconds && !button_states;
+            let header_height = ruler_height(show_seconds);
+            let height = (ui.available_height() - header_height).max(neoflash_ui::metrics::row());
             let (header, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), ruler_height()),
+                Vec2::new(ui.available_width(), header_height),
                 Sense::hover(),
             );
             let divider_x = header.left() + layer_column_width;
@@ -533,23 +535,22 @@ impl Editor {
             }
             // NF2/TL Layers Header: "LAYERS" + Mode + eye / solo / lock / outline columns.
             let show_mode = layer_column_width >= mode_column_from();
+            // Align the single-line layer controls with the bottom of the frame ruler.
+            let mut layers_header = header;
+            layers_header.set_width(layer_column_width);
+            ui.painter().rect_filled(layers_header, 0, p.bg_panel);
+            layers_header.min.y = header.bottom() - neoflash_ui::metrics::layers_header();
             let header_toggles = ui
-                .scope_builder(
-                    egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                        header.min,
-                        Vec2::new(layer_column_width, ruler_height()),
-                    )),
-                    |ui| {
-                        tl::layers_header_with(
-                            ui,
-                            layer_column_width,
-                            tl::LayersHeaderColumns {
-                                mode: show_mode,
-                                solo: true,
-                            },
-                        )
-                    },
-                )
+                .scope_builder(egui::UiBuilder::new().max_rect(layers_header), |ui| {
+                    tl::layers_header_with(
+                        ui,
+                        layer_column_width,
+                        tl::LayersHeaderColumns {
+                            mode: show_mode,
+                            solo: true,
+                        },
+                    )
+                })
                 .inner;
             if header_toggles.clear_solo {
                 self.clear_all_solo_layers();
@@ -1796,8 +1797,8 @@ impl Editor {
                 } else {
                     None
                 };
-                let seconds_row = if view.show_seconds && !button_states {
-                    ruler_height() * 0.45
+                let seconds_row = if show_seconds {
+                    ruler.height() * 0.45
                 } else {
                     0.
                 };
@@ -1831,16 +1832,19 @@ impl Editor {
                         Pos2::new(grid_end_x + overhang, ruler.bottom()),
                     );
                     let fps = self.project.fps.max(1) as f32;
+                    // Inset the first numeral only at the start of the strip. Keep the
+                    // frame origin, ticks and scrubbing coordinates on the original grid.
+                    let numbers_left = ruler.left().max(grid_rect.left() + space::s1());
                     let numbers = rp.with_clip_rect(Rect::from_min_max(
-                        Pos2::new(ruler.left(), ruler.top() + seconds_row),
+                        Pos2::new(numbers_left, ruler.top() + seconds_row),
                         Pos2::new(grid_end_x + overhang, ruler.bottom()),
                     ));
-                    tl::paint_ruler(&numbers, &ctx, full_ruler, &geo, fps, view.show_seconds);
+                    tl::paint_ruler(&numbers, &ctx, full_ruler, &geo, fps, show_seconds);
                     let seconds = rp.with_clip_rect(Rect::from_min_max(
                         ruler.min,
                         Pos2::new(grid_end_x, ruler.top() + seconds_row),
                     ));
-                    tl::paint_ruler(&seconds, &ctx, full_ruler, &geo, fps, view.show_seconds);
+                    tl::paint_ruler(&seconds, &ctx, full_ruler, &geo, fps, show_seconds);
                 }
                 let ruler_first = (((ruler.left() - grid_rect.left()) / cell_width)
                     .floor()

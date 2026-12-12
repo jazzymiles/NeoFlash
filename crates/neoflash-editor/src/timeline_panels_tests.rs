@@ -1608,7 +1608,8 @@ fn timeline_grid_hover_omits_four_line_tooltip_and_keeps_keyframe_grab_cursor() 
         })
         .expect("Resize layer column divider");
     let grid_left = divider.center().x;
-    let grid_top = divider.top() + crate::timeline_paint::ruler_height();
+    let grid_top =
+        divider.top() + crate::timeline_paint::ruler_height(editor.workspace.timeline.show_seconds);
     let cell_w = editor.timeline_cell;
     let row_h = editor.workspace.timeline.row_height();
 

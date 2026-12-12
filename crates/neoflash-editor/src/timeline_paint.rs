@@ -1,12 +1,22 @@
 //! Timeline hit-testing geometry shared by painting (panels/timeline.rs) and gestures
 //! (timeline_edit.rs). Rows, ruler and frame widths are NF2 Timeline 2.0 metrics.
 use eframe::egui::Pos2;
+use neoflash_ui::{TextStyle, metrics, tokens::space};
+
 /// `NF2/TL Layer` row height (regular rows; Short rows use `LAYER_ROW_SHORT`).
 #[cfg(test)]
 pub(crate) const ROW_HEIGHT: f32 = neoflash_ui::metrics::LAYER_ROW;
-/// `NF2/TL Ruler` / `NF2/TL Layers Header` height.
-pub(crate) fn ruler_height() -> f32 {
-    neoflash_ui::metrics::timeline_ruler()
+/// The density metric fits one line. With seconds, reserve both mono lines and
+/// their insets so the playhead badge ends before the first layer.
+pub(crate) fn ruler_height(show_seconds: bool) -> f32 {
+    let base = metrics::timeline_ruler();
+    if show_seconds {
+        let line = TextStyle::MonoSmall.spec().line_height;
+        // Include the gap between the lines and clearance above the frame ticks.
+        base.max(2. * line + space::s1() + space::s2())
+    } else {
+        base
+    }
 }
 
 /// Actual editable cells exclude the end gutter and the space below the layers.

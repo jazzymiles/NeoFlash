@@ -491,6 +491,82 @@ fn timeline_blend_mode_popup_is_compact_and_changes_one_layer_with_one_undo() {
 }
 
 #[test]
+fn timeline_ruler_numbers_clear_the_layer_grid_in_every_density() {
+    use crate::workspace::DensityPref;
+    use egui::epaint::Shape;
+    use neoflash_ui::{metrics, tokens::space};
+
+    let previous = metrics::density();
+    for density in DensityPref::ALL {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.set_fonts(neoflash_ui::typography::font_definitions());
+        let mut editor = Editor::from_project(&ctx, Project::demo());
+        editor.workspace.set_density(density);
+        metrics::set_density(density.ui());
+        editor.frame = 11;
+        for (i, seconds) in [true, false].into_iter().enumerate() {
+            editor.workspace.timeline.show_seconds = seconds;
+            let output = timeline_panel_frame(&mut editor, &ctx, (i + 1) as f64, vec![]);
+            let ruler = accessible_bounds(&output, "Playhead").expect("ruler");
+            let palette = neoflash_ui::palette(&ctx);
+            let mut numbers = std::collections::BTreeSet::new();
+            let mut chip = None;
+            let mut time = None;
+            for painted in &output.shapes {
+                match &painted.shape {
+                    Shape::Text(t) => {
+                        let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                        if !ruler.contains(ink.center())
+                            || !painted.clip_rect.contains(ink.center())
+                        {
+                            continue;
+                        }
+                        let label = t.galley.text();
+                        if matches!(label, "1" | "5" | "10" | "12" | "15") {
+                            assert!(
+                                ink.bottom() <= ruler.bottom() - space::s1(),
+                                "{density:?} {seconds} frame {label} {ink:?} in {ruler:?}"
+                            );
+                            if label == "1" {
+                                assert!(t.pos.x >= ruler.left() + space::s1() - 0.5);
+                            }
+                            numbers.insert(label);
+                        }
+                    }
+                    Shape::Rect(r)
+                        if r.fill == palette.timeline_playhead
+                            && ruler.contains(r.rect.center()) =>
+                    {
+                        chip = Some(r.rect);
+                    }
+                    Shape::Rect(r)
+                        if r.stroke.color == palette.timeline_playhead
+                            && ruler.contains(r.rect.center()) =>
+                    {
+                        time = Some(r.rect);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(numbers, ["1", "5", "10", "12", "15"].into_iter().collect());
+            let chip = chip.expect("frame badge");
+            assert!(
+                ruler.contains_rect(chip),
+                "{density:?} {chip:?} in {ruler:?}"
+            );
+            if seconds {
+                assert!(time.expect("time badge").bottom() <= chip.top());
+            } else {
+                assert!(time.is_none());
+                assert_eq!(ruler.height(), metrics::timeline_ruler());
+            }
+        }
+    }
+    metrics::set_density(previous);
+}
+
+#[test]
 fn onion_range_fill_is_painted_after_the_ruler_background() {
     let ctx = egui::Context::default();
     let mut editor = Editor::from_project(&ctx, Project::demo());
@@ -502,7 +578,8 @@ fn onion_range_fill_is_painted_after_the_ruler_background() {
     let output = timeline_panel_frame(&mut editor, &ctx, 0.1, vec![]);
     let palette = neoflash_ui::palette(&ctx);
     // `paint_onion_range`: the band leaves 6 pt above and 2 pt below inside the frame ruler.
-    let band_height = neoflash_ui::metrics::timeline_ruler() - 8.0;
+    let band_height =
+        crate::timeline_paint::ruler_height(editor.workspace.timeline.show_seconds) - 8.0;
     let mut band = None;
     let mut last_covering_background = None;
     let mut handles = Vec::new();
