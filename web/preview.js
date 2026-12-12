@@ -368,7 +368,7 @@
     const bundle=options.bundle||hostGlobal?.NeoFlashBundle||null;
     const units=options.sourceUnits||(bundle?[...(bundle.scripts||[]),...(bundle.program?[bundle.program]:[])]:[]);
     const explicitSourceMap=options.sourceMap||bundle?.program?.source_map||null;
-    const bodyOffset=options.bodyOffset!==undefined?options.bodyOffset:null;
+    const bodyOffset=options.bodyOffset!==undefined?options.bodyOffset:hostGlobal?.NeoFlashFormatTrace?.bodyOffset;
     const pageCleanUrl=stripUrlQueryAndHash(options.pageUrl||hostGlobal?.location?.href||'');
 
     const isErrorEvent=Boolean(

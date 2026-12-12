@@ -1509,10 +1509,15 @@
     } catch (_) {}
   }
 
+  // The standalone preview relay also receives errors after dispatch returns
+  // (notably unhandled Promise rejections). Share the same stack calibration.
+  let standaloneBodyOffset = null;
   const helpers = { createScenePainter, localPoint, hitShape, oneBasedFrame, as2Frame, createAs2Methods, sourceKey, describeThrown, unwrapScriptThrow, functionBodyLineOffset, resolveSharedAsPrelude, hydrateAsPrelude, scriptFunction, compileProgramUnit, mapScriptStack, sourceLocationText, mappedErrorFrames, formatTraceValue, formatTraceArgs, emitScriptMessage, completeCleanup, ensureBundleFontsLoaded, mountAfterBundleFonts, mount, sharedWasmModules };
   if (typeof module !== 'undefined' && module.exports) module.exports = helpers;
   if (global && typeof global === 'object') {
-    try { Object.defineProperty(global, 'NeoFlashFormatTrace', { value: Object.freeze({ formatTraceValue, formatTraceArgs }), configurable: true }); } catch (_) {}
+    try { Object.defineProperty(global, 'NeoFlashFormatTrace', { value: Object.freeze({
+      formatTraceValue, formatTraceArgs, get bodyOffset() { return standaloneBodyOffset; },
+    }), configurable: true }); } catch (_) {}
   }
   if (typeof document === 'undefined') return;
   global.NeoFlashPreview?.installOutputRelay?.(global);
@@ -2218,6 +2223,7 @@
     const functions = new Map();
     const sourceUnits = (bundle.scripts || []).concat(bundle.program ? [bundle.program] : []);
     const bodyOffset = functionBodyLineOffset();
+    if (isStandaloneInstance) standaloneBodyOffset = bodyOffset;
     const stackMode = bodyOffset === null ? 'dom' : 'named';
     sourceFrames = error => mappedErrorFrames(error, sourceUnits, bodyOffset);
     if (isStandaloneInstance) mountOptions.setExternalSourceFrames?.(sourceFrames);
