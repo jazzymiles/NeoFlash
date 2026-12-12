@@ -1033,7 +1033,9 @@
       const mode=sourceSpec?.mode||'embedded';
       if(typeof url!=='string'||!url)throw new TypeError('NetStream.play requires a media URL string.');
       if(!r.connection.local)throw new Error('Call NetConnection.connect(null) before playing local video.');
-      if(/\.(?:flv|f4v|swf|gif)(?:[?#]|$)/i.test(url))throw new TypeError('This browser profile supports native MP4/WebM/audio media, not FLV/F4V/SWF/GIF decoding.');
+      const legacyVideo=/\.(?:flv|f4v)(?:[?#]|$)/i.test(url);
+      const unsupportedVideo=()=>new TypeError('This browser profile supports native MP4/WebM/audio media, not FLV/F4V/SWF/GIF decoding.');
+      if(/\.(?:swf|gif)(?:[?#]|$)/i.test(url))throw unsupportedVideo();
       const allowedMediaMimes=['video/mp4','video/webm','video/ogg','video/x-msvideo','video/avi','audio/mpeg','audio/mp3','audio/wav','audio/wave','audio/x-wav','audio/ogg','audio/aac','audio/mp4','audio/x-m4a','audio/webm','audio/flac','application/vnd.apple.mpegurl','application/x-mpegurl','audio/mpegurl','application/dash+xml'];
       let resolvedUrl=url,source=null,mediaType=sourceSpec?.mime_type||'video/mp4';
       if(mode==='external'){
@@ -1049,6 +1051,8 @@
         r.sourceSpec={mode:'progressive',url_or_path:resolvedUrl,resolvedUrl,mime_type:mediaType};
       }else{
         source=net.mediaSource(url);
+        // Old ActionScript can keep the FLV name when the exporter supplies a native proxy.
+        if(legacyVideo&&source.kind==='resource'&&!/^video\/(?:mp4|webm|ogg)$/i.test(source.mediaType||''))throw unsupportedVideo();
         if(source.kind==='resource'&&source.mediaType&&!allowedMediaMimes.includes(String(source.mediaType||'').toLowerCase()))throw new TypeError(`Bundled media MIME type ${source.mediaType} is unsupported; use a native browser video/audio format.`);
         if(source.kind!=='resource')resolvedUrl=source.url;
         r.deploymentMode=source.kind==='resource'?'embedded':'progressive';
@@ -1814,7 +1818,7 @@
       }
       context.save();try{const deblocking=Number(kind.deblocking??b?.info?.deblocking??0);context.imageSmoothingEnabled=Boolean(kind.smoothing||deblocking>0);if(deblocking>0){context.imageSmoothingQuality=deblocking>=4?'high':deblocking>=2?'medium':'low';if(deblocking>=2)context.filter=`blur(${((deblocking-1)*0.25).toFixed(2)}px)`;}context.drawImage(image,0,0,kind.width,kind.height);}finally{context.restore();}
     }
-    function timelineTarget(path){const ref=JSON.parse(native('object_ref',JSON.stringify(path)));if(!ref)throw new Error('Authored timeline Video placement is no longer active.');return proxyForRef(ref);}
+    function timelineTarget(path){const ref=JSON.parse(native('object_ref',JSON.stringify(path)));return ref?proxyForRef(ref):null;}
     function timelinePath(resource){const path=options.resourcePath?.(resource);if(typeof path!=='string'||!path)throw new Error(`Timeline video resource '${resource}' is missing from the publication.`);return path;}
     function resolveTimelineSource(command){
       if(command.source&&typeof command.source==='object'&&typeof command.source.mode==='string'){
@@ -1840,10 +1844,9 @@
       return {mode:'embedded',url_or_path:timelinePath(command.resource),mime_type:'video/mp4'};
     }
     function retireTimeline(channel,retain=true){const ctl=timelineControllers.get(channel);if(!ctl)return;timelineControllers.delete(channel);const b=bindings.get(ctl.targetKey);if(b?.stream===ctl.record){b.frozen=retain?freeze(ctl.record):null;b.stream=null;b.revision=++serial;}stopMedia(ctl.record,retain);streamRecords.delete(ctl.record);collectFrames();}
-    function timelineRecord(command,existingCtl=null){
+    function timelineRecord(command,target,targetKey,existingCtl=null){
       const replacingCount=existingCtl&&streamRecords.has(existingCtl.record)?1:0;
       if(streamRecords.size-replacingCount>=64)throw new RangeError('Video is limited to 64 NetStream instances per publication session.');
-      const target=timelineTarget(command.target_path),targetKey=referenceOf(target)?.key;if(!targetKey)throw new Error('Authored timeline Video placement has no stable display reference.');
       const sourceSpec=resolveTimelineSource(command);
       const connection={generation,sequence:0,local:true,legacy:false};
       const record={receiver:null,generation,connection,peerID:'timeline',sequence:0,legacy:false,timelineOwned:true,resourceId:command.resource,deploymentMode:sourceSpec.mode,sourceSpec,timelineMuted:Boolean(command.muted),timelineLoop:Boolean(command.loop_video),client:null,media:null,objectURL:null,listeners:[],frameCallback:null,frozen:null,serial:++serial,metadata:false,wanted:false,playing:false,started:false,pauseRequested:false,pendingSeek:null,width:0,height:0,duration:0,time:0,lastTime:null,volume:1,soundTransform:defaultTransformWire(1),queue:[],frameTimes:[],cuePoints:[],firedCues:null,containerFps:null,encodedBytes:0,totalBytes:0,isEmbeddedBytes:false,probeAbort:null,streamAbort:null,observedBytes:0,observedSrttMs:0,byteSamples:[],maxBytesPerSec:0,dataByteCount:0,dataSamples:[],isLiveStream:false,aggregateMessages:false};
@@ -1871,9 +1874,15 @@
       for(const command of commands){
         if(!command||typeof command.op!=='string')throw new TypeError('Invalid timeline video command.');
         if(command.op==='seek_and_present'||command.op==='start_event'){
-          let ctl=timelineControllers.get(command.channel);const target=timelineTarget(command.target_path),targetKey=referenceOf(target)?.key;
+          // A linked movie can unload between queuing a seek and the host drain.
+          // Retire that channel and keep processing the remaining live placements.
+          const target=timelineTarget(command.target_path);
+          if(!target){retireTimeline(command.channel,false);continue;}
+          const targetKey=referenceOf(target)?.key;
+          if(!targetKey)throw new Error('Authored timeline Video placement has no stable display reference.');
+          let ctl=timelineControllers.get(command.channel);
           const nextSpec=command.source&&typeof command.source==='object'?`${command.source.mode}:${command.source.url_or_path}`:null;
-          if(!ctl||ctl.resource!==command.resource||ctl.targetKey!==targetKey||(nextSpec&&ctl.sourceKey&&ctl.sourceKey!==nextSpec)){ctl=timelineRecord(command,ctl);}
+          if(!ctl||ctl.resource!==command.resource||ctl.targetKey!==targetKey||(nextSpec&&ctl.sourceKey&&ctl.sourceKey!==nextSpec)){ctl=timelineRecord(command,target,targetKey,ctl);}
           ctl.layerId=command.layer_id||ctl.layerId||null;
           const r=ctl.record;r.timelineEventMode=command.op==='start_event';r.timelineMuted=Boolean(command.muted);r.timelineLoop=Boolean(command.loop_video);if(r.media)r.media.loop=Boolean(command.loop_video);audio(r);
           timelineSeek(r,command.op==='start_event'?command.start_offset_ms:command.target_time_ms,command.loop_video,command.op==='start_event'||!command.playing);
@@ -1931,6 +1940,20 @@
         dispose(){if(retired)return;retired=true;record.controllerObserver=null;if(record.generation!==generation||disposed)return;stopMedia(record,false);const b=bindings.get(referenceOf(target)?.key);if(b?.stream===record){b.stream=null;b.frozen=null;b.revision=++serial;}record.receivePolicy?.free();record.receivePolicy=null;streamRecords.delete(record);connectionRecords.delete(connections.get(connection));collectFrames();},
       });
     }
+    function releaseLegacyMedia(owned){
+      if(disposed)return;
+      for(const record of streamRecords){
+        if(record.legacy&&owned(record.receiver))disposeStream(record.receiver);
+      }
+      for(const record of connectionRecords){
+        if(!record.legacy||!owned(record.receiver))continue;
+        LegacyNetConnection.prototype.close.call(record.receiver);
+        // Ignore the deferred Closed notification for an unloaded movie.
+        record.sequence++;
+        connectionRecords.delete(record);
+        connections.delete(record.receiver);
+      }
+    }
     const _as3Hook=Object.freeze({connections,streams,connectionRecords,streamRecords,publishedStreams,hub,NetStatusEvent,setOnStreamCreated:fn=>{onStreamCreated=fn;},state:(v,m)=>state(v,m),emit:(r,code,level,extra)=>emit(r,code,level,extra),later:(r,fn)=>later(r,fn),load:(r,...args)=>load(r,...args),stopMedia:(r,retain,keepQueue)=>stopMedia(r,retain,keepQueue),seek:(r,sec)=>seek(r,sec),pause:r=>pause(r),resume:r=>resume(r),audio:r=>audio(r),freeze:r=>freeze(r),setAppendFrame:(r,w,h,idx)=>setAppendFrame(r,w,h,idx),setReceiveVideoFPS:(r,fps)=>setReceiveVideoFPS(r,fps),gateFrameDelivery:(r,now)=>gateFrameDelivery(r,now),recordFrameTick:(r,now)=>recordFrameTick(r,now),pushPublishedFrameToEntry:e=>pushPublishedFrameToEntry(e),unpublishRecord:(r,n)=>unpublishRecord(r,n),unsubscribeRecord:r=>unsubscribeRecord(r),buildPublishedMetadata:(r,m)=>buildPublishedMetadata(r,m),streamInfo:r=>streamInfo(r),recordDataBytes:(r,p)=>recordDataBytes(r,p),collectFrames:()=>collectFrames(),repaint:()=>repaint(),bumpSerial:()=>++serial,getGeneration:()=>generation,isDisposed:()=>disposed});
     function syncTimeline(frame,fps=24){
       open();const f=Math.max(0,Number(frame)||0),rate=Math.max(1,Number(fps)||Number(options.getFrameRate?.())||24);
@@ -1965,7 +1988,7 @@
     }
     function reset(){open();resetState();}
     function dispose(){if(disposed)return;disposed=true;resetState();}
-    return Object.freeze({Video,VideoStatus,NetConnection,NetStream,LegacyNetConnection,LegacyNetStream,NetStatusEvent,methods,get,set,UNHANDLED,draw,prepareSnapshot,timeline,timelineSources,diagnostics,syncTimeline,resumeFromGesture,unlockFromUserInput,setMuted,status,streamInfo,legacyController,legacyAttachVideo,reset,dispose,_as3Hook});
+    return Object.freeze({Video,VideoStatus,NetConnection,NetStream,LegacyNetConnection,LegacyNetStream,releaseLegacyMedia,NetStatusEvent,methods,get,set,UNHANDLED,draw,prepareSnapshot,timeline,timelineSources,diagnostics,syncTimeline,resumeFromGesture,unlockFromUserInput,setMuted,status,streamInfo,legacyController,legacyAttachVideo,reset,dispose,_as3Hook});
   }
   const api=Object.freeze({create,VideoStatus});if(typeof module!=='undefined'&&module.exports)module.exports=api;else global.NeoFlashVideo=api;
 })(globalThis);

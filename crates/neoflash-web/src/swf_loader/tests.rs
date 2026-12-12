@@ -1889,3 +1889,68 @@ fn run_swf_test_js(js: &str) -> String {
     );
     String::from_utf8(out.stdout).unwrap()
 }
+
+#[test]
+fn swf_video_proxies_play_on_a_mounted_sprite_timeline_and_rewind_by_ratio() {
+    use neoflash_core::{DynamicKind, Player, Project, ResourcePayload, VideoCommand};
+    let mut sprite = vec![9, 0, 3, 0];
+    for frame in 0..3 {
+        sprite.extend(make_tag(61, &[8, 0, frame, 0, 0x14, frame]));
+        let ratio = [0, 2, 1][usize::from(frame)];
+        let placement = if frame == 0 {
+            vec![0x12, 1, 0, 8, 0, ratio, 0]
+        } else {
+            vec![0x11, 1, 0, ratio, 0]
+        };
+        sprite.extend(make_tag(26, &placement));
+        sprite.extend(make_tag(1, &[]));
+    }
+    sprite.extend(make_tag(0, &[]));
+    let bytes = wrap_fws(
+        8,
+        1,
+        &[
+            make_tag(60, &[8, 0, 3, 0, 32, 0, 16, 0, 0, 4]),
+            make_tag(39, &sprite),
+            minimal_place_object2_tag(1, 9),
+            make_tag(1, &[]),
+        ],
+    );
+    let raw = decode_swf_bundle(&bytes).unwrap();
+    assert!(raw.warnings.iter().any(|w| w.contains("codec 4")));
+    let payload = ResourcePayload::from_bytes(b"\x00\x00\x00\x18ftypisom".as_slice());
+    let json = serde_json::to_string(&super::VideoProxies::from([(8, payload)])).unwrap();
+    let bundle = super::decode_with_video_json(&bytes, &json).unwrap();
+    assert!(bundle.warnings.is_empty(), "{:?}", bundle.warnings);
+    bundle.project.validate_published_bundle().unwrap();
+    let mut host = Project::blank();
+    host.fps = 24;
+    let mut player = Player::new(&host);
+    let slot = player.create_display(DynamicKind::MovieClip).unwrap();
+    player
+        .loader_mount_project(&mut host, &slot, bundle.project, true)
+        .unwrap();
+    for time in [0, 83, 42, 0] {
+        let commands = player.drain_video_commands();
+        let [
+            VideoCommand::SeekAndPresent {
+                resource,
+                target_time_ms,
+                muted,
+                playing,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected mounted video command, got {commands:?}");
+        };
+        assert_eq!(host.resource(resource).unwrap().media_type, "video/mp4");
+        assert_eq!(*target_time_ms, time);
+        assert!(*muted && *playing);
+        player.tick_published(&host);
+    }
+    player
+        .loader_unload_published(&mut host, &slot, true, true)
+        .unwrap();
+    assert!(host.resources.is_empty());
+}

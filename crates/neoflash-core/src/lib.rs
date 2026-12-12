@@ -72,6 +72,7 @@ mod scenes;
 pub mod sha256;
 mod shape_tween;
 pub mod swf_jpeg;
+pub mod swf_video;
 mod text;
 mod timeline_edit;
 mod timeline_sound;

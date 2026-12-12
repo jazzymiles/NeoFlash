@@ -1569,6 +1569,8 @@ fn html_publish_config_drives_clean_publish_preview_chrome_templates_scale_jpeg_
 
     let out_hud = dir.join("out-hud");
     let hud_cfg = HtmlPublishConfig {
+        single_file: false,
+        asset_root: None,
         chrome: PlayerChromeConfig {
             clean: false,
             show_fps: false,
@@ -3117,4 +3119,169 @@ fn t488_as_prelude_dedup_omit_file_fallback_and_script_linked_resource_warnings(
     );
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn single_file_is_movable_escaped_and_measured_on_disk() {
+    use neoflash_core::{ResourceUnit, TimelineVideoSpan};
+    let dir = temp();
+    let _cleanup = TemporaryPathGuard::new(dir.clone());
+    let rt = dir.join("rt");
+    runtime(&rt);
+    let inputs = dir.join("inputs");
+    fs::create_dir_all(inputs.join("nested")).unwrap();
+    fs::write(inputs.join("nested/data.xml"), b"<movie/>").unwrap();
+    fs::write(
+        inputs.join("nested/old.flv"),
+        b"\0\0\0\x18ftypisom\0\0\0\0isommp42",
+    )
+    .unwrap();
+    fs::write(inputs.join(".secret.txt"), b"secret").unwrap();
+    fs::write(inputs.join("edit.fla"), b"private").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(inputs.join("edit.fla"), inputs.join("link.txt")).unwrap();
+    let mut project = Project::demo();
+    project.name = "Ω </ScRiPt><script>window.injected=true</script><!--".into();
+    let clip = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+    project
+        .resources
+        .push(ResourceUnit::from_bytes("clip", "video/clip.mp4", "video/mp4", clip).unwrap());
+    project.symbols[0].timeline.layers[0].keyframes[0].video =
+        Some(TimelineVideoSpan::external("clip", "external/clip.mp4"));
+    project.upgrade_format_for_features();
+    let original = project.clone();
+    let cfg = HtmlPublishConfig {
+        single_file: true,
+        source_maps: true,
+        asset_root: Some(inputs.clone()),
+        ..HtmlPublishConfig::clean_publish_default()
+    };
+    let options = PublishOptions {
+        size: SizeLevel::Balanced,
+        ..Default::default()
+    };
+    let out = dir.join("out");
+    let result =
+        export_project_with_config_and_report(&project, &out, &rt, &options, &cfg).unwrap();
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    let page = fs::read_to_string(result.index_path).unwrap();
+    assert!(!page.contains("</ScRiPt><script>"));
+    assert!(!page.contains(&inputs.display().to_string()));
+    assert!(
+        page.contains("nested/data.xml")
+            && !page.contains(".secret.txt")
+            && !page.contains("link.txt")
+            && !page.contains("edit.fla")
+    );
+    assert!(!page.contains("<script defer src="));
+    let json = page
+        .split_once("id=\"neoflash-project\" type=\"application/json\">")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let bundle: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert!(bundle["wasm_url"].is_null());
+    assert_eq!(bundle["wasm"], STANDARD.encode(b"\0asm\x01\0\0\0"));
+    assert!(
+        bundle["program"]["code"]
+            .as_str()
+            .unwrap()
+            .contains("sourceMappingURL=data:application/json;base64,")
+    );
+    let mp4_path = bundle["resource_aliases"]["nested/old.flv"]
+        .as_str()
+        .unwrap();
+    assert!(mp4_path.ends_with(".mp4") && page.contains(mp4_path));
+    let published: Project = serde_json::from_value(bundle["project"].clone()).unwrap();
+    assert_eq!(published.name, project.name);
+    assert!(
+        published
+            .video_manifest_entries()
+            .iter()
+            .all(|e| e.source.mode.is_embedded())
+    );
+    assert_eq!(
+        published.resource("clip").unwrap().decoded_bytes().unwrap(),
+        clip
+    );
+    assert_eq!(project, original);
+    assert_eq!(result.load_summary.total_package_bytes, page.len());
+    let size =
+        estimate_publish_options_cancellable_with_config(&project, &rt, &options, &cfg, || false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(size.files, 1);
+    assert_eq!(size.bytes, page.len());
+    assert_eq!(size.gzip_bytes, gzip_len(page.as_bytes()));
+
+    // Switch the same folder both ways without leaving a stale package or touching user files.
+    fs::write(out.join("keep.txt"), "keep").unwrap();
+    export_project_with_options(&project, &out, &rt, &options).unwrap();
+    assert!(out.join(MARKER).exists());
+    export_project_with_config(&project, &out, &rt, &options, &cfg).unwrap();
+    assert!(!out.join(MARKER).exists() && !out.join("bundle.js").exists());
+    assert_eq!(fs::read_to_string(out.join("keep.txt")).unwrap(), "keep");
+    let explicit = dir.join("film.html");
+    fs::write(&explicit, "user page").unwrap();
+    assert!(matches!(
+        export_project_with_config(&project, &explicit, &rt, &options, &cfg),
+        Err(ExportError::Destination(_))
+    ));
+    assert_eq!(fs::read_to_string(&explicit).unwrap(), "user page");
+    assert!(
+        export_project_with_config(
+            &project,
+            &out,
+            &rt,
+            &PublishOptions {
+                size: SizeLevel::Shared("https://example.org/lib".into()),
+                ..options.clone()
+            },
+            &cfg
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(out.join("index.html")).unwrap(), page);
+}
+
+#[test]
+fn single_file_requires_local_bytes_and_does_not_grant_profile_filesystem_access() {
+    let dir = temp();
+    let _cleanup = TemporaryPathGuard::new(dir.clone());
+    runtime(&dir);
+    let mut project = Project::blank();
+    project.resources.push(
+        neoflash_core::ResourceUnit::new_video_source(
+            "ext",
+            "movie.mp4",
+            "video/mp4",
+            neoflash_core::VideoDeploymentMode::External,
+            "assets/clip.mp4",
+        )
+        .unwrap(),
+    );
+    project.symbols[0].timeline.layers[0].keyframes[0].video = Some(
+        neoflash_core::TimelineVideoSpan::external("ext", "assets/clip.mp4"),
+    );
+    project.upgrade_format_for_features();
+    let path = dir.join("movie.html");
+    let mut cfg: HtmlPublishConfig =
+        serde_json::from_value(serde_json::json!({"single_file":true, "asset_root":dir})).unwrap();
+    assert!(cfg.asset_root.is_none());
+    let options = PublishOptions::default();
+    let err = export_project_with_config(&project, &path, &dir, &options, &cfg).unwrap_err();
+    assert!(err.to_string().contains("assets/clip.mp4"), "{err}");
+    assert!(!path.exists());
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(
+        dir.join("assets/clip.mp4"),
+        b"\0\0\0\x18ftypisom\0\0\0\0isommp42",
+    )
+    .unwrap();
+    cfg.asset_root = Some(dir.clone());
+    let index = export_project_with_config(&project, &path, &dir, &options, &cfg).unwrap();
+    assert_eq!(index, path);
+    assert!(standalone::is_owned(&path));
 }

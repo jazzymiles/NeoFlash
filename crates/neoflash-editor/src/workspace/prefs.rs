@@ -555,6 +555,11 @@ pub struct PublishPrefs {
     /// Publish into this folder instead of asking each time.
     pub output_folder: Option<String>,
     pub html_wrapper: bool,
+    #[serde(default)]
+    pub single_file: bool,
+    /// Granted for the current Publish dialog only. Do not copy to other documents.
+    #[serde(skip)]
+    pub html_asset_root: Option<std::path::PathBuf>,
     pub assets_folder: bool,
     pub source_maps: bool,
     pub jpeg_quality: u8,
@@ -687,6 +692,8 @@ impl Default for PublishPrefs {
             options: neoflash_export::PublishOptions::default(),
             output_folder: None,
             html_wrapper: true,
+            single_file: false,
+            html_asset_root: None,
             assets_folder: true,
             source_maps: false,
             jpeg_quality: 80,
@@ -803,6 +810,13 @@ impl PublishPrefs {
     /// Apply a built-in [`PublishProfilePreset`] to these preferences.
     pub fn apply_profile(&mut self, preset: PublishProfilePreset) {
         self.profile = preset;
+        if matches!(
+            preset,
+            PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+        ) {
+            self.single_file = false;
+            self.html_asset_root = None;
+        }
         match preset {
             PublishProfilePreset::Default => {
                 self.options.size = neoflash_export::SizeLevel::Full;
@@ -905,8 +919,10 @@ impl PublishPrefs {
         };
         chrome.relay_output_to_host = false;
         neoflash_export::HtmlPublishConfig {
-            include_html: self.html_wrapper,
-            assets_folder: self.assets_folder,
+            include_html: self.single_file || self.html_wrapper,
+            single_file: self.single_file,
+            asset_root: self.html_asset_root.clone(),
+            assets_folder: self.assets_folder && !self.single_file,
             template: self.template,
             scale_mode: self.scale_mode,
             stage_align: self.stage_align,
@@ -937,6 +953,8 @@ impl PublishPrefs {
         chrome.relay_output_to_host = true;
         neoflash_export::HtmlPublishConfig {
             include_html: true,
+            single_file: false,
+            asset_root: None,
             assets_folder: false,
             template: neoflash_export::HtmlTemplate::Responsive,
             scale_mode: self.scale_mode,

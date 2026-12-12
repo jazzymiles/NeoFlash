@@ -654,12 +654,15 @@ impl Editor {
             }
         };
 
-        match neoflash_export::export_project_with_config_and_report(
+        match neoflash_export::export_html_with_report(
             &resolved_project,
             output,
             runtime_dir,
             &options,
             &settings.publish_html_config(),
+            self.active_html_wrapper()
+                .as_deref()
+                .filter(|_| settings.html_wrapper),
         ) {
             Ok(outcome) => {
                 let _ = self.message_event(

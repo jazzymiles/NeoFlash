@@ -65,6 +65,8 @@
     const schedule=options.schedule||(callback=>global.queueMicrotask(callback));
     const fetchTransport=options.fetch||(typeof global.fetch==='function'?global.fetch.bind(global):null);
     const baseURL=options.baseURL||global.location?.href||null;
+    const blockedSchemes=new Set();
+    const localFiles=options.localFiles||null;
     const assetUrls=new Map(Object.entries(options.assetUrls||{}));
     const resourceAliases=new Map(Object.entries(options.resourceAliases||{}));
     const requests=new WeakSet(),headers=new WeakSet(),variables=new WeakSet(),loaders=new WeakMap(),legacy=new WeakMap();
@@ -209,7 +211,7 @@
     }
     function release(operation){activeBytes-=operation.retained;operation.retained=0;active.delete(operation);if(operation.record.operation===operation)operation.record.operation=null;}
     function cancel(record){const operation=record.operation;if(!operation)return;record.operation=null;operation.controller.abort();operation.reader?.cancel().catch(()=>{});release(operation);}
-    function retained(operation,count){if(count>MAX_BYTES||activeBytes-operation.retained+count>MAX_ACTIVE_BYTES)throw new RangeError('Response exceeds the 16 MiB response or 64 MiB active-response limit.');activeBytes+=count-operation.retained;operation.retained=count;}
+    function retained(operation,count){if(count>(operation.responseLimit||MAX_BYTES)||activeBytes-operation.retained+count>MAX_ACTIVE_BYTES)throw new RangeError('Response exceeds the 16 MiB response or 64 MiB active-response limit.');activeBytes+=count-operation.retained;operation.retained=count;}
     class URLRequestHeader {constructor(name='',value=''){this.name=text(name,'Header name');this.value=text(value,'Header value');headers.add(this);Object.seal(this);}}
     class URLRequest {constructor(url=null){this.url=url===null?null:text(url,'Request URL');this.method='GET';this.data=null;this.contentType='application/x-www-form-urlencoded';this.requestHeaders=[];requests.add(this);Object.seal(this);}}
     class URLRequestMethod {constructor(){unsupported('URLRequestMethod construction');}}
@@ -355,8 +357,13 @@
         try{options.fscommand?.(cmd,param);}catch(_){}
         return;
       }
-      if(/^(?:javascript|vbscript|data|blob|file|about):/i.test(schemeProbe)){
-        global.console?.warn?.('NeoFlash blocked non-HTTP(S) getURL scheme:',rawUrl.slice(0,Math.min(rawUrl.length,64)));
+      const blocked=/^(javascript|vbscript|data|blob|file|about):/i.exec(schemeProbe);
+      if(blocked){
+        const scheme=blocked[1].toLowerCase();
+        if(!blockedSchemes.has(scheme)){
+          blockedSchemes.add(scheme);
+          global.console?.warn?.('NeoFlash blocked non-HTTP(S) getURL scheme:',scheme+': (repeated requests suppressed)');
+        }
         return;
       }
       const request=new URLRequest(rawUrl);
@@ -395,7 +402,17 @@
       try{schedule(()=>{if(current(operation))void runSend(operation,prepared);});}catch(error){cancel(record);throw error;}
     }
     function lookupExactResource(key){
-      return resources.get(key)||(resourceAliases.has(key)?resources.get(resourceAliases.get(key)):null)||null;
+      const authored=resources.get(key)||(resourceAliases.has(key)?resources.get(resourceAliases.get(key)):null);
+      if(authored)return authored;
+      key=resourceAliases.get(key)||key;
+      if(!localFiles||!Object.prototype.hasOwnProperty.call(localFiles,key))return null;
+      const encoded=localFiles[key];
+      if(typeof encoded!=='string')throw new TypeError('Invalid local file.');
+      const byteLength=encoded.length/4*3-(encoded.endsWith('==')?2:encoded.endsWith('=')?1:0);
+      if(!Number.isInteger(byteLength)||byteLength<0||byteLength>(/\.swf$/i.test(key)?MAX_ACTIVE_BYTES:MAX_BYTES))throw new RangeError('Local file exceeds the portable media limit.');
+      const ext=key.split('.').pop().toLowerCase();
+      const mediaType=({mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg',m4a:'audio/mp4',aac:'audio/aac',flac:'audio/flac',mp4:'video/mp4',m4v:'video/mp4',webm:'video/webm',flv:'video/x-flv',ogv:'video/ogg',swf:'application/x-shockwave-flash'})[ext]||'application/octet-stream';
+      return {path:key,data_base64:encoded,media_type:mediaType,byteLength,local:true};
     }
     function resourceFor(url,explicitPrefix){
       if(/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)||url.startsWith('/'))return null;
@@ -411,8 +428,17 @@
     }
     function decodeResource(resource){
       if(resourceCache.has(resource.path))return resourceCache.get(resource.path);
-      const raw=global.atob(resource.data_base64);if(raw.length!==resource.byteLength)throw new TypeError('Portable resource base64 is malformed.');
-      const bytes=Uint8Array.from(raw,char=>char.charCodeAt(0));resourceCache.set(resource.path,bytes);return bytes;
+      let bytes;
+      if(typeof Uint8Array.fromBase64==='function')bytes=Uint8Array.fromBase64(resource.data_base64);
+      else{
+        const raw=global.atob(resource.data_base64);
+        bytes=new Uint8Array(raw.length);
+        for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+      }
+      if(bytes.length!==resource.byteLength)throw new TypeError('Portable resource base64 is malformed.');
+      // The selected directory can dwarf the project. Retain decoded bytes only for project resources.
+      if(!resource.local)resourceCache.set(resource.path,bytes);
+      return bytes;
     }
     function mediaSource(value){
       open();const source=text(value,'Media URL');if(!source||source.length>MAX_BYTES*2)throw new RangeError('Media URL exceeds maximum permitted length.');
@@ -481,6 +507,38 @@
       })();
       return Object.freeze({abort(){finish();try{controller.abort();}catch(_){}}});
     }
+    // A filename alone cannot grant the larger movie budget to other content.
+    function hasSwfSignature(bytes){
+      return bytes.length>=8&&(bytes[0]===70||bytes[0]===67||bytes[0]===90)&&bytes[1]===87&&bytes[2]===83;
+    }
+    function checkLargeMovie(bytes){
+      if(bytes.length>MAX_BYTES&&!hasSwfSignature(bytes))throw new RangeError('Only SWF movies can exceed the 16 MiB response limit.');
+    }
+    // Only the editor's loopback mount advertises this optional conversion.
+    // Keep progress, LoaderInfo.bytes and callbacks tied to the original SWF.
+    async function previewSwfVideo(operation,url,bytes){
+      const digest=operation.record.raw.swfVideoKey?.(bytes);
+      if(!/^[a-f0-9]{64}$/.test(digest||''))return;
+      const response=await fetchTransport(url.href,{method:'GET',mode:'same-origin',credentials:'omit',
+        redirect:'error',cache:'no-store',signal:operation.controller.signal,headers:{'X-NeoFlash-Video':digest}});
+      if(!current(operation)||response.status===204)return;
+      const size=Number(response.headers?.get?.('content-length'));
+      if(response.status!==200||response.headers?.get?.('content-type')!=='application/json'||
+        !Number.isSafeInteger(size)||size<=0||!response.body?.getReader)return;
+      // The original bytes and the conversion share the same active-response budget.
+      retained(operation,bytes.length+size);
+      const reader=response.body.getReader(),data=new Uint8Array(size);
+      operation.reader=reader;
+      let pos=0;
+      for(;;){
+        const {done,value}=await reader.read();
+        if(!current(operation))return;
+        if(done)break;
+        if(value.length>size-pos){await reader.cancel();return;}
+        data.set(value,pos);pos+=value.length;
+      }
+      if(pos===size)operation.previewVideo=decoder.decode(data);
+    }
     async function read(operation,request){
       const record=operation.record;
       if(/^data:/i.test(request.url)){
@@ -497,12 +555,13 @@
       const extRel=(resource&&resource.byteLength===0)?(assetUrls.get(resource.path)||null):null;
       if(resource&&!extRel){
         if(request.method!=='GET'&&request.method!=='HEAD')throw new TypeError(`Bundled resources are immutable and support GET/HEAD only; ${request.method} requires an HTTP(S) endpoint.`);
-        const bytes=decodeResource(resource);
-        const outBytes=request.method==='HEAD'?new Uint8Array(0):bytes;
-        retained(operation,outBytes.length);record.total=bytes.length;
+        retained(operation,request.method==='HEAD'?0:resource.byteLength);
+        const outBytes=request.method==='HEAD'?new Uint8Array(0):decodeResource(resource);
+        checkLargeMovie(outBytes);
+        record.total=resource.byteLength;
         if(!operation.legacy&&!notify(operation,new events.Event('open')))return null;
         record.loadedBytes=outBytes.length;
-        if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,outBytes.length,bytes.length)))return null;
+        if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,outBytes.length,record.total)))return null;
         return outBytes;
       }
       const targetUrl=extRel||request.url;
@@ -538,7 +597,7 @@
       let total=!compressed&&declared&&/^\d+$/.test(declared)?Number(declared):0;
       if(!total&&cr){const m=/\/(\d+)\s*$/.exec(cr);if(m)total=Number(m[1]);}
       record.total=total;
-      if(!Number.isSafeInteger(record.total)||record.total>MAX_BYTES)throw new RangeError('Declared response size exceeds 16 MiB.');
+      if(!Number.isSafeInteger(record.total)||record.total>(operation.responseLimit||MAX_BYTES))throw new RangeError('Declared response size exceeds '+((operation.responseLimit||MAX_BYTES)/1048576)+' MiB.');
       if(!operation.legacy&&!notify(operation,new events.Event('open')))return null;
       const chunks=[];
       if(response.body?.getReader){
@@ -554,7 +613,15 @@
         if(!operation.legacy&&!notify(operation,new ProgressEvent('progress',false,false,record.loadedBytes,record.total)))return null;
       }
       if(request.method!=='HEAD')record.total=record.loadedBytes;
-      const result=new Uint8Array(record.loadedBytes);let offset=0;for(const chunk of chunks){result.set(chunk,offset);offset+=chunk.length;}return result;
+      const result=new Uint8Array(record.loadedBytes);let offset=0;for(const chunk of chunks){result.set(chunk,offset);offset+=chunk.length;}
+      checkLargeMovie(result);
+      if(record.raw?.swfLoader&&hasSwfSignature(result)&&request.method==='GET'&&response.status===200&&!response.redirected&&
+        url.protocol==='http:'&&url.hostname==='127.0.0.1'&&url.origin===pubOrigin&&!crossOrigin&&
+        response.headers?.get?.('x-neoflash-video')==='available'){
+        chunks.length=0;
+        try{await previewSwfVideo(operation,url,result);}catch(_){/* The original SWF remains playable. */}
+      }
+      return result;
     }
     function defaultLegacyData(operation,source){
       const record=operation.record;
@@ -570,7 +637,7 @@
       try{
         const bytes=await read(operation,request);if(bytes===null||!current(operation))return;
         if(operation.record.raw){
-          try {withResourcePrefix(operation.scopePrefix||'',()=>operation.record.raw.onComplete(bytes));}catch(error){throw new CallbackFailure(error);}
+          try {withResourcePrefix(operation.scopePrefix||'',()=>operation.record.raw.onComplete(bytes,operation.previewVideo));}catch(error){throw new CallbackFailure(error);}
         }else if(operation.legacy)legacyData(operation,decoder.decode(bytes));
         else{
           const record=operation.record;
@@ -590,6 +657,7 @@
       record.loadedBytes=0;record.total=0;if(legacyMode)record.loaded=false;else record.data=null;
       const scopePrefix=record.scopePrefix||currentResourceScopePrefix()||'';
       const operation={record,generation,legacy:legacyMode,format:record.format,scopePrefix,controller:new AbortController(),retained:0,reader:null};
+      if(record.raw?.swfLoader && /\.swf(?:[?#]|$)/i.test(prepared.url))operation.responseLimit=MAX_ACTIVE_BYTES;
       record.operation=operation;active.add(operation);
       try {schedule(()=>{if(current(operation))void run(operation,prepared);});}catch(error){cancel(record);throw error;}
     }

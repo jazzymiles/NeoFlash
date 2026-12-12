@@ -470,7 +470,6 @@ pub fn export_project_aep(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent_dir)?;
 
     let stem = aep_path
         .file_stem()
@@ -524,6 +523,12 @@ pub fn export_project_aep(
         &mut diagnostics,
     )?;
     let footage_files: Vec<PathBuf> = staged_footage.iter().map(|(p, _)| p.clone()).collect();
+    if !staged_footage.is_empty() && footage_dir.is_symlink() {
+        return Err(ExportError::Options(format!(
+            "The footage directory '{}' is a symbolic link. Choose a different export location.",
+            footage_dir.display()
+        )));
+    }
 
     // 2. Build compositions (symbols + scenes + optional multi-scene master composition)
     let raw_fps = f64::from(working.fps.max(1));
@@ -776,6 +781,24 @@ pub fn export_project_aep(
         created_dirs: Vec<PathBuf>,
         disarmed: bool,
     }
+    impl FootageRollbackGuard {
+        fn write(&mut self, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            let prior = match fs::symlink_metadata(dest) {
+                Ok(meta) if meta.is_file() => Some(fs::read(dest)?),
+                Ok(_) => {
+                    return Err(std::io::Error::other(format!(
+                        "Cannot replace non-file After Effects output '{}'.",
+                        dest.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            atomic_write(dest, bytes)?;
+            self.backups.push((dest.to_owned(), prior));
+            Ok(())
+        }
+    }
     impl Drop for FootageRollbackGuard {
         fn drop(&mut self) {
             if self.disarmed {
@@ -801,14 +824,23 @@ pub fn export_project_aep(
             created_dirs: Vec::new(),
             disarmed: false,
         };
+        crate::ensure_export_dir_tracked(parent_dir, &mut guard.created_dirs)?;
         if !staged_footage.is_empty() {
             crate::ensure_export_dir_tracked(&footage_dir, &mut guard.created_dirs)?;
             for (dest, bytes) in &staged_footage {
-                let prior = fs::read(dest).ok();
-                guard.backups.push((dest.clone(), prior));
-                atomic_write(dest, bytes)?;
+                guard.write(dest, bytes)?;
             }
         }
+        // The native writer commits AEP/AEPX together. Prepare the optional
+        // builder first, so a failed JSX write cannot leave a new project
+        // referring to footage that the guard is about to roll back.
+        let jsx_out = if options.include_extendscript {
+            let path = aep_path.with_extension("jsx");
+            guard.write(&path, jsx_source.as_bytes())?;
+            Some(path)
+        } else {
+            None
+        };
         let native = adobe::save(&jsx_source, &aep_path, xml_path.as_deref());
         let is_fallback = native.is_err();
         if let Err(reason) = native {
@@ -827,13 +859,6 @@ pub fn export_project_aep(
                 message,
             });
         }
-        let jsx_out = if options.include_extendscript {
-            let path = aep_path.with_extension("jsx");
-            atomic_write(&path, jsx_source.as_bytes())?;
-            Some(path)
-        } else {
-            None
-        };
         guard.disarmed = true;
         (is_fallback, jsx_out)
     } else {

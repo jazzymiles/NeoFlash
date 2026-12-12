@@ -36,10 +36,10 @@ Open-source vector animation, interactive media, and application authoring studi
 | --- | ---: | ---: | ---: | ---: |
 | Editor and graphics | 170 of 170 | 0 | 0 | 12 / 0 / 0 |
 | Timelines and animation | 84 of 84 | 0 | 0 | 10 / 0 / 0 |
-| HTML5 and interactivity | 111 of 111 | 0 | 0 | 12 / 0 / 0 |
+| HTML5 and interactivity | 113 of 113 | 0 | 0 | 12 / 0 / 0 |
 | Import and file compatibility | 69 of 69 | 0 | 0 | 10 / 0 / 0 |
 | Platform and quality | 68 of 69 | 0 | 1 | 9 / 1 / 0 |
-| **All areas** | 502 of 503 | 0 | 1 | 53 / 1 / 0 |
+| **All areas** | 504 of 505 | 0 | 1 | 53 / 1 / 0 |
 
 Each capability group lists its user-visible functions; a group is closed only when all of them work. Counts are functions, not effort or overall product completion.
 
@@ -93,6 +93,16 @@ open dist/NeoFlash.app
 ```
 
 Ordinary `./scripts/package-macos.sh` builds only the ad-hoc-signed `arm64` `dist/NeoFlash.app` (use `./scripts/verify-macos-intel.sh` for standalone `x86_64` macOS 12.0+ staging; `./scripts/package-macos.sh release --beta-release` is reserved for full release archives).
+
+## Portable HTML
+
+In **File ▸ Publish settings ▸ HTML5**, select **Single HTML file** and click **Publish**. Move the resulting `index.html` anywhere and open it directly. Full, Balanced and Compact include the player, WebAssembly, project data, embedded fonts and media. For requests such as `loadMovie("chapters/one.swf")`, use **Local assets…** to select a dedicated folder containing `chapters/one.swf` for this publish. Its supported media and data files, including subfolders, will be visible to anyone with the HTML.
+
+```sh
+neoflash-editor --headless export --project movie.nflash --target html5 --single-file --clean --out movie.html
+```
+
+Add `--asset-root DIR` to include additional local files. Remote services still need network access. See [HTML delivery limits](docs/COMPATIBILITY.md#portable-html).
 
 ## Flash movies
 

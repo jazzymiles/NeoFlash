@@ -16924,3 +16924,94 @@ fn t535_font_picker_wheel_reaches_last_row_and_keeps_search_interactive() {
     }
     metrics::set_density(previous);
 }
+
+#[test]
+fn t537_font_picker_jumps_by_prefix_cycles_and_confirms_without_tool_shortcuts() {
+    use egui::{Key, Modifiers};
+    let families = (0..100)
+        .map(|i| format!("Fixture {i:03}"))
+        .chain(["Baskerville", "Bodoni", "Bree", "Декор"].map(str::to_owned))
+        .chain((0..40).map(|i| format!("Tail {i:03}")))
+        .collect::<Vec<_>>();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut editor = Editor::from_project(&ctx, Project::blank());
+    let mut value = String::from("Current");
+    let mut filter = String::new();
+    let mut tick = 0;
+    let mut changes = 0;
+    let mut paint = |events| {
+        tick += 1;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(480., 420.))),
+                time: Some(f64::from(tick) / 60.),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                editor.shortcuts(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = crate::panels::properties::font_family_select(
+                        ui,
+                        "font-test",
+                        &mut value,
+                        &mut filter,
+                        &families,
+                        neoflash_ui::metrics::field_m(),
+                    );
+                    changes += usize::from(response.changed());
+                });
+            },
+        )
+    };
+    let click = |point| {
+        vec![
+            Event::PointerMoved(point),
+            primary_button(point, true),
+            primary_button(point, false),
+        ]
+    };
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let out = paint(vec![]);
+    let button = named_bounds(&out, "Current").unwrap();
+    paint(click(button.center()));
+    paint(vec![]);
+    let out = paint(vec![key(Key::B), Event::Text("b".into())]);
+    assert!(named_bounds(&out, "Baskerville").is_some());
+    assert!(named_bounds(&out, "Fixture 000").is_none());
+    let out = paint(vec![Event::Text("B".into())]);
+    assert!(named_bounds(&out, "Bodoni").is_some());
+    assert!(named_bounds(&out, "Baskerville").is_none());
+    let out = paint(vec![Event::Text("r".into())]);
+    assert!(named_bounds(&out, "Bree").is_some());
+    assert!(named_bounds(&out, "Bodoni").is_none());
+    paint(vec![key(Key::Enter)]);
+    let out = paint(vec![]);
+    assert!(named_bounds(&out, "Find font").is_none());
+    assert!(named_bounds(&out, "Bree").is_some());
+    paint(click(button.center()));
+    paint(vec![]);
+    paint(vec![Event::Text("Д".into())]);
+    paint(vec![key(Key::Enter)]);
+    let out = paint(vec![]);
+    assert!(named_bounds(&out, "Декор").is_some());
+    paint(click(button.center()));
+    let out = paint(vec![]);
+    let search = named_bounds(&out, "Find font").unwrap();
+    paint(click(search.center()));
+    paint(vec![Event::Text("087".into())]);
+    paint(vec![key(Key::Enter)]);
+    let out = paint(vec![]);
+    assert!(named_bounds(&out, "Find font").is_none());
+    assert_eq!(editor.tool, crate::app::Tool::Select);
+    assert_eq!(value, "Fixture 087");
+    assert_eq!(filter, "087");
+    assert_eq!(changes, 3);
+}

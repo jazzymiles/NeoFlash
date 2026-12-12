@@ -214,6 +214,8 @@ pub struct PublishProfile {
     /// `$SCRIPT_BUNDLE`, `$RUNTIME_SCRIPT`, and `$PROJECT_JSON` tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_template: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_file: bool,
     #[serde(default)]
     pub network_profile: NetworkSimulationProfile,
     /// HTML5 stage rendering mode (`Canvas` default; `Dom` for websites and applications, `T-307`).
@@ -231,6 +233,7 @@ impl Default for PublishProfile {
             name: "Default".to_string(),
             options: ExportOptions::default(),
             html_template: None,
+            single_file: false,
             criteo_max_zip_kib: None,
             delivery_route: None,
             network_profile: NetworkSimulationProfile::default(),
@@ -246,6 +249,7 @@ impl PublishProfile {
             name: name.into(),
             options,
             html_template: None,
+            single_file: false,
             criteo_max_zip_kib: None,
             delivery_route: None,
             network_profile: NetworkSimulationProfile::default(),
@@ -277,6 +281,13 @@ impl PublishProfile {
             ));
         }
         self.options.validated().map_err(ExportError::Options)?;
+        if self.single_file
+            && (self.effective_delivery_route() != PublishDeliveryRoute::Html5
+                || self.html_template.is_some()
+                || matches!(self.options.size, crate::SizeLevel::Shared(_)))
+        {
+            return Err(ExportError::Options("Single HTML file requires an HTML5 profile with a built-in template and a local runtime.".into()));
+        }
         if let Some(kib) = self.criteo_max_zip_kib
             && !(1..=5000).contains(&kib)
         {
@@ -310,6 +321,7 @@ pub fn duplicate_profile(profile: &PublishProfile, new_name: Option<&str>) -> Pu
         name,
         options: profile.options.clone(),
         html_template: profile.html_template.clone(),
+        single_file: profile.single_file,
         criteo_max_zip_kib: profile.criteo_max_zip_kib,
         delivery_route: profile.delivery_route,
         network_profile: profile.network_profile.clone(),
@@ -749,13 +761,14 @@ pub fn export_project_with_profile(
             crate::export_desktop_app(project, output_dir, runtime_dir, &options, &cfg)
         }
         PublishDeliveryRoute::Html5 => {
-            let dom_cfg = (effective_mode == neoflash_core::HtmlRenderMode::Dom).then(|| {
-                crate::HtmlPublishConfig {
-                    render_mode: neoflash_core::HtmlRenderMode::Dom,
+            let dom_cfg = (profile.single_file
+                || effective_mode == neoflash_core::HtmlRenderMode::Dom)
+                .then(|| crate::HtmlPublishConfig {
+                    render_mode: effective_mode,
+                    single_file: profile.single_file,
                     breakpoints: project.publish_settings().breakpoints,
                     ..crate::HtmlPublishConfig::default()
-                }
-            });
+                });
             let prepared = crate::prepare_with_config(
                 project,
                 runtime_dir,
@@ -894,6 +907,7 @@ pub fn size_report(
         static_runtime_js_bytes()
     };
     let figures = RuntimeFigures {
+        additional_media_bytes: 0,
         wasm_bytes: 0,
         wasm_inline: options.size.wasm_inline(),
         runtime_js_bytes,

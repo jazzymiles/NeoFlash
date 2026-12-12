@@ -18,21 +18,18 @@ mod tests;
 mod timeline;
 mod vm;
 
-use self::media::{
-    SwfSoundAsset, SwfVideoStreamDef, decode_define_sound_tag, decode_define_video_stream_tag,
-    decode_video_frame_tag, finalize_video_streams,
-};
+use self::media::{SwfSoundAsset, decode_define_sound_tag, finalize_video_streams};
 use self::tags_extra::{SwfMorphRecord, decode_button_tag, decode_morph_shape_tag};
 use self::timeline::{
     build_timeline_from_tags, decode_edit_text_tag, decode_export_assets_tag, decode_font_name_tag,
     decode_font_tag, decode_sprite_tag, decode_static_text_tag, decode_symbol_class_tag,
 };
 use self::vm::{AbcFile, apply_abc_scripts, compile_avm1_actions, parse_abc_tag};
+use neoflash_core::swf_video::{
+    MAX_SWF_FRAMES, VideoProxies, collect_video_streams, decode_swf_body, parse_tag_slice,
+};
 
-const MAX_SWF_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BITMAP_RAW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SWF_FRAMES: u32 = 4096;
-const MAX_SWF_TAGS: usize = 32768;
 pub(super) const MAX_SWF_KEYFRAMES: usize = 65_536;
 pub(super) const MAX_SWF_PLACEMENTS: usize = 65_536;
 
@@ -71,6 +68,41 @@ pub struct DecodedSwfBundle {
 pub fn decode_swf_bundle_json(bytes: &[u8]) -> Result<String, JsValue> {
     let bundle = decode_swf_bundle(bytes).map_err(|e| JsValue::from_str(&e))?;
     serde_json::to_string(&bundle).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// The host only passes the conversions belonging to these exact bytes, even
+/// when two movies at different URLs reuse the same character numbers.
+#[wasm_bindgen]
+pub fn swf_video_key(bytes: &[u8]) -> String {
+    neoflash_core::sha256_hex(bytes)
+}
+
+#[wasm_bindgen]
+pub fn decode_swf_bundle_with_video_json(
+    bytes: &[u8],
+    proxies_json: &str,
+) -> Result<String, JsValue> {
+    let bundle = decode_with_video_json(bytes, proxies_json).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&bundle).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn decode_with_video_json(bytes: &[u8], proxies_json: &str) -> Result<DecodedSwfBundle, String> {
+    if proxies_json.len() > neoflash_core::MAX_PROJECT_JSON_BYTES {
+        return Err("Embedded SWF video conversions exceed the JSON size limit.".into());
+    }
+    let proxies: VideoProxies = serde_json::from_str(proxies_json)
+        .map_err(|e| format!("Invalid embedded SWF video conversions: {e}"))?;
+    let mut budget = neoflash_core::MAX_RESOURCE_TOTAL_BYTES;
+    for payload in proxies.values() {
+        let len = payload
+            .decoded_len()
+            .ok_or("Malformed embedded SWF video data")?;
+        if len > neoflash_core::MAX_RESOURCE_BYTES || len > budget {
+            return Err("Embedded SWF video conversions exceed the resource limits.".into());
+        }
+        budget -= len;
+    }
+    decode_swf_with_video(bytes, proxies)
 }
 
 struct BitReader<'a> {
@@ -347,51 +379,12 @@ pub(super) struct SwfFontRecord {
 }
 
 pub fn decode_swf_bundle(bytes: &[u8]) -> Result<DecodedSwfBundle, String> {
-    if bytes.len() < 12 {
-        return Err("SWF payload is shorter than 12 bytes.".into());
-    }
-    let sig = &bytes[0..3];
-    if sig != b"FWS" && sig != b"CWS" && sig != b"ZWS" {
-        return Err("Unsupported SWF signature.".into());
-    }
-    let swf_version = u32::from(bytes[3]);
-    let file_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let body: Vec<u8> = if sig == b"FWS" {
-        if bytes.len() - 8 > MAX_SWF_DECOMPRESSED_BYTES {
-            return Err("SWF payload exceeds 16 MiB limit.".into());
-        }
-        bytes[8..].to_vec()
-    } else if sig == b"CWS" {
-        neoflash_core::as_binary::binary_transform(
-            "uncompress",
-            &bytes[8..],
-            "",
-            "zlib",
-            MAX_SWF_DECOMPRESSED_BYTES,
-        )
-        .map_err(|e| format!("Invalid CWS zlib stream: {e}"))?
-    } else {
-        if bytes.len() < 17 {
-            return Err("Truncated ZWS LZMA header.".into());
-        }
-        let uncomp_len = u64::from(file_len.saturating_sub(8));
-        if uncomp_len as usize > MAX_SWF_DECOMPRESSED_BYTES {
-            return Err("ZWS payload exceeds 16 MiB limit.".into());
-        }
-        let mut lzma_stream = Vec::with_capacity(13 + (bytes.len() - 17));
-        lzma_stream.extend_from_slice(&bytes[12..17]);
-        lzma_stream.extend_from_slice(&uncomp_len.to_le_bytes());
-        lzma_stream.extend_from_slice(&bytes[17..]);
-        neoflash_core::as_binary::binary_transform(
-            "uncompress",
-            &lzma_stream,
-            "",
-            "lzma",
-            MAX_SWF_DECOMPRESSED_BYTES,
-        )
-        .map_err(|e| format!("Invalid ZWS LZMA stream: {e}"))?
-    };
+    decode_swf_with_video(bytes, BTreeMap::new())
+}
 
+fn decode_swf_with_video(bytes: &[u8], proxies: VideoProxies) -> Result<DecodedSwfBundle, String> {
+    let body = decode_swf_body(bytes)?;
+    let swf_version = u32::from(bytes[3]);
     let mut reader = BitReader::new(&body, 0);
     let [xmin, xmax, ymin, ymax] = reader.read_rect_twips()?;
     let width = (((i64::from(xmax) - i64::from(xmin)).max(20) / 20) as u64).min(8192) as u32;
@@ -417,7 +410,7 @@ pub fn decode_swf_bundle(bytes: &[u8]) -> Result<DecodedSwfBundle, String> {
         char_bitmaps: HashMap::new(),
         char_sounds: HashMap::new(),
         char_videos: HashMap::new(),
-        video_streams: BTreeMap::new(),
+        timed_videos: HashSet::new(),
         char_morphs: HashMap::new(),
         morph_ratio_symbols: HashMap::new(),
         char_button_scripts: HashMap::new(),
@@ -441,26 +434,13 @@ pub fn decode_swf_bundle(bytes: &[u8]) -> Result<DecodedSwfBundle, String> {
             14 => {
                 let _ = decode_define_sound_tag(&mut ctx, tag_bytes);
             }
-            60 => decode_define_video_stream_tag(&mut ctx, tag_bytes),
-            61 => decode_video_frame_tag(&mut ctx, tag_bytes),
-            39 if tag_bytes.len() >= 4 => {
-                if let Ok(sub_tags) = parse_tag_slice(&tag_bytes[4..]) {
-                    for &(sc, spay) in &sub_tags {
-                        if sc == 60 {
-                            decode_define_video_stream_tag(&mut ctx, spay);
-                        } else if sc == 61 {
-                            decode_video_frame_tag(&mut ctx, spay);
-                        }
-                    }
-                }
-            }
             76 => {
                 let _ = decode_symbol_class_tag(&mut ctx, tag_bytes);
             }
             _ => {}
         }
     }
-    finalize_video_streams(&mut ctx, frame_rate);
+    finalize_video_streams(&mut ctx, frame_rate, collect_video_streams(&tags), proxies);
 
     for &(tag_code, tag_bytes) in &tags {
         match tag_code {
@@ -641,7 +621,7 @@ pub(super) struct SwfDecodeCtx {
     pub(super) char_bitmaps: HashMap<u16, (String, u32, u32)>,
     pub(super) char_sounds: HashMap<u16, SwfSoundAsset>,
     pub(super) char_videos: HashMap<u16, (f64, f64)>,
-    pub(super) video_streams: BTreeMap<u16, SwfVideoStreamDef>,
+    pub(super) timed_videos: HashSet<u16>,
     pub(super) char_morphs: HashMap<u16, SwfMorphRecord>,
     pub(super) morph_ratio_symbols: HashMap<(u16, u16), String>,
     pub(super) char_button_scripts: HashMap<u16, String>,
@@ -675,32 +655,6 @@ impl SwfDecodeCtx {
             self.warnings.push(msg);
         }
     }
-}
-
-fn parse_tag_slice(data: &[u8]) -> Result<Vec<(u16, &[u8])>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 2 <= data.len() && out.len() < MAX_SWF_TAGS {
-        let hdr = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        pos += 2;
-        let code = hdr >> 6;
-        let mut len = usize::from(hdr & 0x3F);
-        if len == 0x3F {
-            if pos + 4 > data.len() {
-                break;
-            }
-            len = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-                as usize;
-            pos += 4;
-        }
-        if code == 0 {
-            break;
-        }
-        let end = pos.saturating_add(len).min(data.len());
-        out.push((code, &data[pos..end]));
-        pos = end;
-    }
-    Ok(out)
 }
 
 fn attach_compiled_frame_script(

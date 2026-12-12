@@ -77,6 +77,10 @@ impl Driver {
 
     fn click(&mut self, label: &str) {
         let bounds = self.node(label).bounds().unwrap();
+        self.click_at(bounds);
+    }
+
+    fn click_at(&mut self, bounds: egui::accesskit::Rect) {
         let at = Pos2::new(
             ((bounds.x0 + bounds.x1) / 2.) as f32,
             ((bounds.y0 + bounds.y1) / 2.) as f32,
@@ -1070,16 +1074,34 @@ fn swf_target_publishes_from_dialog_and_menu_and_protects_open_sources() {
     d.open();
     d.click("Auto (document)");
     d.click("Flash Player 9");
-    d.click("Original");
+    // Both audio rows default to Original. Choose the top (stream) row
+    // independently of the order in which AccessKit emits sibling nodes.
+    let stream = d
+        .output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Original"))
+        .filter_map(|(_, node)| node.bounds())
+        .min_by(|a, b| a.y0.total_cmp(&b.y0))
+        .unwrap();
+    d.click_at(stream);
     d.click("MP3");
     let draft = d.editor.publish_settings.as_mut().unwrap();
-    assert!(matches!(
-        draft.settings.swf_movie.audio_stream,
-        neoflash_export::SwfAudioEncoding::Mp3 {
-            kbps: 16,
-            stereo: false
-        }
-    ));
+    assert!(
+        matches!(
+            draft.settings.swf_movie.audio_stream,
+            neoflash_export::SwfAudioEncoding::Mp3 {
+                kbps: 16,
+                stereo: false
+            }
+        ),
+        "{:?}",
+        draft.settings.swf_movie
+    );
     assert_eq!(
         draft.settings.swf_movie.audio_event,
         neoflash_export::SwfAudioEncoding::Original
@@ -1089,22 +1111,28 @@ fn swf_target_publishes_from_dialog_and_menu_and_protects_open_sources() {
         stereo: false,
     };
     draft.settings.swf_compress = false;
-    draft.settings.swf_movie.protect = true;
     draft.settings.swf_movie.generate_size_report = true;
     draft.settings.swf_movie.script_timeout = Some(15);
-    draft.swf_password.0 = "private-test-value".into();
-    assert!(!format!("{draft:?}").contains("private-test-value"));
     d.click("OK");
-    let persisted = serde_json::to_string(&d.editor.workspace.publish).unwrap();
-    assert!(!persisted.contains("private-test-value"));
-    let saved: PublishPrefs = serde_json::from_str(&persisted).unwrap();
-    assert!(
-        saved
-            .swf_movie
-            .password_hash
-            .as_ref()
-            .is_some_and(|hash| hash.starts_with("$1$"))
-    );
+    let mut legacy = serde_json::to_value(&d.editor.workspace.publish).unwrap();
+    let removed = [
+        "protect",
+        "permit_debugging",
+        "use_network",
+        "password_hash",
+    ];
+    for field in removed {
+        legacy["swf_movie"][field] = if field == "password_hash" {
+            "obsolete".into()
+        } else {
+            true.into()
+        };
+    }
+    let saved: PublishPrefs = serde_json::from_value(legacy).unwrap();
+    let persisted = serde_json::to_value(&saved).unwrap();
+    for field in removed {
+        assert!(persisted["swf_movie"].get(field).is_none());
+    }
     assert_eq!(saved.swf_movie, d.editor.workspace.publish.swf_movie);
     let direct = dir.join("direct.swf");
     assert!(
@@ -1959,4 +1987,30 @@ fn t331_publish_image_sequence_prunes_stale_tail_frames_preserves_sprite_sheets_
     assert!(!unowned_dir.join("frame_0001.png").exists());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn single_html_uses_the_same_checkbox_profile_and_publish_command() {
+    let mut d = Driver::new(ThemeMode::Light);
+    d.editor.workspace.publish.html_wrapper = false;
+    d.editor.workspace.publish.options.size =
+        neoflash_export::SizeLevel::Shared("https://example.org/player".into());
+    d.editor.workspace.publish.single_file = false;
+    d.open();
+    d.click("Single HTML file");
+    let draft = d.editor.publish_settings.as_ref().unwrap();
+    let cfg = draft.settings.publish_html_config();
+    assert!(cfg.single_file && cfg.include_html && !cfg.assets_folder);
+    assert!(!draft.settings.preview_html_config().single_file);
+    let profile = draft.to_publish_profile();
+    assert_eq!(profile.options.size, neoflash_export::SizeLevel::Balanced);
+    let stored = neoflash_export::export_profile_json(&profile).unwrap();
+    assert!(
+        neoflash_export::import_profile_json(&stored)
+            .unwrap()
+            .single_file
+    );
+    d.click("OK");
+    assert!(d.editor.workspace.publish.single_file);
+    assert!(d.editor.workspace.publish.html_asset_root.is_none());
 }

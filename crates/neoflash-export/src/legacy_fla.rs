@@ -15,9 +15,6 @@ use image::ImageReader;
 use neoflash_core::*;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_FLA_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Export `project` to a legacy binary `.fla` byte buffer (`LegacyFlashCS4` or `LegacyFlash8`)
 /// using default [`FlaExportOptions`].
@@ -71,13 +68,12 @@ pub(crate) fn write_legacy_binary_fla_from_prepared(
 
 /// Re-import a `.fla` archive from in-memory bytes via `neoflash_import::import_project`.
 pub fn import_fla_bytes(bytes: &[u8]) -> Result<Project, ExportError> {
-    let seq = TEMP_FLA_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "neoflash-roundtrip-{}-{seq}.fla",
-        std::process::id()
-    ));
-    let _temp_guard = crate::TemporaryPathGuard::new(tmp_path.clone());
-    std::fs::write(&tmp_path, bytes)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix("neoflash-roundtrip-")
+        .suffix(".fla")
+        .tempfile()?;
+    temp.write_all(bytes)?;
+    let tmp_path = temp.into_temp_path();
     let res = neoflash_import::import_project(&tmp_path);
     res.map_err(|e| ExportError::InvalidProject(format!("Failed to re-import FLA bytes: {e}")))
 }

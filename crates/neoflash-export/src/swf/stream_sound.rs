@@ -78,6 +78,91 @@ fn insert_mp3_blocks(
     Ok(())
 }
 
+/// Sample and timeline bounds used both for the preflight and the writer.
+/// A short sound releases the stream even if its key exposure continues.
+/// Native MP3 copies whole Layer III packets and may span several frames
+/// between blocks at high movie frame rates.
+pub(super) struct StreamExtent {
+    pub(super) in_sample: usize,
+    pub(super) out_sample: usize,
+    pub(super) samples: u64,
+    pub(super) frames: u32,
+    pub(super) pcm_bytes: u64,
+    pub(super) packet_rounding: bool,
+}
+
+impl StreamExtent {
+    fn mp3_pass<'a>(&self, frames: &'a [Mp3Frame]) -> &'a [Mp3Frame] {
+        let first = frames.partition_point(|frame| frame.end_sample as usize <= self.in_sample);
+        let end = frames.partition_point(|frame| {
+            frame.end_sample - u32::from(frame.samples) < self.out_sample as u32
+        });
+        &frames[first..end]
+    }
+
+    /// MP3 packets have constant sample counts at a given rate, but their
+    /// byte sizes can vary. Count complete passes and the trailing prefix
+    /// without expanding a short repeating sample into millions of packets.
+    pub(super) fn media_bytes(&self, frames: &[Mp3Frame]) -> u64 {
+        let pass = self.mp3_pass(frames);
+        let (Some(first), Some(last)) = (pass.first(), pass.last()) else {
+            return self.pcm_bytes;
+        };
+        let packets = self.samples.div_ceil(u64::from(first.samples));
+        let complete = packets / pass.len() as u64;
+        let remaining = (packets % pass.len() as u64) as usize;
+        let prefix = pass[..remaining].last().map_or(0, |p| p.end - first.start);
+        complete * (last.end - first.start) as u64 + prefix as u64
+    }
+
+    pub(super) fn new(
+        snd: &FrameSound,
+        info: &SwfSoundInfo,
+        frames: u32,
+        fps: u32,
+        encoding: SwfAudioEncoding,
+    ) -> Self {
+        let fps = u64::from(fps.max(1));
+        let rate = u64::from(info.sample_rate);
+        let sample = |seconds: f64| {
+            ((seconds * rate as f64).round() as u64).min(u64::from(info.sample_count))
+        };
+        let start = snd.in_point.map_or(0, sample);
+        let end = snd
+            .out_point
+            .map_or(u64::from(info.sample_count), sample)
+            .max(start);
+        let native_mp3 = info.mp3 && encoding == SwfAudioEncoding::Original;
+        let pass = if native_mp3 && end > start {
+            let packet = if rate == 44_100 { 1152 } else { 576 };
+            (end.div_ceil(packet) - start / packet) * packet
+        } else {
+            end - start
+        };
+        let available = u64::from(frames) * rate / fps;
+        let samples = if snd.loop_forever && pass > 0 {
+            available
+        } else {
+            available.min(pass * u64::from(snd.loops.max(1)))
+        };
+        let stride = if native_mp3 {
+            0
+        } else if sound::mixes_envelope(snd) {
+            4
+        } else {
+            (if info.is_16_bit { 2 } else { 1 }) * (if info.stereo { 2 } else { 1 })
+        };
+        Self {
+            in_sample: start as usize,
+            out_sample: end as usize,
+            samples,
+            frames: (samples * fps).div_ceil(rate) as u32,
+            pcm_bytes: samples * stride,
+            packet_rounding: pass != end - start,
+        }
+    }
+}
+
 pub(super) fn plan_timeline_stream_sounds(
     timeline: &Timeline,
     total_frames: u32,
@@ -90,10 +175,10 @@ pub(super) fn plan_timeline_stream_sounds(
     let mut fallback_event_frames = BTreeSet::new();
     let mut occupied_frames: HashSet<u32> = HashSet::new();
     let eff_fps = u64::from(fps.max(1));
-    let mut pcm_bytes = 0u64;
+    let mut stream_bytes = 0u64;
 
     for (l_idx, layer) in timeline.layers.iter().enumerate() {
-        if !layer.visible {
+        if !layer_emitted(layer) {
             continue;
         }
         let effective_end = layer
@@ -121,40 +206,32 @@ pub(super) fn plan_timeline_stream_sounds(
             if span_end <= kf.frame {
                 continue;
             }
+            let info = &stream_res.info;
+            let extent = StreamExtent::new(snd, info, span_end - kf.frame, fps, encoding);
+            let span_end = kf.frame + extent.frames;
             if (kf.frame..span_end).any(|f| occupied_frames.contains(&f)) {
                 fallback_event_frames.insert((l_idx, kf.frame));
                 continue;
             }
-
-            let info = &stream_res.info;
+            occupied_frames.extend(kf.frame..span_end);
+            stream_bytes = stream_bytes.saturating_add(extent.media_bytes(&stream_res.mp3_frames));
+            if stream_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
+                return Err(ExportError::Options(format!(
+                    "Stream '{}' exceeds the 64 MiB SWF media budget. Shorten the span or reduce its repeats.",
+                    snd.resource
+                )));
+            }
             let mut head = *info;
-            let rate = u64::from(info.sample_rate.max(1));
-            let in_sample = snd
-                .in_point
-                .filter(|t| t.is_finite() && *t > 0.0)
-                .map_or(0usize, |t| {
-                    ((t * (rate as f64)).round().max(0.0) as usize).min(info.sample_count as usize)
-                });
-            let out_sample = snd
-                .out_point
-                .filter(|t| t.is_finite() && *t > 0.0)
-                .map_or(info.sample_count as usize, |t| {
-                    ((t * (rate as f64)).round().max(0.0) as usize).min(info.sample_count as usize)
-                })
-                .max(in_sample);
-            let span_samples = u64::from(span_end - kf.frame) * rate / eff_fps;
+            let rate = u64::from(info.sample_rate);
+            let in_sample = extent.in_sample;
+            let out_sample = extent.out_sample;
             let repeats = u64::from(snd.loops.max(1));
 
             let mut produced_any = false;
             if info.mp3 {
                 // MPEG frames are indivisible. Select the frames intersecting the trim once,
                 // then cycle their descriptors on demand until the sound or timeline ends.
-                let frames = &stream_res.mp3_frames;
-                let first = frames.partition_point(|frame| frame.end_sample as usize <= in_sample);
-                let end = frames.partition_point(|frame| {
-                    (frame.end_sample - u32::from(frame.samples)) < out_sample as u32
-                });
-                let pass = &frames[first..end];
+                let pass = extent.mp3_pass(&stream_res.mp3_frames);
                 if !pass.is_empty() && in_sample < out_sample {
                     let frame_limit = if snd.loop_forever {
                         u64::MAX
@@ -193,7 +270,6 @@ pub(super) fn plan_timeline_stream_sounds(
                             bw.i16(0); // SeekSamples = 0
                             bw.bytes(&block_mp3);
                             block_by_frame.insert(f, bw.buf);
-                            occupied_frames.insert(f);
                             produced_any = true;
                         }
                     }
@@ -213,20 +289,7 @@ pub(super) fn plan_timeline_stream_sounds(
                         head.stereo = true;
                         head.is_16_bit = true;
                     }
-                    let total_virtual_samples = if snd.loop_forever {
-                        span_samples
-                    } else {
-                        (pass_samples as u64 * repeats).min(span_samples)
-                    };
-                    let output_stride = if envelope.is_some() { 4 } else { bps as u64 };
-                    pcm_bytes = pcm_bytes.saturating_add(total_virtual_samples * output_stride);
-                    if pcm_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
-                        return Err(ExportError::Options(format!(
-                            "PCM stream '{}' exceeds the 64 MiB SWF media budget. Shorten the span or reduce its repeats.",
-                            snd.resource
-                        )));
-                    }
-                    let total_virtual_samples = total_virtual_samples as usize;
+                    let total_virtual_samples = extent.samples as usize;
                     let mut rendered = Vec::new();
                     let mut rendered_end = kf.frame;
                     for f in kf.frame..span_end {
@@ -266,7 +329,6 @@ pub(super) fn plan_timeline_stream_sounds(
                                 rendered.extend_from_slice(&pcm_chunk);
                                 rendered_end = f + 1;
                             }
-                            occupied_frames.insert(f);
                             produced_any = true;
                         }
                     }

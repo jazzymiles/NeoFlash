@@ -67,6 +67,7 @@ Original audit `neoflash-as-2026-10-27-f05cd2e` (2026-10-26T23:21:26.344721+00:0
 
 | Review | Date | Commit | Changed entries |
 | --- | --- | --- | --- |
+| `AS2-LOCAL-SWF-VIDEO-20261212` | 2026-12-12 | `6581bc3bc417` |  |
 | `AS2-SWF-CHILDREN-20261212` | 2026-12-12 | `2fba7842cc39` |  |
 | `AS2-SWF-PUBLISH-20261212` | 2026-12-12 | `f91b2623e476` |  |
 | `AS2-MOVIE-LOADING-20261212` | 2026-12-12 | `ce86b87117f2` | 1 → partial |
@@ -13303,12 +13304,12 @@ Partial entries name their missing behavior; working entries are covered by the 
 
 Evidence: [crates/neoflash-core/src/as3_net_sys/tests.rs](../../crates/neoflash-core/src/as3_net_sys/tests.rs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/as3-player-backlog.test.cjs](../../web/tests/as3-player-backlog.test.cjs), [web/tests/as3-area8-conformance.test.cjs](../../web/tests/as3-area8-conformance.test.cjs), [web/tests/dom-layout-and-portability.test.cjs](../../web/tests/dom-layout-and-portability.test.cjs)
 
-### AS2-SWF-CHILDREN-20261212 — Publish compatible bundled child projects as linked movies
+### AS2-LOCAL-SWF-VIDEO-20261212 — Play embedded video in locally loaded SWF movies
 
-SWF disk publication compiles child projects referenced by literal movie loads and emits their media companions. Load and class bindings run in AVM1. Dynamic requests still require separately deployed files.
+HTML publication and preview prepare embedded video for locally loaded SWFs. The loader keeps the original movie timeline, stream IDs and frame mapping. Remote legacy codecs still need local preparation.
 
 Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.
 
-- `as2:MovieClip.html#loadMovie()` — **partial**: Loads independent child movies. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles need separate publication. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview.
+- `as2:MovieClip.html#loadMovie()` — **partial**: HTML can play embedded video prepared for local child SWFs. Remote legacy codecs and some AVM1 class initializers still need conversion. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles and dynamic paths need separate publication.
 
-Evidence: [crates/neoflash-export/src/swf/tests.rs](../../crates/neoflash-export/src/swf/tests.rs), [crates/neoflash-export/src/swf/avm1.rs](../../crates/neoflash-export/src/swf/avm1.rs), [web/tests/load-publish-and-media.test.cjs](../../web/tests/load-publish-and-media.test.cjs)
+Evidence: [crates/neoflash-export/src/legacy_swf_video.rs](../../crates/neoflash-export/src/legacy_swf_video.rs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/timeline-video.test.cjs](../../web/tests/timeline-video.test.cjs)

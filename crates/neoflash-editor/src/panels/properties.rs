@@ -16,6 +16,143 @@ use neoflash_ui::{
     typography::rich,
 };
 
+#[derive(Clone, Default)]
+struct FontJump {
+    prefix: String,
+    typed_at: f64,
+    last_pass: u64,
+    row: Option<usize>,
+}
+
+impl FontJump {
+    fn advance(&mut self, names: &[&str], text: &str, now: f64) -> bool {
+        let next = text.to_lowercase();
+        let continuing = now - self.typed_at < 1.;
+        let cycle = continuing && self.prefix == next && next.chars().count() == 1;
+        let mut prefix = if continuing && !cycle {
+            format!("{}{next}", self.prefix)
+        } else {
+            next.clone()
+        };
+        let start = if cycle {
+            self.row.map_or(0, |row| row + 1)
+        } else {
+            0
+        };
+        let find = |prefix: &str| {
+            (start..names.len())
+                .chain(0..start.min(names.len()))
+                .find(|&i| names[i].to_lowercase().starts_with(prefix))
+        };
+        let Some(row) = find(&prefix).or_else(|| {
+            if prefix == next {
+                return None;
+            }
+            prefix = next;
+            find(&prefix)
+        }) else {
+            return false;
+        };
+        self.prefix = prefix;
+        self.row = Some(row);
+        self.typed_at = now;
+        true
+    }
+}
+
+/// Keyboard navigation belongs to the open popup only. An explicit click
+/// in Search still edits the filter, including input from an IME.
+pub(super) fn font_family_menu<'a>(
+    ui: &mut egui::Ui,
+    names: &[&'a str],
+    current: &str,
+    mut list: egui::ScrollArea,
+    search: Option<&egui::Response>,
+) -> Option<&'a str> {
+    use neoflash_ui::metrics;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let id = ui.id().with("font-jump");
+    let editing = search.is_some_and(|s| ui.memory(|m| m.has_focus(s.id.with("edit"))));
+    let changed = search.is_some_and(egui::Response::changed);
+    let mut jump = ui
+        .data(|d| d.get_temp::<FontJump>(id))
+        .filter(|j| j.last_pass + 1 == pass && !changed)
+        .unwrap_or_default();
+    jump.last_pass = pass;
+    if editing || changed {
+        jump.prefix.clear();
+        jump.row = (!names.is_empty()).then_some(0);
+    }
+    let mut scroll = changed;
+    let mut picked = None;
+    if ui.is_enabled() {
+        ui.input_mut(|input| {
+            if !editing && !changed && !input.modifiers.command && !input.modifiers.ctrl {
+                let has_text = input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Text(_)));
+                input.events.retain(|event| {
+                    let text = match event {
+                        egui::Event::Text(s)
+                            if !s.is_empty() && !s.chars().any(char::is_control) =>
+                        {
+                            s.as_str()
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !has_text
+                            && !modifiers.command
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && key.name().len() == 1 =>
+                        {
+                            key.name()
+                        }
+                        _ => return true,
+                    };
+                    scroll |= jump.advance(names, text, input.time);
+                    false
+                });
+            }
+            if let Some(&name) = jump.row.and_then(|row| names.get(row))
+                && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            {
+                picked = Some(name);
+            }
+        });
+    }
+    if scroll {
+        list = list.vertical_scroll_offset(jump.row.unwrap_or_default() as f32 * metrics::row());
+    }
+    list.auto_shrink([false, false])
+        .show_rows(ui, metrics::row(), names.len(), |ui, rows| {
+            for i in rows {
+                let family = names[i];
+                if ui
+                    .add(
+                        MenuItem::new(family)
+                            .checked(family == current)
+                            .highlighted(jump.row == Some(i)),
+                    )
+                    .clicked()
+                {
+                    picked = Some(family);
+                }
+            }
+        });
+    if picked.is_some() {
+        ui.close();
+        ui.data_mut(|d| d.remove::<FontJump>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, jump));
+    }
+    picked
+}
+
 /// Keep the filter stationary while a long system font catalogue scrolls
 /// inside the existing Select popup, independently of the inspector.
 pub(crate) fn font_family_select(
@@ -36,6 +173,7 @@ pub(crate) fn font_family_select(
         let matches: Vec<_> = families
             .iter()
             .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+            .map(String::as_str)
             .collect();
         // Even a select in the middle of a short viewport needs room on one
         // side for the popup, its search field and the surrounding margins.
@@ -44,31 +182,18 @@ pub(crate) fn font_family_select(
             - space::s1() * 4.;
         let rows = families.len().clamp(1, 10) as f32;
         let height = (rows * metrics::row()).min(available.max(metrics::row()));
-        let mut list = egui::ScrollArea::vertical()
+        let list = egui::ScrollArea::vertical()
             .id_salt("font-families")
-            .auto_shrink([false, false])
             .max_height(height)
             .min_scrolled_height(metrics::row());
-        if search.changed() {
-            list = list.vertical_scroll_offset(0.);
-        }
-        list.show_rows(ui, metrics::row(), matches.len(), |ui, rows| {
-            for &family in &matches[rows] {
-                if ui
-                    .add(MenuItem::new(family).checked(family == value))
-                    .clicked()
-                {
-                    picked = Some(family);
-                }
-            }
-        });
+        picked = font_family_menu(ui, &matches, value, list, Some(&search));
         // Select menus close on every click, including a click in Search or
         // on the scrollbar. Preserve those interactions until a row is chosen.
         ui.ui_contains_pointer() && ui.input(|input| input.pointer.any_click())
     });
     if let Some(family) = picked {
         if value != family {
-            value.clone_from(family);
+            family.clone_into(value);
             response.mark_changed();
         }
     } else if keep_open == Some(true) {

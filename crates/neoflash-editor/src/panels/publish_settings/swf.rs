@@ -1,25 +1,6 @@
 //! The SWF page edits the same draft used by Publish and direct movie export.
-use super::{PublishSettingsDraft, Ui, c, egui, form_row, group_caption, metrics};
-use neoflash_export::{SwfAudioEncoding, SwfMovieOptions, SwfPublishProfile};
-
-#[derive(Clone, Default)]
-pub(super) struct PasswordDraft(pub(super) String);
-
-impl std::fmt::Debug for PasswordDraft {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<private>")
-    }
-}
-
-impl PasswordDraft {
-    pub(super) fn apply(&mut self, movie: &mut SwfMovieOptions) -> Result<(), String> {
-        if !self.0.is_empty() && (movie.protect || movie.permit_debugging) {
-            movie.password_hash = Some(neoflash_export::swf_password_hash(&self.0)?);
-            self.0.clear();
-        }
-        Ok(())
-    }
-}
+use super::{PublishSettingsDraft, Ui, c, form_row, group_caption, metrics};
+use neoflash_export::{SwfAudioEncoding, SwfPublishProfile};
 
 fn audio_row(ui: &mut Ui, label: &str, encoding: &mut SwfAudioEncoding, initial_kbps: u16) {
     form_row(ui, label, |ui| {
@@ -148,51 +129,5 @@ pub(super) fn settings_page(
                 .width(metrics::field_s()),
         );
         movie.script_timeout = override_timeout.then_some(timeout.round().clamp(1., 65535.) as u16);
-    });
-    group_caption(ui, "Security");
-    form_row(ui, "Local playback", |ui| {
-        c::Select::options(
-            ui,
-            "swf-sandbox",
-            &mut movie.use_network,
-            &[
-                (false, "Access local files only"),
-                (true, "Access network only"),
-            ],
-            metrics::field_l(),
-        );
-    });
-    form_row(ui, "", |ui| {
-        ui.add(c::Checkbox::new(&mut movie.protect, "Protect from import"))
-    });
-    form_row(ui, "", |ui| {
-        ui.add(c::Checkbox::new(
-            &mut movie.permit_debugging,
-            "Permit debugging",
-        ))
-    });
-    form_row(ui, "Password", |ui| {
-        let has_password = movie.password_hash.is_some();
-        ui.add_enabled(
-            movie.protect || movie.permit_debugging,
-            egui::TextEdit::singleline(&mut draft.swf_password.0)
-                .password(true)
-                .desired_width(metrics::field_m())
-                .hint_text(if has_password {
-                    "Password set"
-                } else {
-                    "Optional"
-                }),
-        );
-        if ui
-            .add_enabled(
-                has_password || !draft.swf_password.0.is_empty(),
-                c::Button::ghost("Clear"),
-            )
-            .clicked()
-        {
-            draft.swf_password.0.clear();
-            movie.password_hash = None;
-        }
     });
 }

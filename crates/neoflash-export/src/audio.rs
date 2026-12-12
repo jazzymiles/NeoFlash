@@ -19,7 +19,6 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -27,8 +26,6 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Output container/codec for `File ▸ Export ▸ Export audio…` (`DL-06`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +40,15 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
+    /// Extensionless paths use the CLI default. Unknown suffixes must not
+    /// silently turn an intended audio file into an MP3.
+    pub fn from_output_path(path: &Path) -> Result<Self, String> {
+        match path.extension() {
+            Some(ext) => Self::parse(&ext.to_string_lossy()),
+            None => Ok(Self::default()),
+        }
+    }
+
     pub const ALL: [Self; 5] = [Self::Wav, Self::Mp3, Self::Ogg, Self::Aac, Self::Flac];
 
     pub const fn label(self) -> &'static str {
@@ -523,7 +529,8 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedAudio, String> {
         Ok(dec) => Ok(dec),
         Err(sym_err) => {
             if let Some(ffmpeg) = find_ffmpeg() {
-                let (in_bin, out_wav) = temp_audio_pair("dec.wav");
+                let (_scratch, in_bin, out_wav) =
+                    temp_audio_pair("dec.wav").map_err(|e| e.to_string())?;
                 if fs::write(&in_bin, bytes).is_ok() {
                     let mut cmd = Command::new(&ffmpeg);
                     configure_audio_ffmpeg_command(&mut cmd, &ffmpeg);
@@ -1424,9 +1431,27 @@ pub fn export_project_audio_bytes(
     project: &Project,
     options: &AudioExportOptions,
 ) -> Result<(Vec<u8>, AudioExportReport), ExportError> {
+    export_audio_container(project, options, false)
+}
+
+fn export_audio_container(
+    project: &Project,
+    options: &AudioExportOptions,
+    adts: bool,
+) -> Result<(Vec<u8>, AudioExportReport), ExportError> {
     let mix = render_project_audio_mix(project, options)?;
     let duration_seconds = mix.duration_seconds();
-    let bytes = encode_rendered_audio(&mix, options)?;
+    let bytes = if adts {
+        encode_aac_container(
+            &mix.frames,
+            mix.sample_rate,
+            options.channels,
+            options.bit_rate.kbps(),
+            true,
+        )?
+    } else {
+        encode_rendered_audio(&mix, options)?
+    };
     let report = AudioExportReport {
         bytes: bytes.len(),
         duration_seconds,
@@ -1445,7 +1470,11 @@ pub fn export_project_audio(
     path: &Path,
     options: &AudioExportOptions,
 ) -> Result<AudioExportReport, ExportError> {
-    let (bytes, report) = export_project_audio_bytes(project, options)?;
+    let adts = options.format == AudioFormat::Aac
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"));
+    let (bytes, report) = export_audio_container(project, options, adts)?;
     crate::atomic_write(path, &bytes)?;
     Ok(report)
 }
@@ -1464,14 +1493,15 @@ pub fn encode_wav(
     let byte_rate = sample_rate * u32::from(block_align);
     let frame_count = frames.len().max(1);
     let data_bytes = frame_count * usize::from(block_align);
-    let riff_size = (36 + data_bytes) as u32;
+    let padding = data_bytes % 2;
+    let riff_size = (36 + data_bytes + padding) as u32;
     let format_tag: u16 = if bit_depth == AudioBitDepth::Float32 {
         3
     } else {
         1
     };
 
-    let mut out = Vec::with_capacity(44 + data_bytes);
+    let mut out = Vec::with_capacity(44 + data_bytes + padding);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -1521,6 +1551,9 @@ pub fn encode_wav(
             write_sample(&mut out, r);
         }
     }
+    if padding != 0 {
+        out.push(0);
+    }
     out
 }
 
@@ -1539,14 +1572,15 @@ fn configure_audio_ffmpeg_command(cmd: &mut Command, binary: &Path) {
     }
 }
 
-fn temp_audio_pair(ext: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir();
-    (
-        dir.join(format!("neoflash-audio-{pid}-{id}.wav")),
-        dir.join(format!("neoflash-audio-{pid}-{id}.{ext}")),
-    )
+fn temp_audio_pair(
+    ext: &str,
+) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+    let dir = tempfile::Builder::new()
+        .prefix("neoflash-audio-")
+        .tempdir()?;
+    let input = dir.path().join("input.wav");
+    let output = dir.path().join(format!("output.{ext}"));
+    Ok((dir, input, output))
 }
 
 fn encode_flac(mix: &RenderedAudioMix, depth: AudioBitDepth) -> Result<Vec<u8>, ExportError> {
@@ -1598,7 +1632,7 @@ pub fn encode_mp3(
     let mp3_rate = nearest_mp3_sample_rate(sample_rate);
     let resampled = resample_frames(frames, sample_rate, mp3_rate);
     if let Some(ffmpeg) = find_ffmpeg() {
-        let (in_wav, out_mp3) = temp_audio_pair("mp3");
+        let (_scratch, in_wav, out_mp3) = temp_audio_pair("mp3")?;
         let wav_bytes = encode_wav(&resampled, mp3_rate, channels, AudioBitDepth::Bit16);
         if fs::write(&in_wav, &wav_bytes).is_ok() {
             let q_level = match quality {
@@ -1685,7 +1719,7 @@ pub fn encode_ogg(
             225..=288 => "8",
             _ => "10",
         };
-        let (in_wav, out_ogg) = temp_audio_pair("ogg");
+        let (_scratch, in_wav, out_ogg) = temp_audio_pair("ogg")?;
         let wav_bytes = encode_wav(frames, sample_rate, channels, AudioBitDepth::Bit16);
         if fs::write(&in_wav, &wav_bytes).is_ok() {
             let mut cmd = Command::new(&ffmpeg);
@@ -1728,7 +1762,7 @@ pub fn encode_ogg(
 
         // Fallback to FFmpeg's built-in Vorbis encoder (`-c:a vorbis -strict -2`), which requires
         // stereo (`-ac 2`) and is compiled into bundled macOS/Windows/Linux helpers without external libvorbis (`IO-75`).
-        let (in_wav2, out_ogg2) = temp_audio_pair("ogg");
+        let (_scratch, in_wav2, out_ogg2) = temp_audio_pair("ogg")?;
         let stereo_frames: std::borrow::Cow<'_, [[f32; 2]]> = if channels == AudioChannels::Mono {
             std::borrow::Cow::Owned(
                 frames
@@ -1790,7 +1824,7 @@ pub fn encode_ogg(
     }
     #[cfg(target_os = "macos")]
     {
-        let (in_wav, out_ogg) = temp_audio_pair("ogg");
+        let (_scratch, in_wav, out_ogg) = temp_audio_pair("ogg")?;
         let wav_bytes = encode_wav(frames, sample_rate, channels, AudioBitDepth::Bit16);
         if fs::write(&in_wav, &wav_bytes).is_ok() {
             let status = Command::new("/usr/bin/afconvert")
@@ -1834,9 +1868,20 @@ pub fn encode_aac(
     channels: AudioChannels,
     bit_rate_kbps: u32,
 ) -> Result<Vec<u8>, ExportError> {
+    encode_aac_container(frames, sample_rate, channels, bit_rate_kbps, false)
+}
+
+fn encode_aac_container(
+    frames: &[[f32; 2]],
+    sample_rate: u32,
+    channels: AudioChannels,
+    bit_rate_kbps: u32,
+    adts: bool,
+) -> Result<Vec<u8>, ExportError> {
+    let extension = if adts { "aac" } else { "m4a" };
     let wav_bytes = encode_wav(frames, sample_rate, channels, AudioBitDepth::Bit16);
     if let Some(ffmpeg) = find_ffmpeg() {
-        let (in_wav, out_m4a) = temp_audio_pair("m4a");
+        let (_scratch, in_wav, out_m4a) = temp_audio_pair(extension)?;
         if fs::write(&in_wav, &wav_bytes).is_ok() {
             let mut cmd = Command::new(&ffmpeg);
             configure_audio_ffmpeg_command(&mut cmd, &ffmpeg);
@@ -1877,14 +1922,14 @@ pub fn encode_aac(
     }
     #[cfg(target_os = "macos")]
     {
-        let (in_wav, out_m4a) = temp_audio_pair("m4a");
+        let (_scratch, in_wav, out_m4a) = temp_audio_pair(extension)?;
         if fs::write(&in_wav, &wav_bytes).is_ok() {
             let in_str = in_wav.to_str().unwrap_or_default();
             let out_str = out_m4a.to_str().unwrap_or_default();
             let target_bps = (bit_rate_kbps.clamp(64, 320) * 1000).to_string();
             let run_afconvert = |with_bitrate: bool| {
                 let mut cmd = Command::new("/usr/bin/afconvert");
-                cmd.args(["-f", "m4af", "-d", "aac"]);
+                cmd.args(["-f", if adts { "adts" } else { "m4af" }, "-d", "aac"]);
                 if with_bitrate {
                     cmd.args(["-b", &target_bps]);
                 }
@@ -1911,7 +1956,7 @@ pub fn encode_aac(
         }
     }
     Err(ExportError::Options(
-        "AAC (.m4a) encoding requires FFmpeg with AAC support or macOS afconvert.".into(),
+        "AAC encoding requires FFmpeg with AAC support or macOS afconvert.".into(),
     ))
 }
 

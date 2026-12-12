@@ -2143,6 +2143,7 @@ fn animated_rigs_match_the_same_explicit_poses_at_the_document_frame_rate() {
     let fps = f64::from(project.fps);
     let root = project.root.clone();
     project.symbols.retain(|s| s.id == root);
+    project.scenes.clear(); // The isolated timeline no longer has other scenes.
     project.resources.clear();
     let timeline = &mut project.symbols[0].timeline;
     timeline.layers.retain(|layer| {

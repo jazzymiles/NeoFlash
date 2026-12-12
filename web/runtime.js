@@ -2052,6 +2052,7 @@
     }
 
     const project = bundle.project;
+    const localFiles = bundle.local_files || null;
     const bundleAssetUrls = bundle.asset_urls || null;
     const bundleResourceAliases = bundle.resource_aliases || null;
     const needsPublishedValidator = Boolean(bundle.sprite_sheet || (bundleAssetUrls && Object.keys(bundleAssetUrls).length > 0));
@@ -2064,7 +2065,7 @@
         : new instanceWasm.WebPlayer(JSON.stringify(project), scenesJson);
       activePlayer = player;
       if (bundle.sprite_sheet && typeof player.hydrate_sprite_sheet === 'function') {
-        if (global.location?.protocol === 'file:' && !/^https?:/i.test(bundle.sprite_sheet.image_url || '')) {
+        if (global.location?.protocol === 'file:' && !/^(?:https?:|data:image\/png;base64,)/i.test(bundle.sprite_sheet.image_url || '')) {
           throw new Error('This export packs bitmaps into external sprite sheets, which browsers block over file://. Serve the folder over HTTP(S), or disable Sprite sheets in Publish settings for direct file opening.');
         }
         const [sheetImgResp, sheetMetaResp] = await Promise.all([
@@ -2303,6 +2304,7 @@
     let display = null, eventHub = null, stageHost = null, legacyHost = null, legacyGlobals = null, timerHost = null, binaryHost = null, netHost = null, bitmapHost = null, textHost = null, filterHost = null, audioHost = null, videoHost = null, xmlHost = null, loaderHost = null, amfHost = null, storageHost = null, textInputHost = null, externalHost = null, program = null, as2PlatformHost = null, as2ObjectHost = null, as2TextHost = null, as2DataHost = null, as2BindingHost = null, as2NetworkHost = null, as2FilesHost = null, as2LocaleHost = null, as2MediaHost = null, as2ServicesHost = null, as2TransitionsHost = null, as2DepthManagerHost = null, as2StageHost = null, as2CaptureHost = null, as2ConnectionsHost = null, as2BoxingHost = null, as2PrintHost = null;
     let geometryHost = null, geometry3dHost = null, easingHost = null, broadcasterHost = null, airHost = null, as3NetSysHost = null, fte3dHost = null, as3MediaEventsHost = null, domStageHost = null, currentBuiltins = null;
     let frameLabelType = null, sceneValueFactory = null;
+    let updateMountedSwfFrames = () => {};
     let drainRetiredPublishedHook = () => {}, releaseAllMountedPublished = () => {}, resolveMountedSwfEnvHook = () => null, resolveMountedBundleHook = () => null, hasMountedSwfClassesHook = () => false;
     const mountResourceScopeStack = [];
     const currentMountResourcePrefix = () => mountResourceScopeStack.length ? mountResourceScopeStack[mountResourceScopeStack.length - 1] : '';
@@ -3044,7 +3046,7 @@
         legacyGlobals=Object.freeze({...legacyGlobals,ExternalInterface:externalHost.LegacyExternalInterface});
       }
       if(global.NeoFlashNet&&binaryHost&&global.NeoFlashEvents){
-        netHost=global.NeoFlashNet.create({events:{...global.NeoFlashEvents,...eventFamilies},binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],assetUrls:typeof bundleAssetUrls==='undefined'?null:bundleAssetUrls,resourceAliases:typeof bundleResourceAliases==='undefined'?null:bundleResourceAliases,getResourcePrefix:currentMountResourcePrefix,onError:netFailure,onAfterDispatch:afterTimerEvent,navigate:prepared=>{if(!externalHost)throw new Error('Browser navigation adapter is unavailable. Re-export this publication.');externalHost.navigate(prepared);},fscommand:(cmd,param)=>externalHost?.fscommand?.(cmd,param),asfunction:(owner,spec)=>invokeAsfunction(references.has(owner)&&display.alive(owner)?owner:proxyFor([]),spec),legacyVariables:legacyNavigationVariables});
+        netHost=global.NeoFlashNet.create({events:{...global.NeoFlashEvents,...eventFamilies},binary:binaryHost,resources:typeof project==='undefined'?[]:project.resources||[],localFiles:typeof localFiles==='undefined'?null:localFiles,assetUrls:typeof bundleAssetUrls==='undefined'?null:bundleAssetUrls,resourceAliases:typeof bundleResourceAliases==='undefined'?null:bundleResourceAliases,getResourcePrefix:currentMountResourcePrefix,onError:netFailure,onAfterDispatch:afterTimerEvent,navigate:prepared=>{if(!externalHost)throw new Error('Browser navigation adapter is unavailable. Re-export this publication.');externalHost.navigate(prepared);},fscommand:(cmd,param)=>externalHost?.fscommand?.(cmd,param),asfunction:(owner,spec)=>invokeAsfunction(references.has(owner)&&display.alive(owner)?owner:proxyFor([]),spec),legacyVariables:legacyNavigationVariables});
         legacyGlobals=Object.freeze({...legacyGlobals,LoadVars:netHost.LoadVars,getURL:function(url,target,method){const ctx=legacyContext(this);if(typeof url==='string'&&/^asfunction:/i.test(url)){invokeAsfunction(ctx.base,url.slice(11));return;}const owner=ctx.raw!==null&&typeof ctx.raw==='object'?ctx.raw:proxyFor([]);return netHost.getURL(owner,url,target,method);}});
       }
       if(global.NeoFlashAS2Network&&netHost){
@@ -3145,7 +3147,7 @@
           if(!isAllowedSwfProp(obj,k))return undefined;
           const bs=typeof obj==='function'?swfBoundSuper.get(obj):null;
           if(bs)return bs.supProto?__nfSwfGet(bs.supProto,k):undefined;
-          return sanitizeSwfValue(obj[k]);
+          return sanitizeSwfValue(references.get(obj)?.swfMethod?.(k)??obj[k]);
         },null);
         const __nfSwfSet=hardenSwfCallable((obj,prop,val)=>{
           if(obj==null||(typeof obj!=='object'&&typeof obj!=='function'))return val;
@@ -3222,7 +3224,7 @@
               return desc?-r:r;
             });
           }
-          const fn=obj[k];
+          const fn=references.get(obj)?.swfMethod?.(k)??obj[k];
           if(typeof fn!=='function'||blockedSwfCallables.has(fn))return undefined;
           return sanitizeSwfValue(Reflect.apply(fn,obj,callArgs));
         },null);
@@ -3291,11 +3293,20 @@
           anon.set(sid,val);
           return val;
         },null);
-        const __nfSwfNew=hardenSwfCallable((ctorOrObj,methodName,rawArgs)=>{
+        const swfMediaOwners=new WeakMap();
+        const swfNewFor=swfEnv=>hardenSwfCallable((ctorOrObj,methodName,rawArgs)=>{
           const args=Array.isArray(rawArgs)?rawArgs:[];
           const ctor=(methodName!==undefined&&methodName!==null&&methodName!=='')?__nfSwfGet(ctorOrObj,methodName):ctorOrObj;
           if(typeof ctor==='string'){
             switch(ctor){
+              case 'NetConnection':case 'NetStream':case 'Sound':{
+                // Only expose the legacy media adapters to AVM1 NewObject.
+                const Type=legacyGlobals?.[ctor];
+                if(typeof Type!=='function'||swfEnv.retired)return {};
+                const media=Reflect.construct(Type,toBoundedSwfArgs(args));
+                swfMediaOwners.set(media,swfEnv);
+                return media;
+              }
               case 'Object':return args.length>0&&args[0]!=null&&typeof args[0]==='object'?args[0]:{};
               case 'Array':
                 if(args.length===1&&typeof args[0]==='number')return new Array(Math.min(65536,Math.max(0,args[0]|0)));
@@ -3404,9 +3415,9 @@
           '__nfSwfExtends','__nfSwfSuper','__nfSwfSuperConstruct','__nfSwfInstanceOf',
           '__nfSwfTagInstance','__nfSwfSetClassMeta','__nfSwfSlotMeta','__nfSwfGetSlot','__nfSwfSetSlot',
         ];
-        const swfHelperValues=[
+        const swfHelpersFor=swfEnv=>[
           __nfSwfGet,__nfSwfSet,__nfSwfHas,__nfSwfHasOwn,__nfSwfDelete,__nfSwfKeys,
-          __nfSwfCall,__nfSwfApply,__nfSwfStubFn,__nfSwfFn,__nfSwfNew,
+          __nfSwfCall,__nfSwfApply,__nfSwfStubFn,__nfSwfFn,swfNewFor(swfEnv),
           __nfSwfExtends,__nfSwfSuper,__nfSwfSuperConstruct,__nfSwfInstanceOf,
           __nfSwfTagInstance,__nfSwfSetClassMeta,__nfSwfSlotMeta,__nfSwfGetSlot,__nfSwfSetSlot,
         ];
@@ -3419,6 +3430,7 @@
             const url=/^neoflash-script-\d+\.js$/.test(unit.source_url||'')?unit.source_url.replace('neoflash-', 'neoflash-child-'):'neoflash-child-user-script.js';
             rawFn=new Function(...fullDynamicBindings,'"use strict";\nreturn (function () {\n'+hydrateAsPrelude(unit.code,effPrelude)+'\n}).call(this);\n//# sourceURL='+url);
           }
+          const swfHelperValues=swfHelpersFor(swfEnv);
           const boundSwfGetURL=hardenSwfCallable((owner,url,target,flags)=>withMountResourcePrefix(swfEnv?.resourcePrefix||'',()=>runSwfGetURL(owner,url,target,flags,swfEnv)),null);
           return function(...args){
             const padded=args.length>=dynamicScriptBindings.length?args.slice(0,dynamicScriptBindings.length):[...args,...new Array(dynamicScriptBindings.length-args.length)];
@@ -3477,8 +3489,32 @@
           }
           return false;
         };
+        // A stopped or single-frame SWF still receives clip enterFrame events.
+        // The SWF's frame script advances its own clock on a normal frame change.
+        // Only fill the gap when the clock did not advance during this tick.
+        updateMountedSwfFrames=before=>{
+          for(const clean of mountedByPrefix.values()){
+            const env=clean.swfEnv, vm=env?.avm1;
+            if(!vm)continue;
+            if(before){clean.avm1Tick=vm.tick;continue;}
+            if(clean.avm1Tick!==vm.tick||!vm.tick)continue;
+            withMountResourcePrefix(env.resourcePrefix,()=>{
+              const tick=++vm.tick;
+              vm.flushUnloads();
+              vm.runEnterFrames(tick);
+              vm.flushInitConstruct(tick,clean.root);
+              vm.flushLoadsFor(null);
+            });
+          }
+        };
         const releaseCleanEntry=clean=>{
-          if(!clean)return;
+          if(!clean||clean.swfEnv.retired)return;
+          clean.swfEnv.retired=true;
+          // Bound callbacks outlive the frame script that created the stream.
+          // Retire only media created by this movie, before removing its resources.
+          const owned=media=>swfMediaOwners.get(media)===clean.swfEnv;
+          videoHost?.releaseLegacyMedia?.(owned);
+          audioHost?.releaseLegacyMedia?.(owned);
           netHost?.unregisterResources?.(clean.resourcePaths);
           audioHost?.unregisterResources?.(clean.resourceIds);
           if(typeof project!=='undefined'&&Array.isArray(project?.resources)&&clean.resourceIds?.length){
@@ -3548,7 +3584,19 @@
           getRoot:()=>proxyFor([]),
           getBuiltin:qname=>{try{return program?.type?.(qname);}catch(_){return as3MediaEventsHost?.builtins?.[qname]||as3NetSysHost?.builtins?.[qname]||fte3dHost?.builtins?.[qname]||null;}},
           inspectSwfBytes:bytes=>fte3dHost?fte3dHost.inspectSwfBytes(bytes):null,
-          decodeSwfBundle:bytes=>typeof wasm?.decode_swf_bundle_json==='function'?JSON.parse(wasm.decode_swf_bundle_json(bytes)):null,
+          swfVideoKey:bytes=>wasm?.swf_video_key?.(bytes),
+          decodeSwfBundle:(bytes,previewVideo)=>{
+            if(typeof wasm?.decode_swf_bundle_json!=='function')return null;
+            if(typeof wasm.decode_swf_bundle_with_video_json==='function'){
+              const videos=bundle?.swf_video_proxies;
+              const converted=previewVideo||(videos&&JSON.stringify(videos[wasm.swf_video_key(bytes)]));
+              if(converted){
+                try{return JSON.parse(wasm.decode_swf_bundle_with_video_json(bytes,converted));}
+                catch(error){global.console?.warn?.('Embedded SWF video conversion unavailable',error);}
+              }
+            }
+            return JSON.parse(wasm.decode_swf_bundle_json(bytes));
+          },
           getRootSwfBytes:()=>{
             try{
               const payloadObj={
@@ -3773,6 +3821,7 @@
             if(contentTargetKey)mountedByTargetKey.set(contentTargetKey,cleanEntry);
             record.publishedCleanup=cleanEntry;
             const initReceiver=mut.content_ref?proxyForRef(mut.content_ref):proxyFor([]);
+            cleanEntry.root=initReceiver;
             const childLegacyGlobals=(mountResourcePrefix&&netHost?.scoped&&legacyGlobals)?Object.freeze({...legacyGlobals,LoadVars:netHost.scoped(mountResourcePrefix).LoadVars}):legacyGlobals;
             cleanEntry.legacyGlobals=childLegacyGlobals;
             for(const unit of childBundle.scripts||[]){
@@ -4790,6 +4839,13 @@
       };
       stageHost.broadcastPhase(eventType,targets);
     }
+    function advancePlayerFrame() {
+      updateMountedSwfFrames(true);
+      broadcastFrame();
+      player.tick();
+      dispatchScripts();
+      updateMountedSwfFrames(false);
+    }
     function broadcastFrame() {
       if(hasLifecycleApi){
         syncResetGeneration();
@@ -5128,7 +5184,13 @@
         if(owner==='text')return [...common,'text','html','htmlText','variable','selectable','type','multiline','wordWrap','border','background','textColor','borderColor','backgroundColor','scroll','maxscroll','hscroll','maxhscroll','bottomScroll','length','textWidth','textHeight','tabEnabled','tabIndex','menu','onChanged','onScroller','onSetFocus','onKillFocus'];
         return common;
       };
-      references.set(proxy,{path:path?[...path]:null,objectRef,key,lifetime,nativeHas,as2TimelineRef,nativeKeys:()=>[...Object.keys(methods),...Object.keys(propertyMap),'onEnterFrame','onPress','onRelease','onReleaseOutside','onRollOver','onRollOut','onDragOver','onDragOut','_root','_parent','_visible','_currentframe','_totalframes',...ownerNativeKeys()],customKeys:()=>Object.keys(custom)});
+      // AVM1 component methods can shadow MovieClip and event-dispatcher methods.
+      // Keep native AS3 lookups unchanged for callers outside the loaded SWF.
+      function swfMethod(name){
+        const fn=custom[name];
+        return typeof fn==='function'&&Object.hasOwn(custom,name)?fn:undefined;
+      }
+      references.set(proxy,{swfMethod,path:path?[...path]:null,objectRef,key,lifetime,nativeHas,as2TimelineRef,nativeKeys:()=>[...Object.keys(methods),...Object.keys(propertyMap),'onEnterFrame','onPress','onRelease','onReleaseOutside','onRollOver','onRollOut','onDragOver','onDragOut','_root','_parent','_visible','_currentframe','_totalframes',...ownerNativeKeys()],customKeys:()=>Object.keys(custom)});
       if(display)Object.assign(methods,display.methods(proxy));
       if(eventHub)Object.assign(methods,eventHub.methods(proxy));
       if(methods.dispatchEvent&&fte3dHost?.forwardTextLineEvent){
@@ -6032,9 +6094,7 @@
               }
               lastTickNow = now;
               advanced = true;
-              broadcastFrame();
-              player.tick();
-              dispatchScripts();
+              advancePlayerFrame();
             }
             // Avoid a runaway catch-up after a suspended browser tab.
             if (ticks >= 12) accumulated = 0;

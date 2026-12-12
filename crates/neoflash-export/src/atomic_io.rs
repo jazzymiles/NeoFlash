@@ -94,7 +94,9 @@ pub(crate) fn previous_package_files(output_dir: &Path) -> Result<Vec<String>, E
     if let Some(marker_files) = read_neoflash_marker_files(output_dir) {
         return Ok(marker_files);
     }
-    if is_neoflash_native_banner_dir(output_dir)? {
+    if standalone::is_owned(&output_dir.join("index.html"))
+        || is_neoflash_native_banner_dir(output_dir)?
+    {
         return Ok(vec!["index.html".to_owned()]);
     }
     Err(ExportError::Destination(output_dir.display().to_string()))
@@ -117,6 +119,17 @@ pub(crate) fn write_package(
     kind: &str,
 ) -> Result<PathBuf, ExportError> {
     validate_package_file_names(files)?;
+    let single = standalone::is_single(files);
+    if single && standalone::is_html_file_path(output_dir) {
+        if fs::symlink_metadata(output_dir).is_ok() && !standalone::is_owned(output_dir) {
+            return Err(ExportError::Destination(output_dir.display().to_string()));
+        }
+        if let Some(parent) = output_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        atomic_write(output_dir, &files[0].1)?;
+        return Ok(output_dir.to_owned());
+    }
     let previous_files = previous_package_files(output_dir)?;
     // Verify that every planned destination (and any existing non-directory prefix component) is
     // owned by the previous NeoFlash package manifest so user-authored files beside a module-only
@@ -172,9 +185,11 @@ pub(crate) fn write_package(
             let temp = reserve_temp_file(&target, bytes)?;
             staged.push((temp, target));
         }
-        let marker_target = output_dir.join(MARKER);
-        let marker_temp = reserve_temp_file(&marker_target, &marker)?;
-        staged.push((marker_temp, marker_target));
+        if !single {
+            let marker_target = output_dir.join(MARKER);
+            let marker_temp = reserve_temp_file(&marker_target, &marker)?;
+            staged.push((marker_temp, marker_target));
+        }
         let last_target = output_dir.join(&last.0);
         let last_temp = reserve_temp_file(&last_target, &last.1)?;
         staged.push((last_temp, last_target));
@@ -195,6 +210,9 @@ pub(crate) fn write_package(
         return Err(ExportError::Io(err));
     }
     cleanup_stale_package_files(output_dir, &previous_files, &current_names);
+    if single && read_neoflash_marker_files(output_dir).is_some() {
+        fs::remove_file(output_dir.join(MARKER))?;
+    }
     Ok(output_dir.join(&last.0))
 }
 

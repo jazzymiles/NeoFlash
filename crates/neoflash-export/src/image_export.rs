@@ -43,6 +43,33 @@ pub enum ImageExportFormat {
 }
 
 impl ImageExportFormat {
+    /// Keep CLI collision checks, batch rollback and writing on exactly the
+    /// same path. A directory can have dots in its name.
+    pub fn sequence_target(path: &Path, explicit: Option<Self>) -> Result<(Self, PathBuf), String> {
+        let directory = path.is_dir() || (!path.is_file() && path.extension().is_none());
+        let format = match explicit {
+            Some(format) => format,
+            None if directory || path.extension().is_none() => Self::Png,
+            None => {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                Self::ALL_FORMATS
+                    .into_iter()
+                    .find(|f| ext.eq_ignore_ascii_case(f.extension())
+                        || *f == Self::Jpeg && ext.eq_ignore_ascii_case("jpeg"))
+                    .ok_or_else(|| format!("Unsupported sequence extension '{ext}'. Use png, jpg, webp, gif, bmp, svg, ai, pdf or psd."))?
+            }
+        };
+        let output = if directory {
+            path.join(format!("frame.{}", format.extension()))
+        } else {
+            path.to_owned()
+        };
+        Ok((format, output))
+    }
+
     /// The five locked `DL-04` dialog tabs (`PNG`, `SVG`, `PSD`, `AI`, `PDF`).
     pub const ALL: [Self; 5] = [Self::Png, Self::Svg, Self::Psd, Self::Ai, Self::Pdf];
 
@@ -3032,6 +3059,11 @@ where
     project
         .validate()
         .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
+    if let Some(id) = &options.symbol_id
+        && project.symbol(id).is_none()
+    {
+        return Err(ExportError::MissingRootSymbol(id.clone()));
+    }
 
     let (width, height) = options.resolved_dimensions(project);
     let (start_frame, end_frame) = options

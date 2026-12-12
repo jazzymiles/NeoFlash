@@ -31,7 +31,6 @@ pub(crate) struct PublishSettingsDraft {
     pub(crate) selected_target: PublishTarget,
     /// Keep the URL while trying another level. Only Shared serializes it.
     runtime_url: String,
-    swf_password: swf::PasswordDraft,
     error: Option<String>,
     pub(crate) custom_profiles: Vec<PublishProfile>,
     pub(crate) active_custom_profile_id: Option<String>,
@@ -63,7 +62,6 @@ impl PublishSettingsDraft {
             settings,
             selected_target,
             runtime_url,
-            swf_password: Default::default(),
             error: None,
             custom_profiles: Vec::new(),
             active_custom_profile_id: None,
@@ -130,6 +128,7 @@ impl PublishSettingsDraft {
         {
             let mut profile = found.clone();
             profile.options = self.settings.options.clone();
+            profile.single_file = self.settings.single_file;
             profile.criteo_max_zip_kib = self.criteo_max_zip_kib();
             profile.delivery_route = self.current_delivery_route(found.delivery_route);
             if profile.effective_delivery_route()
@@ -155,6 +154,7 @@ impl PublishSettingsDraft {
             criteo_max_zip_kib: self.criteo_max_zip_kib(),
             delivery_route: self.current_delivery_route(None),
             html_template: None,
+            single_file: self.settings.single_file,
             network_profile: NetworkSimulationProfile {
                 preset: self.network_preset,
                 delayed_assets: Vec::new(),
@@ -177,7 +177,6 @@ impl PublishSettingsDraft {
     }
 
     fn validate_for_commit(&mut self) -> Result<(), String> {
-        self.swf_password.apply(&mut self.settings.swf_movie)?;
         self.settings.sanitize();
         self.sync_active_custom_profile();
         if let Some(err) = self.url_error() {
@@ -341,6 +340,9 @@ impl PublishSettingsDraft {
 
     fn select_level(&mut self, index: usize) {
         self.settings.options.size = SizeLevel::all(&self.runtime_url)[index].clone();
+        if matches!(self.settings.options.size, SizeLevel::Shared(_)) {
+            self.settings.single_file = false;
+        }
         self.settings.options.fonts = FontExportPolicy::Embed;
         self.settings.options.audio = AudioExportPolicy::Original;
         self.error = None;
@@ -477,8 +479,10 @@ fn restore_criteo_preferences(settings: &mut PublishPrefs, profile: &PublishProf
 fn apply_publish_profile_to_prefs(settings: &mut PublishPrefs, profile: &PublishProfile) {
     restore_criteo_preferences(settings, profile);
     settings.options = profile.options.clone();
+    settings.single_file = profile.single_file;
     settings.render_mode = profile.render_mode;
-    if profile.html_template.is_some()
+    if profile.single_file
+        || profile.html_template.is_some()
         || matches!(
             settings.profile,
             PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
@@ -600,6 +604,10 @@ impl Editor {
         draft.profiles_dirty = false;
     }
 
+    pub(crate) fn active_html_wrapper(&self) -> Option<String> {
+        active_document_profile(&self.project).and_then(|profile| profile.html_template)
+    }
+
     /// File > Publish and publish-on-save resolve the same document override as the dialog.
     pub(crate) fn effective_publish_preferences(&self) -> PublishPrefs {
         let mut settings = self.workspace.publish.clone();
@@ -619,6 +627,7 @@ impl Editor {
             settings.profile = self.workspace.publish.profile;
             settings.criteo_max_zip_kib = self.workspace.publish.criteo_max_zip_kib;
         }
+        settings.html_asset_root = None;
         self.workspace.publish = settings;
     }
 
@@ -831,10 +840,10 @@ impl Editor {
             if criteo {
                 ui.disable();
             }
-            ui.add(c::Checkbox::new(
-                &mut draft.settings.html_wrapper,
-                "Include HTML wrapper",
-            ));
+            ui.add_enabled(
+                !draft.settings.single_file,
+                c::Checkbox::new(&mut draft.settings.html_wrapper, "Include HTML wrapper"),
+            );
             c::Select::new(
                 ui.id().with("publish-settings-template"),
                 if criteo {
@@ -861,6 +870,47 @@ impl Editor {
             });
         });
 
+        if !criteo && draft.settings.profile != PublishProfilePreset::WebBannerNative {
+            form_row(ui, "", |ui| {
+                if ui
+                    .add(c::Checkbox::new(
+                        &mut draft.settings.single_file,
+                        "Single HTML file",
+                    ))
+                    .changed()
+                    && draft.settings.single_file
+                {
+                    draft.settings.html_wrapper = true;
+                    if matches!(draft.settings.options.size, SizeLevel::Shared(_)) {
+                        draft.settings.options.size = SizeLevel::Balanced;
+                    }
+                }
+                let root = &mut draft.settings.html_asset_root;
+                let tip = root.as_deref().map_or_else(
+                    || {
+                        "Include media and data from a folder and its subfolders for this publish"
+                            .to_owned()
+                    },
+                    |path| path.display().to_string(),
+                );
+                if ui
+                    .add(c::Button::ghost("Local assets…"))
+                    .on_hover_text(tip)
+                    .clicked()
+                    && let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Include media and data files from this folder and subfolders")
+                        .pick_folder()
+                {
+                    *root = Some(folder);
+                }
+                if ui
+                    .add_enabled(root.is_some(), c::Button::ghost("Clear"))
+                    .clicked()
+                {
+                    *root = None;
+                }
+            });
+        }
         group_caption(ui, "Runtime");
         if criteo || draft.settings.profile == PublishProfilePreset::WebBannerNative {
             let (field_label, minimum, unit, hint) = if criteo {
@@ -1375,31 +1425,6 @@ impl Editor {
                                 &Self::runtime_dir(),
                                 &draft.settings,
                             );
-                            if ok
-                                && draft.settings.html_wrapper
-                                && draft.settings.criteo_zip_budget().is_none()
-                                && draft.settings.profile != PublishProfilePreset::WebBannerNative
-                                && let Some(wrapper) = draft.to_publish_profile().html_template
-                                && let Ok(options) = draft.settings.export_options(&self.project)
-                            {
-                                let resolved_project = self
-                                    .project_with_hydrated_includes()
-                                    .with_resolved_script_language()
-                                    .into_owned();
-                                if let Err(err) =
-                                    neoflash_export::export_project_with_config_and_wrapper(
-                                        &resolved_project,
-                                        output,
-                                        &Self::runtime_dir(),
-                                        &options,
-                                        &draft.settings.publish_html_config(),
-                                        Some(&wrapper),
-                                    )
-                                {
-                                    self.status = format!("Publish failed: {err}");
-                                    ok = false;
-                                }
-                            }
                         }
                         if ok && publish_desktop {
                             ok &= self.publish_desktop_app_with_settings(

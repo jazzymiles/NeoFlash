@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod structure;
+
 fn as3_spec_extends_target(
     spec: &AbcClassSpec,
     known: &BTreeMap<String, AbcClassSpec>,
@@ -366,6 +368,10 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         SwfPublishProfile::FlashPlayer10Avm2 => FlaTargetProfile::FlashCS6,
     };
     let mut report = FlaCompatibilityReport::new(equivalent_fla_profile);
+    structure::check(project, &mut report);
+    if report.has_blocking() {
+        return report;
+    }
     let published_project_cow = crate::strip_skipped_foreign_scripts(project);
 
     // 1. Document settings & scenes
@@ -401,6 +407,17 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             format!(
                 "LZMA (ZWS) compression requires SWF version 13 or later (Flash Player 11.4+), which is incompatible with {:?} (SWF version {}). Choose Deflate (CWS), Uncompressed (FWS), or set swf_version_override >= 13.",
                 options.profile, effective_swf_version
+            ),
+        );
+    } else if !(1..=65535).contains(&project.width) || !(1..=65535).contains(&project.height) {
+        report.push(
+            "swf_stage_size_limit",
+            FlaCompatibilityCategory::DocumentSettings,
+            FlaCompatibilityStatus::Blocking,
+            "project.stage",
+            format!(
+                "Set stage width and height between 1 and 65535 pixels (got {} × {}).",
+                project.width, project.height
             ),
         );
     } else {
@@ -459,20 +476,9 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     let root_has_timeline = flattened_project
         .symbol(&flattened_project.root)
         .is_some_and(|root| {
-            if root.timeline.frame_count > u32::from(u16::MAX) {
-                report.push(
-                    "swf_flattened_scene_frame_limit",
-                    FlaCompatibilityCategory::Scenes,
-                    FlaCompatibilityStatus::Blocking,
-                    "project.scenes",
-                    format!(
-                        "Flattened scenes need {} frames; SWF declares at most {} frames.",
-                        root.timeline.frame_count,
-                        u16::MAX
-                    ),
-                );
-            }
-            if let Err(issue) = avm2_events::check_layout(&root.timeline, options) {
+            if project.scenes.len() > 1
+                && let Err(issue) = avm2_events::check_layout(&root.timeline, options)
+            {
                 push_swf_layout_issue(&mut report, "project.scenes".to_owned(), true, issue);
             }
             root.timeline.frame_count > 1
@@ -590,7 +596,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         }
     }
     let mut converted_pcm_bytes = 0u64;
-    let mut pcm_sounds = BTreeSet::new();
+    let mut sound_info = BTreeMap::new();
     for (resource_id, usage) in used_sounds {
         let location = format!("resource:{resource_id}");
         let Some(resource) = project.resource(&resource_id) else {
@@ -621,7 +627,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             );
             continue;
         }
-        let Ok(raw) = resource.decoded_bytes() else {
+        let Ok(raw) = resource.decoded_slice() else {
             report.push(
                 "swf_sound_data_invalid",
                 FlaCompatibilityCategory::MediaAndSound,
@@ -636,26 +642,35 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         };
         audio_settings::preflight(&mut report, &usage, &options.movie, &location, strict);
         let all_transcoded = audio_settings::all_transcoded(&usage, &options.movie);
-        let analyzed = if all_transcoded {
-            audio_settings::inspect_source(&resource.media_type, &raw, true, |_| {})
+        let mut mp3_frames = Vec::new();
+        let analyzed = if usage.stream && options.movie.audio_stream == SwfAudioEncoding::Original {
+            audio_settings::inspect_source(&resource.media_type, raw, false, |frame| {
+                mp3_frames.push(frame)
+            })
+        } else if all_transcoded {
+            audio_settings::inspect_source(&resource.media_type, raw, true, |_| {})
         } else {
-            analyze_swf_sound_resource(&resource.media_type, &raw)
+            analyze_swf_sound_resource(&resource.media_type, raw)
         };
         match analyzed {
             Ok(info) => {
-                if !info.mp3 {
-                    pcm_sounds.insert(resource_id.clone());
-                } else if usage.stream && options.movie.audio_stream != SwfAudioEncoding::Original {
+                sound_info.insert(resource_id.clone(), (info, mp3_frames));
+                let decode_stream = usage.stream && options.movie.audio_stream != SwfAudioEncoding::Original;
+                let decode_event = usage.event && options.movie.audio_event != SwfAudioEncoding::Original;
+                if info.mp3 && (decode_stream || decode_event) {
                     // Decoded streams stay live together until all timelines
                     // are built. Event-only audio can be released immediately.
-                    converted_pcm_bytes = converted_pcm_bytes.saturating_add(audio_settings::decoded_mp3_bytes(&info));
-                    if converted_pcm_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
+                    let decoded = audio_settings::decoded_mp3_bytes(&info);
+                    if decode_stream {
+                        converted_pcm_bytes = converted_pcm_bytes.saturating_add(decoded);
+                    }
+                    if decoded.max(converted_pcm_bytes) > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
                         report.push(
                             "swf_sound_mp3_decode_limit",
                             FlaCompatibilityCategory::MediaAndSound,
                             FlaCompatibilityStatus::Blocking,
                             location,
-                            "Decoded stream audio exceeds the 64 MiB SWF media budget. Shorten the sounds or select Original.",
+                            "Decoded MP3 audio exceeds the 64 MiB SWF media budget. Shorten the sounds or select Original.",
                         );
                         continue;
                     }
@@ -716,6 +731,9 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
 
     // Track script languages for mixed-VM detection & SymbolClass/linkage uniqueness
     for (loc, msg, skipped) in crate::foreign_script_policy_entries(project) {
+        if options.scriptless_mode && !skipped {
+            continue;
+        }
         report.push(
             if skipped {
                 "swf_skipped_foreign_script"
@@ -726,7 +744,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             if skipped {
                 FlaCompatibilityStatus::Omitted
             } else {
-                FlaCompatibilityStatus::Approximated
+                FlaCompatibilityStatus::Converted
             },
             loc,
             msg,
@@ -751,6 +769,16 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     // 2. Inspect external sources first so class definitions are available for document/symbol validation
     for (idx, src) in project.sources.iter().enumerate() {
         let loc = format!("sources[{idx}]:{}", src.path);
+        if options.scriptless_mode && src.language.is_actionscript() {
+            report.push(
+                "swf_source_omitted",
+                FlaCompatibilityCategory::Scripts,
+                FlaCompatibilityStatus::Omitted,
+                loc,
+                format!("Visuals Only omits source '{}'.", src.path),
+            );
+            continue;
+        }
         match src.language {
             ScriptLanguage::JavaScript | ScriptLanguage::TypeScript => {
                 report.push(
@@ -1045,22 +1073,11 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
 
     // 3. Inspect symbols, timelines, elements, tweens, and scripts
     let font_issues = check_project_font3_support(project, options);
+    let mut outline_fonts = SwfOutlineFonts::default();
+    let mut scene_stream_bytes = 0u64;
     for sym in &project.symbols {
         let sym_loc = format!("symbol:{}", sym.name);
         video::preflight_component(project, sym, options, &mut report, &sym_loc);
-        if sym.timeline.frame_count > u32::from(u16::MAX) {
-            report.push(
-                "swf_timeline_frame_limit",
-                FlaCompatibilityCategory::AnimationAndRigging,
-                FlaCompatibilityStatus::Blocking,
-                sym_loc.clone(),
-                format!(
-                    "Timeline has {} frames; SWF declares at most {} frames without truncation.",
-                    sym.timeline.frame_count,
-                    u16::MAX
-                ),
-            );
-        }
         if let Err(issue) = avm2_events::check_layout(&sym.timeline, options) {
             push_swf_layout_issue(&mut report, sym_loc.clone(), false, issue);
         }
@@ -1392,6 +1409,13 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         }
 
         let mut timeline_stream_occupied: HashSet<u32> = HashSet::new();
+        // Scenes are written to one root timeline and share its budget.
+        let mut local_stream_bytes = 0u64;
+        let stream_bytes = if project.scenes.contains(&sym.id) {
+            &mut scene_stream_bytes
+        } else {
+            &mut local_stream_bytes
+        };
         let sym_total_frames = sym.timeline.frame_count.max(1);
         for layer in &sym.timeline.layers {
             let bake_video = crate::video_frames::bakeable(project, layer);
@@ -1399,7 +1423,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             let layer_has_authored_content = layer
                 .keyframes
                 .iter()
-                .any(|k| !k.elements.is_empty() || k.sound.is_some() || !k.label.is_empty());
+                .any(|k| !k.elements.is_empty() || k.sound.is_some());
             if !layer.visible {
                 if layer_has_authored_content {
                     report.push(
@@ -1408,7 +1432,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         FlaCompatibilityStatus::Omitted,
                         layer_loc.clone(),
                         format!(
-                            "Hidden layer '{}' is excluded from published SWF output.",
+                            "Artwork and sounds on hidden layer '{}' are excluded from published SWF output.",
                             layer.name
                         ),
                     );
@@ -1423,7 +1447,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         FlaCompatibilityStatus::Omitted,
                         layer_loc.clone(),
                         format!(
-                            "Guide layer '{}' graphics are omitted from SWF (motion guide paths remain baked into guided tweens).",
+                            "Guide layer '{}' graphics and sounds are omitted from SWF (motion guide paths remain baked into guided tweens).",
                             layer.name
                         ),
                     );
@@ -1583,19 +1607,39 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                     }
                 }
                 if let Some(snd) = &kf.sound {
-                    if snd.in_point.is_some_and(|t| !t.is_finite() || t < 0.0)
-                        || snd.out_point.is_some_and(|t| !t.is_finite() || t < 0.0)
+                    if snd
+                        .in_point
+                        .into_iter()
+                        .chain(snd.out_point)
+                        .any(|t| !(0.0..=FrameSound::MAX_SOUND_TRIM_SECONDS).contains(&t))
+                        || snd
+                            .out_point
+                            .is_some_and(|t| t <= snd.in_point.unwrap_or(0.0))
                     {
                         report.push(
                             "swf_sound_trim_invalid",
                             FlaCompatibilityCategory::MediaAndSound,
                             FlaCompatibilityStatus::Blocking,
                             kf_loc.clone(),
-                            "Frame sound trim in/out points must be finite non-negative seconds."
-                                .to_owned(),
+                            format!("Sound trim points must be in 0..={} seconds, with the end later than the start.", FrameSound::MAX_SOUND_TRIM_SECONDS),
                         );
                     }
-                    if snd.sync == SoundSync::Stream {
+                    if !(1..=FrameSound::MAX_LOOPS).contains(&snd.loops) {
+                        report.push(
+                            "swf_sound_loops_invalid",
+                            FlaCompatibilityCategory::MediaAndSound,
+                            FlaCompatibilityStatus::Blocking,
+                            &kf_loc,
+                            format!("Set sound repeats between 1 and {}.", FrameSound::MAX_LOOPS),
+                        );
+                    }
+                    if snd.sync == SoundSync::Stream && sym.kind == SymbolKind::Button {
+                        report.push("swf_button_stream_unsupported", FlaCompatibilityCategory::MediaAndSound,
+                            FlaCompatibilityStatus::Blocking, &kf_loc,
+                            "A button state cannot contain streaming sound. Choose Event or move the sound to a MovieClip timeline.");
+                    } else if snd.sync == SoundSync::Stream
+                        && let Some((info, mp3_frames)) = sound_info.get(&snd.resource)
+                    {
                         let eff_end = layer
                             .properties
                             .end_frame
@@ -1605,9 +1649,22 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             .iter()
                             .find(|nk| nk.sound.is_some())
                             .map_or(eff_end, |nk| nk.frame.min(eff_end));
+                        let encoding = options.movie.audio_stream;
+                        let extent = StreamExtent::new(
+                            snd,
+                            info,
+                            span_end.saturating_sub(kf.frame),
+                            project.fps,
+                            encoding,
+                        );
+                        let span_end = kf.frame + extent.frames;
                         let overlaps =
                             (kf.frame..span_end).any(|f| timeline_stream_occupied.contains(&f));
-                        if overlaps {
+                        if extent.frames == 0 {
+                            report.push("swf_stream_trim_empty", FlaCompatibilityCategory::MediaAndSound,
+                                FlaCompatibilityStatus::Blocking, &kf_loc,
+                                "The stream has no playable samples. Move the trim range inside the sound and its layer exposure.");
+                        } else if overlaps {
                             report.push(
                                 "swf_overlapping_stream_sounds_approximated",
                                 FlaCompatibilityCategory::MediaAndSound,
@@ -1617,8 +1674,13 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                                     .to_owned(),
                             );
                         } else {
-                            for f in kf.frame..span_end {
-                                timeline_stream_occupied.insert(f);
+                            timeline_stream_occupied.extend(kf.frame..span_end);
+                            *stream_bytes =
+                                stream_bytes.saturating_add(extent.media_bytes(mp3_frames));
+                            if *stream_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
+                                report.push(if mp3_frames.is_empty() { "swf_stream_pcm_limit" } else { "swf_stream_mp3_limit" }, FlaCompatibilityCategory::MediaAndSound,
+                                    FlaCompatibilityStatus::Blocking, &kf_loc,
+                                    "Audio streams on this timeline exceed 64 MiB. Shorten spans or reduce repeats.");
                             }
                             let (status, message) = if options.movie.audio_stream
                                 != SwfAudioEncoding::Original
@@ -1627,9 +1689,14 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                                     FlaCompatibilityStatus::Converted,
                                     "Stream trim, repeats and volume are rendered before encoding MP3 SoundStreamBlocks.",
                                 )
-                            } else if pcm_sounds.contains(&snd.resource)
-                                && sound::mixes_envelope(snd)
+                            } else if info.mp3
+                                && (extent.packet_rounding || sound::mixes_envelope(snd))
                             {
+                                (
+                                    FlaCompatibilityStatus::Approximated,
+                                    "Original MP3 stream blocks preserve whole packets only, without volume envelopes. Select MP3 encoding to render volume and trim points.",
+                                )
+                            } else if !info.mp3 && sound::mixes_envelope(snd) {
                                 (
                                     FlaCompatibilityStatus::Converted,
                                     "The volume envelope is applied to stereo PCM samples in each SoundStreamBlock.",
@@ -1653,18 +1720,23 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                 if let Some(easing) = &kf.tween {
                     match kf.tween_kind {
                         TweenKind::Motion => {
-                            report.push(
-                                "swf_motion_tween_baked",
-                                FlaCompatibilityCategory::AnimationAndRigging,
-                                if options.bake_unsupported_tweens {
-                                    FlaCompatibilityStatus::Baked
-                                } else {
-                                    FlaCompatibilityStatus::Approximated
-                                },
-                                kf_loc.clone(),
-                                "Motion tween span evaluated into frame-by-frame SWF display-list placements."
-                                    .to_owned(),
-                            );
+                            if !options.bake_unsupported_tweens {
+                                report.push(
+                                    "swf_motion_tween_requires_baking",
+                                    FlaCompatibilityCategory::AnimationAndRigging,
+                                    FlaCompatibilityStatus::Blocking,
+                                    &kf_loc,
+                                    "Enable baking or convert the motion tween to keyframes before SWF publication.",
+                                );
+                            } else {
+                                report.push(
+                                    "swf_motion_tween_baked",
+                                    FlaCompatibilityCategory::AnimationAndRigging,
+                                    FlaCompatibilityStatus::Baked,
+                                    &kf_loc,
+                                    "Motion tween span evaluated into frame-by-frame SWF display-list placements.",
+                                );
+                            }
                         }
                         TweenKind::Shape => {
                             let can_morph = layer
@@ -1674,6 +1746,8 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             report.push(
                                 if can_morph {
                                     "swf_define_morph_shape"
+                                } else if !options.bake_unsupported_tweens {
+                                    "swf_shape_tween_requires_baking"
                                 } else {
                                     "swf_shape_tween_baked"
                                 },
@@ -1683,12 +1757,14 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                                 } else if options.bake_unsupported_tweens {
                                     FlaCompatibilityStatus::Baked
                                 } else {
-                                    FlaCompatibilityStatus::Approximated
+                                    FlaCompatibilityStatus::Blocking
                                 },
                                 kf_loc.clone(),
                                 if can_morph {
                                     "Shape tween compiled into DefineMorphShape / DefineMorphShape2 (tags 46/84) with per-frame ratio."
                                         .to_owned()
+                                } else if !options.bake_unsupported_tweens {
+                                    "This shape tween cannot use a native SWF morph. Enable baking or convert the span to keyframes.".to_owned()
                                 } else {
                                     "Shape tween sampled into separate shapes for each frame to preserve its geometry, paint and timing."
                                         .to_owned()
@@ -1895,6 +1971,28 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         );
                     }
                     for filter in active_filters {
+                        // Core encodes runtime-only filters in tagged
+                        // Convolution records. They are never SWF kernels.
+                        if filter.as_shader().is_some() || filter.as_displacement().is_some() {
+                            report.push(
+                                "swf_runtime_filter_unsupported",
+                                FlaCompatibilityCategory::FiltersAndBlends,
+                                FlaCompatibilityStatus::Blocking,
+                                &el_loc,
+                                "SWF placement filters cannot store Shader or Displacement Map. Disable the filter or rasterize its result.",
+                            );
+                            continue;
+                        }
+                        if let Err(error) = filter.validate() {
+                            report.push(
+                                "swf_invalid_filter",
+                                FlaCompatibilityCategory::FiltersAndBlends,
+                                FlaCompatibilityStatus::Blocking,
+                                &el_loc,
+                                format!("Cannot encode this SWF filter. {error}"),
+                            );
+                            continue;
+                        }
                         let grad_stops = match filter {
                             FilterSpec::GradientGlow {
                                 colors,
@@ -1926,7 +2024,39 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         }
                     }
 
+                    if el.name.contains('\0') {
+                        report.push(
+                            "swf_invalid_instance_name",
+                            FlaCompatibilityCategory::SymbolsAndLibrary,
+                            FlaCompatibilityStatus::Blocking,
+                            &el_loc,
+                            "Remove NUL characters from this SWF instance name.",
+                        );
+                    }
+                    let matrix = transform_matrix(el.transform);
+                    if matrix.iter().enumerate().any(|(i, v)| {
+                        let encoded = (v * if i < 4 { 65536.0 } else { 20.0 }).round();
+                        !(-1_073_741_824. ..=1_073_741_823.).contains(&encoded)
+                    }) {
+                        report.push(
+                            "swf_placement_transform",
+                            FlaCompatibilityCategory::AnimationAndRigging,
+                            FlaCompatibilityStatus::Blocking,
+                            &el_loc,
+                            "Reduce the placement translation or scale to fit a 31-bit SWF MATRIX.",
+                        );
+                    }
                     match &el.kind {
+                        ElementKind::Bitmap { width, height, .. }
+                            if *width == 0
+                                || *height == 0
+                                || *width > neoflash_core::MAX_BITMAP_DIMENSION
+                                || *height > neoflash_core::MAX_BITMAP_DIMENSION =>
+                        {
+                            report.push("swf_bitmap_dimensions", FlaCompatibilityCategory::MediaAndSound,
+                                FlaCompatibilityStatus::Blocking, &el_loc,
+                                format!("Set bitmap dimensions in 1..={} pixels and resize the instance with its transform.", neoflash_core::MAX_BITMAP_DIMENSION));
+                        }
                         ElementKind::Video { width, height } if kf.video.is_none() => {
                             if let Err(message) = video::dimensions(*width, *height) {
                                 report.push(
@@ -1995,8 +2125,11 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                                         FlaCompatibilityStatus::Approximated
                                     },
                                     el_loc.clone(),
-                                    "Variable-width stroke expanded into closed filled contour for SWF."
-                                        .to_owned(),
+                                    if options.expand_variable_width_strokes {
+                                        "Variable-width stroke expanded into a closed filled contour for SWF."
+                                    } else {
+                                        "The stroke uses a constant width. Enable variable-width stroke expansion to preserve the profile."
+                                    },
                                 );
                             }
                         }
@@ -2011,12 +2144,29 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                                         FlaCompatibilityStatus::Approximated
                                     },
                                     el_loc.clone(),
-                                    "Variable-width stroke expanded into closed filled contour for SWF."
-                                        .to_owned(),
+                                    if options.expand_variable_width_strokes {
+                                        "Variable-width stroke expanded into a closed filled contour for SWF."
+                                    } else {
+                                        "The stroke uses a constant width. Enable variable-width stroke expansion to preserve the profile."
+                                    },
                                 );
                             }
                         }
                         ElementKind::TextBox { .. } | ElementKind::Text { .. } => {
+                            if prepared_opt.is_none()
+                                && text::outline(el, options)
+                                && let Err(error) =
+                                    swf_text_outline(project, el, &mut outline_fonts)
+                            {
+                                report.push(
+                                    "swf_text_outline_failed",
+                                    FlaCompatibilityCategory::TextAndFonts,
+                                    FlaCompatibilityStatus::Blocking,
+                                    &el_loc,
+                                    format!("Cannot outline this field. {error}"),
+                                );
+                                continue;
+                            }
                             text::preflight(
                                 el,
                                 options,
@@ -2058,7 +2208,30 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         );
     }
 
+    outline_fonts.report_substitutions(&mut report);
+    if strict {
+        enforce_strict(&mut report);
+    }
+    if report.can_proceed() {
+        companions::check(project, options, strict, &mut report);
+    }
     report
+}
+
+/// Approximations and explicit lossy encoders are never exact. Intentional
+/// exclusions (hidden layers, Visuals Only) are independent publish choices.
+pub(super) fn enforce_strict(report: &mut FlaCompatibilityReport) {
+    for item in &mut report.items {
+        if item.disposition == FlaCompatibilityStatus::Approximated
+            || matches!(
+                item.code.as_str(),
+                "swf_bitmap_jpeg_reencoded" | "swf_video_bitmap_frames"
+            )
+        {
+            item.disposition = FlaCompatibilityStatus::Blocking;
+            item.message.push_str(" Strict SWF export disallows this approximation. Adjust the content or disable strict mode.");
+        }
+    }
 }
 
 fn strip_script_comments(src: &str) -> String {

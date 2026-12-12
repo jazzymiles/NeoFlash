@@ -321,6 +321,38 @@ test('AS3 navigateToURL and URLRequest handle web links, window targets, POST va
   assert.throws(() => net.navigateToURL(new net.URLRequest('javascript:alert(1)')), /HTTP\(S\)/);
 });
 
+test('local files load lazily offline, while getURL blocks each unsafe scheme once per player',async()=>{
+  const warnings=[], navigations=[];
+  const files={'data/кино.xml':Buffer.from('<movie/>').toString('base64'),'music.mp3':'AQID'};
+  const create=()=>require('../net.js').create({
+    events:require('../events.js'),binary:require('../byte-array.js').create(),localFiles:files,
+    resourceAliases:{'old.flv':'local/movie.mp4'},baseURL:'file:///moved/movie.html',navigate:v=>navigations.push(v),
+    fetch:()=>assert.fail('unexpected network request'),
+  });
+  const net=create();
+  const bytes=await new Promise((resolve,reject)=>net.loadBytes(new net.URLRequest('./data/'+encodeURIComponent('кино')+'.xml?v=1'),{
+    onComplete:resolve,onEvent:event=>{if(event.type==='ioError')reject(new Error(event.text));},
+  }));
+  assert.equal(Buffer.from(bytes).toString(),'<movie/>');
+  files['local/movie.mp4']='AQID';
+  assert.equal(net.mediaSource('old.flv?v=2').mediaType,'video/mp4');
+  const media=net.mediaSource('music.mp3');
+  assert.equal(media.mediaType,'audio/mpeg');
+  assert.deepEqual([...media.bytes],[1,2,3]);
+  assert.throws(()=>net.mediaSource('../music.mp3'),/traverse/);
+  const old=console.warn;
+  try {
+    console.warn=(...args)=>warnings.push(args.join(' '));
+    net.getURL(null,'JAVA\nscript:secret()');
+    net.getURL(null,'javascript:anotherSecret()');
+    net.getURL(null,'file:///secret');
+    create().getURL(null,'javascript:secret()');
+  } finally {console.warn=old;}
+  assert.equal(navigations.length,0);
+  assert.equal(warnings.length,3);
+  assert.ok(warnings.every(w=>!w.toLowerCase().includes('secret')));
+});
+
 test('NeoFlashAudio timeline honors in_point and out_point trim windows and loop bounds', async () => {
   // Two seconds of 16-bit mono 8 kHz WAV matches the decoder's buffer below.
   const wav = Buffer.alloc(44 + 32000);

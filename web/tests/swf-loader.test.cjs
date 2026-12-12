@@ -1943,6 +1943,12 @@ test('T-451 adversarial sandbox: child SWFs isolate Math, Object.registerClass, 
     const initClipAct = Buffer.concat([pushStr('this'), Buffer.from([0x1c]), pushStr('seq'), pushStr('I'), Buffer.from([0x4f, 0x00])]);
     const constructClipAct = Buffer.concat([appendSeqCode('C'), Buffer.from([0x00])]);
     const loadClipAct = Buffer.concat([appendSeqCode('L'), Buffer.from([0x00])]);
+    // A one-frame SWF can own a video control with its own event API.
+    // The host dispatcher must not consume this AVM1 method call.
+    const enterClipAct = Buffer.concat([
+      pushInt(0), pushStr('this'), Buffer.from([0x1c]), pushStr('addEventListener'),
+      Buffer.from([0x52, 0x17, 0x00]),
+    ]);
     const placeW1Bw = new BitWriter();
     placeW1Bw.writeU8(0x02 | 0x04 | 0x20 | 0x80); // HasCharacter | HasMatrix | HasName | HasClipActions
     placeW1Bw.writeU16(1); // depth
@@ -1950,11 +1956,12 @@ test('T-451 adversarial sandbox: child SWFs isolate Math, Object.registerClass, 
     placeW1Bw.writeTranslateMatrix(200, 200);
     placeW1Bw.writeCString('w1');
     placeW1Bw.writeU16(0); // reserved
-    placeW1Bw.writeU32(0x00000200 | 0x00040000 | 0x00000001); // allEventFlags
+    placeW1Bw.writeU32(0x00000200 | 0x00040000 | 0x00000001 | 0x00000002); // allEventFlags
     for (const [evMask, actBytes] of [
       [0x00000200, initClipAct],
       [0x00040000, constructClipAct],
       [0x00000001, loadClipAct],
+      [0x00000002, enterClipAct],
     ]) {
       placeW1Bw.writeU32(evMask);
       placeW1Bw.writeU32(actBytes.length);
@@ -1991,6 +1998,13 @@ test('T-451 adversarial sandbox: child SWFs isolate Math, Object.registerClass, 
       pushStr('Math'), Buffer.from([0x1c]), pushStr('random'), pushStr('EvilHijack'), Buffer.from([0x1c, 0x4f]),
       // delete Math.sin (0x3A: stack = obj, propName)
       pushStr('Math'), Buffer.from([0x1c]), pushStr('sin'), Buffer.from([0x3a, 0x17]),
+      // A component instance overrides addEventListener, then uses media constructors.
+      pushStr('w1'), Buffer.from([0x1c]), pushStr('addEventListener'),
+      makeDefFn('', Buffer.concat([appendSeqCode('E'), Buffer.from([0x00])])), Buffer.from([0x4f]),
+      pushStr('clipAudio'), pushInt(0), pushStr('Sound'), Buffer.from([0x40, 0x1d]),
+      pushStr('connection'), pushInt(0), pushStr('NetConnection'), Buffer.from([0x40, 0x1d]),
+      pushNull(), pushInt(1), pushStr('connection'), Buffer.from([0x1c]), pushStr('connect'), Buffer.from([0x52, 0x17]),
+      pushStr('stream'), pushStr('connection'), Buffer.from([0x1c]), pushInt(1), pushStr('NetStream'), Buffer.from([0x40, 0x1d]),
       // this.afterDelSin = Math.sin
       pushStr('afterDelSin'), pushStr('Math'), Buffer.from([0x1c]), pushStr('sin'), Buffer.from([0x4e, 0x1d]),
       // this.w2 = this.attachMovie('ChildWidget', 'w2', 5)
@@ -2048,6 +2062,18 @@ test('T-451 adversarial sandbox: child SWFs isolate Math, Object.registerClass, 
       'IRCL',
       'registered class constructor executes between Initialize (I) and Construct (C) and before Load (L)',
     );
+    assert.ok(lAvm1.content.connection instanceof parentLegacy.NetConnection);
+    assert.ok(lAvm1.content.stream instanceof parentLegacy.NetStream);
+    host.advancePlayerFrame();
+    host.advancePlayerFrame();
+    assert.equal(lAvm1.content.w1.seq, 'IRCLEE', 'one enterFrame per tick even while the child holds its only frame');
+    const childAudio = lAvm1.content.clipAudio;
+    const parentAudio = new parentLegacy.Sound();
+    assert.equal(childAudio.getVolume(), parentAudio.getVolume());
+    const childStream = lAvm1.content.stream;
+    const parentConnection = new parentLegacy.NetConnection();
+    parentConnection.connect(null);
+    const parentStream = new parentLegacy.NetStream(parentConnection);
     assert.equal(lAvm1.content.w2.widgetTag, 'child-ok', 'mc.attachMovie constructs child registered class');
     assert.equal(lAvm1.content.w2.protoBadge, 'proto-77');
     assert.equal(lAvm1.content.w3.widgetTag, 'child-ok', 'bare attachMovie() constructs child registered class');
@@ -2060,6 +2086,12 @@ test('T-451 adversarial sandbox: child SWFs isolate Math, Object.registerClass, 
 
     lAvm1.unloadAndStop(true);
     rootClip.removeChild(lAvm1);
+    assert.throws(() => childAudio.getVolume(), TypeError);
+    assert.equal(parentAudio.getVolume(), 100);
+    assert.throws(() => childStream.time, /disposed|released|inactive/i);
+    assert.equal(parentStream.time, 0, 'unloading a child preserves the parent stream');
+    parentStream.dispose();
+    parentConnection.close();
     assert.equal(functionsMap.size, 0, 'AVM1 child SWF scripts cleaned up on unloadAndStop');
 
     const postParentInst = rootClip.attachMovie('SharedLink', 'postShared', 3);
@@ -2674,4 +2706,60 @@ test('Loader.load & Loader.loadBytes: raw SWF audio/ScreenVideo tags, AVM2 domai
     host.disposeFamily();
     player.free();
   }
+});
+
+test('Preview SWF conversion stays on the loopback mount, preserves original bytes and respects cancellation', async () => {
+  const netModule = require('../net.js');
+  const events = require('../events.js');
+  const binary = require('../byte-array.js').create();
+  const { runtimeWasm } = await import('../../crates/neoflash-script/tests/rust-runtime-host.mjs');
+  const movie = Buffer.from('465753080f00000000001801000000', 'hex');
+  const digest = require('node:crypto').createHash('sha256').update(movie).digest('hex');
+  const json = '{"8":"AAAAEGZ0eXBpc29t"}';
+  const baseURL = 'http://127.0.0.1:8000/movie/index.html';
+  const requests = [];
+  let mode = 'ok';
+  let cancel;
+  const net = netModule.create({
+    events, binary, baseURL,
+    async fetch(url, opts) {
+      requests.push([url, opts]);
+      if (mode === 'disguised') return new Response(new Uint8Array(16 * 1024 * 1024 + 1));
+      if (!opts.headers['X-NeoFlash-Video']) {
+        return new Response(movie, {headers: {'X-NeoFlash-Video':'available', 'content-length':String(movie.length)}});
+      }
+      if (mode === 'cancel') cancel();
+      if (mode === 'fail') throw new Error('conversion unavailable');
+      const length = mode === 'oversized' ? 64 * 1024 * 1024 : json.length;
+      return new Response(json,{headers:{'content-type':'application/json','content-length':String(length)}});
+    }
+  });
+  const load = (url, swfLoader = true) => new Promise((resolve, reject) => {
+    const transport = net.loadBytes(new net.URLRequest(url),{
+      swfLoader, swfVideoKey: runtimeWasm.swf_video_key,
+      onEvent(e) { if (e.type === 'ioError') reject(new Error(e.text)); },
+      onComplete(bytes, videos) { resolve([Buffer.from(bytes), videos]); }
+    });
+    cancel = () => { transport.close(); setImmediate(() => resolve('aborted')); };
+  });
+  try {
+    assert.deepEqual(await load('clip.swf'), [movie, json]);
+    const [url, opts] = requests[1];
+    assert.equal(url, requests[0][0]);
+    assert.equal(opts.headers['X-NeoFlash-Video'], digest);
+    assert.equal(opts.mode, 'same-origin');
+    assert.equal(opts.redirect, 'error');
+    assert.deepEqual(await load('http://127.0.0.1:9000/clip.swf'), [movie, undefined]);
+    assert.deepEqual(await load('clip.swf', false), [movie, undefined]);
+    assert.equal(requests.length, 4);
+    mode = 'fail';
+    assert.deepEqual(await load('clip.swf'), [movie, undefined]);
+    mode = 'oversized';
+    assert.deepEqual(await load('clip.swf'), [movie, undefined]);
+    mode = 'cancel';
+    assert.equal(await load('clip.swf'), 'aborted');
+    assert.equal(requests.at(-1)[1].signal.aborted, true);
+    mode = 'disguised';
+    await assert.rejects(load('image.swf'), /Only SWF movies/);
+  } finally { net.dispose(); }
 });

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "baseCatalogSha256": "cd37f78ad99e55f02f808fc6a4621a2b0d94c3640f59367e882384995a477443",
+  "reviews": [
+    {
+      "id": "AS2-LOCAL-SWF-VIDEO-20261212",
+      "date": "2026-12-12",
+      "commit": "6581bc3bc417decb5b334cff435cb3f6ad6cf4a5",
+      "title": "Play embedded video in locally loaded SWF movies",
+      "summary": "HTML publication and preview prepare embedded video for locally loaded SWFs. The loader keeps the original movie timeline, stream IDs and frame mapping. Remote legacy codecs still need local preparation.",
+      "tests": [
+        "crates/neoflash-export/src/legacy_swf_video.rs",
+        "crates/neoflash-web/src/swf_loader/tests.rs",
+        "web/tests/swf-loader.test.cjs",
+        "web/tests/timeline-video.test.cjs"
+      ],
+      "entries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "partial",
+          "note": "HTML can play embedded video prepared for local child SWFs. Remote legacy codecs and some AVM1 class initializers still need conversion. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles and dynamic paths need separate publication."
+        }
+      ]
+    }
+  ]
+}

@@ -23,8 +23,8 @@ use neoflash_export::{
     HtmlPublishConfig, HtmlScaleMode, HtmlStageAlign, ImageExportFormat, ImageExportOptions,
     ImageExportRange, LottieFormat, LottieImageFormat, LottieImageMode, LottieOptions,
     LottieTextMode, PublishProfile, SizeLevel, SvgOptions, SwfPublishOptions, SwfPublishProfile,
-    VideoFormat, VideoOptions, XcodeExportOptions, export_project_aep, export_project_with_profile,
-    export_xcode_project, load_profiles_from_project,
+    VideoFormat, VideoOptions, XcodeExportOptions, export_project_aep, export_xcode_project,
+    load_profiles_from_project,
 };
 use neoflash_import::{
     Diagnostic as ImportDiagnostic, FigmaImportOptions, ImageSequenceImportOptions,
@@ -145,6 +145,10 @@ pub(crate) struct ExportSpec {
     #[serde(default)]
     pub(crate) assets_folder: bool,
     #[serde(default)]
+    pub(crate) single_file: bool,
+    #[serde(default)]
+    pub(crate) asset_root: Option<PathBuf>,
+    #[serde(default)]
     pub(crate) no_file_fallback: bool,
     #[serde(default)]
     pub(crate) frame_index: Option<u32>,
@@ -251,6 +255,16 @@ fn check_export_profile_does_not_alias_source(
     Ok(())
 }
 
+fn resolve_sequence_target(spec: &ExportSpec) -> Result<(ImageExportFormat, PathBuf), CliError> {
+    let explicit = spec
+        .image_format
+        .as_deref()
+        .map(parse_image_export_format)
+        .transpose()?;
+    ImageExportFormat::sequence_target(&spec.out, explicit)
+        .map_err(|error| CliError::usage("invalid_argument", error))
+}
+
 fn resolve_atlas_options_for_spec(spec: &ExportSpec) -> Result<AtlasOptions, CliError> {
     let ext = ext_lower(&spec.out).unwrap_or_else(|| "json".to_owned());
     let format = match spec.atlas_format.as_deref() {
@@ -263,6 +277,7 @@ fn resolve_atlas_options_for_spec(spec: &ExportSpec) -> Result<AtlasOptions, Cli
     };
     Ok(AtlasOptions {
         format,
+        image_format: neoflash_export::AtlasImageFormat::from_output_path(&spec.out),
         extrude: spec.atlas_extrude,
         ..AtlasOptions::default()
     })
@@ -305,8 +320,13 @@ fn collect_planned_export_outputs(
 
     match target {
         ExportTarget::Html5 => {
-            let (_, _, route) = resolve_publish_profile_and_options(project, spec)?;
+            let (profile, _, route) = resolve_publish_profile_and_options(project, spec)?;
             match route {
+                BuiltinHtmlRoute::Standard
+                    if profile.single_file && neoflash_export::is_html_file_path(&spec.out) =>
+                {
+                    planned.add_file(&spec.out)
+                }
                 BuiltinHtmlRoute::Standard => planned.add_owned_dir(&spec.out),
                 BuiltinHtmlRoute::Criteo => planned.add_file(criteo_output(project, &spec.out)?),
                 BuiltinHtmlRoute::BannerNative => plan_banner(&spec.out, &mut planned),
@@ -347,20 +367,8 @@ fn collect_planned_export_outputs(
             planned.add_file(path);
         }
         ExportTarget::Sequence => {
-            let format = match spec.image_format.as_deref() {
-                Some(raw) => parse_image_export_format(raw)?,
-                None => match ext_lower(&spec.out).as_deref() {
-                    Some(ext) => parse_image_export_format(ext).unwrap_or(ImageExportFormat::Png),
-                    None => ImageExportFormat::Png,
-                },
-            };
+            let (format, base) = resolve_sequence_target(spec)?;
             let extension = format.extension();
-            let base =
-                if !spec.out.is_file() && (spec.out.is_dir() || spec.out.extension().is_none()) {
-                    spec.out.join(format!("frame.{extension}"))
-                } else {
-                    spec.out.clone()
-                };
             if spec.frame.is_some() && spec.end_frame.is_none() {
                 planned.add_file(base.with_extension(extension));
             } else {
@@ -399,7 +407,8 @@ fn collect_planned_export_outputs(
         }
         ExportTarget::Svg => {
             let start = spec.frame.unwrap_or(0);
-            let end = spec.end_frame.unwrap_or(start).max(start);
+            let end = SvgOptions::checked_end_frame(start, spec.end_frame)
+                .map_err(|e| CliError::usage("invalid_argument", e.to_string()))?;
             if end == start {
                 planned.add_file(&spec.out);
             } else {
@@ -413,7 +422,8 @@ fn collect_planned_export_outputs(
                 for frame in start..=end {
                     planned.add_file(dir.join(format!("{stem}_{:04}.svg", frame + 1)));
                 }
-                planned.add_numbered_family(dir, stem, ["svg"], false);
+                planned.add_file(dir.join(neoflash_export::SEQUENCE_MANIFEST_FILENAME));
+                planned.add_numbered_family(dir, stem, ["svg"], true);
             }
         }
         ExportTarget::Lottie => {
@@ -508,26 +518,17 @@ pub(crate) fn preplan_export_sequence_directory(
             if spec.frame.is_some() && spec.end_frame.is_none() {
                 return Ok(());
             }
-            let extension = match spec.image_format.as_deref() {
-                Some(raw) => parse_image_export_format(raw)
-                    .map(|f| f.extension())
-                    .unwrap_or("png"),
-                None => match ext_lower(&spec.out).as_deref() {
-                    Some(ext) => parse_image_export_format(ext)
-                        .map(|f| f.extension())
-                        .unwrap_or("png"),
-                    None => "png",
-                },
-            };
-            let base =
-                if !spec.out.is_file() && (spec.out.is_dir() || spec.out.extension().is_none()) {
-                    spec.out.join(format!("frame.{extension}"))
-                } else {
-                    spec.out.clone()
-                };
+            let (_, base) = resolve_sequence_target(spec)?;
             effects.preplan_sequence_directory(output_parent(&base))?;
         }
         ExportTarget::Atlas => {
+            effects.preplan_sequence_directory(output_parent(&spec.out))?;
+        }
+        ExportTarget::Svg
+            if spec
+                .end_frame
+                .is_some_and(|end| end > spec.frame.unwrap_or(0)) =>
+        {
             effects.preplan_sequence_directory(output_parent(&spec.out))?;
         }
         ExportTarget::Video
@@ -563,8 +564,13 @@ pub(crate) fn plan_export_effects(
     let parent = || output_parent(&spec.out);
     match target {
         ExportTarget::Html5 => {
-            let (_, _, route) = resolve_publish_profile_and_options(project, spec)?;
+            let (profile, _, route) = resolve_publish_profile_and_options(project, spec)?;
             match route {
+                BuiltinHtmlRoute::Standard
+                    if profile.single_file && neoflash_export::is_html_file_path(&spec.out) =>
+                {
+                    effects.plan_path(&spec.out)?
+                }
                 BuiltinHtmlRoute::Standard => {
                     neoflash_export::preflight_package_output_dir(&spec.out)
                         .map_err(|error| CliError::runtime("export_failed", error.to_string()))?;
@@ -629,20 +635,8 @@ pub(crate) fn plan_export_effects(
             effects.plan_path(path)?;
         }
         ExportTarget::Sequence => {
-            let format = match spec.image_format.as_deref() {
-                Some(raw) => parse_image_export_format(raw)?,
-                None => match ext_lower(&spec.out).as_deref() {
-                    Some(ext) => parse_image_export_format(ext).unwrap_or(ImageExportFormat::Png),
-                    None => ImageExportFormat::Png,
-                },
-            };
+            let (format, base) = resolve_sequence_target(spec)?;
             let extension = format.extension();
-            let base =
-                if !spec.out.is_file() && (spec.out.is_dir() || spec.out.extension().is_none()) {
-                    spec.out.join(format!("frame.{extension}"))
-                } else {
-                    spec.out.clone()
-                };
             if spec.frame.is_some() && spec.end_frame.is_none() {
                 effects.plan_path(base.with_extension(extension))?;
             } else {
@@ -703,7 +697,8 @@ pub(crate) fn plan_export_effects(
         }
         ExportTarget::Svg => {
             let start = spec.frame.unwrap_or(0);
-            let end = spec.end_frame.unwrap_or(start).max(start);
+            let end = SvgOptions::checked_end_frame(start, spec.end_frame)
+                .map_err(|e| CliError::usage("invalid_argument", e.to_string()))?;
             if end == start {
                 effects.plan_path(&spec.out)?;
             } else {
@@ -714,9 +709,11 @@ pub(crate) fn plan_export_effects(
                     .filter(|value| !value.is_empty())
                     .unwrap_or("frame");
                 let parent = parent();
-                for frame in start..=end {
-                    effects.plan_path(parent.join(format!("{stem}_{:04}.svg", frame + 1)))?;
-                }
+                let names: Vec<_> = (start..=end)
+                    .map(|frame| format!("{stem}_{:04}.svg", frame + 1))
+                    .collect();
+                plan_sequence_sidecars_and_prior_members(&parent, stem, "svg", &names, effects)?;
+                effects.plan_numbered_files(parent, stem, ["svg"], true, true)?;
             }
         }
         ExportTarget::Lottie => {
@@ -3190,6 +3187,14 @@ fn run_cmd_export<W1: Write>(
             "--sprite-sheets" | "--pack-sprite-sheet" => spec.sprite_sheets = true,
             "--no-sprite-sheets" => spec.sprite_sheets = false,
             "--assets-folder" => spec.assets_folder = true,
+            "--single-file" => spec.single_file = true,
+            "--asset-root" => {
+                spec.asset_root = Some(PathBuf::from(take_flag_value(
+                    args,
+                    &mut i,
+                    "--asset-root",
+                )?))
+            }
             "--no-file-fallback" | "--omit-file-fallback" => spec.no_file_fallback = true,
             "--frame-index" => {
                 let raw = take_flag_value(args, &mut i, "--frame-index")?;
@@ -3660,7 +3665,25 @@ fn resolve_publish_profile_and_options(
         profile.render_mode = neoflash_core::HtmlRenderMode::parse(rm)
             .map_err(|e| CliError::usage("invalid_argument", e))?;
     }
+    profile.single_file |= spec.single_file;
+    if profile.single_file {
+        profile
+            .validate()
+            .map_err(|e| CliError::usage("invalid_argument", e.to_string()))?;
+        if spec.assets_folder {
+            return Err(CliError::usage(
+                "invalid_argument",
+                "--assets-folder conflicts with --single-file",
+            ));
+        }
+    }
     let route = route_from_delivery_route(profile.effective_delivery_route());
+    if spec.asset_root.is_some() && route != BuiltinHtmlRoute::Standard {
+        return Err(CliError::usage(
+            "invalid_argument",
+            "--asset-root requires an HTML5 target",
+        ));
+    }
     Ok((profile, has_stored_or_preset, route))
 }
 
@@ -3942,6 +3965,12 @@ pub(crate) fn export_project_with_spec(
         None
     } else {
         let t = ExportTarget::parse(&spec.target)?;
+        if (spec.single_file || spec.asset_root.is_some()) && t != ExportTarget::Html5 {
+            return Err(CliError::usage(
+                "invalid_argument",
+                "--single-file and --asset-root are HTML5 options",
+            ));
+        }
         if spec.out.as_os_str().is_empty() {
             return Err(CliError::usage(
                 "missing_flag",
@@ -4158,6 +4187,8 @@ fn export_target_with_spec_inner(
             }
             let effective_project = overridden_project.as_ref().unwrap_or(project);
             let (mut cfg, host_override) = build_html_publish_config(spec, false)?;
+            cfg.single_file = profile.single_file;
+            cfg.asset_root = spec.asset_root.clone();
             if explicit_render_mode.is_none()
                 && cfg.render_mode == neoflash_core::HtmlRenderMode::Canvas
                 && profile.render_mode != neoflash_core::HtmlRenderMode::Canvas
@@ -4171,52 +4202,28 @@ fn export_target_with_spec_inner(
             } else {
                 effective_project.html_render_mode()
             };
-            let use_custom_cfg = (host_override
-                || spec.sprite_sheets
-                || spec.assets_folder
-                || spec.no_file_fallback)
-                && !(explicit_render_mode == Some(neoflash_core::HtmlRenderMode::Canvas)
-                    && cfg == HtmlPublishConfig::default());
-            let index = if use_custom_cfg {
-                let wrapper = profile.html_template.as_deref().filter(|_| !host_override);
-                neoflash_export::export_project_with_config_and_wrapper(
-                    effective_project,
-                    &spec.out,
-                    &runtime_dir,
-                    &profile.options,
-                    &cfg,
-                    wrapper,
-                )
-            } else if !host_override
-                && (spec.profile.is_some()
-                    || spec.import_profile.is_some()
-                    || profile.html_template.is_some()
-                    || profile.render_mode != neoflash_core::HtmlRenderMode::Canvas)
-            {
-                export_project_with_profile(effective_project, &spec.out, &runtime_dir, &profile)
-            } else {
-                neoflash_export::export_project_with_options(
-                    effective_project,
-                    &spec.out,
-                    &runtime_dir,
-                    &profile.options,
-                )
-            }
+            cfg.render_mode = effective_render_mode;
+            let wrapper = profile.html_template.as_deref().filter(|_| !host_override);
+            let result = neoflash_export::export_html_with_report(
+                effective_project,
+                &spec.out,
+                &runtime_dir,
+                &profile.options,
+                &cfg,
+                wrapper,
+            )
             .map_err(|e| CliError::runtime("export_failed", e.to_string()))?;
-            let mut warnings = neoflash_export::export_warnings(effective_project);
-            if effective_render_mode == neoflash_core::HtmlRenderMode::Dom
-                && effective_project.html_render_mode() != neoflash_core::HtmlRenderMode::Dom
-            {
-                warnings.extend(neoflash_export::dom_publish_diagnostics(effective_project));
-            }
+            let index = result.index_path;
+            let warnings = result.warnings;
             Ok(json!({
                 "target": target.as_str(),
                 "output_path": index.display().to_string(),
-                "output_dir": spec.out.display().to_string(),
+                "output_dir": index.parent().unwrap_or(&spec.out).display().to_string(),
                 "runtime_dir": runtime_dir.display().to_string(),
                 "profile": profile.name,
                 "size_level": profile.options.size.name(),
                 "render_mode": effective_render_mode.as_str(),
+                "single_file": cfg.single_file,
                 "warnings": warnings,
             }))
         }
@@ -4502,19 +4509,7 @@ fn export_target_with_spec_inner(
             }))
         }
         ExportTarget::Sequence => {
-            let img_fmt = match spec.image_format.as_deref() {
-                Some(raw) => parse_image_export_format(raw)?,
-                None => match ext_lower(&spec.out).as_deref() {
-                    Some(ext) => parse_image_export_format(ext).unwrap_or(ImageExportFormat::Png),
-                    None => ImageExportFormat::Png,
-                },
-            };
-            let base_out =
-                if !spec.out.is_file() && (spec.out.is_dir() || spec.out.extension().is_none()) {
-                    spec.out.join(format!("frame.{}", img_fmt.extension()))
-                } else {
-                    spec.out.clone()
-                };
+            let (img_fmt, base_out) = resolve_sequence_target(spec)?;
             let mut opts = ImageExportOptions::for_project(project, spec.frame.unwrap_or(0));
             opts.format = img_fmt;
             opts.symbol_id = symbol_id.clone();
@@ -4698,27 +4693,16 @@ fn export_target_with_spec_inner(
             }))
         }
         ExportTarget::Atlas => {
-            let ext = ext_lower(&spec.out).unwrap_or_else(|| "json".to_owned());
-            let atlas_format = match spec.atlas_format.as_deref() {
-                Some(raw) => parse_atlas_format(raw)?,
-                None => match ext.as_str() {
-                    "xml" => AtlasFormat::StarlingXml,
-                    "css" => AtlasFormat::Css,
-                    _ => AtlasFormat::JsonHash,
-                },
-            };
             let report = neoflash_export::export_project_atlas(
                 project,
                 &spec.out,
                 &AtlasOptions {
                     symbol_id,
-                    format: atlas_format,
-                    extrude: spec.atlas_extrude,
                     start_frame: spec.frame.unwrap_or(0),
                     end_frame: spec.end_frame.or(spec.frame),
                     frame_width: spec.width,
                     frame_height: spec.height,
-                    ..AtlasOptions::default()
+                    ..resolve_atlas_options_for_spec(spec)?
                 },
             )
             .map_err(|e| CliError::runtime("export_failed", e.to_string()))?;
@@ -4734,13 +4718,15 @@ fn export_target_with_spec_inner(
             }))
         }
         ExportTarget::Video => {
-            let fmt = VideoFormat::from_path(&spec.out).unwrap_or(VideoFormat::Mp4);
+            let fmt = VideoFormat::from_output_path(&spec.out)
+                .map_err(|e| CliError::usage("invalid_argument", e))?;
             let report = neoflash_export::export_project_video(
                 project,
                 &spec.out,
                 &VideoOptions {
                     format: fmt,
                     codec: fmt.default_codec(),
+                    base_dir: spec.project_base_dir.clone(),
                     symbol: symbol_id,
                     from_frame: spec.frame.unwrap_or(0).saturating_add(1),
                     to_frame: spec.end_frame.or(spec.frame).map(|f| f.saturating_add(1)),
@@ -4765,9 +4751,8 @@ fn export_target_with_spec_inner(
                 Some(raw) => {
                     AudioFormat::parse(raw).map_err(|e| CliError::usage("invalid_argument", e))?
                 }
-                None => ext_lower(&spec.out)
-                    .and_then(|e| AudioFormat::parse(&e).ok())
-                    .unwrap_or(AudioFormat::Mp3),
+                None => AudioFormat::from_output_path(&spec.out)
+                    .map_err(|e| CliError::usage("invalid_argument", e))?,
             };
             let report = neoflash_export::export_project_audio(
                 project,

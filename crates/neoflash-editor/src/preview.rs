@@ -2704,6 +2704,39 @@ fn handle_preview_output_post(
     )
 }
 
+// A second, explicit loopback request reads only the already resolved file.
+// Keep full-size SWFs and FFmpeg work off the UI thread, one conversion at a time.
+fn write_preview_swf_video(
+    stream: &mut std::net::TcpStream,
+    file: &mut std::fs::File,
+    digest: &str,
+) -> std::io::Result<()> {
+    use std::io::Read as _;
+    static CONVERSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CONVERSION.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = neoflash_core::swf_video::MAX_SWF_DECOMPRESSED_BYTES;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let Ok(videos) = neoflash_export::prepare_preview_swf_video(&bytes, digest) else {
+        return write_preview_error(stream, 422, "Unprocessable Content", true, &[]);
+    };
+    drop(bytes);
+    drop(_guard);
+    if videos.is_empty() {
+        return write_preview_response(
+            stream,
+            204,
+            "No Content",
+            "application/json",
+            b"",
+            false,
+            &[],
+        );
+    }
+    let body = serde_json::to_vec(&videos)?;
+    write_preview_response(stream, 200, "OK", "application/json", &body, true, &[])
+}
+
 #[allow(dead_code)]
 fn handle_preview_http_connection(
     mut stream: std::net::TcpStream,
@@ -2755,6 +2788,8 @@ fn handle_preview_http_connection(
     };
 
     let mut range_header: Option<&str> = None;
+    let mut video_digest = None;
+    let mut host = None;
     let mut content_length: Option<Result<usize, ()>> = None;
     let mut expect_continue = false;
     for line in lines {
@@ -2766,6 +2801,10 @@ fn handle_preview_http_connection(
             let val = val.trim();
             if name.eq_ignore_ascii_case("range") {
                 range_header = Some(val);
+            } else if name.eq_ignore_ascii_case("x-neoflash-video") {
+                video_digest = Some(val);
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(val);
             } else if name.eq_ignore_ascii_case("content-length") {
                 content_length = Some(val.parse::<usize>().map_err(|_| ()));
             } else if name.eq_ignore_ascii_case("expect")
@@ -2940,7 +2979,24 @@ fn handle_preview_http_connection(
         Ok(metadata) if metadata.is_file() => metadata.len(),
         _ => return write_preview_error(&mut stream, 404, "Not Found", send_body, &[]),
     };
-    let mime = preview_mime_type(&canonical_target);
+    let mut mime = preview_mime_type(&canonical_target);
+    // write_preview_file_response seeks back to the requested byte range.
+    if mime == "video/x-flv" && total_len >= 12 {
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        mime = neoflash_export::native_video_mime(&header).unwrap_or(mime);
+    }
+    let preview_swf = send_body
+        && range_header.is_none()
+        && mime == "application/x-shockwave-flash"
+        && total_len <= neoflash_core::swf_video::MAX_SWF_DECOMPRESSED_BYTES as u64
+        && host == Some(stream.local_addr()?.to_string().as_str());
+    if let Some(digest) = video_digest {
+        if !preview_swf || digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return write_preview_error(&mut stream, 400, "Bad Request", send_body, &[]);
+        }
+        return write_preview_swf_video(&mut stream, &mut file, digest);
+    }
 
     if let Some(raw_range) = range_header
         && let Some((unit, spec)) = raw_range.split_once('=')
@@ -2984,7 +3040,11 @@ fn handle_preview_http_connection(
         0,
         total_len,
         send_body,
-        &[],
+        if preview_swf {
+            &[("X-NeoFlash-Video", "available")]
+        } else {
+            &[]
+        },
     )
 }
 
@@ -3844,6 +3904,19 @@ mod timeline_video_preview_tests {
         assert!(swf_hdr.starts_with("HTTP/1.1 200 OK"), "{swf_hdr}");
         assert!(swf_hdr.contains("Content-Type: application/x-shockwave-flash"));
         assert_eq!(swf_body, b"FWS\x08SIDECAR");
+        assert!(swf_hdr.contains("X-NeoFlash-Video: available"));
+        let empty_movie = b"FWS\x08\x0f\0\0\0\0\0\x18\x01\0\0\0";
+        std::fs::write(sidecar_dir.join("clip.swf"), empty_movie).unwrap();
+        let digest = neoflash_core::sha256_hex(empty_movie);
+        let preview_request = |path: &str, digest: &str| {
+            raw_http_request(addr, &format!(
+                "GET /{mount_slug}/{path} HTTP/1.1\r\nHost: {host_port}\r\nX-NeoFlash-Video: {digest}\r\n\r\n"
+            )).0
+        };
+        assert!(preview_request("clip.swf", &digest).starts_with("HTTP/1.1 204"));
+        assert!(preview_request("clip.swf", &"0".repeat(64)).starts_with("HTTP/1.1 422"));
+        assert!(preview_request("data.json", &digest).starts_with("HTTP/1.1 400"));
+        assert!(preview_request("../clip.swf", &digest).starts_with("HTTP/1.1 403"));
         let (dot_hdr, _) = raw_http_request(
             addr,
             &format!("GET /{mount_slug}/.env HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),

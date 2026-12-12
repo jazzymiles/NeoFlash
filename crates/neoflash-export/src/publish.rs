@@ -370,6 +370,12 @@ impl SequencePublishPolicy {
 pub struct HtmlPublishConfig {
     #[serde(default = "default_true")]
     pub include_html: bool,
+    /// Produce one movable HTML document, including the player, WASM and local media.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub single_file: bool,
+    /// Explicit local input for script requests. Never accept filesystem authority from a profile.
+    #[serde(skip)]
+    pub asset_root: Option<std::path::PathBuf>,
     #[serde(default)]
     pub assets_folder: bool,
     #[serde(default)]
@@ -422,6 +428,8 @@ impl Default for HtmlPublishConfig {
     fn default() -> Self {
         Self {
             include_html: true,
+            single_file: false,
+            asset_root: None,
             assets_folder: false,
             template: HtmlTemplate::Responsive,
             scale_mode: HtmlScaleMode::FitKeepRatio,

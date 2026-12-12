@@ -652,9 +652,16 @@ fn placement_to_element(
         }
     } else {
         let sym_id = ctx.char_symbols.get(&p.char_id)?.clone();
+        // On an embedded video PlaceObject.Ratio is a frame number, including
+        // explicit repeats, rewinds, and non-linear jumps in a parent sprite.
+        let playback = if ctx.timed_videos.contains(&p.char_id) {
+            InstancePlayback::SingleFrame(u32::from(p.ratio))
+        } else {
+            InstancePlayback::Independent
+        };
         ElementKind::Instance {
             symbol_id: sym_id,
-            playback: InstancePlayback::Independent,
+            playback,
         }
     };
     let mut el = make_default_element(

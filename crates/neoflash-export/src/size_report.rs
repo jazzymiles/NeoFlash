@@ -157,6 +157,7 @@ pub fn format_size_report(project: &Project) -> Result<String, ExportError> {
 /// JavaScript of the package.
 #[derive(Clone, Copy)]
 pub(crate) struct RuntimeFigures {
+    pub(crate) additional_media_bytes: usize,
     pub(crate) wasm_bytes: usize,
     pub(crate) wasm_inline: bool,
     pub(crate) runtime_js_bytes: usize,
@@ -200,6 +201,7 @@ fn build_size_report_and_summary(
     }
     let effective_runtime = runtime.or_else(|| {
         Some(RuntimeFigures {
+            additional_media_bytes: 0,
             wasm_bytes: 0,
             wasm_inline: false,
             runtime_js_bytes: static_runtime_js_bytes()
@@ -372,8 +374,10 @@ pub(crate) fn size_report_from(
             .0
             .len()
     };
-    let bundle_payload_bytes =
-        published_project_bytes + program_compiled_bytes + handler_compiled_bytes;
+    let bundle_payload_bytes = published_project_bytes
+        + program_compiled_bytes
+        + handler_compiled_bytes
+        + runtime.map_or(0, |r| r.additional_media_bytes);
     let runtime_js_bytes = runtime.map_or_else(static_runtime_js_bytes, |r| r.runtime_js_bytes);
     let wasm_bytes = runtime.map_or(0, |r| r.wasm_bytes);
     let shipped_wasm_bytes = match runtime {
@@ -450,6 +454,15 @@ pub(crate) fn size_report_from(
         "Project Weight:  {}",
         format_bytes(bundle_payload_bytes)
     );
+    if let Some(figures) = runtime
+        && figures.additional_media_bytes > 0
+    {
+        let _ = writeln!(
+            out,
+            "Local files and converted SWF video: {} (base64)",
+            format_bytes(figures.additional_media_bytes)
+        );
+    }
     if wasm_bytes > 0 {
         let _ = writeln!(
             out,

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogSha256": "cd37f78ad99e55f02f808fc6a4621a2b0d94c3640f59367e882384995a477443",
+  "catalogSha256": "013d8fed89b1ae489d117d97abf43e906c2bab73c8ec4e16f6381a2b060558bc",
   "metadata": {
     "auditId": "neoflash-as-2026-10-27-f05cd2e",
     "auditedAt": "2026-10-26T23:21:26.344721+00:00",
@@ -40714,6 +40714,41 @@
             "evidenceKind": "test_backed_review"
           }
         ]
+      },
+      {
+        "id": "AS2-SWF-CHILDREN-20261212",
+        "title": "Publish compatible bundled child projects as linked movies",
+        "reason": "SWF disk publication compiles child projects referenced by literal movie loads and emits their media companions. Load and class bindings run in AVM1. Dynamic requests still require separately deployed files.",
+        "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
+        "evidence": [
+          {
+            "path": "crates/neoflash-export/src/swf/tests.rs",
+            "sha256": "ae3f78e2db4368c5fb19c37bb2ec853c77f71b44c58406f6ad7a8249d4c4e610"
+          },
+          {
+            "path": "crates/neoflash-export/src/swf/avm1.rs",
+            "sha256": "1a7857f0a534dc1f8c99bf6f1ccb65aca2838eb198110fc53eb309b26313d6da"
+          },
+          {
+            "path": "web/tests/load-publish-and-media.test.cjs",
+            "sha256": "6d35419c09d93174f9a540164bbacdd97fe6dd16f602648d29f6a356343a7504"
+          }
+        ],
+        "reviewedEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "scopeNote": "Loads independent child movies. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles need separate publication. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
+          }
+        ],
+        "previousEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "ruleId": "AS2-SWF-PUBLISH-20261212",
+            "evidenceKind": "test_backed_review"
+          }
+        ]
       }
     ],
     "normalizedReviewInputs": [
@@ -41273,6 +41308,14 @@
         "reviewIds": [
           "AS2-SWF-CHILDREN-20261212"
         ]
+      },
+      {
+        "path": "docs/progress/reviews/2026-12-12-as2-local-swf-video.json",
+        "sha256": "5ff7e26dca44a039eecaded037a405dc835511f7211811728ce9551f9deffdfe",
+        "baseCatalogSha256": "cd37f78ad99e55f02f808fc6a4621a2b0d94c3640f59367e882384995a477443",
+        "reviewIds": [
+          "AS2-LOCAL-SWF-VIDEO-20261212"
+        ]
       }
     ],
     "statusReviews": [
@@ -41806,6 +41849,13 @@
         "date": "2026-12-12",
         "commit": "2fba7842cc3918c3c8f45a4617bbc998d6bf3c7a",
         "path": "docs/progress/reviews/2026-12-12-as2-swf-children.json",
+        "changes": {}
+      },
+      {
+        "id": "AS2-LOCAL-SWF-VIDEO-20261212",
+        "date": "2026-12-12",
+        "commit": "6581bc3bc417decb5b334cff435cb3f6ad6cf4a5",
+        "path": "docs/progress/reviews/2026-12-12-as2-local-swf-video.json",
         "changes": {}
       }
     ]
@@ -183846,36 +183896,40 @@
       ]
     },
     {
-      "id": "AS2-SWF-CHILDREN-20261212",
-      "title": "Publish compatible bundled child projects as linked movies",
-      "reason": "SWF disk publication compiles child projects referenced by literal movie loads and emits their media companions. Load and class bindings run in AVM1. Dynamic requests still require separately deployed files.",
+      "id": "AS2-LOCAL-SWF-VIDEO-20261212",
+      "title": "Play embedded video in locally loaded SWF movies",
+      "reason": "HTML publication and preview prepare embedded video for locally loaded SWFs. The loader keeps the original movie timeline, stream IDs and frame mapping. Remote legacy codecs still need local preparation.",
       "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
       "evidence": [
         {
-          "path": "crates/neoflash-export/src/swf/tests.rs",
-          "sha256": "ae3f78e2db4368c5fb19c37bb2ec853c77f71b44c58406f6ad7a8249d4c4e610"
+          "path": "crates/neoflash-export/src/legacy_swf_video.rs",
+          "sha256": "778d887053de81060f3ce5f814bd335e942dd15fdc61107f4d9b9bb06ddd2ea3"
         },
         {
-          "path": "crates/neoflash-export/src/swf/avm1.rs",
-          "sha256": "1a7857f0a534dc1f8c99bf6f1ccb65aca2838eb198110fc53eb309b26313d6da"
+          "path": "crates/neoflash-web/src/swf_loader/tests.rs",
+          "sha256": "aec4c1611ba26e6f525ff66786e75d202978329f8c7ceb02deea36859be4347a"
         },
         {
-          "path": "web/tests/load-publish-and-media.test.cjs",
-          "sha256": "6d35419c09d93174f9a540164bbacdd97fe6dd16f602648d29f6a356343a7504"
+          "path": "web/tests/swf-loader.test.cjs",
+          "sha256": "40dd0c90536b612f54ad45c9011105f8d5e0e46aa5080896d465c84b59e491e7"
+        },
+        {
+          "path": "web/tests/timeline-video.test.cjs",
+          "sha256": "ff041279fd4b46bd8f07e76129f3fb1a41fd2b95db2c387b1d0f92cd4c0984c9"
         }
       ],
       "reviewedEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "scopeNote": "Loads independent child movies. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles need separate publication. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
+          "scopeNote": "HTML can play embedded video prepared for local child SWFs. Remote legacy codecs and some AVM1 class initializers still need conversion. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles and dynamic paths need separate publication."
         }
       ],
       "previousEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "ruleId": "AS2-SWF-PUBLISH-20261212",
+          "ruleId": "AS2-SWF-CHILDREN-20261212",
           "evidenceKind": "test_backed_review"
         }
       ]

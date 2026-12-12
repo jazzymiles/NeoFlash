@@ -7,8 +7,12 @@ const NeoFlashVideo = require('../video.js');
 test('authored timeline video binds full placement paths, decodes bundled bytes and owns transport lifecycle', async () => {
   const targetRef = { generation: 1, id: 7 };
   const targetKey = JSON.stringify(targetRef);
+  let lookups = 0;
+  let attached = true;
   const player = {
     object_ref(path) {
+      lookups++;
+      if (!attached || path === '["unloaded"]') return 'null';
       assert.deepEqual(JSON.parse(path), ['outer', 'video']);
       return JSON.stringify(targetRef);
     },
@@ -130,6 +134,7 @@ test('authored timeline video binds full placement paths, decodes bundled bytes 
     loop_video: false,
   };
   video.timeline([stream]);
+  assert.equal(lookups, 1, 'opening a decoder resolves the display object once');
   assert.equal(blobs.length, 1);
   assert.equal(blobs[0].size, bytes.length, 'bundled MP4 bytes reach the Blob decoder boundary');
   assert.equal(media[0].plays, 1, 'authored visuals advance before browser activation');
@@ -173,6 +178,14 @@ test('authored timeline video binds full placement paths, decodes bundled bytes 
   assert.equal(media.length, 3);
   video.timeline([{ op: 'stop_all' }]);
   assert.equal(revoked.length, 3, 'Restart/reset stop all timeline-owned decoders');
+  video.timeline([stream]);
+  attached = false;
+  video.timeline([stream, { ...stream, op: 'start_event' }]);
+  assert.equal(revoked.length, 4, 'an unloaded placement retires its decoder exactly once');
+  assert.equal(media.length, 4, 'a stale queued event cannot reopen the decoder');
+  attached = true;
+  video.timeline([{ ...stream, target_path: ['unloaded'] }, stream]);
+  assert.equal(media.length, 5, 'a stale command does not block the next placement');
   video.reset();
   video.dispose();
 });

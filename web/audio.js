@@ -987,6 +987,18 @@
       Ctor.__nfIs=value=>table.has(value);Ctor.__nfInitialize=()=>fail(name+' native subclassing');Object.defineProperty(Ctor,Symbol.hasInstance,{value:Ctor.__nfIs});
     }
     function stopLegacy(record){for(const channel of record.owned)channel.stop();record.owned.clear();}
+    function releaseLegacyMedia(owned){
+      if(disposed||resetting)return;
+      for(const sound of soundRecords){
+        const record=sound.legacyOwner;
+        if(!record||!owned(record.receiver))continue;
+        // Sound.stop() without a target would also stop the parent movie.
+        replaceLegacySound(record);
+        soundRecords.delete(sound);
+        legacy.delete(record.receiver);
+        sounds.delete(record.sound);
+      }
+    }
     function stopAllLegacySounds(){open();for(const record of soundRecords)if(record.legacyOwner)stopLegacy(record.legacyOwner);}
     // AS3 SoundMixer.stopAll(): every scripted channel of this publication (timeline voices via timeline()).
     function stopAllChannels(){open();for(const record of [...playing])stop(record);}
@@ -1238,7 +1250,7 @@
       changed();
     }
     function dispose(){if(disposed)return;try{reset();}finally{disposed=true;}}
-    return Object.freeze({Sound,SoundChannel,SoundTransform,ID3Info,SoundLoaderContext,SoundMixer,LegacySound,stopAllLegacySounds,stopAllChannels,timeline,preloadTimeline,hasActiveStreams,syncStreams,registerResources,unregisterResources,captureBus,resumeFromGesture,unlockFromUserInput,setMuted,status,reset,dispose});
+    return Object.freeze({Sound,SoundChannel,SoundTransform,ID3Info,SoundLoaderContext,SoundMixer,LegacySound,releaseLegacyMedia,stopAllLegacySounds,stopAllChannels,timeline,preloadTimeline,hasActiveStreams,syncStreams,registerResources,unregisterResources,captureBus,resumeFromGesture,unlockFromUserInput,setMuted,status,reset,dispose});
   }
   const api=Object.freeze({create});if(typeof module!=='undefined'&&module.exports)module.exports=api;else global.NeoFlashAudio=api;
 })(globalThis);

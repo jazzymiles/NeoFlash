@@ -341,6 +341,7 @@ content. Shape hints are §7.4.
 - Registry: `editor-paint-effects`.
 
 **W1.10 · Publish settings (DL-03, Preferences ▸ Publish)** — E-15
+- HTML5 Single HTML file and Local assets use the same assembler for the editor, headless publication and size estimation. Font family menus support letter navigation and scrolling.
 - Flash Movie (SWF) shares `PublishPrefs` between the modal, publish on save and direct export. The file command asks for a destination. Player and audio options live in the modal.
 - Available: workspace `PublishPrefs` (`options`, `default_target`, `enable_html5`, `enable_video_mp4`, `video_output_file`, `video_options`) feeds Publish/publish-on-save; draft publication and cancellable
   background estimates reuse exporter options and validation. R-032 is wired in `panels/publish_settings.rs`: four

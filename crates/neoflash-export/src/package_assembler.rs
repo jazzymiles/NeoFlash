@@ -11,6 +11,8 @@ pub(crate) struct Prepared {
     pub(crate) published: Project,
     pub(crate) scenes: Vec<SceneRange>,
     pub(crate) fonts: FontBundle,
+    pub(crate) local_files: BTreeMap<String, String>,
+    pub(crate) swf_video_proxies: BTreeMap<String, neoflash_core::swf_video::VideoProxies>,
     pub(crate) external_videos: Vec<neoflash_core::ExternalVideoAsset>,
     pub(crate) sequence_pack_atlas: bool,
     pub(crate) resource_aliases: std::collections::BTreeMap<String, String>,
@@ -27,6 +29,7 @@ pub(crate) struct Package {
     pub(crate) omitted: Vec<&'static str>,
     pub(crate) wasm_bytes: usize,
     pub(crate) runtime_js_bytes: usize,
+    pub(crate) inline_js_gzip: Option<usize>,
     /// Scripts, content, resources and fonts inside `bundle.js`, each compressed on its own.
     pub(crate) embedded: Vec<SizePart>,
     pub(crate) load_summary: LoadSummary,
@@ -227,7 +230,6 @@ pub(crate) fn prepare_with_config(
     let (bindings, wasm) = read_runtime(runtime_dir)?;
     let mut published = publishable(&published).unwrap_or(published);
     published.apply_publish_layer_visibility();
-    let (avi_warnings, resource_aliases) = transcode_avi_resources_for_html5(&mut published);
     let mut seq_warnings = Vec::new();
     let mut sequence_pack_atlas = false;
     if let Some(cfg) = config {
@@ -236,6 +238,28 @@ pub(crate) fn prepare_with_config(
         sequence_pack_atlas = pack_atlas;
         seq_warnings = warnings;
     }
+    let mut local_files =
+        standalone::read_local_files(config.and_then(|c| c.asset_root.as_deref()))?;
+    if config.is_some_and(|c| c.single_file) {
+        standalone::embed_videos(&mut published, &mut local_files, &mut seq_warnings)?;
+    }
+    for res in &published.resources {
+        if local_files.remove(&res.path).is_some() {
+            seq_warnings.push(format!(
+                "Local asset '{}' already exists in the project. Using the project version.",
+                res.path
+            ));
+        }
+    }
+    let (avi_warnings, mut resource_aliases) = transcode_avi_resources_for_html5(&mut published);
+    // Keep requests for original AVI/FLV filenames working after conversion, including
+    // URLs composed at run time, without adding the whole folder to the project model.
+    standalone::convert_local_video(
+        &mut local_files,
+        &published,
+        &mut resource_aliases,
+        &mut seq_warnings,
+    )?;
     let external_videos = neoflash_core::try_strip_non_embedded_video_bytes(&mut published)
         .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
     let fonts = apply_font_policy(&mut published, font_policy);
@@ -256,6 +280,8 @@ pub(crate) fn prepare_with_config(
     let (_, bitmap_warnings) = apply_bitmap_export_settings(&mut published, default_jpeg_q);
     let runtime_id = shared_runtime_id(&bindings, &wasm);
     let mut warnings = export_warnings(project);
+    let swf_video_proxies =
+        prepare_swf_video_proxies(&published.resources, &local_files, &mut warnings);
     if config.is_some_and(|c| c.render_mode == HtmlRenderMode::Dom)
         && project.html_render_mode() != HtmlRenderMode::Dom
     {
@@ -280,6 +306,8 @@ pub(crate) fn prepare_with_config(
         published,
         scenes,
         fonts,
+        local_files,
+        swf_video_proxies,
         external_videos,
         sequence_pack_atlas,
         resource_aliases,
@@ -324,6 +352,12 @@ pub(crate) fn transcode_avi_resources_for_html5(
             continue;
         };
         if raw_bytes.is_empty() {
+            continue;
+        }
+        if (is_flv_mime || is_avi_mime)
+            && let Some(mime) = native_video_mime(raw_bytes)
+        {
+            resource.media_type = mime.to_owned();
             continue;
         }
         let is_avi = is_avi_mime || neoflash_core::is_avi_bytes(raw_bytes);
@@ -376,10 +410,17 @@ pub(crate) fn transcode_avi_resources_for_html5(
         let transcoded = fs::write(&in_path, raw_bytes).ok().and_then(|()| {
             let mut cmd = std::process::Command::new(ffmpeg_bin);
             video::configure_media_subprocess_command(&mut cmd, ffmpeg_bin);
-            cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-            if is_flv {
-                cmd.args(["-f", "flv"]);
-            }
+            cmd.args([
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                if is_flv { "flv" } else { "avi" },
+            ]);
             cmd.arg("-i").arg(&in_path);
             if use_webm_alpha {
                 cmd.args([
@@ -404,6 +445,8 @@ pub(crate) fn transcode_avi_resources_for_html5(
                     "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                     "-c:v",
                     "libx264",
+                    "-preset",
+                    "veryfast",
                     "-pix_fmt",
                     "yuv420p",
                     "-movflags",
@@ -663,6 +706,17 @@ pub(crate) fn assemble_with_config_inner(
     wrapper: Option<&str>,
     compute_embedded_parts: bool,
 ) -> Result<Package, ExportError> {
+    let single_file = config.is_some_and(|c| c.single_file);
+    if single_file
+        && (matches!(level, SizeLevel::Shared(_))
+            || wrapper.is_some()
+            || config.is_some_and(|c| !c.include_html))
+    {
+        return Err(ExportError::Options(
+            "Single HTML file requires the built-in HTML wrapper and a local runtime.".into(),
+        ));
+    }
+    let wasm_inline = single_file || level.wasm_inline();
     let shared_url = match level {
         SizeLevel::Shared(url) => {
             Some(publish::validate_runtime_url(url).map_err(ExportError::Options)?)
@@ -697,9 +751,8 @@ pub(crate) fn assemble_with_config_inner(
     };
     let reusable_bindings = wrap_reusable_wasm_bindings(&prepared.bindings);
     let bindings_bytes = reusable_bindings.into_bytes();
-    let emit_wasm_fallback = shared_url.is_none()
-        && !level.wasm_inline()
-        && !config.is_some_and(|c| c.omit_file_fallback);
+    let emit_wasm_fallback =
+        shared_url.is_none() && !wasm_inline && !config.is_some_and(|c| c.omit_file_fallback);
     let slim_bundle = level.trims_content() && config.is_none_or(|c| c.minify && !c.source_maps);
     let include_html = config.map(|c| c.include_html).unwrap_or(true);
     let (effective_program_code, program_map_shift) =
@@ -834,12 +887,24 @@ pub(crate) fn assemble_with_config_inner(
                 .map(|(_, source)| source.len())
                 .sum::<usize>()
     };
+    let additional_media_bytes = prepared
+        .local_files
+        .values()
+        .map(String::len)
+        .sum::<usize>()
+        + prepared
+            .swf_video_proxies
+            .values()
+            .flat_map(|m| m.values())
+            .map(|r| r.len())
+            .sum::<usize>();
     let figures = RuntimeFigures {
+        additional_media_bytes,
         wasm_bytes: if shared_url.is_some() { 0 } else { wasm.len() },
-        wasm_inline: level.wasm_inline(),
+        wasm_inline,
         runtime_js_bytes,
     };
-    let (size_report, load_summary) = size_report_from(
+    let (mut size_report, mut load_summary) = size_report_from(
         &prepared.published,
         &prepared.program,
         Some(&effective_program_code),
@@ -853,13 +918,51 @@ pub(crate) fn assemble_with_config_inner(
         .into_iter()
         .collect();
     let mut warnings = prepared.warnings.clone();
-    warnings.extend(level_tradeoffs(level, &omitted_titles));
-    let mapped_program_code = (ships_program && config.is_some_and(|config| config.source_maps))
-        .then(|| {
-            format!(
-                "{}\n//# sourceMappingURL=bundle.js.map",
-                effective_program_code
-            )
+    warnings.extend(delivery_tradeoffs(level, &omitted_titles, single_file));
+    let source_map_json = if config.is_some_and(|c| c.source_maps) {
+        let resolved_map = effective_program_map
+            .as_ref()
+            .filter(|m| !m.mappings.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                precomputed_fallback_map.unwrap_or_else(|| {
+                    build_fallback_bundle_source_map(&effective_scripts, &effective_program_code)
+                })
+            });
+        let mut map_value = serde_json::to_value(&resolved_map)?;
+        if let Some(map) = map_value.as_object_mut() {
+            // The authored program is evaluated with `sourceURL=neoflash-project.js`; it is not
+            // executable lines in bundle.js, where it is only an escaped JSON string.
+            map.insert("file".to_owned(), serde_json::json!("neoflash-project.js"));
+            map.insert(
+                "x_neoflash_scripts".to_owned(),
+                serde_json::json!(
+                    effective_scripts
+                        .iter()
+                        .map(|script| &script.location)
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        let map_json = if config.is_some_and(|c| !c.minify) {
+            serde_json::to_string_pretty(&map_value)?
+        } else {
+            serde_json::to_string(&map_value)?
+        };
+        Some(map_json)
+    } else {
+        None
+    };
+    let mapped_program_code = source_map_json
+        .as_ref()
+        .filter(|_| ships_program)
+        .map(|map| {
+            let url = if single_file {
+                format!("data:application/json;base64,{}", STANDARD.encode(map))
+            } else {
+                "bundle.js.map".into()
+            };
+            format!("{effective_program_code}\n//# sourceMappingURL={url}")
         });
     let program = ships_program.then(|| ProgramBundle {
         code: mapped_program_code
@@ -879,7 +982,7 @@ pub(crate) fn assemble_with_config_inner(
                 .unwrap_or_default()
         },
     });
-    let assets_folder = config.is_some_and(|c| c.assets_folder);
+    let assets_folder = !single_file && config.is_some_and(|c| c.assets_folder);
     let effective_sprite_sheets =
         config.is_some_and(|c| c.sprite_sheets) || prepared.sequence_pack_atlas;
     let mut placed_bitmap_ids = BTreeSet::<String>::new();
@@ -924,11 +1027,21 @@ pub(crate) fn assemble_with_config_inner(
                 "sprite_sheet.json".to_owned(),
             )
         };
-        extra_asset_files.push((img_rel.clone(), png_bytes));
-        extra_asset_files.push((json_rel.clone(), sheet_manifest.into_bytes()));
-        sprite_sheet_bundle = Some(SpriteSheetBundle {
-            image_url: img_rel,
-            manifest_url: json_rel,
+        sprite_sheet_bundle = Some(if single_file {
+            SpriteSheetBundle {
+                image_url: format!("data:image/png;base64,{}", STANDARD.encode(png_bytes)),
+                manifest_url: format!(
+                    "data:application/json;base64,{}",
+                    STANDARD.encode(sheet_manifest)
+                ),
+            }
+        } else {
+            extra_asset_files.push((img_rel.clone(), png_bytes));
+            extra_asset_files.push((json_rel.clone(), sheet_manifest.into_bytes()));
+            SpriteSheetBundle {
+                image_url: img_rel,
+                manifest_url: json_rel,
+            }
         });
 
         for res in &mut effective_published.resources {
@@ -959,7 +1072,8 @@ pub(crate) fn assemble_with_config_inner(
     };
     let effective_video_manifest = neoflash_core::video_manifest_entries(&effective_published);
 
-    if *level == SizeLevel::Full
+    if !single_file
+        && *level == SizeLevel::Full
         && (sprite_sheet_bundle.is_some()
             || !extra_asset_files.is_empty()
             || !external_paths.is_empty())
@@ -1018,16 +1132,23 @@ pub(crate) fn assemble_with_config_inner(
     });
     let effective_config = config.or(synthesized_dom_cfg.as_ref());
     let non_default_config = effective_config.filter(|c| **c != HtmlPublishConfig::default());
+    let local_files = &prepared.local_files;
     let bundle = Bundle {
+        swf_video_proxies: &prepared.swf_video_proxies,
+        local_files: if single_file {
+            &BTreeMap::new()
+        } else {
+            local_files
+        },
         project: &effective_published,
         scenes: prepared.scenes.clone(),
         scripts: effective_scripts.iter().collect(),
         scriptless,
         program,
         as_prelude: bundle_as_prelude.clone(),
-        wasm: level.wasm_inline().then(|| STANDARD.encode(wasm)),
+        wasm: wasm_inline.then(|| STANDARD.encode(wasm)),
         wasm_url: match (level, &shared_url) {
-            (SizeLevel::Full, _) => None,
+            _ if wasm_inline => None,
             (_, Some(url)) => Some(format!("{}/{WASM_FILE}", url.trim_end_matches('/'))),
             _ => Some(WASM_FILE.to_owned()),
         },
@@ -1053,7 +1174,7 @@ pub(crate) fn assemble_with_config_inner(
     } else {
         serde_json::to_string(&bundle)?
     };
-    let bundle_js = format!("globalThis.NeoFlashBundle = {};\n", serialized_bundle);
+    let bundle_js = || format!("globalThis.NeoFlashBundle = {};\n", serialized_bundle);
     let title = html_escape(&project.name);
     let runtime_src = |file: &str| match &shared_url {
         Some(url) => html_escape(&format!("{}/{file}", url.trim_end_matches('/'))),
@@ -1092,7 +1213,7 @@ pub(crate) fn assemble_with_config_inner(
             files.push(((*file).into(), source.as_bytes().to_vec()));
         }
         files.push((NOTICES_FILE.into(), ALGORITHM_NOTICES.as_bytes().to_vec()));
-        if !level.wasm_inline() {
+        if !wasm_inline {
             files.push((WASM_FILE.into(), wasm.to_vec()));
             if emit_wasm_fallback {
                 files.push((
@@ -1106,36 +1227,7 @@ pub(crate) fn assemble_with_config_inner(
             }
         }
     }
-    if config.is_some_and(|c| c.source_maps) {
-        let resolved_map = effective_program_map
-            .as_ref()
-            .filter(|m| !m.mappings.is_empty())
-            .cloned()
-            .unwrap_or_else(|| {
-                precomputed_fallback_map.unwrap_or_else(|| {
-                    build_fallback_bundle_source_map(&effective_scripts, &effective_program_code)
-                })
-            });
-        let mut map_value = serde_json::to_value(&resolved_map)?;
-        if let Some(map) = map_value.as_object_mut() {
-            // The authored program is evaluated with `sourceURL=neoflash-project.js`; it is not
-            // executable lines in bundle.js, where it is only an escaped JSON string.
-            map.insert("file".to_owned(), serde_json::json!("neoflash-project.js"));
-            map.insert(
-                "x_neoflash_scripts".to_owned(),
-                serde_json::json!(
-                    effective_scripts
-                        .iter()
-                        .map(|script| &script.location)
-                        .collect::<Vec<_>>()
-                ),
-            );
-        }
-        let map_json = if config.is_some_and(|c| !c.minify) {
-            serde_json::to_string_pretty(&map_value)?
-        } else {
-            serde_json::to_string(&map_value)?
-        };
+    if !single_file && let Some(map_json) = source_map_json {
         files.push(("bundle.js.map".into(), map_json.into_bytes()));
     }
     let mut module_assets: Vec<String> = extra_asset_files
@@ -1192,7 +1284,39 @@ pub(crate) fn assemble_with_config_inner(
     } else {
         None
     };
-    if include_html {
+    let mut inline_js_gzip = None;
+    if single_file {
+        if !external_paths.is_empty() || !module_assets.is_empty() {
+            return Err(ExportError::Options(
+                "Unresolved external media in single HTML file.".into(),
+            ));
+        }
+        let overlay = html::render_accessibility_overlay_nodes_html(
+            &html::collect_project_accessibility_items(&effective_published),
+        );
+        let shell = html_document_with_config(
+            &title,
+            project.width,
+            project.height,
+            "",
+            &[],
+            overlay.trim(),
+            effective_config,
+        );
+        if compute_embedded_parts {
+            inline_js_gzip = Some(
+                files
+                    .iter()
+                    .filter(|(name, _)| name.ends_with(".js"))
+                    .map(|(_, b)| gzip_len(b))
+                    .sum(),
+            );
+        }
+        let html = standalone::render(&shell, &scripts, &files, &serialized_bundle, local_files)?;
+        load_summary.total_package_bytes = html.len();
+        size_report.push_str(&format!("\nSingle HTML file: {} bytes\n", html.len()));
+        files = vec![("index.html".into(), html)];
+    } else if include_html {
         let html = if let Some(template) = wrapper {
             render_custom_html_wrapper(
                 template,
@@ -1217,20 +1341,20 @@ pub(crate) fn assemble_with_config_inner(
                 effective_config,
             )
         };
-        files.push(("bundle.js".into(), bundle_js.into_bytes()));
+        files.push(("bundle.js".into(), bundle_js().into_bytes()));
         files.push((MODULE_FILE.into(), module_mjs.into_bytes()));
         files.push(("README.txt".into(), readme.into_bytes()));
         files.push(("index.html".into(), html.into_bytes()));
     } else {
         files.push(("README.txt".into(), readme.into_bytes()));
         files.push((MODULE_FILE.into(), module_mjs.into_bytes()));
-        files.push(("bundle.js".into(), bundle_js.into_bytes()));
+        files.push(("bundle.js".into(), bundle_js().into_bytes()));
     }
     validate_package_file_names(&files)?;
 
     let embedded = if compute_embedded_parts {
         let project_json_str = project_json.as_deref().unwrap_or_default();
-        let mut resources_encoded_len = 0usize;
+        let mut resources_encoded_len = additional_media_bytes;
         for resource in &effective_published.resources {
             resources_encoded_len += resource.data_base64.len();
         }
@@ -1253,11 +1377,17 @@ pub(crate) fn assemble_with_config_inner(
             for resource in &effective_published.resources {
                 let _ = write!(encoder, "{}", resource.data_base64);
             }
-            encoder
-                .finish()
-                .map_or(resources_encoded_len, |sink| sink.0)
+            for data in prepared.local_files.values() {
+                encoder.write_all(data.as_bytes())?;
+            }
+            for data in prepared.swf_video_proxies.values().flat_map(|v| v.values()) {
+                write!(encoder, "{data}")?;
+            }
+            encoder.finish()?.0
         };
-        let content_bytes = project_json_str.len().saturating_sub(resources_encoded_len);
+        let content_bytes = project_json_str
+            .len()
+            .saturating_sub(resources_encoded_len - additional_media_bytes);
         let script_text: String = bundle_as_prelude
             .as_deref()
             .into_iter()
@@ -1296,17 +1426,28 @@ pub(crate) fn assemble_with_config_inner(
         omitted: omitted.keys().copied().collect(),
         wasm_bytes: if shared_url.is_some() {
             0
-        } else if level.wasm_inline() {
+        } else if wasm_inline {
             wasm.len().div_ceil(3) * 4
         } else {
             wasm.len()
         },
         runtime_js_bytes,
+        inline_js_gzip,
         embedded,
         load_summary,
         size_report,
         warnings,
     })
+}
+
+fn delivery_tradeoffs(level: &SizeLevel, omitted: &[&str], single_file: bool) -> Vec<String> {
+    let mut notes = level_tradeoffs(level, omitted);
+    if single_file && !notes.is_empty() {
+        notes[0] =
+            "WebAssembly and media are inline. The entire document transfers before playback."
+                .into();
+    }
+    notes
 }
 
 /// What a size level gives up, in words for the publish dialog and the package README.
@@ -1651,7 +1792,12 @@ pub(crate) fn measure(
     shared: Option<(usize, usize)>,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Option<SizeEstimate>, ExportError> {
-    let marker = package_marker(&package.files, name, "project")?;
+    let single_file = standalone::is_single(&package.files);
+    let marker = if single_file {
+        Vec::new()
+    } else {
+        package_marker(&package.files, name, "project")?
+    };
     let mut gzip = Vec::with_capacity(package.files.len());
     for (_, bytes) in &package.files {
         if cancelled() {
@@ -1665,7 +1811,8 @@ pub(crate) fn measure(
         .map(|(_, bytes)| bytes.len())
         .sum::<usize>()
         + marker.len();
-    let gzip_bytes: usize = gzip.iter().sum::<usize>() + gzip_len(&marker);
+    let gzip_bytes: usize =
+        gzip.iter().sum::<usize>() + if single_file { 0 } else { gzip_len(&marker) };
     let file_gzip = |names: &dyn Fn(&str) -> bool| -> usize {
         package
             .files
@@ -1675,14 +1822,15 @@ pub(crate) fn measure(
             .map(|(_, size)| *size)
             .sum()
     };
-    let wasm_gzip = if package.level.wasm_inline() {
+    let wasm_gzip = if single_file || package.level.wasm_inline() {
         package
             .files
             .iter()
-            .find(|(name, _)| name == "bundle.js")
+            .find(|(name, _)| single_file || name == "bundle.js")
             .and_then(|(_, bundle)| {
                 let text = std::str::from_utf8(bundle).ok()?;
-                let start = text.find("\"wasm\":\"")? + 8;
+                let (_, tail) = text.split_once("\"wasm\":")?;
+                let start = text.len() - tail.trim_start().strip_prefix('"')?.len();
                 let end = start + text[start..].find('"')?;
                 Some(gzip_len(&text.as_bytes()[start..end]))
             })
@@ -1705,7 +1853,7 @@ pub(crate) fn measure(
         SizePart {
             kind: "runtime_js",
             bytes: package.runtime_js_bytes,
-            gzip_bytes: runtime_js_gzip,
+            gzip_bytes: package.inline_js_gzip.unwrap_or(runtime_js_gzip),
         },
     ];
     if let Some((_, fb_bytes)) = package.files.iter().find(|(n, _)| n == WASM_FALLBACK_FILE) {
@@ -1746,9 +1894,9 @@ pub(crate) fn measure(
         .collect();
     let omitted_list: Vec<&str> = omitted_titles.iter().copied().collect();
     Ok((!cancelled()).then_some(SizeEstimate {
-        tradeoffs: level_tradeoffs(&level, &omitted_list),
+        tradeoffs: delivery_tradeoffs(&level, &omitted_list, single_file),
         level,
-        files: package.files.len() + 1,
+        files: package.files.len() + usize::from(!single_file),
         bytes,
         gzip_bytes,
         parts,

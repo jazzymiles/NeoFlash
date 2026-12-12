@@ -6,6 +6,7 @@ use super::{
     BitReader, MAX_BITMAP_RAW_BYTES, MAX_SWF_FRAMES, SwfDecodeCtx, encode_rgba_png,
     make_default_element,
 };
+use neoflash_core::swf_video::{SwfVideoStreamDef, VideoProxies, build_flv_from_video_frames};
 use neoflash_core::{
     ElementKind, FrameSound, Keyframe, Layer, LayerProperties, ResourceUnit, SoundEffect,
     SoundSync, Symbol, SymbolKind, Timeline,
@@ -29,16 +30,6 @@ const ADPCM_STEP_TABLE: [i32; 89] = [
 pub(crate) struct SwfSoundAsset {
     pub(super) resource_id: String,
     pub(super) duration_44k: u64,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct SwfVideoStreamDef {
-    pub(super) stream_id: u16,
-    pub(super) num_frames: u16,
-    pub(super) width: u16,
-    pub(super) height: u16,
-    pub(super) codec_id: u8,
-    pub(super) frames: BTreeMap<u16, Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -578,99 +569,6 @@ pub(super) fn build_event_sound_layers(
     out
 }
 
-pub(super) fn decode_define_video_stream_tag(ctx: &mut SwfDecodeCtx, data: &[u8]) {
-    if data.len() < 10 {
-        return;
-    }
-    let stream_id = u16::from_le_bytes([data[0], data[1]]);
-    let num_frames = u16::from_le_bytes([data[2], data[3]]);
-    let width = u16::from_le_bytes([data[4], data[5]]).clamp(1, 4096);
-    let height = u16::from_le_bytes([data[6], data[7]]).clamp(1, 4096);
-    let codec_id = data[9];
-    ctx.video_streams.insert(
-        stream_id,
-        SwfVideoStreamDef {
-            stream_id,
-            num_frames,
-            width,
-            height,
-            codec_id,
-            frames: BTreeMap::new(),
-        },
-    );
-}
-
-pub(super) fn decode_video_frame_tag(ctx: &mut SwfDecodeCtx, data: &[u8]) {
-    if data.len() < 4 {
-        return;
-    }
-    let stream_id = u16::from_le_bytes([data[0], data[1]]);
-    let frame_num = u16::from_le_bytes([data[2], data[3]]);
-    if let Some(def) = ctx.video_streams.get_mut(&stream_id)
-        && def.frames.len() < MAX_SWF_FRAMES as usize
-    {
-        let cur_total: usize = def.frames.values().map(Vec::len).sum();
-        let payload = &data[4..];
-        if cur_total + payload.len() <= MAX_BITMAP_RAW_BYTES {
-            def.frames.insert(frame_num, payload.to_vec());
-        }
-    }
-}
-
-fn build_flv_from_video_frames(def: &SwfVideoStreamDef, fps: f64) -> Vec<u8> {
-    let mut flv = Vec::new();
-    // FLV v1 header: signature "FLV", version 1, flags 0x01 (video), header size 9, PreviousTagSize0 = 0
-    flv.extend_from_slice(&[b'F', b'L', b'V', 0x01, 0x01, 0x00, 0x00, 0x00, 0x09]);
-    flv.extend_from_slice(&0u32.to_be_bytes());
-    let eff_fps = fps.clamp(1.0, 120.0);
-
-    for (idx, (&frame_num, raw)) in def.frames.iter().enumerate() {
-        let ts_ms = ((f64::from(frame_num) * 1000.0) / eff_fps).round().max(0.0) as u32;
-        let already_prefixed = raw.len() >= 5
-            && (raw[0] & 0x0F) == def.codec_id
-            && matches!(raw[0] >> 4, 1..=3)
-            && (def.codec_id != 3
-                || ((u16::from_be_bytes([raw[1], raw[2]]) & 0x0FFF) == def.width
-                    && (u16::from_be_bytes([raw[3], raw[4]]) & 0x0FFF) == def.height));
-
-        let data_size = if already_prefixed {
-            raw.len()
-        } else if def.codec_id == 7 {
-            raw.len() + 5 // AVC: header byte + AVCPacketType(1) + CompositionTime(3)
-        } else {
-            raw.len() + 1
-        } as u32;
-
-        // TagType = 9 (video)
-        flv.push(0x09);
-        // DataSize (UI24 BE)
-        flv.push(((data_size >> 16) & 0xFF) as u8);
-        flv.push(((data_size >> 8) & 0xFF) as u8);
-        flv.push((data_size & 0xFF) as u8);
-        // Timestamp (UI24 BE) + TimestampExtended (UI8)
-        flv.push(((ts_ms >> 16) & 0xFF) as u8);
-        flv.push(((ts_ms >> 8) & 0xFF) as u8);
-        flv.push((ts_ms & 0xFF) as u8);
-        flv.push(((ts_ms >> 24) & 0xFF) as u8);
-        // StreamID (UI24 = 0)
-        flv.extend_from_slice(&[0, 0, 0]);
-
-        if already_prefixed {
-            flv.extend_from_slice(raw);
-        } else {
-            let frame_type: u8 = if idx == 0 { 1 } else { 2 };
-            flv.push((frame_type << 4) | (def.codec_id & 0x0F));
-            if def.codec_id == 7 {
-                flv.extend_from_slice(&[1, 0, 0, 0]); // AVC NALU
-            }
-            flv.extend_from_slice(raw);
-        }
-        let prev_tag_size = 11u32.saturating_add(data_size);
-        flv.extend_from_slice(&prev_tag_size.to_be_bytes());
-    }
-    flv
-}
-
 fn decode_screen_video_layer(ctx: &mut SwfDecodeCtx, def: &SwfVideoStreamDef) -> Option<Layer> {
     let w = usize::from(def.width);
     let h = usize::from(def.height);
@@ -815,11 +713,13 @@ fn decode_screen_video_layer(ctx: &mut SwfDecodeCtx, def: &SwfVideoStreamDef) ->
     })
 }
 
-pub(super) fn finalize_video_streams(ctx: &mut SwfDecodeCtx, frame_rate: f64) {
-    let defs: Vec<SwfVideoStreamDef> = std::mem::take(&mut ctx.video_streams)
-        .into_values()
-        .collect();
-    for def in defs {
+pub(super) fn finalize_video_streams(
+    ctx: &mut SwfDecodeCtx,
+    frame_rate: f64,
+    defs: BTreeMap<u16, SwfVideoStreamDef>,
+    mut proxies: VideoProxies,
+) {
+    for def in defs.into_values() {
         let stream_id = def.stream_id;
         if def.frames.is_empty() {
             ctx.char_videos
@@ -829,22 +729,50 @@ pub(super) fn finalize_video_streams(ctx: &mut SwfDecodeCtx, frame_rate: f64) {
         if ctx.resources.len() >= 960 {
             continue;
         }
-        let flv_bytes = build_flv_from_video_frames(&def, frame_rate);
         let res_id = format!("swf-{}-vid-{stream_id}", ctx.mount_seq);
-        let path = format!("swf_video_{}_{stream_id}.flv", ctx.mount_seq);
-        let Ok(unit) = ResourceUnit::from_bytes(res_id.clone(), path, "video/x-flv", &flv_bytes)
-        else {
-            continue;
+        let path = format!("swf_video_{}_{stream_id}", ctx.mount_seq);
+        let proxy = proxies.remove(&stream_id).and_then(|payload| {
+            let bytes = payload.as_decoded_slice().ok()?;
+            let ext = if def.codec_id == 5 && bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+                "webm"
+            } else if matches!(def.codec_id, 2 | 4 | 6 | 7) && bytes.get(4..8) == Some(b"ftyp") {
+                "mp4"
+            } else {
+                return None;
+            };
+            ResourceUnit::from_bytes(
+                &res_id,
+                format!("{path}.{ext}"),
+                format!("video/{ext}"),
+                bytes,
+            )
+            .ok()
+        });
+        let video = if let Some(unit) = proxy {
+            ctx.resources.push(unit);
+            ctx.timed_videos.insert(stream_id);
+            Some(neoflash_core::TimelineVideoSpan {
+                muted: true, // SWF audio is carried by its own sound tags.
+                ..neoflash_core::TimelineVideoSpan::embedded(res_id)
+            })
+        } else {
+            let flv = build_flv_from_video_frames(&def, frame_rate);
+            if let Ok(unit) =
+                ResourceUnit::from_bytes(res_id, format!("{path}.flv"), "video/x-flv", &flv)
+            {
+                ctx.resources.push(unit);
+            }
+            None
         };
-        ctx.resources.push(unit);
 
         let max_frame = def.frames.keys().next_back().copied().unwrap_or(0);
         let frame_count =
             u32::from(def.num_frames.max(max_frame.saturating_add(1))).clamp(1, MAX_SWF_FRAMES);
 
+        let is_timed = video.is_some();
         let mut vid_kf = Keyframe {
             frame: 0,
-            video: None,
+            video,
             ..Default::default()
         };
         vid_kf.elements.push(make_default_element(
@@ -865,7 +793,9 @@ pub(super) fn finalize_video_streams(ctx: &mut SwfDecodeCtx, frame_rate: f64) {
             properties: LayerProperties::default(),
         };
 
-        let layers = if def.codec_id == 3
+        let layers = if is_timed {
+            vec![viewport_layer]
+        } else if def.codec_id == 3
             && let Some(sv_layer) = decode_screen_video_layer(ctx, &def)
         {
             vec![sv_layer, viewport_layer]

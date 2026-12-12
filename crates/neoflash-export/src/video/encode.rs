@@ -198,16 +198,11 @@ fn reserve_video_stage_path(output_path: &Path, extension: &str) -> Result<PathB
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let stem = output_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("video");
-    static VIDEO_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = VIDEO_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(parent.join(format!(
-        ".{stem}.neoflash-video-tmp-{}-{seq}.{extension}",
-        std::process::id(),
-    )))
+    let file = tempfile::Builder::new()
+        .prefix(".neoflash-video-tmp-")
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(parent)?;
+    Ok(file.into_temp_path().keep().map_err(|error| error.error)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,7 +508,7 @@ where
                 let sample_fac =
                     (30 - i32::from(options.quality.clamp(1, 100)) * 29 / 100).clamp(1, 30);
 
-                stream_rendered_frames(
+                let warnings = stream_rendered_frames(
                     &prepared,
                     options,
                     width,
@@ -544,7 +539,12 @@ where
                 .map_err(|abort| match abort {
                     FrameSinkAbort::Io(e) => ExportError::Io(e),
                     FrameSinkAbort::Export(e) => e,
-                })?
+                })?;
+                let mut writer = encoder
+                    .into_inner()
+                    .map_err(|e| ExportError::Options(format!("GIF finalization failed: {e}")))?;
+                writer.flush()?;
+                warnings
             };
 
             crate::commit_staged_files_atomically(&[(
@@ -944,6 +944,11 @@ where
     if let Some(e) = write_err {
         let _ = fs::remove_file(output_path);
         return Err(FfmpegAttemptFailure::Encoder(ExportError::Io(e)));
+    }
+    if !fs::metadata(output_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err(FfmpegAttemptFailure::Encoder(ExportError::Options(
+            format!("ffmpeg ({video_encoder}) produced no video output."),
+        )));
     }
     Ok(render_warnings)
 }

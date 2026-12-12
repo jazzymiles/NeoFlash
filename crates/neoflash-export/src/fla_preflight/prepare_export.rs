@@ -712,8 +712,7 @@ pub fn export_fla_with_profile(
         preflight_xfl_output_dir(target_path)?;
         let temp_dir = parent_dir.join(format!(".{stem}.xfl-tmp-{pid}-{nanos}"));
         let backup_path = parent_dir.join(format!(".{stem}.xfl-backup-{pid}-{nanos}"));
-        remove_path_if_exists(&temp_dir)?;
-        remove_path_if_exists(&backup_path)?;
+        fs::create_dir(&temp_dir)?;
         let _temp_guard = crate::TemporaryPathGuard::new(temp_dir.clone());
         write_uncompressed_xfl_dir(&derived, profile, stem, &temp_dir)?;
         verify_reimported_fla(&temp_dir, profile)?;
@@ -732,10 +731,12 @@ pub fn export_fla_with_profile(
     } else {
         write_zipped_xfl_bytes(&derived, profile, stem)?
     };
+    let mut staged = fs::File::create_new(&temp_file)?;
     let _temp_guard = crate::TemporaryPathGuard::new(temp_file.clone());
-    fs::write(&temp_file, &bytes)?;
+    std::io::Write::write_all(&mut staged, &bytes)?;
+    drop(staged);
     verify_reimported_fla(&temp_file, profile)?;
-    fs::rename(&temp_file, target_path)?;
+    crate::commit_staged_files_atomically(&[(temp_file, target_path.to_owned())])?;
     Ok(report)
 }
 

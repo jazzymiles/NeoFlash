@@ -67,6 +67,16 @@ pub enum AtlasImageFormat {
 }
 
 impl AtlasImageFormat {
+    pub fn from_output_path(path: &Path) -> Self {
+        match path.extension().and_then(|s| s.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("webp") => Self::Webp,
+            Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
+                Self::Jpeg
+            }
+            _ => Self::Png,
+        }
+    }
+
     pub const ALL: [Self; 3] = [Self::Png, Self::Webp, Self::Jpeg];
 
     pub const fn label(self) -> &'static str {
@@ -790,7 +800,7 @@ pub fn render_project_atlas(
         .unwrap_or(eval_project.root.as_str());
     let symbol = eval_project
         .symbol(target_symbol_id)
-        .ok_or_else(|| ExportError::Io(std::io::Error::other("target symbol not found")))?;
+        .ok_or_else(|| ExportError::MissingRootSymbol(target_symbol_id.to_owned()))?;
     let total_frames = symbol.timeline.frame_count.max(1);
     let start_f = options.start_frame.min(total_frames - 1);
     let end_f = options.end_frame.unwrap_or(total_frames - 1).max(start_f);
@@ -803,6 +813,26 @@ pub fn render_project_atlas(
 
     let fw = options.frame_width.unwrap_or(eval_project.width).max(1);
     let fh = options.frame_height.unwrap_or(eval_project.height).max(1);
+    if fw > MAX_BITMAP_SHEET_DIMENSION || fh > MAX_BITMAP_SHEET_DIMENSION {
+        return Err(ExportError::Options(format!(
+            "Atlas frame {fw}x{fh} exceeds the {MAX_BITMAP_SHEET_DIMENSION} pixel dimension limit."
+        )));
+    }
+    let bound = |max: u32| {
+        let n = max.min(MAX_BITMAP_SHEET_DIMENSION);
+        if options.power_of_two && n > 0 {
+            1 << n.ilog2()
+        } else {
+            n
+        }
+    };
+    let max_w = bound(options.max_width);
+    let max_h = bound(options.max_height);
+    if options.border_padding.saturating_mul(2) >= max_w.min(max_h) {
+        return Err(ExportError::Options(format!(
+            "Atlas borders leave no space on a {max_w}x{max_h} page."
+        )));
+    }
     let prefix = symbol.name.replace(' ', "_");
     let extrude = options.extrude.min(16);
 
@@ -899,21 +929,25 @@ pub fn render_project_atlas(
             if !res.is_image() {
                 continue;
             }
-            if let Ok(decoded) = res.decode_image() {
-                let (tx, ty, tw, th, trimmed, pixels) =
-                    trim_rgba(&decoded.rgba, decoded.width, decoded.height, options.trim);
-                trimmed_frames.push(TrimmedFrame {
-                    name: res.path.clone(),
-                    source_w: decoded.width,
-                    source_h: decoded.height,
-                    trim_x: tx,
-                    trim_y: ty,
-                    trim_w: tw,
-                    trim_h: th,
-                    trimmed,
-                    pixels: pixels.into(),
-                });
-            }
+            let decoded = res.decode_image().map_err(|e| {
+                ExportError::Options(format!(
+                    "Cannot pack bitmap '{}' into the atlas: {e}",
+                    res.path
+                ))
+            })?;
+            let (tx, ty, tw, th, trimmed, pixels) =
+                trim_rgba(&decoded.rgba, decoded.width, decoded.height, options.trim);
+            trimmed_frames.push(TrimmedFrame {
+                name: res.path.clone(),
+                source_w: decoded.width,
+                source_h: decoded.height,
+                trim_x: tx,
+                trim_y: ty,
+                trim_w: tw,
+                trim_h: th,
+                trimmed,
+                pixels: pixels.into(),
+            });
         }
     }
 
@@ -960,12 +994,13 @@ pub fn render_project_atlas(
         .map(|&u| trimmed_frames[u].trim_h + extrude * 2)
         .max()
         .unwrap_or(fh);
-    let max_w = options
-        .max_width
-        .max(max_sprite_w + options.border_padding * 2);
-    let max_h = options
-        .max_height
-        .max(max_sprite_h + options.border_padding * 2);
+    if max_sprite_w + options.border_padding * 2 > max_w
+        || max_sprite_h + options.border_padding * 2 > max_h
+    {
+        return Err(ExportError::Options(format!(
+            "A sprite with its border exceeds the maximum atlas page size of {max_w}x{max_h}. Increase the page dimensions or reduce the frame size."
+        )));
+    }
 
     struct BinPage {
         bin: MaxRectsBin,
@@ -1153,15 +1188,17 @@ pub fn resolve_atlas_output_paths(
     requested: &Path,
     options: &AtlasOptions,
 ) -> (PathBuf, PathBuf, String, &'static str) {
-    let img_ext = options.image_format.extension();
-    let requested_image = requested
+    let ext = requested
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case(img_ext)
-                || (options.image_format == AtlasImageFormat::Jpeg
-                    && ext.eq_ignore_ascii_case("jpeg"))
-        });
+        .unwrap_or_default();
+    let img_ext =
+        if options.image_format == AtlasImageFormat::Jpeg && ext.eq_ignore_ascii_case("jpeg") {
+            "jpeg"
+        } else {
+            options.image_format.extension()
+        };
+    let requested_image = ext.eq_ignore_ascii_case(img_ext);
     let (image_path, metadata_path) = if requested_image {
         (
             requested.to_owned(),

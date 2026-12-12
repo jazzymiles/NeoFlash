@@ -138,6 +138,18 @@ impl VideoFormat {
             _ => None,
         }
     }
+
+    pub fn from_output_path(path: &Path) -> Result<Self, String> {
+        if path.extension().is_none() {
+            return Ok(Self::Mp4);
+        }
+        Self::from_path(path).ok_or_else(|| {
+            format!(
+                "Unsupported video path '{}'. Use mp4, webm, mov, gif or png.",
+                path.display()
+            )
+        })
+    }
 }
 
 /// Video codec choices matching `Dialog / Export video` (`DL-05`).
@@ -669,9 +681,8 @@ fn prepare_timeline(
             .filter(|s| !s.is_empty())
         {
             let symbol = project
-                .symbols
-                .iter()
-                .find(|s| s.id == symbol_query || s.name == symbol_query)
+                .symbol(symbol_query)
+                .or_else(|| project.symbols.iter().find(|s| s.name == symbol_query))
                 .ok_or_else(|| {
                     ExportError::Options(format!("Symbol '{symbol_query}' was not found"))
                 })?;

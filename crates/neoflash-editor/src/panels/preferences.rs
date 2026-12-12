@@ -796,28 +796,27 @@ fn prefs_code_editor(ui: &mut Ui, draft: &mut PreferencesDraft) {
         c::Select::new("prefs-code-font", &current_font)
             .width(metrics::field_l())
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
+                let list = egui::ScrollArea::vertical()
                     .id_salt("prefs-code-font-list")
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        if ui
-                            .add(c::MenuItem::new(BUNDLED_MONO).checked(is_bundled))
-                            .clicked()
-                        {
-                            draft.code_editor.font.clear();
-                            ui.close();
-                        }
-                        for family in &draft.font_families {
-                            if family.eq_ignore_ascii_case(BUNDLED_MONO) {
-                                continue;
-                            }
-                            let selected = !is_bundled && *family == current_font;
-                            if ui.add(c::MenuItem::new(family).checked(selected)).clicked() {
-                                draft.code_editor.font = family.clone();
-                                ui.close();
-                            }
-                        }
-                    });
+                    .max_height(320.0);
+                let names: Vec<_> = std::iter::once(BUNDLED_MONO)
+                    .chain(
+                        draft
+                            .font_families
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|f| !f.eq_ignore_ascii_case(BUNDLED_MONO)),
+                    )
+                    .collect();
+                if let Some(name) =
+                    super::properties::font_family_menu(ui, &names, &current_font, list, None)
+                {
+                    if name == BUNDLED_MONO {
+                        draft.code_editor.font.clear();
+                    } else {
+                        name.clone_into(&mut draft.code_editor.font);
+                    }
+                }
             });
         let mut font_size = f64::from(draft.code_editor.font_size);
         if ui
@@ -1538,20 +1537,15 @@ fn prefs_text(ui: &mut Ui, draft: &mut PreferencesDraft) {
         c::Select::new("prefs-text-font", &current)
             .width(metrics::field_l())
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
+                let list = egui::ScrollArea::vertical()
                     .id_salt("prefs-text-font-list")
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for family in &draft.font_families {
-                            if ui
-                                .add(c::MenuItem::new(family).checked(*family == current))
-                                .clicked()
-                            {
-                                draft.text_font = family.clone();
-                                ui.close();
-                            }
-                        }
-                    });
+                    .max_height(320.0);
+                let names: Vec<_> = draft.font_families.iter().map(String::as_str).collect();
+                if let Some(name) =
+                    super::properties::font_family_menu(ui, &names, &current, list, None)
+                {
+                    name.clone_into(&mut draft.text_font);
+                }
             });
         bound_stepper(
             ui,

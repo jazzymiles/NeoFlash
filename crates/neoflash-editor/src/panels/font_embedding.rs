@@ -623,14 +623,13 @@ impl Editor {
                     families.extend(FONT_FAMILIES);
                     families.sort_unstable_by_key(|family| family.to_ascii_lowercase());
                     families.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-                    for fam in families {
-                        if ui
-                            .add(c::MenuItem::new(fam).checked(entry.family == fam))
-                            .clicked()
-                        {
-                            entry.family = fam.to_owned();
-                            ui.close();
-                        }
+                    let list = egui::ScrollArea::vertical()
+                        .id_salt("embed-font-list")
+                        .max_height(metrics::row() * 10.);
+                    if let Some(name) =
+                        super::properties::font_family_menu(ui, &families, &shown, list, None)
+                    {
+                        name.clone_into(&mut entry.family);
                     }
                 });
         });

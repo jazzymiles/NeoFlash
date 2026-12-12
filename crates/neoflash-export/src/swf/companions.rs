@@ -104,11 +104,73 @@ fn find_literals<'a>(
     found
 }
 
+fn recover_child(bytes: &[u8], path: &str) -> Result<Project, ExportError> {
+    // Deserialize only the stored source project. Never evaluate JavaScript
+    // or attempt to turn compiled HTML runtime code into ActionScript.
+    #[derive(Deserialize)]
+    struct Bundle {
+        project: Project,
+    }
+    let raw = std::str::from_utf8(&bytes[BUNDLE_MARKER.len()..])
+        .map_err(|e| ExportError::Options(format!("Bundle '{path}' is not UTF-8: {e}")))?;
+    let bundle: Bundle = serde_json::from_str(raw.trim().trim_end_matches(';')).map_err(|e| {
+        ExportError::Options(format!(
+            "Cannot recover the source project from '{path}': {e}"
+        ))
+    })?;
+    let child = bundle.project;
+    child
+        .validate()
+        .map_err(|e| ExportError::InvalidProject(format!("Child '{path}': {e}")))?;
+    if child
+        .resources
+        .iter()
+        .any(|r| external_kind(r) == Some("bundle"))
+    {
+        return Err(ExportError::Options(format!(
+            "Nested HTML bundles in '{path}' must be published as separate SWF movies."
+        )));
+    }
+    Ok(child)
+}
+
+/// Inspect the exact literal requests used for file publication. Do not
+/// launch external encoders, generate files or execute any project script.
+pub(super) fn check(
+    project: &Project,
+    options: &SwfPublishOptions,
+    strict: bool,
+    report: &mut FlaCompatibilityReport,
+) {
+    let options = SwfExportOptions {
+        publish: options.clone(),
+        strict,
+    };
+    if let Err(error) = Companions::default().prepare_inner(project, &options, Some(report)) {
+        report.push(
+            "swf_companion_unavailable",
+            FlaCompatibilityCategory::MediaAndSound,
+            FlaCompatibilityStatus::Blocking,
+            "project.resources",
+            error.to_string(),
+        );
+    }
+}
+
 impl Companions {
     pub(super) fn prepare<'a>(
         &mut self,
         project: &'a Project,
         options: &SwfExportOptions,
+    ) -> Result<Cow<'a, Project>, ExportError> {
+        self.prepare_inner(project, options, None)
+    }
+
+    fn prepare_inner<'a>(
+        &mut self,
+        project: &'a Project,
+        options: &SwfExportOptions,
+        mut checking: Option<&mut FlaCompatibilityReport>,
     ) -> Result<Cow<'a, Project>, ExportError> {
         if options.publish.scriptless_mode {
             return Ok(Cow::Borrowed(project));
@@ -138,6 +200,7 @@ impl Companions {
                 })
         };
         let mut view = Cow::Borrowed(project);
+        let mut checked = HashSet::new();
         let mut rewrite = |src: &str,
                            lang: ScriptLanguage|
          -> Result<Option<String>, ExportError> {
@@ -146,6 +209,53 @@ impl Companions {
             }
             let matches = find_literals(src, &resources);
             if matches.is_empty() {
+                return Ok(None);
+            }
+            if let Some(report) = checking.as_deref_mut() {
+                for (_, resource, kind) in matches {
+                    if !checked.insert(&resource.path) {
+                        continue;
+                    }
+                    let data = resource.decoded_bundle_slice().map_err(|e| e.to_string());
+                    let result = data.and_then(|data| match kind {
+                        "wav" | "avi" | "mp4" if options.strict => Err(
+                            "Strict SWF export cannot transcode this media. Supply MP3 or FLV."
+                                .into(),
+                        ),
+                        "wav" | "avi" | "mp4" if crate::detect_ffmpeg().is_none() => Err(
+                            "Install FFmpeg or supply a player-compatible MP3 or FLV file.".into(),
+                        ),
+                        "bundle" => {
+                            let child =
+                                recover_child(data, &resource.path).map_err(|e| e.to_string())?;
+                            let child_report = preflight_swf_export(&child, options);
+                            if let Some(first) = child_report.items.iter().find(|i| {
+                                i.disposition.is_blocking()
+                                    || i.code == "swf_skipped_foreign_script"
+                            }) {
+                                Err(format!(
+                                    "Child movie at {} cannot be published. {}",
+                                    first.location, first.message
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        _ => Ok(()),
+                    });
+                    if let Err(reason) = result {
+                        report.push(
+                            "swf_companion_unavailable",
+                            FlaCompatibilityCategory::MediaAndSound,
+                            FlaCompatibilityStatus::Blocking,
+                            format!("resource:{}", resource.path),
+                            format!(
+                                "Cannot publish '{}' beside the SWF. {reason}",
+                                resource.path
+                            ),
+                        );
+                    }
+                }
                 return Ok(None);
             }
             let mut out = String::with_capacity(src.len());
@@ -191,6 +301,9 @@ impl Companions {
                 }
             }
             for (j, layer) in symbol.timeline.layers.iter().enumerate() {
+                if !layer_emitted(layer) {
+                    continue;
+                }
                 for (k, key) in layer.keyframes.iter().enumerate() {
                     for (n, item) in key.elements.iter().enumerate() {
                         for (m, os) in item.scripts.iter().enumerate() {
@@ -215,35 +328,10 @@ impl Companions {
         options: &SwfExportOptions,
         path: &str,
     ) -> Result<Vec<u8>, ExportError> {
-        // Deserialize only the stored source project. Never evaluate JavaScript
-        // or attempt to turn compiled HTML runtime code into ActionScript.
-        #[derive(Deserialize)]
-        struct Bundle {
-            project: Project,
-        }
-        let raw = std::str::from_utf8(&bytes[BUNDLE_MARKER.len()..])
-            .map_err(|e| ExportError::Options(format!("Bundle '{path}' is not UTF-8: {e}")))?;
-        let bundle: Bundle =
-            serde_json::from_str(raw.trim().trim_end_matches(';')).map_err(|e| {
-                ExportError::Options(format!(
-                    "Cannot recover the source project from '{path}': {e}"
-                ))
-            })?;
-        let child = bundle.project;
-        child
-            .validate()
-            .map_err(|e| ExportError::InvalidProject(format!("Child '{path}': {e}")))?;
-        if child
-            .resources
-            .iter()
-            .any(|r| external_kind(r) == Some("bundle"))
-        {
-            return Err(ExportError::Options(format!(
-                "Nested HTML bundles in '{path}' must be published as separate SWF movies."
-            )));
-        }
+        let child = recover_child(bytes, path)?;
         let mut nested = Self::default();
-        let view = nested.prepare(&child, options)?;
+        let published = publication_view(&child, options.publish.movie.export_hidden_layers);
+        let view = nested.prepare(&published, options)?;
         let prefix = format!(
             "_NF{}_",
             &crate::sha256_hex(&serde_json::to_vec(&child)?)[..16]

@@ -6,6 +6,8 @@ pub mod atlas;
 pub mod audio;
 pub mod banner;
 mod criteo;
+mod standalone;
+pub use standalone::{is_html_file_path, native_video_mime};
 pub mod feedback_http;
 pub mod fla_preflight;
 pub mod fonts;
@@ -13,6 +15,8 @@ pub mod html;
 pub mod image_export;
 mod image_fill_layers;
 pub mod legacy_fla;
+mod legacy_swf_video;
+pub use legacy_swf_video::{prepare_preview_swf_video, prepare_swf_video_proxies};
 pub mod lottie;
 pub mod profiles;
 pub mod publish;
@@ -200,9 +204,9 @@ pub enum ExportError {
         "Export destination contains files that do not belong to NeoFlash: {0}. Choose an empty folder or a previous NeoFlash export."
     )]
     Destination(String),
-    #[error("Could not write HTML5 export: {0}")]
+    #[error("Export I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Could not serialize HTML5 export: {0}")]
+    #[error("Could not serialize export: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Invalid publish options: {0}")]
     Options(String),
@@ -386,6 +390,11 @@ struct Bundle<'a> {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     asset_urls: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    local_files: &'a std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    swf_video_proxies:
+        &'a std::collections::BTreeMap<String, neoflash_core::swf_video::VideoProxies>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     resource_aliases: std::collections::BTreeMap<String, String>,
     publish: PublishInfo,
     warnings: &'a [String],
@@ -523,6 +532,19 @@ pub fn export_project_with_config_and_report(
     options: &PublishOptions,
     config: &HtmlPublishConfig,
 ) -> Result<HtmlPublishOutcome, ExportError> {
+    export_html_with_report(project, output_dir, runtime_dir, options, config, None)
+}
+
+/// Resolve the template and all media before committing any output. This also reports
+/// warnings produced during encoding, which static project inspection cannot see.
+pub fn export_html_with_report(
+    project: &Project,
+    output_dir: &Path,
+    runtime_dir: &Path,
+    options: &PublishOptions,
+    config: &HtmlPublishConfig,
+    wrapper: Option<&str>,
+) -> Result<HtmlPublishOutcome, ExportError> {
     let options = options.validated().map_err(ExportError::Options)?;
     let effective_cfg = resolve_effective_html_config(project, config);
     let prepared = prepare_with_config(
@@ -537,7 +559,7 @@ pub fn export_project_with_config_and_report(
         &prepared,
         &options.size,
         Some(effective_cfg.as_ref()),
-        None,
+        wrapper,
     )?;
     let index_path = write_package(output_dir, &package.files, &project.name, "project")?;
     Ok(HtmlPublishOutcome {
@@ -573,23 +595,10 @@ pub fn export_project_with_config_and_wrapper(
     config: &HtmlPublishConfig,
     wrapper: Option<&str>,
 ) -> Result<PathBuf, ExportError> {
-    let options = options.validated().map_err(ExportError::Options)?;
-    let effective_cfg = resolve_effective_html_config(project, config);
-    let prepared = prepare_with_config(
-        project,
-        runtime_dir,
-        options.fonts,
-        options.audio,
-        Some(effective_cfg.as_ref()),
-    )?;
-    let package = assemble_with_config(
-        project,
-        &prepared,
-        &options.size,
-        Some(effective_cfg.as_ref()),
-        wrapper,
-    )?;
-    write_package(output_dir, &package.files, &project.name, "project")
+    Ok(
+        export_html_with_report(project, output_dir, runtime_dir, options, config, wrapper)?
+            .index_path,
+    )
 }
 
 /// Export a self-contained Desktop application bundle (`.app` on macOS plus portable Windows
@@ -603,6 +612,7 @@ pub fn export_desktop_app(
 ) -> Result<PathBuf, ExportError> {
     let mut app_config = resolve_effective_html_config(project, config).into_owned();
     app_config.include_html = true;
+    app_config.single_file = false;
     app_config.sprite_sheets = false;
     app_config.assets_folder = false;
     app_config.chrome = PlayerChromeConfig::clean_publish();

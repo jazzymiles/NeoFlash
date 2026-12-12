@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+- Publish an interactive Canvas or DOM project as a single portable HTML file. Local assets can include child movies and their media. Test Movie and HTML publishing can convert supported legacy video inside SWFs. Video controls in loaded one-frame SWFs can now finish loading and start playback. Unloading a child SWF releases its streams and audio channels. Blocked script URLs produce one warning per scheme.
+- SWF preflight now checks document structure, masks, filters, visible content, media and stream overlap before writing. Removed password, import protection, debugging and local playback security options from SWF publishing.
+- Type letters to jump to a font family, repeat a letter to cycle and press Enter to select. The search field remains available for filtering.
+- Export checks filenames and symbol selection across images, sequences, video and audio. Fixed JPEG and WebP atlases, SVG sequence bounds, GIF finalization, AAC containers, and staging of FLA and After Effects output.
+
 - Selecting a Timeline frame and pressing Delete or Backspace clears all objects from its keyframe up to the next key on that layer. It keeps the duration, frame sound, labels and scripts. Clear Frames still edits just the selected cells.
 - Opening a document can now prompt for missing fonts. Choose a replacement family and face or keep each run’s style. Font lists scroll beneath a fixed search field and show at most ten families at once.
-- Publish settings now includes Flash Movie (SWF). The single SWF export command shares its player, compression, audio, image, script, security and size report settings. Stream and Event can use different MP3 rates and channels.
+- Publish settings now includes Flash Movie (SWF). The single SWF export command shares its player, compression, audio, image, script and size report settings. Stream and Event can use different MP3 rates and channels.
 - Fixed stationary gradient fades that twisted during playback, duplicate video helper artwork in imported FLVPlayback components and font selection in collections. NeoFlash registers as an alternate FLA editor in Finder.
 
 - SWF export compiles AS2 document and symbol classes and AS3 instance events. The editor lists files to deploy and flags skipped scripts in Output. Supported media, data files and child projects loaded by literal URL can travel with the movie. AS3 XML selectors can use namespaces and computed names.

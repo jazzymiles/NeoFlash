@@ -463,7 +463,7 @@
       }
       finishPublishedBundleMount(op,mounted);
     }
-    function decode(op,bytes){
+    function decode(op,bytes,previewVideo){
       if(!current(op))return;
       try{
         const record=op.record,mime=contentType(bytes,record.as2);
@@ -525,7 +525,7 @@
         }
         if(mime==='application/x-shockwave-flash'){
           if(bytes.length>=12&&typeof options.decodeSwfBundle==='function'&&typeof options.mountPublishedBundle==='function'&&!(record.as2&&findProjectSymbol(record.url)?.linkage_id)){
-            const swfBundle=options.decodeSwfBundle(bytes);
+            const swfBundle=options.decodeSwfBundle(bytes,previewVideo);
             if(swfBundle&&swfBundle.project){
               op.swfInfo=swfBundle.swfInfo||null;
               commitPublishedBundle(op,swfBundle,bytes);
@@ -596,12 +596,12 @@
         request=nextReq;
       }
       const op=begin(record,request.url);
-      try{op.transport=net.loadBytes(request,{onEvent:event=>{try{transportEvent(op,event);}catch(error){throw retireCallbackFailure(op,error);}},onComplete:bytes=>decode(op,bytes)});}
+      try{op.transport=net.loadBytes(request,{swfLoader:true,swfVideoKey:options.swfVideoKey,onEvent:event=>{try{transportEvent(op,event);}catch(error){throw retireCallbackFailure(op,error);}},onComplete:(bytes,previewVideo)=>decode(op,bytes,previewVideo)});}
       catch(error){throw retireCallbackFailure(op,error);}
     }
     function loadBytes(record,value,context=null){
       applyContext(record,context,true);
-      const bytes=binary.toBytes(value);if(bytes.length>16*1024*1024)throw new RangeError('Loader.loadBytes exceeds the 16 MiB encoded image limit.');
+      const bytes=binary.toBytes(value);if(bytes.length>16*1024*1024 && (bytes.length>64*1024*1024 || contentType(bytes)!=='application/x-shockwave-flash'))throw new RangeError('Loader.loadBytes exceeds the 16 MiB encoded image limit or 64 MiB SWF limit.');
       if(byteLoads.size>=32||queuedBytes+bytes.length>64*1024*1024)throw new RangeError('Pending Loader.loadBytes snapshots exceed 32 loads or 64 MiB.');
       const op=begin(record,'');op.bytes=bytes;queuedBytes+=bytes.length;byteLoads.add(op);
       try{schedule(()=>{if(!current(op)){releaseBytes(op);return;}try{transportEvent(op,new events.Event('open'));if(current(op))transportEvent(op,new net.ProgressEvent('progress',false,false,op.bytes.length,op.bytes.length));if(current(op))decode(op,op.bytes);}catch(error){if(op.generation===generation&&!disposed)report(retireCallbackFailure(op,error));}finally{releaseBytes(op);}});}

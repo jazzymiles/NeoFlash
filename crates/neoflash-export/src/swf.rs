@@ -54,6 +54,20 @@ pub(super) struct SwfOutlineFonts {
 }
 
 impl SwfOutlineFonts {
+    fn report_substitutions(self, report: &mut FlaCompatibilityReport) {
+        for (family, face) in self.substitutions {
+            report.push(
+                "swf_outline_font_substituted",
+                FlaCompatibilityCategory::TextAndFonts,
+                FlaCompatibilityStatus::Approximated,
+                format!("font:{family}"),
+                format!(
+                    "Outlined text using '{face}' because the requested face or glyphs were unavailable for '{family}'."
+                ),
+            );
+        }
+    }
+
     pub(super) fn system_outline(
         &mut self,
         family: &str,
@@ -275,12 +289,8 @@ pub struct SwfMovieOptions {
     pub jpeg_quality: Option<u8>,
     pub export_hidden_layers: bool,
     pub omit_trace: bool,
-    pub use_network: bool,
     pub script_timeout: Option<u16>,
     pub top_down: bool,
-    pub protect: bool,
-    pub permit_debugging: bool,
-    pub password_hash: Option<String>,
 }
 
 /// Options controlling SWF movie compilation and preflight behavior.
@@ -614,6 +624,10 @@ struct SwfSoundUsage {
     event: bool,
 }
 
+fn layer_emitted(layer: &Layer) -> bool {
+    layer.visible && !matches!(layer.properties.role, LayerRole::Guide | LayerRole::Folder)
+}
+
 fn project_has_avm1_scripts(project: &Project) -> bool {
     let is_avm1 = |language: ScriptLanguage, source: &str| {
         !source.trim().is_empty()
@@ -632,15 +646,20 @@ fn project_has_avm1_scripts(project: &Project) -> bool {
                 .scripts
                 .iter()
                 .any(|script| is_avm1(script.script.language, &script.script.source))
-                || symbol.timeline.layers.iter().any(|layer| {
-                    layer.keyframes.iter().any(|keyframe| {
-                        keyframe.elements.iter().any(|element| {
-                            element.scripts.iter().any(|script| {
-                                is_avm1(script.script.language, &script.script.source)
+                || symbol
+                    .timeline
+                    .layers
+                    .iter()
+                    .filter(|l| layer_emitted(l))
+                    .any(|layer| {
+                        layer.keyframes.iter().any(|keyframe| {
+                            keyframe.elements.iter().any(|element| {
+                                element.scripts.iter().any(|script| {
+                                    is_avm1(script.script.language, &script.script.source)
+                                })
                             })
                         })
                     })
-                })
         })
 }
 
@@ -659,6 +678,7 @@ fn used_swf_media_resources(
         .symbols
         .iter()
         .flat_map(|symbol| &symbol.timeline.layers)
+        .filter(|layer| layer_emitted(layer))
         .flat_map(|layer| &layer.keyframes)
     {
         for element in &keyframe.elements {
@@ -1366,7 +1386,6 @@ mod tests_t414;
 mod text;
 mod video;
 
-pub use movie_settings::swf_password_hash;
 pub use video::is_stopped_flv_playback_shell;
 /// Preflight the layers that will appear in the published SWF.
 pub fn preflight_swf_publish(
@@ -1416,6 +1435,45 @@ fn publication_view(
             layer.visible = true;
         }
     }
+    // Resolve parent folder visibility before collecting resources,
+    // preparing video, sizing depth bands or compiling object actions.
+    for index in 0..published.symbols.len() {
+        let timeline = &published.symbols[index].timeline;
+        let hidden_children: Vec<_> = timeline
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                l.visible
+                    && l.properties.parent.is_some()
+                    && !neoflash_core::layer_effectively_visible(timeline, l)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in hidden_children {
+            published.to_mut().symbols[index].timeline.layers[i].visible = false;
+        }
+    }
+    // Shared video preparation scans every video span, including invisible
+    // tracks. Keep authored keys and guide geometry for the timeline sampler.
+    if published
+        .symbols
+        .iter()
+        .flat_map(|s| &s.timeline.layers)
+        .any(|layer| !layer_emitted(layer) && layer.keyframes.iter().any(|key| key.video.is_some()))
+    {
+        for layer in published
+            .to_mut()
+            .symbols
+            .iter_mut()
+            .flat_map(|s| &mut s.timeline.layers)
+            .filter(|layer| !layer_emitted(layer))
+        {
+            for key in &mut layer.keyframes {
+                key.video = None;
+            }
+        }
+    }
     let candidates: HashSet<_> = project
         .symbols
         .iter()
@@ -1427,6 +1485,9 @@ fn publication_view(
     }
     let mut live = HashSet::new();
     for sym in &published.symbols {
+        // Even a reference kept on a guide can establish MovieClip
+        // behavior for a scripted library symbol. The reference itself
+        // remains excluded from the compiled display list.
         for layer in &sym.timeline.layers {
             for (idx, key) in layer.keyframes.iter().enumerate() {
                 for el in &key.elements {
@@ -1495,7 +1556,31 @@ fn compile_swf_document(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> Result<(Vec<u8>, FlaCompatibilityReport, usize), ExportError> {
-    compile_movie(project, options, strict, "", None)
+    let published = publication_view(project, options.movie.export_hidden_layers);
+    compile_movie(&published, options, strict, "", None)
+}
+
+fn check_compatibility(
+    report: &FlaCompatibilityReport,
+    profile: SwfPublishProfile,
+) -> Result<(), ExportError> {
+    if let Some(first) = report
+        .items
+        .iter()
+        .find(|item| item.disposition.is_blocking())
+    {
+        return Err(ExportError::CompatibilityBlocked {
+            profile: match profile {
+                SwfPublishProfile::FlashPlayer8Avm1 => "FlashPlayer8Avm1 (SWF 8)",
+                SwfPublishProfile::FlashPlayer9Avm2 => "FlashPlayer9Avm2 (SWF 9)",
+                SwfPublishProfile::FlashPlayer10Avm2 => "FlashPlayer10Avm2 (SWF 10)",
+            },
+            blocking_count: report.blocking_count(),
+            first_issue: format!("{} [{}] {}", first.location, first.code, first.message),
+        });
+    }
+
+    Ok(())
 }
 
 // A generated timeline class in the parent application domain can shadow a
@@ -1512,33 +1597,18 @@ fn compile_movie(
         return Err(ExportError::MissingRootSymbol(project.root.clone()));
     }
 
-    let published_visibility_cow = publication_view(project, options.movie.export_hidden_layers);
-    let mut project_cow = crate::strip_skipped_foreign_scripts(published_visibility_cow.as_ref());
+    let mut project_cow = crate::strip_skipped_foreign_scripts(project);
     let prepared_scripts = PreparedSwfProjectScripts::prepare(project_cow.as_ref());
     let video_plan = embedded_video::VideoPlan::prepare(project_cow.as_ref());
 
     let mut report = preflight::preflight_swf_publish_inner_with_prepared(
-        published_visibility_cow.as_ref(),
+        project,
         options,
         strict,
         Some(&prepared_scripts),
         &video_plan,
     );
-    if let Some(first) = report
-        .items
-        .iter()
-        .find(|item| item.disposition.is_blocking())
-    {
-        return Err(ExportError::CompatibilityBlocked {
-            profile: match options.profile {
-                SwfPublishProfile::FlashPlayer8Avm1 => "FlashPlayer8Avm1 (SWF 8)",
-                SwfPublishProfile::FlashPlayer9Avm2 => "FlashPlayer9Avm2 (SWF 9)",
-                SwfPublishProfile::FlashPlayer10Avm2 => "FlashPlayer10Avm2 (SWF 10)",
-            },
-            blocking_count: report.blocking_count(),
-            first_issue: format!("{} [{}] {}", first.location, first.code, first.message),
-        });
-    }
+    check_compatibility(&report, options.profile)?;
 
     if video_plan.has_fallback(&project_cow) {
         crate::video_frames::prepare_except(project_cow.to_mut(), None, |layer| {
@@ -1807,16 +1877,10 @@ fn compile_movie(
             root_frame_count.max(1),
         )?;
     }
-    for (family, face) in compiler.outline_fonts.substitutions {
-        report.push(
-            "swf_outline_font_substituted",
-            FlaCompatibilityCategory::TextAndFonts,
-            FlaCompatibilityStatus::Approximated,
-            format!("font:{family}"),
-            format!(
-                "Outlined text using '{face}' because the requested face or glyphs were unavailable for '{family}'."
-            ),
-        );
+    compiler.outline_fonts.report_substitutions(&mut report);
+    if strict {
+        preflight::enforce_strict(&mut report);
+        check_compatibility(&report, options.profile)?;
     }
     let decoded_bitmap_bytes = compiler
         .bitmap_meta
@@ -1851,7 +1915,8 @@ pub fn export_swf(
 ) -> Result<FlaCompatibilityReport, ExportError> {
     let dest = dest.as_ref();
     let mut companions = companions::Companions::default();
-    let view = companions.prepare(project, options)?;
+    let published = publication_view(project, options.publish.movie.export_hidden_layers);
+    let view = companions.prepare(&published, options)?;
     let mut sizes = options.publish.movie.generate_size_report.then(String::new);
     let (bytes, mut report, bitmap_bytes) =
         compile_movie(&view, &options.publish, options.strict, "", sizes.as_mut())?;
@@ -1877,18 +1942,10 @@ pub fn publish_swf_to_path(
 
 /// Re-import compiled `.swf` bytes via `neoflash_import` for round-trip verification.
 pub fn import_swf_bytes(bytes: &[u8]) -> Result<Project, ExportError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "neoflash-swf-verify-{}-{seq}-{}",
-        std::process::id(),
-        bytes.len()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _temp_guard = crate::TemporaryPathGuard::new(tmp_dir.clone());
-    std::fs::create_dir_all(&tmp_dir)?;
-    let tmp_file = tmp_dir.join("verify.swf");
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("neoflash-swf-verify-")
+        .tempdir()?;
+    let tmp_file = tmp_dir.path().join("verify.swf");
     std::fs::write(&tmp_file, bytes)?;
     let res = neoflash_import::import_project(&tmp_file);
     res.map_err(|e| ExportError::RoundTripVerification(e.to_string()))

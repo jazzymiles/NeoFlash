@@ -226,9 +226,9 @@ impl<'a> SwfDictionaryCompiler<'a> {
             if !used_bitmaps.contains(&res.id) && !used_sounds.contains_key(&res.id) {
                 continue;
             }
-            let Ok(raw) = res.decoded_bytes() else {
-                continue;
-            };
+            let raw = res.decoded_slice().map_err(|error| {
+                ExportError::Options(format!("Cannot read SWF media '{}': {error}", res.path))
+            })?;
             if used_bitmaps.contains(&res.id) {
                 let bid = self.alloc_char_id();
                 let image = res
@@ -250,7 +250,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     if let jpeg::Encoding::Quality(quality) = encoding {
                         jpeg.bytes(&jpeg::recompress(&image, quality)?);
                     } else {
-                        jpeg.bytes(&raw);
+                        jpeg.bytes(raw);
                     }
                     self.root_tags.write_tag(21, &jpeg.buf);
                 }
@@ -278,7 +278,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 let event_mp3 = usage.event && movie.audio_event != SwfAudioEncoding::Original;
                 let info = audio_settings::inspect_source(
                     &res.media_type,
-                    &raw,
+                    raw,
                     audio_settings::all_transcoded(usage, movie),
                     |frame| {
                         if usage.stream && !stream_mp3 {
@@ -292,9 +292,9 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         res.path
                     ))
                 })?;
-                let audio = info.audio_bytes(&raw);
+                let audio = info.audio_bytes(raw);
                 let decoded = (info.mp3 && (event_mp3 || stream_mp3))
-                    .then(|| audio_settings::decode_mp3(&info, &raw))
+                    .then(|| audio_settings::decode_mp3(&info, raw))
                     .transpose()?;
                 if usage.event {
                     let (event_info, event_audio) = decoded
@@ -593,6 +593,9 @@ impl<'a> SwfDictionaryCompiler<'a> {
             std::iter::once(&sym.timeline).chain(self.project.symbols.iter().map(|s| &s.timeline))
         {
             for layer in &timeline.layers {
+                if !layer_emitted(layer) {
+                    continue;
+                }
                 for kf in &layer.keyframes {
                     for el in &kf.elements {
                         if let ElementKind::Instance { symbol_id, .. } = &el.kind
@@ -806,7 +809,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
         for (slot_idx, slot_out) in button_sound_slots.iter_mut().enumerate() {
             let state_frame = slot_idx as u32;
             for layer in &sym.timeline.layers {
-                if matches!(layer.properties.role, LayerRole::Folder | LayerRole::Guide) {
+                if !layer_emitted(layer) {
                     continue;
                 }
                 if layer
@@ -1044,7 +1047,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
                                     kf.label_type == FrameLabelType::Anchor,
                                 ));
                             }
-                            if let Some(snd) = &kf.sound
+                            if layer_emitted(layer)
+                                && let Some(snd) = &kf.sound
                                 && (snd.sync != SoundSync::Stream
                                     || stream_plan.fallback_event_frames.contains(&(l_idx, frame)))
                             {
@@ -1482,7 +1486,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
         };
 
         // Compile child symbol dependencies first so every DefineSprite / DefineButton2 is at root level before use!
-        for layer in &sym.timeline.layers {
+        for layer in sym.timeline.layers.iter().filter(|l| layer_emitted(l)) {
             for kf in &layer.keyframes {
                 for el in &kf.elements {
                     if let ElementKind::Instance { symbol_id, .. } = &el.kind {

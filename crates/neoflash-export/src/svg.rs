@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -450,6 +449,9 @@ pub fn render_frame_svg(
         .symbol_id
         .as_deref()
         .unwrap_or(eval_project.root.as_str());
+    if eval_project.symbol(target_symbol).is_none() {
+        return Err(ExportError::MissingRootSymbol(target_symbol.to_owned()));
+    }
     let scene: AuthoredScene = evaluate_scene(
         &eval_project,
         target_symbol,
@@ -1055,6 +1057,25 @@ fn render_draw_svg(
     Ok(())
 }
 
+impl SvgOptions {
+    /// Validate before constructing the output list or seeking a live timeline.
+    pub fn checked_end_frame(frame: u32, end_frame: Option<u32>) -> Result<u32, ExportError> {
+        let end_frame = end_frame.unwrap_or(frame);
+        if end_frame < frame
+            || end_frame >= neoflash_core::Timeline::MAX_FRAMES
+            || (end_frame - frame) as usize >= crate::MAX_SEQUENCE_STAGED_FILES
+        {
+            return Err(ExportError::Options(format!(
+                "Invalid SVG frame range {}..={end_frame}. Use at most {} files within frames 0..{}.",
+                frame,
+                crate::MAX_SEQUENCE_STAGED_FILES,
+                neoflash_core::Timeline::MAX_FRAMES
+            )));
+        }
+        Ok(end_frame)
+    }
+}
+
 /// Export a frame or frame range of `project` to standalone `.svg` file(s) on disk.
 pub fn export_project_svg(
     project: &Project,
@@ -1062,75 +1083,22 @@ pub fn export_project_svg(
     options: &SvgOptions,
 ) -> Result<SvgExportReport, ExportError> {
     let output_path = output_path.as_ref();
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    project
+        .validate()
+        .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
     let out_w = options.width.unwrap_or(project.width).max(1);
     let out_h = options.height.unwrap_or(project.height).max(1);
-    let end_frame = options
-        .end_frame
-        .unwrap_or(options.frame)
-        .max(options.frame);
-    let mut files = Vec::new();
-    let mut total_elements = 0usize;
-    let mut total_defs = 0usize;
-
-    if end_frame == options.frame {
-        let (svg, elems, defs) = if options.frame > 0 {
-            project
-                .validate()
-                .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
-            let eval_project = if options.symbol_id.is_none() && !project.scenes.is_empty() {
-                flatten_scenes_with_ranges(project).0
-            } else {
-                project.clone()
-            };
-            let target_symbol = options
-                .symbol_id
-                .as_deref()
-                .unwrap_or(eval_project.root.as_str());
-            let mut playback = neoflash_core::AuthoredPlayback::with_live_scripts(
-                &eval_project,
-                target_symbol,
-                0,
-                true,
-            );
-            for _ in 0..options.frame {
-                playback.tick(&eval_project);
-            }
-            let scene = playback.scene(&eval_project, options.include_guides, true);
-            render_scene_svg(&eval_project, &scene, options)?
-        } else {
-            render_frame_svg(project, options)?
-        };
-        atomic_write(output_path, svg.as_bytes())?;
-        files.push(output_path.to_path_buf());
-        total_elements += elems;
-        total_defs += defs;
+    let end_frame = SvgOptions::checked_end_frame(options.frame, options.end_frame)?;
+    let eval_project = if options.symbol_id.is_none() && !project.scenes.is_empty() {
+        std::borrow::Cow::Owned(flatten_scenes_with_ranges(project).0)
     } else {
-        project
-            .validate()
-            .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
-        let eval_project = if options.symbol_id.is_none() && !project.scenes.is_empty() {
-            flatten_scenes_with_ranges(project).0
-        } else {
-            project.clone()
-        };
-        let target_symbol = options
-            .symbol_id
-            .as_deref()
-            .unwrap_or(eval_project.root.as_str());
-        let mut playback = neoflash_core::AuthoredPlayback::with_live_scripts(
-            &eval_project,
-            target_symbol,
-            0,
-            true,
-        );
-        for _ in 0..options.frame {
-            playback.tick(&eval_project);
-        }
+        std::borrow::Cow::Borrowed(project)
+    };
+    let target_symbol = options.symbol_id.as_deref().unwrap_or(&eval_project.root);
+    if eval_project.symbol(target_symbol).is_none() {
+        return Err(ExportError::MissingRootSymbol(target_symbol.to_owned()));
+    }
+    let mut sequence = if end_frame > options.frame {
         let stem = output_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1139,26 +1107,46 @@ pub fn export_project_svg(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let planned_names: Vec<String> = (options.frame..=end_frame)
+        let names: Vec<_> = (options.frame..=end_frame)
             .map(|f| format!("{stem}_{:04}.svg", f + 1))
             .collect();
-        let mut tx = crate::SequenceSetTransaction::begin_for_family(dir, stem, "svg")?;
-        tx.preflight(&planned_names)?;
-        for (idx, f) in (options.frame..=end_frame).enumerate() {
-            if f > options.frame {
-                playback.tick(&eval_project);
-            }
-            let scene = playback.scene(&eval_project, options.include_guides, true);
-            let mut frame_opts = options.clone();
-            frame_opts.frame = f;
-            frame_opts.end_frame = None;
-            let (svg, elems, defs) = render_scene_svg(&eval_project, &scene, &frame_opts)?;
-            tx.stage_file(&planned_names[idx], svg.as_bytes())?;
-            total_elements += elems;
-            total_defs += defs;
-        }
-        files = tx.commit()?;
+        let tx = crate::SequenceSetTransaction::begin_for_family(dir, stem, "svg")?;
+        tx.preflight(&names)?;
+        Some((tx, names))
+    } else {
+        None
+    };
+
+    let mut playback =
+        neoflash_core::AuthoredPlayback::with_live_scripts(&eval_project, target_symbol, 0, true);
+    for _ in 0..options.frame {
+        playback.tick(&eval_project);
     }
+    let mut total_elements = 0usize;
+    let mut total_defs = 0usize;
+    let mut frame_opts = SvgOptions {
+        end_frame: None,
+        ..options.clone()
+    };
+    for (idx, frame) in (options.frame..=end_frame).enumerate() {
+        if idx > 0 {
+            playback.tick(&eval_project);
+        }
+        let scene = playback.scene(&eval_project, options.include_guides, true);
+        frame_opts.frame = frame;
+        let (svg, elems, defs) = render_scene_svg(&eval_project, &scene, &frame_opts)?;
+        if let Some((tx, names)) = &mut sequence {
+            tx.stage_file(&names[idx], svg.as_bytes())?;
+        } else {
+            atomic_write(output_path, svg.as_bytes())?;
+        }
+        total_elements += elems;
+        total_defs += defs;
+    }
+    let files = match sequence {
+        Some((tx, _)) => tx.commit()?,
+        None => vec![output_path.to_path_buf()],
+    };
 
     Ok(SvgExportReport {
         frame_count: files.len() as u32,
