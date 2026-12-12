@@ -984,7 +984,7 @@ Project format, macOS, verification, accessibility and application delivery.
 - Working: Save .nflash projects as JSON or binary bundles
 - Working: Convert project scripts deterministically during Save As (AS2 ↔ AS3, AS2 → JS, AS3 → JS) into a new (converted) copy without altering the open document
 - Working: Export derived copies through versioned FLA/XFL target profiles with compatibility preflight
-- Working: Publish SWF movies with class bindings, instance events, styled fields, rig animation, audio, video and linked files
+- Working: Publish SWF with class bindings, instance events, styled fields, rig animation, sound, video and linked data files
 - Working: Open and validate JSON and binary .nflash projects
 - Working: Projects independent of absolute paths
 

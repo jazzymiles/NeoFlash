@@ -2687,7 +2687,50 @@ impl SwfParser {
         Ok(operand)
     }
 
+    fn qualified_xml_selector_ahead(&self) -> bool {
+        self.is_avm2
+            && matches!(self.peek(), Some(SwfToken::Ident(_) | SwfToken::Star))
+            && self.tokens.get(self.pos + 1) == Some(&SwfToken::Colon)
+            && self.tokens.get(self.pos + 2) == Some(&SwfToken::Colon)
+    }
+
+    /// E4X runtime qualification uses a QName as the index. Reuse computed
+    /// selectors so reads, updates and delete evaluate the receiver and key
+    /// once in source order.
+    fn parse_qualified_xml_key(&mut self) -> Result<SwfExpr, String> {
+        let ns = if self.eat(&SwfToken::Star) {
+            SwfExpr::Null // any namespace
+        } else {
+            SwfExpr::Ident(self.expect_ident()?)
+        };
+        self.expect(&SwfToken::Colon)?;
+        self.expect(&SwfToken::Colon)?;
+        let local = match self.parse_xml_local_name()? {
+            SwfXmlSelector::Named(name) => SwfExpr::Str(name),
+            SwfXmlSelector::Computed(expr) => *expr,
+        };
+        // Qualify the built-in in the empty package, even when user code
+        // declares a local or imports a class also named QName.
+        Ok(SwfExpr::New {
+            callee: Box::new(SwfExpr::Member(
+                Box::new(SwfExpr::Ident(String::new())),
+                "QName".into(),
+            )),
+            args: vec![ns, local],
+        })
+    }
+
     fn parse_xml_selector(&mut self) -> Result<SwfXmlSelector, String> {
+        if self.qualified_xml_selector_ahead() {
+            Ok(SwfXmlSelector::Computed(Box::new(
+                self.parse_qualified_xml_key()?,
+            )))
+        } else {
+            self.parse_xml_local_name()
+        }
+    }
+
+    fn parse_xml_local_name(&mut self) -> Result<SwfXmlSelector, String> {
         if self.eat(&SwfToken::LBracket) {
             let saved_in = self.allow_in;
             self.allow_in = true;
@@ -2731,6 +2774,9 @@ impl SwfParser {
                         base: Box::new(expr),
                         type_args,
                     };
+                } else if self.qualified_xml_selector_ahead() {
+                    let key = self.parse_qualified_xml_key()?;
+                    expr = SwfExpr::Index(Box::new(expr), Box::new(key));
                 } else if self.is_avm2 && self.eat(&SwfToken::Star) {
                     expr = SwfExpr::Member(Box::new(expr), "*".to_owned());
                 } else if self.is_avm2

@@ -13,10 +13,15 @@ pub(super) struct Companions {
 }
 
 fn external_kind(r: &ResourceUnit) -> Option<&'static str> {
-    if Project::is_internal_metadata_resource(r) {
+    if Project::is_internal_metadata_resource(r)
+        || crate::fla_preflight::is_actionscript_resource(r)
+    {
         return None;
     }
     match r.media_type.to_ascii_lowercase().as_str() {
+        "application/xml" | "text/xml" => Some("xml"),
+        "application/json" => Some("json"),
+        "text/plain" | "application/x-www-form-urlencoded" => Some("txt"),
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
         "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
         "video/avi" | "video/x-msvideo" => Some("avi"),
@@ -41,6 +46,7 @@ const BUNDLE_MARKER: &[u8] = b"globalThis.NeoFlashBundle = ";
 fn is_loader(method: &str, kind: &str) -> bool {
     match method {
         "URLRequest" => true,
+        "loadVariables" | "loadVariablesNum" | "load" => matches!(kind, "xml" | "txt" | "json"),
         "loadMovie" | "loadMovieNum" | "loadClip" => {
             matches!(kind, "gif" | "png" | "jpg" | "swf" | "bundle")
         }
@@ -73,6 +79,9 @@ fn find_literals<'a>(
         else {
             continue;
         };
+        if path.starts_with('/') || path.contains([':', '?', '#']) {
+            continue;
+        }
         let Some(&(r, kind)) = resources.get(path.strip_prefix("./").unwrap_or(path)) else {
             continue;
         };

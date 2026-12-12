@@ -3444,6 +3444,54 @@ mod syntax_tests {
     use super::*;
 
     #[test]
+    fn e4x_namespace_selectors_preserve_computed_keys_and_support_delete() {
+        let source = r#"
+            stop();
+            var ns:Namespace = new Namespace("q", "urn:e4x");
+            var doc:XML = <doc xmlns:q="urn:e4x" q:attr="old"><q:note>seed</q:note><group><q:note>nested</q:note></group></doc>;
+            trace("read", String(doc.ns::note), String(doc.@ns::attr), doc..ns::note.length(), doc.*::note.length());
+            var calls:int = 0;
+            function key():String { calls++; return "note"; }
+            doc.ns::[key()] = "edited";
+            doc.@ns::attr = "updated";
+            trace("write", String(doc.ns::note), String(doc.@ns::attr), calls);
+            delete doc.ns::note;
+            delete doc.@ns::attr;
+            trace("delete", doc.ns::note.length(), doc.@ns::attr.length(), doc..ns::note.length());
+        "#;
+        let mut project = Project::blank();
+        project.symbols[0]
+            .timeline
+            .scripts
+            .push(neoflash_core::FrameScript {
+                frame: 0,
+                layer: None,
+                script: neoflash_core::Script {
+                    language: ScriptLanguage::ActionScript3,
+                    source: source.into(),
+                },
+            });
+        let (bytes, _) = publish_swf_bytes(&project, &SwfPublishOptions::default()).unwrap();
+        let playback = play_swf_bytes(&bytes, 1).unwrap();
+        assert_eq!(
+            playback.trace_output,
+            [
+                "read seed old 2 1",
+                "write edited updated 1",
+                "delete 0 0 1"
+            ]
+        );
+        assert!(playback.unsupported_diagnostics.is_empty());
+        assert!(parse_swf_statements_strict("doc.ns::note = 1;", false).is_err());
+        for malformed in ["doc.ns:: = 1;", "delete doc.@ns::;", "trace(doc..ns::[]);"] {
+            assert!(
+                parse_swf_statements_strict(malformed, true).is_err(),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
     fn regexp_tokenization_preserves_escapes_classes_division_and_diagnostics() {
         assert_eq!(
             tokenize_swf_script(r"/a\/b[\d/]+/ig").unwrap(),

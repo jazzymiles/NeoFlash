@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- SWF export compiles AS2 document and symbol classes and AS3 instance events. The editor lists files to deploy and flags skipped scripts in Output. Supported media and child projects loaded by literal URL can travel with the movie.
+- SWF export compiles AS2 document and symbol classes and AS3 instance events. The editor lists files to deploy and flags skipped scripts in Output. Supported media, data files and child projects loaded by literal URL can travel with the movie. AS3 XML selectors can use namespaces and computed names.
 - Timeline sound supports conversion from additional PCM sample rates and stereo envelopes on PCM streams. IK and Asset Warp poses, filters and blend modes on individual layer objects carry through to SWF.
 - SWF export keeps button events, independent nested MovieClips, formatted and editable fields, and compatible compressed FLV video. AS2 movies can attach an external stream to a Video instance. Standard FLVPlayback shells have single-stream playback and progress support.
 - SWF scripts support more AS1/AS2 expressions, global movie loading, AS3 regular expressions, property accessors and references to named timeline instances. Invalid button handlers produce one diagnostic at the affected placement.

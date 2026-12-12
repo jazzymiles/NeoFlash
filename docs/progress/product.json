@@ -3706,7 +3706,7 @@
         },
         {
           "id": "export-swf",
-          "title": "Publish SWF movies with class bindings, instance events, styled fields, rig animation, audio, video and linked files",
+          "title": "Publish SWF with class bindings, instance events, styled fields, rig animation, sound, video and linked data files",
           "status": "working"
         },
         {

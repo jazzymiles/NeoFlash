@@ -1777,6 +1777,48 @@ fn generated_movie_classes_do_not_capture_authored_linkage_names() {
 }
 
 #[test]
+fn disk_publish_copies_linked_xml_verbatim_and_preserves_non_request_strings() {
+    use neoflash_core::{FrameScript, ResourceUnit, Script};
+    let mut project = Project::blank();
+    let data = b"<feed><item id='7'/></feed>";
+    project
+        .resources
+        .push(ResourceUnit::from_bytes("feed", "data/status.xml", "text/xml", data).unwrap());
+    project.symbols[0].timeline.scripts.push(FrameScript {
+        frame: 0,
+        layer: None,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source: r#"
+                import flash.net.URLRequest;
+                var feed = new URLRequest("./data/status.xml");
+                trace("./data/status.xml");
+            "#
+            .into(),
+        },
+    });
+    project.upgrade_format_for_features();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("feed.swf");
+    let opts = SwfPublishOptions {
+        compression: SwfCompression::UncompressedFws,
+        ..Default::default()
+    };
+    let report = publish_swf(&project, &dest, &opts).unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|it| it.code == "swf_linked_resource")
+    );
+    let name = format!("nf-{}.xml", crate::sha256_hex(data));
+    assert_eq!(std::fs::read(dir.path().join(&name)).unwrap(), data);
+    let movie = std::fs::read(dest).unwrap();
+    let decoded = String::from_utf8_lossy(&movie);
+    assert!(decoded.contains(&name) && decoded.contains("./data/status.xml"));
+}
+
+#[test]
 fn disk_publish_rewrites_only_literal_resource_requests_and_protects_existing_files() {
     use neoflash_core::{FrameScript, ResourceUnit, Script};
     let mut project = Project::blank();
