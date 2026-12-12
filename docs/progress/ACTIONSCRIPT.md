@@ -67,6 +67,7 @@ Original audit `neoflash-as-2026-10-27-f05cd2e` (2026-10-26T23:21:26.344721+00:0
 
 | Review | Date | Commit | Changed entries |
 | --- | --- | --- | --- |
+| `AS2-NESTED-SWF-20261212` | 2026-12-12 | `c193d209a3df` |  |
 | `AS2-LOCAL-SWF-VIDEO-20261212` | 2026-12-12 | `6581bc3bc417` |  |
 | `AS2-SWF-CHILDREN-20261212` | 2026-12-12 | `2fba7842cc39` |  |
 | `AS2-SWF-PUBLISH-20261212` | 2026-12-12 | `f91b2623e476` |  |
@@ -13304,12 +13305,12 @@ Partial entries name their missing behavior; working entries are covered by the 
 
 Evidence: [crates/neoflash-core/src/as3_net_sys/tests.rs](../../crates/neoflash-core/src/as3_net_sys/tests.rs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/as3-player-backlog.test.cjs](../../web/tests/as3-player-backlog.test.cjs), [web/tests/as3-area8-conformance.test.cjs](../../web/tests/as3-area8-conformance.test.cjs), [web/tests/dom-layout-and-portability.test.cjs](../../web/tests/dom-layout-and-portability.test.cjs)
 
-### AS2-LOCAL-SWF-VIDEO-20261212 — Play embedded video in locally loaded SWF movies
+### AS2-NESTED-SWF-20261212 — Resolve nested movie loads and publish child SWFs
 
-HTML publication and preview prepare embedded video for locally loaded SWFs. The loader keeps the original movie timeline, stream IDs and frame mapping. Remote legacy codecs still need local preparation.
+AVM1 loads and unloads scoped child movies. HTML supports class initialization, input and short legacy video. SWF export follows nested source bundles and reports cycles or computed URLs.
 
 Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.
 
-- `as2:MovieClip.html#loadMovie()` — **partial**: HTML can play embedded video prepared for local child SWFs. Remote legacy codecs and some AVM1 class initializers still need conversion. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles and dynamic paths need separate publication.
+- `as2:MovieClip.html#loadMovie()` — **partial**: HTML supports nested loads, relative paths, AVM1 classes and input. Large legacy video still needs local preparation. SWF export follows literal paths through nested bundles with source scripts. Computed paths and dependencies of precompiled SWFs require separate deployment.
 
-Evidence: [crates/neoflash-export/src/legacy_swf_video.rs](../../crates/neoflash-export/src/legacy_swf_video.rs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/timeline-video.test.cjs](../../web/tests/timeline-video.test.cjs)
+Evidence: [web/tests/swf-loader.test.cjs](../../web/tests/swf-loader.test.cjs), [web/tests/swf-avm1-classes.test.cjs](../../web/tests/swf-avm1-classes.test.cjs), [crates/neoflash-web/src/swf_loader/tests.rs](../../crates/neoflash-web/src/swf_loader/tests.rs), [crates/neoflash-export/src/swf/companions/tests.rs](../../crates/neoflash-export/src/swf/companions/tests.rs)

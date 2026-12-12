@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogSha256": "013d8fed89b1ae489d117d97abf43e906c2bab73c8ec4e16f6381a2b060558bc",
+  "catalogSha256": "3f095c3187f147f132b8a85f35547d7bba535e462dee92066cd604bc3966aba6",
   "metadata": {
     "auditId": "neoflash-as-2026-10-27-f05cd2e",
     "auditedAt": "2026-10-26T23:21:26.344721+00:00",
@@ -40749,6 +40749,45 @@
             "evidenceKind": "test_backed_review"
           }
         ]
+      },
+      {
+        "id": "AS2-LOCAL-SWF-VIDEO-20261212",
+        "title": "Play embedded video in locally loaded SWF movies",
+        "reason": "HTML publication and preview prepare embedded video for locally loaded SWFs. The loader keeps the original movie timeline, stream IDs and frame mapping. Remote legacy codecs still need local preparation.",
+        "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
+        "evidence": [
+          {
+            "path": "crates/neoflash-export/src/legacy_swf_video.rs",
+            "sha256": "778d887053de81060f3ce5f814bd335e942dd15fdc61107f4d9b9bb06ddd2ea3"
+          },
+          {
+            "path": "crates/neoflash-web/src/swf_loader/tests.rs",
+            "sha256": "aec4c1611ba26e6f525ff66786e75d202978329f8c7ceb02deea36859be4347a"
+          },
+          {
+            "path": "web/tests/swf-loader.test.cjs",
+            "sha256": "40dd0c90536b612f54ad45c9011105f8d5e0e46aa5080896d465c84b59e491e7"
+          },
+          {
+            "path": "web/tests/timeline-video.test.cjs",
+            "sha256": "ff041279fd4b46bd8f07e76129f3fb1a41fd2b95db2c387b1d0f92cd4c0984c9"
+          }
+        ],
+        "reviewedEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "scopeNote": "HTML can play embedded video prepared for local child SWFs. Remote legacy codecs and some AVM1 class initializers still need conversion. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles and dynamic paths need separate publication."
+          }
+        ],
+        "previousEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "ruleId": "AS2-SWF-CHILDREN-20261212",
+            "evidenceKind": "test_backed_review"
+          }
+        ]
       }
     ],
     "normalizedReviewInputs": [
@@ -41316,6 +41355,14 @@
         "reviewIds": [
           "AS2-LOCAL-SWF-VIDEO-20261212"
         ]
+      },
+      {
+        "path": "docs/progress/reviews/2026-12-12-as2-nested-swf.json",
+        "sha256": "c0c46c440094465d12817821d18effc55b5c8748ac35440082238e708f99605d",
+        "baseCatalogSha256": "013d8fed89b1ae489d117d97abf43e906c2bab73c8ec4e16f6381a2b060558bc",
+        "reviewIds": [
+          "AS2-NESTED-SWF-20261212"
+        ]
       }
     ],
     "statusReviews": [
@@ -41856,6 +41903,13 @@
         "date": "2026-12-12",
         "commit": "6581bc3bc417decb5b334cff435cb3f6ad6cf4a5",
         "path": "docs/progress/reviews/2026-12-12-as2-local-swf-video.json",
+        "changes": {}
+      },
+      {
+        "id": "AS2-NESTED-SWF-20261212",
+        "date": "2026-12-12",
+        "commit": "c193d209a3dfb6703aee93a3f65dbdcc080e385d",
+        "path": "docs/progress/reviews/2026-12-12-as2-nested-swf.json",
         "changes": {}
       }
     ]
@@ -183896,40 +183950,40 @@
       ]
     },
     {
-      "id": "AS2-LOCAL-SWF-VIDEO-20261212",
-      "title": "Play embedded video in locally loaded SWF movies",
-      "reason": "HTML publication and preview prepare embedded video for locally loaded SWFs. The loader keeps the original movie timeline, stream IDs and frame mapping. Remote legacy codecs still need local preparation.",
+      "id": "AS2-NESTED-SWF-20261212",
+      "title": "Resolve nested movie loads and publish child SWFs",
+      "reason": "AVM1 loads and unloads scoped child movies. HTML supports class initialization, input and short legacy video. SWF export follows nested source bundles and reports cycles or computed URLs.",
       "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
       "evidence": [
         {
-          "path": "crates/neoflash-export/src/legacy_swf_video.rs",
-          "sha256": "778d887053de81060f3ce5f814bd335e942dd15fdc61107f4d9b9bb06ddd2ea3"
+          "path": "web/tests/swf-loader.test.cjs",
+          "sha256": "a779710744e14a3193421e38e0a8460efd742f3ce2b99580f862e0b65afd7931"
+        },
+        {
+          "path": "web/tests/swf-avm1-classes.test.cjs",
+          "sha256": "2a7b7d101d95a0a78ea003889a07b74f2253c6e4610e7f2eb3e151fb0d3a5147"
         },
         {
           "path": "crates/neoflash-web/src/swf_loader/tests.rs",
-          "sha256": "aec4c1611ba26e6f525ff66786e75d202978329f8c7ceb02deea36859be4347a"
+          "sha256": "558a8c0b8c6ab1692f94b2c054ae551b489e8109a9d0c44467b8720287555f1b"
         },
         {
-          "path": "web/tests/swf-loader.test.cjs",
-          "sha256": "40dd0c90536b612f54ad45c9011105f8d5e0e46aa5080896d465c84b59e491e7"
-        },
-        {
-          "path": "web/tests/timeline-video.test.cjs",
-          "sha256": "ff041279fd4b46bd8f07e76129f3fb1a41fd2b95db2c387b1d0f92cd4c0984c9"
+          "path": "crates/neoflash-export/src/swf/companions/tests.rs",
+          "sha256": "0641b7c85d3e8ec2697dbd0c27902507b2c169aef55331fdf8482ae1ce376200"
         }
       ],
       "reviewedEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "scopeNote": "HTML can play embedded video prepared for local child SWFs. Remote legacy codecs and some AVM1 class initializers still need conversion. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles and dynamic paths need separate publication."
+          "scopeNote": "HTML supports nested loads, relative paths, AVM1 classes and input. Large legacy video still needs local preparation. SWF export follows literal paths through nested bundles with source scripts. Computed paths and dependencies of precompiled SWFs require separate deployment."
         }
       ],
       "previousEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "ruleId": "AS2-SWF-CHILDREN-20261212",
+          "ruleId": "AS2-LOCAL-SWF-VIDEO-20261212",
           "evidenceKind": "test_backed_review"
         }
       ]

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "baseCatalogSha256": "013d8fed89b1ae489d117d97abf43e906c2bab73c8ec4e16f6381a2b060558bc",
+  "reviews": [
+    {
+      "id": "AS2-NESTED-SWF-20261212",
+      "date": "2026-12-12",
+      "commit": "c193d209a3dfb6703aee93a3f65dbdcc080e385d",
+      "title": "Resolve nested movie loads and publish child SWFs",
+      "summary": "AVM1 loads and unloads scoped child movies. HTML supports class initialization, input and short legacy video. SWF export follows nested source bundles and reports cycles or computed URLs.",
+      "tests": [
+        "web/tests/swf-loader.test.cjs",
+        "web/tests/swf-avm1-classes.test.cjs",
+        "crates/neoflash-web/src/swf_loader/tests.rs",
+        "crates/neoflash-export/src/swf/companions/tests.rs"
+      ],
+      "entries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "partial",
+          "note": "HTML supports nested loads, relative paths, AVM1 classes and input. Large legacy video still needs local preparation. SWF export follows literal paths through nested bundles with source scripts. Computed paths and dependencies of precompiled SWFs require separate deployment."
+        }
+      ]
+    }
+  ]
+}
