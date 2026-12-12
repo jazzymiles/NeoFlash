@@ -43,7 +43,8 @@ def build():
         r"nf3Slot\(shelf, '(Select|Search|Tool Button|Switch)', '([^']+)'", js))
     assert len(payload["notes"]) == 4
     data = json.dumps(payload, separators=(",", ":"))
-    (HERE / "code.js").write_text(js + "\nconst NF31 = " + data + ";\n" + (HERE / "density.js").read_text() + "\n" + (HERE / "sync.js").read_text())
+    updates = [(HERE / name).read_text() for name in ("density.js", "markers.js", "sync.js")]
+    (HERE / "code.js").write_text("\n".join([js, "const NF31 = " + data + ";", *updates]))
 
 
 if __name__ == "__main__":

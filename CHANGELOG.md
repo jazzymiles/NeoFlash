@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The NF 3.15 Figma layouts and interactive design guide now align all Timeline keys and span ends near the bottom of each layer, leaving space for frame scripts and labels.
 - Classic Flash density now uses 18 px icons in 24 pt tool buttons. Fields and standard buttons are 20 pt tall, lists and menus use 18 pt rows, and checkbox and radio marks measure 13 pt. NF 3.15 keeps the type scale and Timeline ruler spacing across all densities.
 - Publish an interactive Canvas or DOM project as a single portable HTML file. Local assets can include child movies and their media. Test Movie and HTML publishing can convert supported legacy video inside SWFs. Video controls in loaded one-frame SWFs can now finish loading and start playback. Unloading a child SWF releases its streams and audio channels. Blocked script URLs produce one warning per scheme.
 - SWF preflight now checks document structure, masks, filters, visible content, media and stream overlap before writing. Removed password, import protection, debugging and local playback security options from SWF publishing.

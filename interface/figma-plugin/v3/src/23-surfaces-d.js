@@ -10,9 +10,10 @@ S.statusBar = () => row({ name: 'Status bar', w: 'fill', h: 'size/status', pad: 
 S.layerRow = (name, color, sel) => row({ name: 'Layer row', w: 'fill', h: 'size/layer-row', pad: [0, 6, 0, 8], gap: 4, fill: sel ? 'timeline/row-selected' : null, stroke: 'timeline/line', sides: [0, 0, 1, 0] },
   [icon('layer', 'text/secondary', 12), txt(name, 'Small', 'text/primary', { grow: true }), txt('Normal', 'Small', 'text/tertiary'), dot(4, 'text/tertiary'), dot(4, 'text/tertiary'), rect(8, 8, color, { radius: 2 })]);
 S.frameRow = (span, tween) => {
-  const sp = row({ name: 'Span', w: span * 12, pad: [0, 3], justify: 'SPACE_BETWEEN', fill: tween || 'timeline/static' }, [dot(5, 'timeline/marker'), rect(4, 7, null, { stroke: 'timeline/marker' })]);
+  const sp = row({ name: 'Span', w: span * 12, fill: tween || 'timeline/static' },
+    [dot(6, 'timeline/marker'), rect(5, 8, null, { name: 'Span end', stroke: 'timeline/marker' })]);
   markGrow(sp, false, true);
-  return row({ name: 'Frames', w: 'fill', h: 'size/layer-row', fill: 'timeline/empty', stroke: 'timeline/line', sides: [0, 0, 1, 0], clip: true }, [sp]);
+  return row({ name: 'Frames', w: 'fill', h: 'size/layer-row', fill: 'timeline/empty', stroke: 'timeline/line', sides: [0, 0, 1, 0], clip: true }, [nfPlaceMarkers(sp, 12)]);
 };
 // The two-line ruler follows timeline_paint::ruler_height. Two Mono Small lines, space 1
 // (pad/menu) and space 2 (gap/control) resolve to 36 / 33 / 33. Button states use one line.

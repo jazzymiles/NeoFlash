@@ -432,9 +432,12 @@ async function run31() {
     master:page31(NF_MASTER) && page31(NF_MASTER).getPluginData('step')}));
   const list=await references31();
   await polish31(list);
-  const density = await density315(list);
   const timelines = await timelines31(list);
+  const markers = await markers315(list);
+  markers.forEach((g,i) => { timelines[i].markers = g.boards; });
+  const density = await density315(list);
   await version315(cover);
+  await markerVersion315(cover);
   const classic = page31('v3.15 · Classic Flash · Light');
   await figma.setCurrentPageAsync(classic);
   figma.viewport.scrollAndZoomIntoView([classic.children.find(n => n.name === 'Screen / Editor — main')]);
@@ -454,5 +457,5 @@ figma.ui.onmessage = m => {
 };
 inspect().then(async state=>{
   await nfInit(); verify31();
-  status(state.summary+'\n'+'Classic Flash · 18 px tools · 20 pt controls · 18 pt rows · 13 pt checks\nVerify 12 modes and export all boards'+'\nExport to localhost:8765',true);
+  status(state.summary+'\n'+'Timeline keys · lower marker line · 16 boards per mode\nVerify 12 modes and export all boards'+'\nExport to localhost:8765',true);
 }).catch(report31);

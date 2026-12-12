@@ -1,4 +1,5 @@
 """Check a local v3.15 export against the component sources and semantic tokens."""
+from collections import Counter
 from pathlib import Path
 import json
 import struct
@@ -9,6 +10,38 @@ from build import DESIGN, EXPORTS
 
 def read(directory, filename):
     return json.loads((directory / filename).read_text())
+
+
+def check_markers(group, boards, seen):
+    """Check actual Figma positions, including unnumbered timelines and fixed-height rows."""
+    layer_height = {"Normal": 24, "Compact": 20, "Classic Flash": 18}[group["name"].split(" · ")[1]]
+    expected = {b["id"] for b in group["boards"]}
+    expected.update(i for i, title in boards.items() if title in (
+        "Panel / Timeline — button symbol", "Panel / Timeline — states legend"))
+    assert len(group["markers"]) == len(expected) == 16
+    assert {b["id"] for b in group["markers"]} == expected
+    counts = Counter()
+    sizes = {"Keyframe": (6, 6), "Blank keyframe": (6, 6), "Action keyframe": (6, 6),
+             "Property keyframe": (7, 7), "Span end": (5, 8)}
+    for board in group["markers"]:
+        assert board["entries"], boards[board["id"]]
+        for entry in board["entries"]:
+            node, kind, height, y, x, pitch, w, h = entry
+            assert node not in seen, node
+            seen.add(node)
+            counts[kind] += 1
+            assert height in (14, layer_height, 40) and pitch in (6, 9, 12, 16, 22), entry
+            assert abs(height - y - (6 if height <= 20 else 9)) < .05 and y > height / 2, entry
+            if kind in sizes:
+                assert (w, h) == sizes[kind] and abs(x % pitch - pitch / 2) < .05, entry
+                assert y + h / 2 < height, entry
+            elif kind == "Tween arrow":
+                assert (w, h) == (4, 12), entry
+            else:
+                assert kind in ("Tween line", "Dashes") and h == 1 and w > 0, entry
+    assert counts == {"Keyframe": 115, "Blank keyframe": 16, "Action keyframe": 3,
+                      "Property keyframe": 4, "Span end": 49, "Tween line": 31,
+                      "Tween arrow": 31, "Dashes": 3}, (group["name"], counts)
 
 
 def verify():
@@ -69,6 +102,7 @@ def verify():
     assert len(manifest["icons"]) == 840 and len(manifest["cursors"]) == 39
     timelines = {p["name"]: p for p in manifest["timelines"]}
     assert len(timelines) == len(manifest["timelines"]) == 12
+    markers = set()
     for name, group in timelines.items():
         page = pages[name]
         height = {"Normal": 36, "Compact": 33, "Classic Flash": 33}[name.split(" · ")[1]]
@@ -83,11 +117,13 @@ def verify():
                 assert abs(measured - height) < 0.1, (name, node_id, measured)
                 rulers.add(node_id)
         assert len(rulers) == 22
+        check_markers(group, boards, markers)
     for page in pages.values():
         for b in page["boards"]:
             if b["path"]:
                 assert b["path"] + ".png" in keys, b["path"]
-    print(f"Checked {len(keys)} files and {len(pages)} pages. Figma revision {manifest['revision']}.")
+    print(f"Checked {len(keys)} files, {len(pages)} pages and {len(markers)} Timeline marks. "
+          f"Figma revision {manifest['revision']}.")
     for warning in manifest["warnings"]:
         print("Builder warning", warning)
 

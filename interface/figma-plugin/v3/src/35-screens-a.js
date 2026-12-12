@@ -59,11 +59,11 @@ SC.FILM = ['#8E9BC0', '#C0A58E', '#8EC0A5', '#B08EC0'];
 // s = [frames, kind, o]. kind: static | empty | classic | shape | broken | motion | selected | video | sound.
 // o.key: 'b' blank keyframe (default for empty), 'a' action keyframe, 0 none (default: keyframe with content); o.end: span end; o.props: n property
 // keyframes; o.label / o.comment / o.anchor: frame label text; o.arrow: tween arrow on a selected span; o.thumb: Preview thumbnail.
-SC.span = s => {
+SC.span = (s, height) => {
   const n = s[0], kind = s[1], o = s[2] || {}, m = kind === 'selected' ? 'timeline/marker-inverse' : 'timeline/marker';
-  const key = o.key === 'b' || (kind === 'empty' && o.key == null) ? dot(5, null, { name: 'Blank keyframe', stroke: m })
-    : o.key === 'a' ? col({ name: 'Action keyframe', align: 'CENTER' }, [txt('a', 'Mono Small', m), dot(5, m)])
-      : o.key === 0 ? null : dot(5, m, { name: 'Keyframe' });
+  const blank = o.key === 'b' || kind === 'empty';
+  const circle = o.key === 0 ? null : blank ? dot(6, null, { name: 'Blank keyframe', stroke: m }) : dot(6, m, { name: 'Keyframe' });
+  const key = o.key === 'a' ? col({ name: 'Action keyframe', align: 'CENTER' }, [txt('a', 'Mono Small', m), circle]) : circle;
   let kids = [o.thumb ? P2.thumb('#66A0FF', true, 0) : key];
   if (kind === 'video') kids = Array.from({ length: Math.floor((n * 12 - 6) / 26) }, (x, i) => rect(24, 'fill', SC.FILM[i % 4], { name: 'Film frame', radius: 2 }));
   else if (kind === 'sound') kids = D1.wave(Math.floor((n * 12 - 6) / 6), o.h || 12, 1);
@@ -76,18 +76,18 @@ SC.span = s => {
     if (o.comment) kids.push(txt('// ' + o.comment, 'Mono Small', kind === 'selected' ? m : 'timeline/comment'));
     if (o.anchor) kids.push(icon('anchor', m, 12), txt(o.anchor, 'Mono Small', kind === 'selected' ? m : 'text/primary'));
     for (let i = 0; i < (o.props || 0); i++) kids.push(spacer(), P2.key(m));
-    if (o.end) kids.push(spacer(), rect(4, 7, null, { name: 'Span end', stroke: m }));
+    if (o.end) kids.push(spacer(), rect(5, 8, null, { name: 'Span end', stroke: m }));
   }
   // The height is a placeholder: the span fills its layer row (children that fill need a parent with a set height).
   const sp = row({ name: 'Span / ' + kind, w: n * 12, h: 16, pad: kind === 'video' ? [3, 3] : [0, 3], gap: kind === 'sound' ? 4 : 2, fill: SC.FILL[kind], clip: true }, kids);
   markGrow(sp, false, true);
-  return sp;
+  return nfPlaceMarkers(sp, 12, height);
 };
 // One layer of frames; spans may also be ready nodes. o: { w, h, fill }.
 SC.frames = (spans, o) => {
   o = o || {};
   return row({ name: 'Frames', w: o.w || 'fill', h: o.h || 'size/layer-row', fill: o.fill || 'timeline/empty', stroke: 'timeline/line', sides: [0, 0, 1, 0], clip: true },
-    spans.map(s => Array.isArray(s) ? SC.span(s) : s));
+    spans.map(s => Array.isArray(s) ? SC.span(s, o.h) : s));
 };
 // Layer row as S.layerRow, with the layer kind. o: { icon, level, chev, sel, mode (false hides it), hidden, locked, outline, color, w, h }.
 SC.layer = (name, o) => {

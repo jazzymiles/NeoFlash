@@ -88,11 +88,12 @@ P2.thumb = (hex, ctx, i) => {
 };
 // o: { plain: tween spans not tinted, short: 14 pt rows, preview: thumbnails, ctx: thumbnails in the stage context }
 P2.span = (s, px, o, li) => {
-  const kind = s[0], w = s[1] * px, tw = kind !== 'static' && kind !== 'empty', key = kind === 'empty' ? dot(5, null, { stroke: 'timeline/marker' }) : dot(5, 'timeline/marker');
+  const kind = s[0], w = s[1] * px, tw = kind !== 'static' && kind !== 'empty';
+  const key = kind === 'empty' ? dot(6, null, { stroke: 'timeline/marker' }) : dot(6, 'timeline/marker');
   const kids = o.preview ? (kind === 'empty' ? [key] : Array.from({ length: Math.floor((w - 2) / 60) }, (x, i) => P2.thumb(li === 0 ? '#FF8E4F' : '#66A0FF', o.ctx, i)))
     : [key].concat(tw ? [rect('fill', 1, 'timeline/marker'), icon('triright', 'timeline/marker', 12)] : []);
   const sp = row({ name: 'Span / ' + kind, w: w, pad: [0, 2], gap: o.preview ? 4 : 2, fill: tw && o.plain ? P2.SPAN.static : P2.SPAN[kind], clip: true }, kids);
-  markGrow(sp, false, true); return sp;
+  markGrow(sp, false, true); return nfPlaceMarkers(sp, px, o.preview ? 40 : o.short ? 14 : null);
 };
 P2.frames = (px, o) => {
   o = o || {};
@@ -119,7 +120,12 @@ P2.frameViews = () => {
 P2.buttonTimeline = () => {
   const layer = (name, ic, sel) => row({ name: 'Layer row', w: 'fill', h: 'size/layer-row', pad: [0, 6, 0, 8], gap: 4, fill: sel ? 'timeline/row-selected' : null, stroke: 'timeline/line', sides: [0, 0, 1, 0] },
     [icon(ic, 'text/secondary', 12), txt(name, 'Small', 'text/primary', { grow: true }), dot(4, 'text/tertiary'), dot(4, 'text/tertiary'), rect(8, 8, 'layer/blue', { radius: 2 })]);
-  const cell = on => { const r = row({ name: 'State frame', w: 84, pad: [0, 4], fill: on ? 'timeline/static' : 'timeline/empty', stroke: 'timeline/line', sides: [0, 1, 0, 0] }, [on ? dot(5, 'timeline/marker') : dot(5, null, { stroke: 'timeline/marker' })]); markGrow(r, false, true); return r; };
+  const cell = on => {
+    const r = row({ name: 'State frame', w: 84, fill: on ? 'timeline/static' : 'timeline/empty', stroke: 'timeline/line', sides: [0, 1, 0, 0] },
+      [on ? dot(6, 'timeline/marker') : dot(6, null, { stroke: 'timeline/marker' })]);
+    markGrow(r, false, true);
+    return nfPlaceMarkers(r, 12);
+  };
   const fr = cells => row({ name: 'Frames', h: 'size/layer-row', stroke: 'timeline/line', sides: [0, 0, 1, 0] }, cells.map(cell));
   const layers = col({ name: 'Layer column', w: 'width/layer-column', stroke: 'border/subtle', sides: [0, 1, 0, 0] }, [
     row({ name: 'Layers header', w: 'fill', h: 'size/timeline-ruler', pad: [0, 6, 0, 8], stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [txt('Layers', 'Overline', 'text/secondary', { grow: true })]),

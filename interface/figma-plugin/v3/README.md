@@ -29,13 +29,35 @@ SVGs. All 840 icons and 39 cursors are exported individually as SVGs.
 The plugin transmits exports only to localhost.
 The manifest records page and component IDs, colours, densities and the revision.
 Its `timelines` section records the measured heights of 22 rulers on 14 boards in each of the
-twelve modes. The incremental update preserves the board IDs, layer rows and existing playhead
-positions. The `density` section records component measurements for each mode and tool
-instance counts per page. The plugin checks these values and layer header alignment before
-saving *NeoFlash · 3.15 · Classic Flash*. A repeat export checks the same measurements
+twelve modes. The `markers` entries also cover the button symbol and the states legend.
+The incremental update preserves board IDs, row heights and playhead positions.
+The `density` section records component measurements for each mode and tool instance
+counts per page. The plugin checks these measurements, layer headers and marker positions
+before saving *NeoFlash · 3.15 · Timeline keys*. A repeat export rechecks the geometry
 and reuses the saved revision.
 A completed page is reused on subsequent exports. The local icon generators remain the source
 for the application's SVGs because Figma may rewrite strokes as outlines.
+
+### Timeline markers
+
+In the [states legend](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=534-232721)
+and every editor layout, align filled and blank circles, script keys, property diamonds,
+span ends and tween arrows on one line near the bottom of the layer. Leave the space
+above for the script `a`, flags and labels. Centre each key in its frame horizontally.
+The Motion Editor graph uses the property value for its vertical axis.
+
+| Row | Height (pt) | Marker centre from top (pt) |
+| --- | ---: | ---: |
+| Normal | 24 | 15 |
+| Compact | 20 | 14 |
+| Classic Flash | 18 | 12 |
+| Short | 14 | 8 |
+| Preview | 40 | 31 |
+
+The Figma variable `height/timeline-markers` controls the bottom strip in density-aware rows.
+Short and Preview have fixed heights. The live check measures each marker after Auto Layout
+and checks clearance above script keys. The export verifier also checks frame centring,
+dimensions and coverage across all 16 boards per mode.
 
 ## Design rules the builder encodes
 
