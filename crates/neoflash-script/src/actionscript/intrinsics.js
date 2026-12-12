@@ -902,31 +902,31 @@ function __nfInstallWave7Legacy(legacy, frame) {
     });
     if (typeof globalProps._soundbuftime !== 'number') globalProps._soundbuftime = 5;
 
-    const origGlobalPropRef = typeof legacy.globalPropRef === 'function' ? legacy.globalPropRef.bind(legacy) : null;
-    legacy.globalPropRef = function(name) {
-        if (name === '_soundbuftime') {
-            return {
-                get: () => globalProps._soundbuftime,
-                set: (value) => {
-                    const n = Math.trunc(Number(value));
-                    if (!Number.isNaN(n)) globalProps._soundbuftime = n;
-                    return globalProps._soundbuftime;
-                },
-                delete: () => false,
-                has: () => true,
-            };
-        }
-        if (origGlobalPropRef) {
-            try { return origGlobalPropRef(name); } catch (_) {}
-        }
-        return {
-            get: () => globalProps[name],
-            set: (value) => (globalProps[name] = value),
-            delete: () => false,
-            has: () => name in globalProps,
+    // Independent script units share one host. Never chain a frame's closure onto the previous unit.
+    const refBrand = Symbol.for('neoflash.legacy.globalPropRef');
+    const previous = legacy.globalPropRef;
+    if (typeof previous !== 'function' || previous[refBrand] !== globalProps) {
+        const globalPropRef = function(name) {
+            if (name === '_soundbuftime') {
+                return {
+                    get: () => globalProps._soundbuftime,
+                    set: (value) => {
+                        const n = Math.trunc(Number(value));
+                        if (!Number.isNaN(n)) globalProps._soundbuftime = n;
+                        return globalProps._soundbuftime;
+                    },
+                    delete: () => false, has: () => true,
+                };
+            }
+            if (typeof previous === 'function') {
+                try { return Reflect.apply(previous, legacy, [name]); } catch (_) {}
+            }
+            return { get: () => globalProps[name], set: (value) => (globalProps[name] = value),
+                delete: () => false, has: () => name in globalProps };
         };
-    };
-
+        Object.defineProperty(globalPropRef, refBrand, { value: globalProps });
+        legacy.globalPropRef = globalPropRef;
+    }
     const installSoundBufTimeAccessor = (proto) => {
         if (!proto || (typeof proto !== 'object' && typeof proto !== 'function')) return;
         const desc = Object.getOwnPropertyDescriptor(proto, '_soundbuftime');

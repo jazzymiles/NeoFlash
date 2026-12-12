@@ -2842,7 +2842,7 @@
         },
         {
           "id": "load-published-packages",
-          "title": "Dynamically load published NeoFlash HTML5 packages at runtime via loadMovie, Loader and NeoFlash.loadPublish",
+          "title": "Load and reopen published NeoFlash HTML5 packages with loadMovie, Loader and NeoFlash.loadPublish",
           "status": "working"
         },
         {

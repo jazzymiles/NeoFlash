@@ -108,9 +108,10 @@
 
   // Generated Function wrappers differ between JavaScript engines, and Safari / WebKit
   // omits sourceURL + line/column from `new Function` stacks when Web Inspector is closed.
-  // In browser DOM hosts we compile user scripts via disjoint-line `<script>` elements so
-  // Safari, Chrome, and Firefox all report exact 1-based line & column numbers; non-DOM
-  // hosts (Node/VM tests) transparently fall back to calibrated `new Function`.
+  // Use disjoint DOM lines only when the root movie needs the page-URL fallback.
+  // Named stacks already carry the unit identity. Child movies have their own
+  // numbering and never appear in the root source map. Reserving page lines for
+  // each reload would grow the generated source quadratically with navigation.
   let nextDomScriptLineBase = 200;
   function tryCompileDomScriptUnit(unit, paramList, headerLines, bodyCode, footerCode, url) {
     if (typeof document === 'undefined' || !document?.head || typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') {
@@ -201,10 +202,11 @@
     }
     return code.slice(0, idx) + resolvedPrelude + code.slice(end);
   }
-  function scriptFunction(script, bindings, prelude) {
+  function scriptFunction(script, bindings, prelude, stackMode = 'dom') {
     const resolvedCode = hydrateAsPrelude(script.code, prelude);
-    const url = /^neoflash-script-\d+\.js$/.test(script.source_url || '') ? script.source_url : 'neoflash-user-script.js';
-    const domFn = tryCompileDomScriptUnit(
+    const name = /^neoflash-script-\d+\.js$/.test(script.source_url || '') ? script.source_url : 'neoflash-user-script.js';
+    const url = stackMode === 'child' ? name.replace('neoflash-', 'neoflash-child-') : name;
+    const domFn = stackMode === 'dom' && tryCompileDomScriptUnit(
       script,
       bindings,
       ['"use strict";', 'return (function () {'],
@@ -215,10 +217,10 @@
     if (domFn) return domFn;
     return new Function(...bindings, '"use strict";\nreturn (function () {\n' + resolvedCode + '\n}).call(this);\n//# sourceURL=' + url);
   }
-  function compileProgramUnit(programUnit, prelude) {
+  function compileProgramUnit(programUnit, prelude, stackMode = 'dom') {
     const resolvedCode = hydrateAsPrelude(programUnit.code, prelude);
-    const url = programUnit?.source_url || 'neoflash-project.js';
-    const domFn = tryCompileDomScriptUnit(
+    const url = stackMode === 'child' ? 'neoflash-child-project.js' : programUnit?.source_url || 'neoflash-project.js';
+    const domFn = stackMode === 'dom' && tryCompileDomScriptUnit(
       programUnit,
       ['__nfBuiltins'],
       [''],
@@ -2216,6 +2218,7 @@
     const functions = new Map();
     const sourceUnits = (bundle.scripts || []).concat(bundle.program ? [bundle.program] : []);
     const bodyOffset = functionBodyLineOffset();
+    const stackMode = bodyOffset === null ? 'dom' : 'named';
     sourceFrames = error => mappedErrorFrames(error, sourceUnits, bodyOffset);
     if (isStandaloneInstance) mountOptions.setExternalSourceFrames?.(sourceFrames);
     const proxies = new Map();
@@ -2228,13 +2231,13 @@
     const bundleAsPrelude = resolveSharedAsPrelude(bundle?.as_prelude);
     try {
       compiledProgramFn = bundle.program ? (() => {
-        try { return compileProgramUnit(bundle.program, bundleAsPrelude); }
+        try { return compileProgramUnit(bundle.program, bundleAsPrelude, stackMode); }
         catch (error) { throw new Error(`Project script syntax error: ${describeThrown(error)}`, { cause: error }); }
       })() : null;
       for (const script of (bundle.scripts || [])) {
         try {
           functions.set(sourceKey(script), {
-            fn: scriptFunction(script, bindings, bundleAsPrelude),
+            fn: scriptFunction(script, bindings, bundleAsPrelude, stackMode),
             location: script.location,
           });
         } catch (error) { throw new Error(`Script syntax error in ${script.location}: ${describeThrown(error)}`, { cause: error }); }
@@ -3401,9 +3404,9 @@
         const compileDynamicBundleScript=(unit,swfEnv,preludeOverride)=>{
           const effPrelude=preludeOverride||bundle?.as_prelude;
           let rawFn;
-          if(typeof scriptFunction==='function')rawFn=scriptFunction(unit,fullDynamicBindings,effPrelude);
+          if(typeof scriptFunction==='function')rawFn=scriptFunction(unit,fullDynamicBindings,effPrelude,'child');
           else{
-            const url=/^neoflash-script-\d+\.js$/.test(unit.source_url||'')?unit.source_url:'neoflash-user-script.js';
+            const url=/^neoflash-script-\d+\.js$/.test(unit.source_url||'')?unit.source_url.replace('neoflash-', 'neoflash-child-'):'neoflash-child-user-script.js';
             rawFn=new Function(...fullDynamicBindings,'"use strict";\nreturn (function () {\n'+hydrateAsPrelude(unit.code,effPrelude)+'\n}).call(this);\n//# sourceURL='+url);
           }
           const boundSwfGetURL=hardenSwfCallable((owner,url,target,flags)=>withMountResourcePrefix(swfEnv?.resourcePrefix||'',()=>runSwfGetURL(owner,url,target,flags,swfEnv)),null);
@@ -3488,7 +3491,11 @@
           try{prefixes=JSON.parse(player.drain_retired_published_prefixes());}catch(_){prefixes=[];}
           for(const pfx of prefixes||[]){
             const clean=mountedByPrefix.get(pfx);
-            if(clean){mountedByPrefix.delete(pfx);releaseCleanEntry(clean);}
+            if(clean){
+              mountedByPrefix.delete(pfx);
+              releaseCleanEntry(clean);
+              loaderHost?.retirePublishedTarget?.(clean.targetKey,clean);
+            }
           }
         };
         drainRetiredPublishedHook=()=>{if(mountedByPrefix.size)drainRetiredPublished();};
@@ -3726,7 +3733,7 @@
             const childBuiltins=currentBuiltins&&(childScopedNet?{...currentBuiltins,'flash.net.URLLoader':childScopedNet.URLLoader,URLLoader:childScopedNet.URLLoader,LoadVars:childScopedNet.LoadVars}:currentBuiltins);
             if(childBundle.program?.code&&typeof childBuiltins==='object'&&childBuiltins){
               try{
-                childProgram=withMountResourcePrefix(mountResourcePrefix,()=>(typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL='+(childBundle.program.source_url||'neoflash-child-project.js')))(childBuiltins));
+              childProgram=withMountResourcePrefix(mountResourcePrefix,()=>(typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude,'child'):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL=neoflash-child-project.js'))(childBuiltins));
                 if(childProgram?.classes){
                   for(const [cq,cctor] of Object.entries(childProgram.classes)){
                     if(typeof cctor!=='function')continue;

@@ -30,6 +30,8 @@ Frame sounds (`Keyframe.sound`) are decided in Rust: the `Player` emits sound co
 
 ## Script compilation and execution
 
+The browser uses named script stacks when it can calibrate the JavaScript wrapper offset. Otherwise, root scripts reserve distinct inline line ranges for page-based error mapping. Loaded movies use separate script names so repeated visits cannot increase these offsets or attribute a child exception to the root. AS2 script units share one global property adapter per settings object. Frame accessors still attach to each new instance.
+
 `neoflash-script` parses JS and transforms TS/JSX/TSX with Oxc, runs a built-in static TypeScript checker (`ts_check.rs`), and bundles relative ES/TS `import`/`export` project modules (`modules.rs`) in topological order without Node.js or npm. The AS1/AS2/AS3 frontend has an independent tokenizer, recursive-descent/Pratt parser, AST, advisory semantic flow, deterministic AST/HIR cross-language converter (`Save As`), and explicit unsupported-feature diagnostics. There is no regex-based claim of full ActionScript translation.
 
 Structured control flow uses validated enclosing jump targets, lexical catch environments and conservative completion analysis. Supported try/finally constructs lower directly to JavaScript, preserving return/break/continue exits. Explicit AS2 throws use a shared branded envelope across handlers; catch-all AS2 clauses do not absorb arbitrary host failures. The HTML5 boundary unwraps that envelope and formats arbitrary thrown values without replacing their cause. See [structured ActionScript and exceptions](decisions/0006-actionscript-control-flow.md) and the compatibility matrix for the exact language boundary.

@@ -217,6 +217,68 @@ test('runtime source maps calibrate wrappers, select authored calls and tolerate
   assert.deepEqual(mappedErrorFrames(new Proxy({}, {getOwnPropertyDescriptor(){throw new Error('proxy');}}),[script],offset),[]);
 });
 
+test('successive AS2 script units share one global property adapter and still install frame accessors', () => {
+  const prelude = require('../as-intrinsics.js');
+  const run = new Function('__nfLegacy', '__nfFrame', 'globalThis', '__nfNumber', prelude);
+  const legacy = { tag:'host', globalPropRef(name){return [this.tag, name];} };
+  const first = {};
+  run(legacy, first, {}, Number);
+  const ref = legacy.globalPropRef;
+  assert.equal(ref('_soundbuftime').set(15.85), 15);
+  for (let i=0; i<32; ++i) {
+    const frame = {};
+    run(legacy, frame, {}, Number);
+    assert.equal(legacy.globalPropRef, ref);
+    assert.equal(frame._soundbuftime, 15);
+    frame._soundbuftime = 15.9;
+  }
+  assert.deepEqual(ref('_quality'), ['host', '_quality']);
+  const other = {};
+  run(other, {}, {}, Number);
+  assert.equal(other.globalPropRef('_soundbuftime').get(), 5);
+  assert.equal(first._soundbuftime, 15);
+});
+
+test('named stacks and repeated child loads never consume root DOM source lines', () => {
+  const {scriptFunction, compileProgramUnit, mapScriptStack, functionBodyLineOffset} = require('../runtime.js');
+  const unit = {
+    code: 'return new Error().stack;', source_url: 'neoflash-script-1.js',
+    source_locations: [{generated_line:1,generated_column:1,source:'Root',line:9,column:3}],
+  };
+  const program = {...unit, source_url:'neoflash-project.js'};
+  const offset = functionBodyLineOffset();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const scripts = [];
+  globalThis.document = {
+    createElement() { return {remove(){}}; },
+    head: {appendChild(el) { scripts.push(el.textContent); new Function(el.textContent)(); }},
+  };
+  try {
+    const root = scriptFunction(unit, [], null, 'named')();
+    assert.equal(mapScriptStack(root, [unit], offset)[0].line, 9);
+    for (let i=0; i<12; ++i) {
+      const child = scriptFunction({...unit}, [], null, 'child')();
+      const project = compileProgramUnit({...program}, null, 'child')({});
+      assert.match(child, /neoflash-child-script-1\.js/);
+      assert.match(project, /neoflash-child-project\.js/);
+      assert.deepEqual(mapScriptStack(child, [unit], offset), []);
+      assert.deepEqual(mapScriptStack(project, [program], offset), []);
+    }
+    assert.equal(scripts.length, 0);
+    // Engines without named Function stacks still need disjoint inline ranges.
+    const fallback = {...unit};
+    scriptFunction(fallback, [], null, 'dom');
+    compileProgramUnit(program, null, 'dom');
+    assert.equal(scripts.length, 2);
+    assert.ok(fallback.__domBodyEndLine < program.__domBodyStartLine);
+    const stack = '@index.html:' + program.__domBodyStartLine + ':1';
+    assert.equal(mapScriptStack(stack, [fallback, program], null)[0].line, 9);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
+});
+
 test('AS3 navigateToURL and URLRequest handle web links, window targets, POST variables and mailto:',()=>{
   const NeoFlashEvents = require('../events.js');
   const NeoFlashByteArray = require('../byte-array.js');

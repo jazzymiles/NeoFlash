@@ -113,6 +113,18 @@
       if(!as2)record.info=new LoaderInfo(token,record);
       records.add(record);if(record.ref)targets.set(key(record.ref),record);return record;
     }
+    // Rust retires nested publications when their parent disappears, without
+    // a separate unloadMovie on each child. Only release the exact retired
+    // mount. Its target may already contain a replacement at the same URL.
+    function retirePublishedTarget(targetKey, clean) {
+      const record = targets.get(targetKey);
+      if (!record?.as2 || record.publishedCleanup !== clean) return;
+      record.publishedCleanup = null;
+      record.publishedMounted = false;
+      if (valid(record) || record.operation || resetting) return;
+      targets.delete(targetKey);
+      records.delete(record);
+    }
     function ensureRootInfo(){
       open();
       if(!rootRecord||!valid(rootRecord))rootRecord=newRecord(null,false,null,true);
@@ -428,7 +440,9 @@
     function commitPublishedBundle(op,bundleObj,bytes){
       if(!current(op))return;
       const record=op.record;
-      record.bytesLoaded=record.bytesTotal=bytes.length;record.rawBytes=new Uint8Array(bytes);
+      record.bytesLoaded=record.bytesTotal=bytes.length;
+      // Only AS3 LoaderInfo.bytes exposes a copy of the original payload.
+      record.rawBytes=record.as2?null:new Uint8Array(bytes);
       if(record.as2&&!legacyNotify(op,'onLoadComplete',[record.target,op.status]))return;
       if(!current(op))return;
       const mounted=options.mountPublishedBundle(record,bundleObj,record.url,()=>current(op),op.callerPrefix);
@@ -745,7 +759,7 @@
     }
     function reset(){open();resetState();}
     function dispose(){if(disposed)return;disposed=true;resetState();}
-    return Object.freeze({Loader,LoaderInfo,MovieClipLoader,as2MovieMethods,loadPublish,urlForDisplay,methods,get,registerDefinition,infoForDisplay:target=>{const info=contentInfos.get(target);if(info&&valid(infos.get(info)))return info;return target&&display.alive(target)?ensureRootInfo():null;},reset,dispose});
+    return Object.freeze({Loader,LoaderInfo,MovieClipLoader,as2MovieMethods,loadPublish,retirePublishedTarget,urlForDisplay,methods,get,registerDefinition,infoForDisplay:target=>{const info=contentInfos.get(target);if(info&&valid(infos.get(info)))return info;return target&&display.alive(target)?ensureRootInfo():null;},reset,dispose});
   }
   const api=Object.freeze({create});if(typeof module!=='undefined'&&module.exports)module.exports=api;else global.NeoFlashLoader=api;
 })(globalThis);

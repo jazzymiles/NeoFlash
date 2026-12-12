@@ -35,6 +35,7 @@ test('loadPublish waits for an asynchronous child mount before init and completi
   const mount = deferred();
   const order = [], failures = [];
   let afterMountFailure = null, closeFailure = null, resetDuringMount = false;
+  let latestRecord, unloads = 0;
   const bundleBytes = new TextEncoder().encode(
     `globalThis.NeoFlashBundle = ${JSON.stringify({ project: { symbols: [] }, scripts: [] })};`,
   );
@@ -50,16 +51,19 @@ test('loadPublish waits for an asynchronous child mount before init and completi
     },
     binary: { toBytes: value => value },
     display: {
-      alive: value => value === target,
+      alive: value => references.has(value),
       descriptor: () => ({ owner: 'movie_clip', authored_path: ['holder'] }),
     },
     proxyForRef: () => null,
     referenceOf: value => references.get(value),
-    mountPublishedBundle(_record, _bundle, _url, isCurrent) {
+    mountPublishedBundle(record, _bundle, _url, isCurrent) {
+      latestRecord = record;
+      record.publishedCleanup = {};
       order.push('mount-requested');
       assert.equal(isCurrent(), true);
       return mount.promise;
     },
+    unloadPublishedBundle() { unloads++; },
     onAfterMountPublished() {
       order.push('after-mount');
       if (resetDuringMount) host.reset();
@@ -80,6 +84,9 @@ test('loadPublish waits for an asynchronous child mount before init and completi
 
   mount.resolve({ contentRef: null, events: [], width: 320, height: 180, frameRate: 24 });
   assert.equal(await published, target);
+  const firstMount = latestRecord.publishedCleanup;
+  assert.equal(latestRecord.rawBytes, null);
+  assert.equal(host.as2MovieMethods(target).getBytesLoaded(), bundleBytes.length);
   assert.deepEqual(order, ['mount-requested', 'after-mount', 'resolved']);
 
   for (const cleanupThrows of [false, true]) {
@@ -105,7 +112,16 @@ test('loadPublish waits for an asynchronous child mount before init and completi
   resetDuringMount = false;
   afterMountFailure = null;
   assert.equal(await host.loadPublish('child/bundle.js', target), target);
+  const lastMount = latestRecord.publishedCleanup;
+  const before = unloads;
+  const targetKey = JSON.stringify(['holder']);
+  host.retirePublishedTarget(targetKey, firstMount);
+  assert.equal(latestRecord.publishedCleanup, lastMount, 'a stale removal cannot clear a new mount');
+  references.delete(target);
+  host.retirePublishedTarget(targetKey, lastMount);
+  assert.equal(latestRecord.publishedCleanup, null);
   host.dispose();
+  assert.equal(unloads, before, 'a retired child is not unloaded again on disposal');
 });
 
 test('cancelled asynchronous child mounts retire every load despite cleanup failure', async () => {

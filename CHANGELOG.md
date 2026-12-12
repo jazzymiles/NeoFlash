@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reopening sections in HTML5 sites uses less memory. Loaded movies no longer accumulate source-line padding or retain a chain of previous AS2 frame handlers.
 - AS2 `Sound.stop()` on an untargeted sound now stops other movie loops when switching sections. Clip-scoped and named stops keep unrelated audio playing. Movie volume persists across section changes. Attachments of the same bundled audio share a decoded buffer.
 - HTML5 playback up to 60 fps now shows each timeline step before advancing again after a stall. Large scenes reuse unchanged vector artwork across frames. Slow devices can still take longer to play a movie.
 - AS2 buttons respond through passive legacy captions and transparent hit areas, and the deprecated inequality operator compares strings by value. A missing AVM1 method receiver no longer navigates the calling clip. The host can reload the same movie into an AS2 clip. Removing a nested publication no longer recreates its children. Large opaque JPEGs that fit the native decoder budget can now appear in loaded SWFs.
