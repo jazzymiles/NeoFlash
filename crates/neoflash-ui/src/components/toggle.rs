@@ -6,7 +6,7 @@ use crate::metrics::{
 };
 use crate::theme::{cr, palette};
 use crate::tokens::{TextStyle, radius, space};
-use eframe::egui::{self, Response, Sense, Stroke, StrokeKind, Ui, Widget};
+use eframe::egui::{self, Response, Sense, Stroke, StrokeKind, Ui, Widget, emath::GuiRounding};
 
 fn label_width(ui: &Ui, label: &str) -> f32 {
     if label.is_empty() {
@@ -19,9 +19,15 @@ fn label_width(ui: &Ui, label: &str) -> f32 {
     }
 }
 
-/// Vertical centre of a toggle mark, snapped so the box sits on whole points in its row.
-fn mark_rect(rect: egui::Rect, size: egui::Vec2) -> egui::Rect {
-    let top = rect.top() + ((rect.height() - size.y) / 2.0).round();
+/// The 13 pt Classic mark sits 1.5 pt inside a 16 pt row on a 2× display.
+fn mark_rect(ui: &Ui, rect: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    let inset = (rect.height() - size.y) / 2.0;
+    let top = rect.top()
+        + if inset.fract() == 0.0 {
+            inset
+        } else {
+            inset.round_to_pixels(ui.painter().pixels_per_point())
+        };
     egui::Rect::from_min_size(egui::pos2(rect.left(), top), size)
 }
 
@@ -59,7 +65,7 @@ impl Widget for Checkbox<'_> {
             response.mark_changed();
         }
         let s = State::of(ui, &response);
-        let bx = mark_rect(rect, egui::vec2(side, side));
+        let bx = mark_rect(ui, rect, egui::vec2(side, side));
         let painter = ui.painter();
         if *self.checked || self.mixed {
             let (bg, fg) = if s.enabled {
@@ -137,7 +143,7 @@ impl Widget for Switch<'_> {
             response.mark_changed();
         }
         let s = State::of(ui, &response);
-        let track = mark_rect(rect, size);
+        let track = mark_rect(ui, rect, size);
         let t = ui.ctx().animate_bool_responsive(response.id, *self.on);
         let bg = if !s.enabled {
             p.bg_hover
@@ -199,7 +205,7 @@ impl Widget for Radio<'_> {
         let w = side + label_width(ui, self.label);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(w, toggle_row()), Sense::click());
         let s = State::of(ui, &response);
-        let ring = mark_rect(rect, egui::vec2(side, side));
+        let ring = mark_rect(ui, rect, egui::vec2(side, side));
         let c = ring.center();
         let (bg, stroke) = match (self.selected, s.enabled) {
             (true, true) => (p.bg_field, Stroke::new(1.5_f32, p.accent_default)),

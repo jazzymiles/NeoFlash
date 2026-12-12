@@ -9,7 +9,7 @@
 //! | [`metrics`] | §3.2, §4, §5 of the reference | fixed control heights, window regions, timeline geometry |
 //! | [`theme`] | — | [`Theme`], [`theme::install`], [`palette`] (current colours for a `Ui`) |
 //! | [`typography`] | `NF2/*` text styles | bundled Inter + Roboto Mono, [`typography::rich`] |
-//! | [`icons`] | `NF2 Icon/16/*`, `NF2 Icon/20/*` | [`Icon`] constants (`icons::i16::EYE`), tinted SVG rendering |
+//! | [`icons`] | `NF2 Icon/12/*`, `NF2 Icon/16/*`, `NF2 Icon/18/*`, `NF2 Icon/20/*` | [`Icon`] constants (`icons::i16::EYE`), tinted SVG rendering |
 //! | [`cursors`] | `NF2 Cursor/*` | [`cursors::Cursor`] constants with hotspots |
 //! | [`components`] | `NF2/*` component sets | one Rust type per Figma component set |
 //!

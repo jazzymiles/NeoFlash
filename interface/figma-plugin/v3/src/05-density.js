@@ -3,10 +3,10 @@
 // The Rust side is crates/neoflash-ui/src/metrics.rs; crates/neoflash-ui/tests/density_parity.rs fails when
 // the two disagree. Keep one entry per `'name': [n, n, n, 'S|G|R']` so that test can read this file.
 const NF3_DENSITY = {
-  'size/control': [28, 24, 22, 'S'], 'size/row': [26, 22, 20, 'S'], 'size/tab': [34, 30, 26, 'S'],
+  'size/control': [28, 24, 20, 'S'], 'size/row': [26, 22, 18, 'S'], 'size/tab': [34, 30, 26, 'S'],
   'size/section': [28, 24, 22, 'S'], 'size/top-bar': [40, 34, 30, 'S'], 'size/status': [24, 22, 20, 'S'],
-  'size/dialog-header': [48, 40, 34, 'S'], 'size/tool': [32, 28, 24, 'S'], 'size/icon-tool': [20, 20, 16, 'S'],
-  'size/toggle': [20, 18, 16, 'S'], 'size/check': [16, 14, 14, 'S'], 'size/switch-w': [28, 26, 24, 'S'],
+  'size/dialog-header': [48, 40, 34, 'S'], 'size/tool': [32, 28, 24, 'S'], 'size/icon-tool': [20, 20, 18, 'S'],
+  'size/toggle': [20, 18, 16, 'S'], 'size/check': [16, 14, 13, 'S'], 'size/switch-w': [28, 26, 24, 'S'],
   'size/switch-h': [16, 14, 14, 'S'], 'size/knob': [12, 10, 10, 'S'], 'size/slider-thumb': [12, 12, 10, 'S'],
   'size/badge': [20, 18, 16, 'S'], 'size/swatch': [18, 16, 16, 'S'], 'size/timeline-controls': [38, 32, 28, 'S'],
   'size/layer-row': [24, 20, 18, 'S'], 'size/timeline-ruler': [26, 22, 20, 'S'], 'size/stage-ruler': [18, 16, 16, 'S'],

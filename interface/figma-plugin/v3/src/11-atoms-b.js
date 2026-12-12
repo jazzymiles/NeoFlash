@@ -73,19 +73,19 @@ function nf3AtomsB() {
   }));
   { const k = NF.atoms['Tooltip']; const a = k.addComponentProperty('Label', 'TEXT', 'Selection tool'); k.findOne(n => n.name === 'Label').componentPropertyReferences = { characters: a };
     const b = k.addComponentProperty('Shortcut', 'TEXT', 'V'); const c = k.addComponentProperty('Show shortcut', 'BOOLEAN', true); k.findOne(n => n.name === 'Shortcut').componentPropertyReferences = { characters: b, visible: c }; }
-  made.push(nf3Slot(shelf, 'Tool Button', 'Side = size/tool. Normal and Compact show the 20 px master, Classic Flash the 16 px master (density booleans show/tool-20, show/tool-16).', slot => {
+  made.push(nf3Slot(shelf, 'Tool Button', 'Side = size/tool. Normal and Compact show the 20 px master, Classic Flash the 18 px master (density booleans show/tool-20, show/tool-18).', slot => {
     const vs = [];
     for (const state of ['Default', 'Hover', 'Selected', 'Disabled']) {
       const fg = state === 'Selected' ? 'accent/default' : state === 'Disabled' ? 'text/disabled' : 'text/secondary';
       const i20 = icon('tool-select', fg, 20); i20.name = 'Icon 20'; i20.setBoundVariable('visible', V('show/tool-20'));
-      const i16 = icon('select', fg, 16); i16.name = 'Icon 16'; i16.setBoundVariable('visible', V('show/tool-16'));
+      const i18 = icon('tool-select', fg, 18); i18.name = 'Icon 18'; i18.setBoundVariable('visible', V('show/tool-18'));
       const tri = figma.createPolygon(); tri.pointCount = 3; tri.resize(5, 4); tri.rotation = 180; tri.fills = fillOf(fg); tri.name = 'Flyout'; tri.visible = false;
-      const n = C({ w: 'size/tool', h: 'size/tool', radius: 'radius/control', justify: 'CENTER', fill: state === 'Hover' ? 'bg/hover' : state === 'Selected' ? 'bg/selected' : null }, [i20, i16, tri]);
+      const n = C({ w: 'size/tool', h: 'size/tool', radius: 'radius/control', justify: 'CENTER', fill: state === 'Hover' ? 'bg/hover' : state === 'Selected' ? 'bg/selected' : null }, [i20, i18, tri]);
       tri.layoutPositioning = 'ABSOLUTE'; tri.constraints = { horizontal: 'MAX', vertical: 'MAX' }; tri.x = n.width - 2; tri.y = n.height - 2;
       vs.push({ props: { State: state }, node: n });
     }
     const set = makeSet('Tool Button', vs, slot, 240);
-    linkSwap(set, 'Icon 20', 'Icon 20', iconComp('tool-select', 20)); linkSwap(set, 'Icon 16', 'Icon 16', iconComp('select', 16)); linkBool(set, 'Flyout', 'Flyout', false);
+    linkSwap(set, 'Icon 20', 'Icon 20', iconComp('tool-select', 20)); linkSwap(set, 'Icon 18', 'Icon 18', iconComp('tool-select', 18)); linkBool(set, 'Flyout', 'Flyout', false);
     return set;
   }));
   made.push(nf3Slot(shelf, 'Inline Message', 'Icon + text in the tone colour; never colour alone.', slot => {

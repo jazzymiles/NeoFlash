@@ -1,5 +1,6 @@
-// Incremental NF3.1 update. Inspect only the active NF3 pages, never rebuild the historical archive.
-figma.showUI(__html__,{width:440,height:370,themeColors:true,title:"NeoFlash 3.1"});
+// Incremental NF3.15 update. Inspect only the active NF3 pages, never rebuild the historical archive.
+figma.skipInvisibleInstanceChildren=false;
+figma.showUI(__html__,{width:440,height:370,themeColors:true,title:"NeoFlash 3.15"});
 function status(message,ready){figma.ui.postMessage({type:'status',message,ready:!!ready});}
 async function inspect(){
  const pages=figma.root.children;
@@ -17,9 +18,9 @@ async function inspect(){
  return {atoms,icons,cursors,cols,theme,variables,refs,summary};
 }
 
-const COVER31 = 'v3.1 · Icons & cursors';
+const COVER31 = 'v3.15 · Icons & cursors';
 const COLORS31 = [['Dark','dark'], ['Light','light'], ['Mid · Neutral Gray','mid_neutral_gray'], ['Dark · Graphite','dark_graphite']];
-const DIMS31 = ['height/bottom-dock', 'pad/menu', 'radius/check'];
+const DIMS31 = ['height/bottom-dock', 'pad/menu', 'radius/check', ...SIZES315];
 const new31 = key => /^(12|16)\/(document|gap-h|gap-v)$/.test(key);
 const page31 = name => figma.root.children.find(p => p.name === name);
 const keys31 = Object.keys(NF31.icons);
@@ -33,12 +34,13 @@ function save31(path, data) {
   });
 }
 function verify31() {
-  const missing = keys31.filter(k => !NF.icons[k] && !new31(k));
+  preflight315();
+  const missing = keys31.filter(k => !NF.icons[k] && !new31(k) && !k.startsWith('18/'));
   if (missing.length) throw Error('Unmatched masters: ' + missing.length + ' ' + missing.slice(0,8).join(', '));
   for (const key of DIMS31) V(key);
   for (const key in NF31.colors) if (key !== 'color/syntax/identifier') V(key);
   for (const pair of COLORS31) if (!NF.themeColl.modes.some(m => m.name === pair[0])) throw Error('Missing theme ' + pair[0]);
-  for (const p of figma.root.children.filter(k => k.name.startsWith('v3.1 · '))) {
+  for (const p of figma.root.children.filter(k => k.name.startsWith('v3.15 · '))) {
     if (p.getPluginData('track') !== 'nf31') throw Error('This page already exists outside this sync: ' + p.name);
   }
 }
@@ -94,7 +96,7 @@ function sheet31(page, title, sub, x, y, w, h, theme) {
   const f = place31(page, figma.createFrame(), x, y);
   f.name = title; f.resize(w, h); nfMode(f, theme || 'Dark', 'Normal');
   f.fills = fillOf('bg/panel');
-  place31(f, txt('NEOFLASH    /    3.1', 'Overline','accent/default'), 32, 28);
+  place31(f, txt('NEOFLASH    /    3.15', 'Overline','accent/default'), 32, 28);
   place31(f, txt(title,'Heading'), 32, 54);
   place31(f, txt(sub,'Body','text/secondary'), 32, 90);
   return f;
@@ -102,7 +104,7 @@ function sheet31(page, title, sub, x, y, w, h, theme) {
 async function art31(state) {
   const p = state.atoms;
   await figma.setCurrentPageAsync(p);
-  const title = 'Shelf / NF 3.1';
+  const title = 'Shelf / NF 3.15';
   const base = p.children.find(n => n.name === title) || sheet31(p, title, 'Document, spacing and 24 px cursor masters', 0,
     Math.max.apply(null, p.children.map(k => k.y+k.height))+180, 1184, 644);
   const map = {};
@@ -132,39 +134,63 @@ async function art31(state) {
 async function index31(cursors) {
   const p = create31(COVER31);
   await figma.setCurrentPageAsync(p);
-  if (p.getPluginData('ready')) return;
-  const changed = Array.from(new Set(keys31.filter(k=>NF31.icons[k]).map(k=>k.split('/')[1])));
+  if (p.getPluginData('index315')) return;
+  const changed = Array.from(new Set(keys31.filter(k=>NF31.icons[k] && !k.startsWith('18/')).map(k=>k.split('/')[1])));
   const keys = ['tool-spray','tool-ink','tool-razor','tool-puppet','tool-bind','tool-3d-translate'];
   const featured = keys.concat(changed.filter(k => !keys.includes(k)).sort());
   function grid(list,title,sub,x,y,cols,step,theme) {
     const count=Math.ceil(list.length/cols);
-    const f=sheet31(p,title,sub,x,y,64+cols*348,166+count*step,theme);
+    const existing=p.children.find(n=>n.name===title);
+    const f=existing || sheet31(p,title,sub,x,y,64+cols*348,166+count*step,theme);
+    if (existing) {
+      // Preserve the board and existing masters when adding the fourth column.
+      for (const n of existing.children) {
+        if (n.type==='TEXT' && n.y===28) n.characters='NEOFLASH    /    3.15';
+        if (n.type==='TEXT' && n.y===90) n.characters=sub;
+        if (n.type==='TEXT' && n.y===122 && /^\d+$/.test(n.characters)) {
+          const left=32+Math.floor((n.x-32)/348)*348;
+          n.x=left+CENTRES315[GRIDS315.indexOf(Number(n.characters))]-7;
+        }
+        if (n.type==='INSTANCE' && n.y>=130) {
+          const left=32+Math.floor((n.x-32)/348)*348;
+          n.x=left+CENTRES315[GRIDS315.indexOf(n.width)]-n.width/2;
+        }
+      }
+    }
     for(let i=0;i<cols;i++) {
       const left = 32+i*348;
-      place31(f,txt('Master','Body Strong','text/secondary'),left,122);
-      [12,16,20].forEach((size,k)=>place31(f,txt(size+'','Mono Small','text/secondary'),left+218+40*k,122));
+      if (!existing) place31(f,txt('Master','Body Strong','text/secondary'),left,122);
+      GRIDS315.forEach((size,k)=>{
+        const x=left+CENTRES315[k]-7;
+        if (!existing || (size===18 && !existing.children.some(n=>n.x===x && n.y===122)))
+          place31(f,txt(size+'','Mono Small','text/secondary'),x,122);
+      });
     }
+    const occupied=new Set(f.children.filter(n=>n.type==='INSTANCE').map(n=>n.x+','+n.y));
     list.forEach((name,i)=>{
       const left=32+Math.floor(i/count)*348, top=150+(i%count)*step;
-      place31(f,txt(name,'Mono Small','text/primary'),left,top+(step-16)/2);
-      [12,16,20].forEach((size,k)=>{
+      if (!existing) place31(f,txt(name,'Mono Small','text/primary'),left,top+(step-16)/2);
+      GRIDS315.forEach((size,k)=>{
         const c=NF.icons[size+'/'+name];
-        if (c) place31(f,c.createInstance(),left+225+40*k-size/2,top+(step-size)/2);
+        const x=left+CENTRES315[k]-size/2, y=top+(step-size)/2;
+        if (c && (!existing || (size===18 && !occupied.has(x+','+y)))) place31(f,c.createInstance(),x,y);
       });
     });
     return f;
   }
   const main=grid(featured,'Tools, commands and properties','39 revised symbols and 3 additions at their native sizes in pixels.',0,0,3,44,'Dark');
-  const f=sheet31(p,'Cursors','39 pointers at 24 px with their active points in the component descriptions.',0,main.height+90,main.width,780,'Light');
-  Object.keys(cursors).sort().forEach((name,i)=>{
+  const oldCursors=p.children.find(n=>n.name==='Cursors');
+  const f=oldCursors || sheet31(p,'Cursors','39 pointers at 24 px with their active points in the component descriptions.',0,main.height+90,main.width,780,'Light');
+  if (oldCursors) f.children[0].characters='NEOFLASH    /    3.15';
+  else Object.keys(cursors).sort().forEach((name,i)=>{
     const x=32+348*Math.floor(i/13), y=138+47*(i%13);
     place31(f,txt(name,'Mono Small'),x,y+5);
     place31(f,cursors[name].createInstance(),x+212,y);
     place31(f,rect(36,36,'text/primary',{radius:6}),x+256,y-6);
     place31(f,cursors[name].createInstance(),x+262,y);
   });
-  grid(names31,'Icon library','709 optical masters across 305 names. Empty slots have no master on that grid.',main.width+96,0,5,32,'Light');
-  await nfFlush(); p.setPluginData('ready',main.id);
+  grid(names31,'Icon library','840 optical masters across 305 names. Empty slots have no master on that grid.',main.width+96,0,5,32,'Light');
+  await nfFlush(); p.setPluginData('ready',main.id); p.setPluginData('index315','1');
 }
 
 const versionId31 = async title => {
@@ -172,7 +198,7 @@ const versionId31 = async title => {
   return result && result.id || 'saved';
 };
 async function references31() {
-  const concept = create31('v3.1 · Concept');
+  const concept = create31('v3.15 · Concept');
   if (!concept.getPluginData('ready')) {
     await nf3Concept(); await nfFlush();
     const atoms = NF.atomsPage;
@@ -326,20 +352,24 @@ async function timelines31(list) {
     records.push(group);
     await save31('checkpoint.json',JSON.stringify(group));
   }
-  if (changed) {
-    status('Saving the updated Timeline reference…');
-    const revision = await figma.saveVersionHistoryAsync('NeoFlash · 3.1 · Timeline ruler',
-      'Frame numbers, seconds, aligned layers and playhead badges in all four themes and three densities.');
+  return records;
+}
+async function version315(cover) {
+  if (!cover.getPluginData('density315')) {
+    status('Saving the NF 3.15 reference…');
+    const revision = await figma.saveVersionHistoryAsync('NeoFlash · 3.15 · Classic Flash',
+      'Classic Flash · 18 px optical icons, 24 pt tools, 20 pt controls, 18 pt rows and 13 pt checkboxes. All three profiles retain their type scale and Timeline clearance.');
     if (!revision || !revision.id) throw Error('Missing Figma history revision');
+    cover.setPluginData('previous315',cover.getPluginData('revision') || cover.getPluginData('before'));
     cover.setPluginData('revision',revision.id);
+    cover.setPluginData('density315','1');
     cover.setPluginData('timeline',TIMELINE31);
   }
-  return records;
 }
 const slug31 = s => s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 const svg31 = {format:'SVG',svgOutlineText:true};
-async function output31(list,cursors,cover,timelines) {
-  const result = {name:figma.root.name, version:'3.1',before:cover.getPluginData('before'),
+async function output31(list,cursors,cover,timelines,density) {
+  const result = {name:figma.root.name, version:'3.15',before:cover.getPluginData('previous315'),density,
     revision:cover.getPluginData('revision'), timelines, variables:variables31(false), icons:{},cursors:{},pages:[],
     warnings:Array.from(new Set(NF.warn))};
   const jobs = [];
@@ -360,7 +390,7 @@ async function output31(list,cursors,cover,timelines) {
       const file=slug31(p.name)+'/'+slug31(n.name);
       info.boards.push({id:n.id,name:n.name,width:n.width,height:n.height,path:file});
       jobs.push([file+'.png',n,{format:'PNG',constraint:{type:'SCALE',value:1}}]);
-      if(p===cover || p.name===NF_MASTER || p.name==='v3.1 · Concept') jobs.push([file+'.svg',n,svg31]);
+      if(p===cover || p.name===NF_MASTER || p.name==='v3.15 · Concept') jobs.push([file+'.svg',n,svg31]);
     }
   }
   await save31('manifest.json',JSON.stringify(result,null,2));
@@ -372,17 +402,18 @@ async function output31(list,cursors,cover,timelines) {
     }));
   }
   await save31('index.json',JSON.stringify({revision:result.revision,files:jobs.map(j=>j[0])},null,2));
-  status('NeoFlash 3.1 · '+list.length+' pages · '+jobs.length+' files\n'+cover.id+' · version '+result.revision+
+  status('NeoFlash 3.15 · '+list.length+' pages · '+jobs.length+' files\n'+cover.id+' · version '+result.revision+
     '\n'+result.warnings.length+' builder warnings\n'+result.warnings.slice(0,6).join(', '));
 }
 async function run31() {
   const state = await inspect();
   await nfInit(); verify31();
   await save31('source.json',JSON.stringify({name:figma.root.name,atoms:state.atoms.id}));
+  await prepare315(state);
   let cover=page31(COVER31);
   if (!cover) {
     status('Saving the original version…');
-    const before = await versionId31('NeoFlash · Before 3.1');
+    const before = await versionId31('NeoFlash · Before 3.15');
     cover = create31(COVER31); cover.setPluginData('before',before);
   }
   let cursors={};
@@ -390,21 +421,24 @@ async function run31() {
     status('Updating colour and density variables, icons and cursors…');
     variables31(true);
     cursors=await art31(state);
-    await index31(cursors);
+
   } else {
     for(const c of state.cursors) cursors[c.name.slice(11)]=c;
   }
+  await index31(cursors);
   if (Object.keys(cursors).length!==39) throw Error('Cursor count mismatch');
   await save31('components.json', JSON.stringify({original:cover.getPluginData('before'),
     cover:cover.id,icons:keys31.length,cursors:Object.keys(cursors).length,colors:variables31(false),
     master:page31(NF_MASTER) && page31(NF_MASTER).getPluginData('step')}));
   const list=await references31();
   await polish31(list);
+  const density = await density315(list);
   const timelines = await timelines31(list);
-  const classic = page31('v3.1 · Classic Flash · Light');
+  await version315(cover);
+  const classic = page31('v3.15 · Classic Flash · Light');
   await figma.setCurrentPageAsync(classic);
-  figma.viewport.scrollAndZoomIntoView([classic.children.find(n => n.name === 'Panel / Timeline')]);
-  await output31(list,cursors,cover,timelines);
+  figma.viewport.scrollAndZoomIntoView([classic.children.find(n => n.name === 'Screen / Editor — main')]);
+  await output31(list,cursors,cover,timelines,density);
 }
 function report31(e) {
   status(String(e)+'\n'+String(e && e.stack || '').slice(0,520));
@@ -420,5 +454,5 @@ figma.ui.onmessage = m => {
 };
 inspect().then(async state=>{
   await nfInit(); verify31();
-  status(state.summary+'\n'+(page31(COVER31)?'Update Timeline · 12 modes · export all boards':'Save original · update 97 icon masters · 39 cursors · 12 editor pages')+'\nExport to localhost:8765',true);
+  status(state.summary+'\n'+'Classic Flash · 18 px tools · 20 pt controls · 18 pt rows · 13 pt checks\nVerify 12 modes and export all boards'+'\nExport to localhost:8765',true);
 }).catch(report31);

@@ -1,13 +1,13 @@
-# NeoFlash UI design system (NF v3.1)
+# NeoFlash UI design system (NF v3.15)
 
-**NF 3.1** keeps the three density profiles, four palettes, Inter and Roboto Mono type scale and the
+**NF 3.15** keeps the three density profiles, four palettes, Inter and Roboto Mono type scale and the
 existing NF2 token namespace. It uses the [Figma reference file](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=533-6428).
 The design system is **locked** outside an explicit owner-authorized design delivery. Use existing
 components and record requests in [NF2-REQUESTS.md](NF2-REQUESTS.md).
 
 Read [v3](#v3--density-aware-atoms-and-stable-layouts) first. Its metrics and composition supersede the
 v2.25 material below. The v2.25 dump, outlines and archival screenshots retain their original values.
-The current SVG masters, generated palette and 3.1 reference pages include the corrections described here.
+The current SVG masters, generated palette and 3.15 reference pages include the corrections described here.
 
 | What | Where |
 | --- | --- |
@@ -61,14 +61,14 @@ keeps the two equal). Values are logical points, Normal / Compact / Classic Flas
 
 | Metric (function · Figma variable) | Normal | Compact | Classic Flash | v2.25 (C / Co / CF) |
 | --- | --- | --- | --- | --- |
-| `control()` · `size/control` — fields, selects, buttons, icon buttons | 28 | 24 | 22 | 32 / 28 / 24 |
-| `row()` · `size/row` — tree rows, menu items, table rows | 26 | 22 | 20 | 28 / 24 / 20 |
+| `control()` · `size/control` — fields, selects, buttons, icon buttons | 28 | 24 | 20 | 32 / 28 / 24 |
+| `row()` · `size/row` — tree rows, menu items, table rows | 26 | 22 | 18 | 28 / 24 / 20 |
 | `panel_tab()`, `panel_header()`, `dock_tab()`, `icon_button_md()` · `size/tab` | 34 (play button 32) | 30 (28) | 26 (24) | 36–40 / 30–32 / 26–28 |
 | `section_header()` · `size/section` | 28 | 24 | 22 | 32 / 28 / 24 |
 | `top_bar()` · `size/top-bar` | 40 | 34 | 30 | 48 / 40 / 32 |
 | `status_bar()`, `menu_section()` · `size/status` | 24 | 22 | 20 | 24 / 22 / 20 |
 | `dialog_header()` · `size/dialog-header` | 48 | 40 | 34 | 60 / 52 / 44 |
-| `tool_button()` · `size/tool`, tool glyph `icon_tool()` | 32, 20 | 28, 20 | 24, 16 | 32, 20 / 28, 20 / 24, 16 |
+| `tool_button()` · `size/tool`, tool glyph `icon_tool()` | 32, 20 | 28, 20 | 24, 18 | 32, 20 / 28, 20 / 24, 16 |
 | `tools_rail()`, `tools_two_columns()` · `width/tools-1`, `width/tools-2` | 44, 80 | 40, 72 | 34, 61 | 56, 80 / 48, 68 / 40, 56 |
 | `inspector()` · `width/inspector` — default and minimum right dock | 288 | 264 | 248 | 320 / 288 / 256 |
 | `timeline_controls()` · `size/timeline-controls` | 38 | 32 | 28 | 44 / 40 / 32 |
@@ -79,7 +79,7 @@ keeps the two equal). Values are logical points, Normal / Compact / Classic Flas
 | `layer_column()` (+ Mode 64 + Solo 20 + 8 = `layer_column_mode_solo()`) | 232 (324) | 208 (300) | 192 (284) | 280 (372) / 240 (332) / 200 (292) |
 | `breadcrumb()`, `zoom_control()` · `size/stage-bar` | 30, 34 | 26, 30 | 24, 26 | 34, 42 / 30, 36 / 26, 30 |
 | `stage_ruler()` · `size/stage-ruler` | 18 | 16 | 16 | 20 / 18 / 16 |
-| `toggle_row()`, `check_box()` · `size/toggle`, `size/check` | 20, 16 | 18, 14 | 16, 14 | 20, 18 (fixed) |
+| `toggle_row()`, `check_box()` · `size/toggle`, `size/check` | 20, 16 | 18, 14 | 16, 13 | 20, 18 (fixed) |
 | `switch_width()` × `switch_height()`, `slider_thumb()` | 28 × 16, 12 | 26 × 14, 12 | 24 × 14, 10 | 32 × 18, 14 (fixed) |
 | `badge()`, `kbd()`, `swatch()`, `menu_separator()` | 20, 20, 18, 9 | 18, 18, 16, 7 | 16, 16, 16, 7 | 22, 20, 18, 9 (fixed) |
 | `space::s1()` … `s6()` · `gap/*`, `pad/*` | 4 · 8 · 10 · 14 · 24 · 32 | 3 · 6 · 8 · 12 · 18 · 24 | 3 · 6 · 8 · 10 · 14 · 18 | 4 · 8 · 12 · 16 · 24 · 32 (fixed) |
@@ -109,8 +109,13 @@ them; layout code calls the functions. The `pub const` metrics are the Normal va
 | Scripting Reference | `reference_width()` × `dialog_xl_height()`. Always exactly one language (defaults to the project language). `API` tab: packages and classes · members with support status · member detail (signature, parameters, status in NeoFlash, example, Insert at cursor). `Guides` tab: plain articles with an outline. No tags, no "all languages". | `panels/help_as_reference.rs`, `panels/help_manual.rs` |
 | UI Layout Studio (owner tool) | One toolbar row in groups, fixed columns, the selected panel previewed in all three densities, spacing picked from the density system. | `panels/ui_studio/` |
 
-### NF 3.1 editor behaviour
+### NF 3.15 editor behaviour
 
+- In Classic Flash, a 24 pt tool button centres an 18 px icon with 3 pt on each side.
+  Fields and standard buttons are 20 pt tall. List and menu rows are 18 pt tall and use
+  16 px command icons. Small indicators use 12 px icons. Checkboxes and radio buttons
+  centre a 13 pt mark in a 16 pt row. Normal and Compact keep their previous sizes.
+  All three profiles retain the same type scale and Timeline ruler spacing.
 - The [Timeline ruler](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=534-217220)
   reserves two 12 pt Mono Small lines when seconds are visible. Its height is the larger of the base
   ruler height and `2 × line height + space::s1() + space::s2()`. In Figma these spaces use
@@ -131,21 +136,23 @@ them; layout code calls the functions. The `pub const` metrics are the Normal va
   message takes the same space on and off screen. Code and diagnostic text use semantic colours on
   the editor background, current line and selection, with a minimum 4.5:1 contrast in all four themes.
 - Icons distinguish an existing document from New, distribution from a specific gap and vertical
-  column order from line direction. The 12, 16 and 20 px grids have separate masters. Cursors use a
+  column order from line direction. The 12, 16, 18 and 20 px grids have separate masters. Cursors use a
   24 px canvas and retain their active points. Windows uses the same inset for
   both the window bitmap and application icon.
 
 ### Figma
 
-- `v3.1 · Icons & cursors` groups the revised symbols, full library and cursor previews.
-  `v3.1 · Concept` includes the controls matrix. The twelve `v3.1 · <Density> · <Theme>` pages
+- Open [Classic Flash · Light](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=534-216897)
+  or compare the [components in all twelve modes](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=533-17909).
+- `v3.15 · Icons & cursors` groups the revised symbols, full library and cursor previews.
+  `v3.15 · Concept` includes the controls matrix. The twelve `v3.15 · <Density> · <Theme>` pages
   use Normal, Compact and Classic Flash with Light, Dark, Mid Neutral Gray and Dark Graphite.
-  `v3 · Atoms` contains the shared live components, including the additional icon and cursor shelf.
+  `v3 · Atoms` contains the shared live components, including the shelf of 131 new 18 px tool masters.
   Earlier pages still refer to shared assets. Use version history for the original appearance.
 - Semantic colours live in `NF2 · Tokens`. The current editor palette overlay is
   `interface/design-system/tokens/editor-colors.json`. Size variables live in `NF3 · Density`.
 - The [Figma builder](../interface/figma-plugin/v3/README.md) contains the source, local test harness
-  and versioned export instructions. Local exports live under `interface/design-system/exports/v3/3.1`.
+  and versioned export instructions. Local exports live under `interface/design-system/exports/v3/3.15`.
 - The board `Dialog / Help — Flash 8 study (not implemented)` remains a design study.
 
 ## Rules
@@ -197,7 +204,7 @@ crates/neoflash-ui              NF2 for egui — no engine dependency
   theme.rs       Theme, install(), apply_visuals(), palette(), focus_ring(), keyboard_focus(); NF2 scrollbars
   typography.rs  bundled Inter 4.1 + Roboto Mono (OFL) + NF2 Symbols fallback (▸ ◂ ▾ ▴, generated by
                  scripts/make-nf2-symbols-font.py), rich(), rich_block(), font(), format_line(), format()
-  icons.rs       i12::*, i16::*, i20::* (709 constructed masters, 305 glyph names on the 12 / 16 / 20 grids)
+  icons.rs       i12::*, i16::*, i18::*, i20::* (840 optical masters for 305 names across four grids)
                  → tinted textures; paint(), paint_sized() (size-matched master), show()
   cursors.rs     39 cursors with hotspots; show() paints over the canvas, system_fallback()
   components/    see "Component catalogue"
@@ -262,7 +269,7 @@ shelves/components remain the implementation contract together with the exported
 | `NF2/Shape Selection` (changed) | Two-tone 45° hatch: 1 pt white at 90 % plus 1 pt black at 75 %, 1.5 pt apart, repeating every 4 pt (both measured horizontally; ≈ 1.06 pt and 2.83 pt perpendicular to the stripes; R-058, was 8 pt). It does not follow the theme. On any fill, the better of the two lines reaches at least 3.8:1 (the v2.2 single grey hatch reached 1.5:1 on blue artwork in Dark and 1.1:1 in Light). |
 | Figma file structure v2.25 (T-159/T-207, owner decisions 2026-11-09/10) | Live pages are `v2.25 · System & Components`, `v2.25 · Panels`, `v2.25 · Interface — Dark`, `— Light`, `— Mid Neutral Gray` and `— Dark Graphite`. Dark is the canonical structural page; the other interface pages and the four panel-board sets keep the same component structure with an explicit NF2 token mode. Exports use `interface/{dark,light,mid-neutral-gray,dark-graphite}` and `panels/{dark,light,mid-neutral-gray,dark-graphite}`. `v2.2 · … (archive 2026-11-09)` pages remain detached frozen references. The two `v2.25 · Interface — Light Neutral Gray … (archive 2026-11-14)` pages are an abandoned fifth-theme sketch archived by owner decision: not exported, not a reference. |
 | Theme switching v2.25 | Window ▸ Appearance and Preferences ▸ General expose Dark, Light, Mid Neutral Gray and Dark Graphite. Preferences previews the draft immediately; Save persists it, while Cancel, Escape or closing the dialog restores the previously saved theme. The theme is an application preference and never changes authored document colours or history. |
-| Icon masters 12 / 16 / 20 | Every icon grid has its own master in `exports/icons/{12,16,20}`. The masters are **constructed, not hinted**: each icon is a short drawing made of exact primitives (line, circle, rounded rectangle, equal-armed arrowhead, even dashes, mirrored twins) in `interface/design-system/tools/icon-masters/`, and `build.py` writes all three sizes from it (`--check` verifies the exports). 12 and 16 px use 1 pt strokes on half pixels; 20 px uses 1.5 pt strokes on .25 / .75. An icon whose axis carries a stroke (plus, arrows, text cursor) is centred on 8.5; all others on 8. Never edit an exported SVG by hand or re-fit one point by point. `icons::paint_sized` and `Icon::at` select the matching master instead of scaling. v2.25 approves Gradient Transform, ToolModifierGlyph, missing TextPropertyGlyph and Extend / Reflect / Repeat overflow-preview masters; existing super/subscript, alignment and text-border masters are reused. |
+| Icon masters 12 / 16 / 20 | The original grids use 1 pt strokes on half pixels at 12 and 16 px and 1.5 pt strokes on .25 / .75 at 20 px. The current generator in `interface/design-system/tools/icon-masters/` also draws 18 px masters on a half-pixel grid with 1 pt strokes. Run `build.py --check` to verify all four grids. Never edit an exported SVG by hand or re-fit one point by point. `icons::paint_sized` and `Icon::at` select the matching master instead of scaling. v2.25 approves Gradient Transform, ToolModifierGlyph, missing TextPropertyGlyph and Extend / Reflect / Repeat overflow-preview masters; existing super/subscript, alignment and text-border masters are reused. |
 | Tools panel v2.25 | One standard `NF2/Panel Header` titled Tools, with the Properties title style and left inset. There are no internal Tools / View / Colors / Options captions; dividers and every control remain. Fill/Stroke and reset/swap are centred on the active grid. Detached Tools snaps 16 pt inside eight Stage anchors with 112 pt capture: middle-left/right force the vertical rail, other anchors keep the two-column palette. Left-side popovers open right, right-side popovers left. Fill/Stroke reveals or focuses the real Color panel. |
 | Contextual Properties v2.25 | No Selection / Tool switch. Context follows Stage, selected object/text/symbol/video, Timeline frame/range/tween/sound or active tool. Minimum content/floating width is 320; paired fields share equal columns with 8 pt gap and ≥80 pt cells, stacking below the fit threshold. Transform order: W/H, X/Y, Scale X/Y, Rotation/Skew. Text retains Character, Advanced character, Paragraph, Container and flow, Options and Filters, including every implemented CS5/TLF field. |
 | Color panel v2.25 | No Selection / Drawing switch, object count or Mixed/apply gate. Fill is left, Stroke right. None / Solid / Linear / Radial / Bitmap share one contextual panel; Extend / Reflect / Repeat and Linear RGB, gradient stops, RGB/HSB, alpha, stroke width and Add to swatches remain. Floating minimum 248×190. Preferences remains 720 pt wide with a 160 pt category list and 120 pt labels (R-055). |
@@ -392,7 +399,7 @@ surfaces; run it after any change to a background, border or text token.
 | Control boundaries | `border/default` against `bg/field` / `bg/panel` is 1.39–2.02:1 in all four themes (WCAG 1.4.11 asks 3:1). Accepted: a field is identified by its fill, label and border together, and keyboard focus adds the 2 pt ring. |
 | Idle scrollbar thumb (`text/disabled` on `bg/hover`) ≈ 1.7–1.8:1 (3.8:1 in Mid Neutral Gray) | Accepted: a quiet 4 pt floating thumb; hover and drag reach ≥ 3:1. |
 | Stacked side dock | Each group keeps its minimum content height or collapses to a header. Nested splits follow the same rule and restore the saved ratio. |
-| Minimum window 1024 × 720 | Stage Fit reserves space for the scene selector. Pinned tools remain visible and extra tools move into the overflow menu. The 3.1 reference provides all twelve combinations. |
+| Minimum window 1024 × 720 | Stage Fit reserves space for the scene selector. Pinned tools remain visible and extra tools move into the overflow menu. The 3.15 reference provides all twelve combinations. |
 | Inspector spacing | Use the density table above for inspector and Library rows. |
 
 ### Accessibility acceptance matrix (R-057)

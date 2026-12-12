@@ -2,7 +2,7 @@
 //! Compact and Classic Flash, with expectations derived from `neoflash_ui::metrics`.
 use eframe::egui;
 use neoflash_ui::components::{self as c, headers};
-use neoflash_ui::icons::i16;
+use neoflash_ui::icons::{i16, i20};
 use neoflash_ui::metrics::{self, Density};
 use neoflash_ui::tokens::space;
 use neoflash_ui::{Theme, theme, typography};
@@ -66,6 +66,54 @@ fn buttons_fields_and_selects_are_one_control_high() {
         assert_eq!(select.width(), metrics::field_m(), "{density:?}");
         assert_eq!(color.width(), metrics::field_l(), "{density:?}");
         assert_eq!(c::button::button_padding(), space::s3() + 2.0);
+    });
+}
+
+#[test]
+fn tool_and_command_masters_fit_their_density_slots() {
+    each_density(|density| {
+        metrics::set_density(density);
+        let grid = density.pick(20., 20., 18.);
+        let menu = density.pick(20., 20., 16.);
+        assert_eq!(metrics::control(), density.pick(28., 24., 20.));
+        assert_eq!(metrics::row(), density.pick(26., 22., 18.));
+        assert_eq!(metrics::check_box(), density.pick(16., 14., 13.));
+        assert_eq!(metrics::tool_button(), density.pick(32., 28., 24.));
+        assert_eq!(metrics::icon_tool(), grid);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(typography::font_definitions());
+        theme::install(&ctx, Theme::Light);
+        let mut targets = Vec::new();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                targets.clear();
+                let tool = ui.add(c::ToolButton::new(i20::TOOL_PEN, "Pen"));
+                let medium =
+                    ui.add(c::IconButton::new(i16::PLAY, "Play").size(c::IconButtonSize::MD));
+                let small = ui.add(c::IconButton::new(i16::MORE, "More"));
+                let flyout = ui.add(c::ToolFlyoutItem::new(i20::TOOL_PEN, "Pen").width(240.));
+                let item = ui.add(c::MenuItem::new("Pen").icon(i20::TOOL_PEN));
+                targets.extend([
+                    (tool.rect, grid),
+                    (medium.rect, grid),
+                    (small.rect, 16.),
+                    (flyout.rect, menu),
+                    (item.rect, menu),
+                ]);
+            });
+        });
+        for (rect, side) in targets {
+            assert!(
+                output.shapes.iter().any(|item| {
+                    let bounds = item.shape.visual_bounding_rect();
+                    matches!(&item.shape, egui::Shape::Mesh(_))
+                        && rect.contains_rect(bounds)
+                        && bounds.size() == egui::Vec2::splat(side)
+                        && (bounds.center().y - rect.center().y).abs() <= 0.5
+                }),
+                "{density:?}: {side} pt master inside {rect:?}"
+            );
+        }
     });
 }
 
@@ -301,7 +349,8 @@ fn stage_toolbar_is_zoom_control_high_and_keeps_its_width_while_zooming() {
 
 #[test]
 fn stepper_arrows_stay_inside_the_field_in_every_density() {
-    each_density(|_| {
+    each_density(|density| {
+        metrics::set_density(density);
         // Two 12 px chevrons whose centres are 8 pt apart need 20 pt.
         assert!(metrics::control() >= 20.0);
     });

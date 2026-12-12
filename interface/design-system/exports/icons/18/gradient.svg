@@ -1,0 +1,10 @@
+<svg width="18" height="18" viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M 3.5 2.5 L 14.5 2.5 C 15.052 2.5 15.5 2.948 15.5 3.5 L 15.5 14.5 C 15.5 15.052 15.052 15.5 14.5 15.5 L 3.5 15.5 C 2.948 15.5 2.5 15.052 2.5 14.5 L 2.5 3.5 C 2.5 2.948 2.948 2.5 3.5 2.5 Z" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke="#9AA3B6"/>
+<path d="M 3.5 2.5 L 14.5 2.5 C 15.052 2.5 15.5 2.948 15.5 3.5 L 15.5 14.5 C 15.5 15.052 15.052 15.5 14.5 15.5 L 3.5 15.5 C 2.948 15.5 2.5 15.052 2.5 14.5 L 2.5 3.5 C 2.5 2.948 2.948 2.5 3.5 2.5 Z" fill="url(#nf_gradient_18)"/>
+<defs>
+<linearGradient id="nf_gradient_18" x1="2.5" y1="0" x2="15.5" y2="0" gradientUnits="userSpaceOnUse">
+<stop stop-color="#9AA3B6"/>
+<stop offset="1" stop-color="#9AA3B6" stop-opacity="0.05"/>
+</linearGradient>
+</defs>
+</svg>

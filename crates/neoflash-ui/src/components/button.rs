@@ -267,8 +267,9 @@ impl Widget for IconButton<'_> {
         });
         if ui.is_rect_visible(rect) {
             fill(ui, rect, r, bg, border);
-            let icon = if matches!(self.size, IconButtonSize::MD) {
-                crate::icons::Icon::by_path(&format!("20/{}", self.icon.name)).unwrap_or(self.icon)
+            let grid = crate::metrics::icon_tool();
+            let icon = if matches!(self.size, IconButtonSize::MD) || self.icon.side() > grid {
+                self.icon.at(grid)
             } else {
                 self.icon
             };

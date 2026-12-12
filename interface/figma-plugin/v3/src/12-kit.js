@@ -45,16 +45,16 @@ K.progress = o => inst('Progress', null, { w: (o && o.w) || 'fill' });
 K.toolMaster = (name, size) => {
   const role = name.replace('tool-', '');
   if (role === 'gradient') return 'gradient-transform';
-  if (size === 16 || role.indexOf('color-') === 0) return role;
+  if (role.indexOf('color-') === 0) return role;
   return 'tool-' + role;
 };
 K.tool = (name, state, flyout) => {
   const c20 = iconReq(K.toolMaster(name, 20), 20);
-  const c16 = iconReq(K.toolMaster(name, 16), 16);
-  const i = inst('Tool Button', { State: state || 'Default', 'Icon 20': c20, 'Icon 16': c16, Flyout: !!flyout });
+  const c18 = iconReq(K.toolMaster(name, 18), 18);
+  const i = inst('Tool Button', { State: state || 'Default', 'Icon 20': c20, 'Icon 18': c18, Flyout: !!flyout });
   const fg = state === 'Selected' ? 'accent/default' : state === 'Disabled' ? 'text/disabled' : 'text/secondary';
   const nested = i.children.filter(x => x.type === 'INSTANCE');
-  nested.forEach((n, k) => { tint(n, fg, k === 0 ? c20 : c16); n.setBoundVariable('visible', V(k === 0 ? 'show/tool-20' : 'show/tool-16')); });
+  nested.forEach((n, k) => { tint(n, fg, k === 0 ? c20 : c18); n.setBoundVariable('visible', V(k === 0 ? 'show/tool-20' : 'show/tool-18')); });
   return i;
 };
 K.t = (s, color, style, o) => txt(s, style || 'Body', color || 'text/secondary', o);

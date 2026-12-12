@@ -4,32 +4,36 @@ Builds the NF3 pages of the NeoFlash Figma file (`BUz3pseopiuOg2Uiy3Fog7`) from 
 collection, the atoms (component sets `NF3/<Atom>`), and every reference board (screens, panels, dialogs, menus).
 The sources are plain Figma Plugin API scripts in `src/`, concatenated in file-name order.
 
-## Updating the 3.1 reference
+## Updating the 3.15 reference
 
 The incremental builder targets the original NeoFlash file and existing `v3 · Atoms` page.
-It preserves the component IDs of the revised symbols. The full v3 rebuild described below
-is separate and replaces existing pages.
+It upgrades the fourteen 3.1 reference pages in place, preserving links to the boards and
+the existing icon and cursor components. The 131 new 18 px components share names with
+the 20 px set. The Tool Button component selects the new grid in Classic Flash.
+The full v3 rebuild described below replaces existing pages.
 
 From the repository root, build the local plugin and run its loopback receiver.
 
 ```sh
 python3 interface/figma-plugin/v3/update/build.py
 node --check interface/figma-plugin/v3/update/code.js
-python3 interface/design-system/tools/receiver.py interface/design-system/exports/v3/3.1 8765
+python3 interface/design-system/tools/receiver.py interface/design-system/exports/v3/3.15 8765
 ```
 
 In Figma Desktop import `update/manifest.json` as a development plugin. Open the design file,
-run *NeoFlash 3.1 · Design sync*, review the preflight and select **Apply & export**.
+run *NeoFlash 3.15 · Design sync*, review the preflight and select **Apply & export**.
 Stop the receiver once the plugin displays the final count. Run
 `python3 -B interface/figma-plugin/v3/update/verify.py` from the repository root.
 Each mode includes PNGs of every board. The master, concept and icon sheets also include
-SVGs. All 709 icons and 39 cursors are exported individually as SVGs.
+SVGs. All 840 icons and 39 cursors are exported individually as SVGs.
 The plugin transmits exports only to localhost.
 The manifest records page and component IDs, colours, densities and the revision.
 Its `timelines` section records the measured heights of 22 rulers on 14 boards in each of the
 twelve modes. The incremental update preserves the board IDs, layer rows and existing playhead
-positions. It checks the layer header alignment before saving the *NeoFlash · 3.1 · Timeline ruler*
-version. A repeat export checks those measurements again and reuses the saved revision.
+positions. The `density` section records component measurements for each mode and tool
+instance counts per page. The plugin checks these values and layer header alignment before
+saving *NeoFlash · 3.15 · Classic Flash*. A repeat export checks the same measurements
+and reuses the saved revision.
 A completed page is reused on subsequent exports. The local icon generators remain the source
 for the application's SVGs because Figma may rewrite strokes as outlines.
 
@@ -75,7 +79,7 @@ Core: `await nfInit()` first, `await nfFlush()` last (applies text styles). `NF.
 | --- | --- |
 | `box(o, kids)`, `row(o, kids)`, `col(o, kids)` | Auto-layout frame. `o`: `name`, `w`, `h` (number, density variable name, `'fill'`, or omitted = hug), `gap`, `pad` (`n`, `[v, h]` or `[t, r, b, l]`; items may be variable names), `fill`, `stroke` (colour token such as `'bg/panel'`, or `'#RRGGBB'` for artwork), `sides: [t, r, b, l]` stroke weights, `radius`, `align` (cross axis `MIN`/`CENTER`/`MAX`; rows default to `CENTER`, columns to `MIN`), `justify` (main axis, also `SPACE_BETWEEN`), `clip`, `wrap`, `shadow: 'popover' \| 'dialog'`, `minH`, `minW`, `opacity`. |
 | `txt(s, style, colour, o)` | Text. Styles: Heading, Title, Body, Body Strong, Small, Small Strong, Overline, Mono, Mono Small, Dialog Title, Dialog Body, Caption. `o.grow` fills the row and truncates; add `o.wrap` to wrap; `o.w` fixes the width and wraps. |
-| `icon(name, colour, size)` | Instance of `NF2 Icon/<size>/<name>` (sizes 12, 16, 20; default 16). Unknown names give a warning and a placeholder. |
+| `icon(name, colour, size)` | Instance of `NF2 Icon/<size>/<name>` (sizes 12, 16, 18 and 20, default 16). Unknown names give a warning and a placeholder. |
 | `rect(w, h, fill, o)`, `dot(size, fill, o)`, `divider(vertical)`, `spacer()` | Primitives. `spacer()` pushes the following items to the far end of a row. |
 | `markGrow(node, w, h)` | Makes a node fill its parent (applied when it is added to a parent through `box` / `add`). A filling child needs a parent with a fixed or filling size on that axis. |
 | `nfMode(node, theme, density)` | Explicit modes, e.g. `nfMode(frame, 'Dark', 'Compact')`. |

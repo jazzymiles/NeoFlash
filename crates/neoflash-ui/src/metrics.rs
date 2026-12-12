@@ -69,9 +69,9 @@ macro_rules! density_metrics {
 
 density_metrics! {
     /// Fields, selects, buttons, icon buttons (`size/control`).
-    control = CONTROL, 24.0, 22.0;
+    control = CONTROL, 24.0, 20.0;
     /// Tree rows, menu items, table rows (`size/row`).
-    row = ROW, 22.0, 20.0;
+    row = ROW, 22.0, 18.0;
     /// Panel tabs (`size/tab`).
     panel_tab = PANEL_TAB, 30.0, 26.0;
     /// Docked panel header (`size/tab`).
@@ -94,8 +94,8 @@ density_metrics! {
     dialog_header = DIALOG_HEADER, 40.0, 34.0;
     /// Minimum hit area of any control.
     min_hit = MIN_HIT, 24.0, 24.0;
-    /// Tool glyph: the 20 px master in Normal and Compact, the 16 px master in Classic Flash.
-    icon_tool = ICON_TOOL, 20.0, 16.0;
+    /// Tool glyph: the 20 px master in Normal and Compact, the 18 px master in Classic Flash.
+    icon_tool = ICON_TOOL, 20.0, 18.0;
     /// Top bar (`size/top-bar`).
     top_bar = TOP_BAR, 34.0, 30.0;
     /// Tools panel, one column (`width/tools-1`).
@@ -126,7 +126,7 @@ density_metrics! {
     /// Checkbox / radio / switch / slider row (`size/toggle`).
     toggle_row = TOGGLE_ROW, 18.0, 16.0;
     /// Checkbox box and radio ring (`size/check`).
-    check_box = CHECK_BOX, 14.0, 14.0;
+    check_box = CHECK_BOX, 14.0, 13.0;
     /// Switch track width and height (`size/switch-w`, `size/switch-h`).
     switch_width = SWITCH_WIDTH, 26.0, 24.0;
     switch_height = SWITCH_HEIGHT, 14.0, 14.0;

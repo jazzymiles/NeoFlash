@@ -4,11 +4,11 @@ from kit import icon, fmt, COLOR, FREE
 
 
 def _both(name, tool=None):
-    """Register one drawing as the general icon and as the 20 px Tools palette glyph."""
+    """Register one drawing as the general icon and as the 18 / 20 px Tools palette glyph."""
     def deco(fn):
         icon(name)(fn)
         if tool:
-            icon(tool, sizes=(20,))(fn)
+            icon(tool, sizes=(18, 20))(fn)
         return fn
     return deco
 
@@ -44,6 +44,18 @@ def _(g):
             g.line(5.5, 3.5, 5.5, 6)
             g.line(7.5, 3.5, 7.5, 6)
         return
+    if g.s == 18:
+        # Keep equal fingertips and a continuous outline around the thumb.
+        with g.native():
+            g.path([('M', 6.5, 10.5), ('L', 6.5, 4.5), ('A', 7.5, 4.5, 1, 180, 360),
+                    ('L', 8.5, 3.5), ('A', 9.5, 3.5, 1, 180, 360),
+                    ('L', 10.5, 4.5), ('A', 11.5, 4.5, 1, 180, 360),
+                    ('L', 12.5, 11), ('C', 12.5, 13.5, 11.5, 15.5, 9.5, 15.5),
+                    ('C', 7.5, 15.5, 6, 14.5, 5, 12.5), ('L', 4, 10.5),
+                    ('C', 3.6, 9.7, 3.85, 9, 4.5, 8.9), ('C', 5.15, 8.8, 5.6, 9.3, 6.5, 10.5)], close=True)
+            g.line(8.5, 4.5, 8.5, 9)
+            g.line(10.5, 4.5, 10.5, 9)
+        return
     g.axis(8.5, 8.5)
     g.path([('M', 5.5, 8.5), ('L', 5.5, 4.5), ('A', 6.5, 4.5, 1, 180, 360),          # index
             ('L', 7.5, 3.5), ('A', 8.5, 3.5, 1, 180, 360),                            # middle
@@ -66,7 +78,7 @@ def _lasso(g):
 def _(g): _lasso(g)
 
 
-@icon('tool-lasso', sizes=(20,))
+@icon('tool-lasso', sizes=(18, 20))
 def _(g): _lasso(g)
 
 
@@ -144,7 +156,7 @@ def _(g):
     _nib(g, 8.5, 2.5, 4, 11.5)
 
 
-@icon('tool-pen', sizes=(20,))
+@icon('tool-pen', sizes=(18, 20))
 def _(g):
     g.axis(8.5, 8)
     _nib(g, 8.5, 1.5, 4, 10)
@@ -187,6 +199,11 @@ def _bucket(g):
     with g.at(7, 8.5):
         g.poly([(2.5, 8.5), (7, 4), (11.5, 8.5), (7, 13)], close=True)
         g.line(2.5, 8.5, 11.5, 8.5)               # the paint level
+    if g.s == 18:
+        with g.native():
+            g.path([('M', 15, 10.5), ('C', 13.7, 12.4, 13.6, 15.5, 15, 15.5),
+                    ('C', 16.4, 15.5, 16.3, 12.4, 15, 10.5)], close=True)
+        return
     g.path([('M', 13.5, 9.5), ('C', 12.2, 11.4, 12.1, 13.5, 13.5, 13.5), ('C', 14.9, 13.5, 14.8, 11.4, 13.5, 9.5)], close=True)
 
 
@@ -268,6 +285,7 @@ def _(g):
         left, top, right, bottom, neck, nozzle, jet, spread, radius = {
             12: (1.5, 5.5, 6.5, 10.5, 2, 6, 3.5, 2, 0.75),
             16: (2.5, 6.5, 8.5, 14.5, 3, 8, 4.5, 2.75, 0.95),
+            18: (2.5, 7.5, 9.5, 15.5, 4, 9.5, 5.5, 3.5, 1),
             20: (3.25, 7.75, 10.75, 17.25, 4, 10.5, 5.25, 3.25, 1.1),
         }[g.s]
         cx = (left + right) / 2
@@ -275,7 +293,7 @@ def _(g):
         if g.s == 12:
             g.rect(left, top, right, bottom, 1)
         else:
-            shoulder = top + (2 if g.s == 16 else 2.5)
+            shoulder = top + (2.5 if g.s == 20 else 2)
             g.path([('M', left, shoulder), ('L', cx - cap, top), ('L', cx + cap, top),
                     ('L', right, shoulder), ('L', right, bottom - g.w),
                     ('A', right - g.w, bottom - g.w, g.w, 0, 90),
@@ -386,7 +404,7 @@ def _(g):
     with g.native():
         c = g.s / 2
         edge, top, offset, gap = {12: (1.5, 3.5, 0.75, 2), 16: (2.5, 4.5, 1, 2.25),
-                                  20: (2.75, 5.25, 1.5, 3)}[g.s]
+                                  18: (2.5, 4.5, 1.25, 2.5), 20: (2.75, 5.25, 1.5, 3)}[g.s]
         bottom = g.s - top
         g.poly([(edge, top), (c - gap + offset, top),
                 (c - gap - offset, bottom), (edge, bottom)], close=True)
@@ -407,7 +425,7 @@ def _(g):
 def _(g):
     # Only the editable corner is rounded. Its control sits on the curve.
     with g.native():
-        l, t, radius = {12: (1.5, 2.5, 3), 16: (2.5, 3.5, 4), 20: (3.25, 4.25, 5)}[g.s]
+        l, t, radius = {12: (1.5, 2.5, 3), 16: (2.5, 3.5, 4), 18: (2.5, 3.5, 4.5), 20: (3.25, 4.25, 5)}[g.s]
         r, b = g.s - l, g.s - t
         g.path([('M', l, t), ('A', r - radius, t + radius, radius, 270, 360),
                 ('L', r, b), ('L', l, b)], close=True)
@@ -518,7 +536,7 @@ def _(g):
 def _(g):
     # A clear channel around the corner makes its foreground position visible.
     with g.native():
-        start, corner, radius = {12: (1.5, 7.5, 3), 16: (2.5, 10.5, 3.5), 20: (3.25, 12.75, 4.5)}[g.s]
+        start, corner, radius = {12: (1.5, 7.5, 3), 16: (2.5, 10.5, 3.5), 18: (2.5, 11.5, 4), 20: (3.25, 12.75, 4.5)}[g.s]
         g.rect(start, start, corner, corner)
         offset = g.w * 1.5
         a = math.degrees(math.acos(offset / radius))
@@ -529,13 +547,13 @@ def _(g):
 def _brush_frame(g, selection=False):
     # Use one local centre on each grid for all object modes.
     c = g.s / 2
-    l = {12: 1.5, 16: 2.5, 20: 3.25}[g.s]
+    l = {12: 1.5, 16: 2.5, 18: 2.5, 20: 3.25}[g.s]
     r = g.s - l
     if selection:
         g.dash_rect(l, l, r, r, 3)
     else:
         g.rect(l, l, r, r)
-    return c, {12: 2, 16: 3, 20: 3.5}[g.s]
+    return c, {12: 2, 16: 3, 18: 3, 20: 3.5}[g.s]
 
 
 @icon('mod-brush-paint-selection')
@@ -554,6 +572,11 @@ def _(g):
 
 @icon('mod-brush-size')
 def _(g):
+    if g.s == 18:
+        with g.native():
+            for x, r in ((3, 1), (7, 2), (13, 3)):
+                g.dot(x, 9, r)
+        return
     g.dot(3, 8, 1)
     g.circle(6.5, 8, 1.5, fill=True)
     g.circle(11.5, 8, 2.5, fill=True)
@@ -587,6 +610,14 @@ def _(g):
 
 @icon('mod-faucet')
 def _(g):
+    if g.s == 18:
+        with g.native():
+            g.path([('M', 3.5, 5.5), ('A', 10.5, 9.5, 4, 270, 360), ('L', 14.5, 10.5),
+                    ('L', 11.5, 10.5), ('L', 11.5, 8.5), ('L', 3.5, 8.5)], close=True)
+            g.line(7.5, 5.5, 7.5, 2.5)
+            g.line(5.5, 2.5, 9.5, 2.5)
+            g.dot(13, 14.5, 1.25)
+        return
     g.path([('M', 2.5, 4.5), ('L', 8.5, 4.5), ('A', 8.5, 7.5, 3, 270, 360), ('L', 11.5, 9.5), ('L', 8.5, 9.5),
             ('L', 8.5, 7.5), ('L', 2.5, 7.5)], close=True)
     g.line(5.5, 4.5, 5.5, 2.5)
@@ -644,23 +675,23 @@ def _(g):
           % (gid, fmt(l), fmt(t), fmt(r), fmt(t)))
 
 
-# ── 20 px Tools palette glyphs that have no 16 px twin ───────────────────────────────────────────
-@icon('tool-line', sizes=(20,))
+# ── 18 / 20 px Tools palette glyphs that have no 16 px twin ───────────────────────────────────────────
+@icon('tool-line', sizes=(18, 20))
 def _(g):
     g.line(4.2, 11.8, 11.8, 4.2)
     g.dot(3.5, 12.5, 1.25)
     g.dot(12.5, 3.5, 1.25)
 
 
-@icon('tool-oval', sizes=(20,))
+@icon('tool-oval', sizes=(18, 20))
 def _(g): g.ellipse(8, 8, 5.5, 4.5)
 
 
-@icon('tool-rect', sizes=(20,))
+@icon('tool-rect', sizes=(18, 20))
 def _(g): g.rect(2.5, 3.5, 13.5, 12.5, 1)
 
 
-@icon('tool-text', sizes=(20,))
+@icon('tool-text', sizes=(18, 20))
 def _(g):
     g.axis(8.5, 8.5)
     g.poly([(3.5, 4.5), (3.5, 3.5), (13.5, 3.5), (13.5, 4.5)])
@@ -668,7 +699,7 @@ def _(g):
     g.line(6.5, 13.5, 10.5, 13.5)
 
 
-@icon('tool-transform', sizes=(20,))
+@icon('tool-transform', sizes=(18, 20))
 def _(g):
     g.rect(4.5, 4.5, 11.5, 11.5)
     for x in (3, 10):
@@ -677,7 +708,7 @@ def _(g):
     g.circle(8, 8, 1)
 
 
-@icon('tool-gradient', sizes=(20,))
+@icon('tool-gradient', sizes=(18, 20))
 def _(g):
     g.rect(2.5, 4.5, 10.5, 13.5, 1)
     g.line(4.5, 7, 4.5, 11)

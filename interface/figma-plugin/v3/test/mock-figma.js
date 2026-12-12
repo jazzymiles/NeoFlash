@@ -863,7 +863,7 @@ function createFigma(options) {
     if (scopeOf[d[3]]) v.scopes = scopeOf[d[3]];
     density.modes.forEach((m, i) => v.setValueForMode(m.modeId, d[i]));
   }
-  const boolDefs = { 'show/tool-20': [true, false, false], 'show/tool-16': [false, true, true] };
+  const boolDefs = { 'show/tool-20': [true, true, false], 'show/tool-18': [false, false, true] };
   for (const name of Object.keys(boolDefs)) {
     const v = makeVariable(name, density, 'BOOLEAN');
     density.modes.forEach((m, i) => v.setValueForMode(m.modeId, boolDefs[name][i]));
@@ -881,7 +881,7 @@ function createFigma(options) {
   let iconCount = 0;
   if (iconsDir && fs.existsSync(iconsDir)) {
     let y = -400;
-    for (const size of [12, 16, 20]) {
+    for (const size of [12, 16, 18, 20]) {
       const dir = path.join(iconsDir, String(size));
       if (!fs.existsSync(dir)) continue;
       let x = -2000;

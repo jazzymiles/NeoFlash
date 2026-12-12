@@ -376,6 +376,11 @@ def _(g):
 @icon('text-underline')
 def _(g):
     # U: two stems and a half circle, then the rule under it.
+    if g.s == 18:
+        with g.native():
+            g.path([('M', 5.5, 2.5), ('A', 9, 7.5, 3.5, 180, 0), ('L', 12.5, 2.5)])
+            g.line(3.5, 15.5, 14.5, 15.5)
+        return
     g.path([('M', 4.5, 2.5), ('L', 4.5, 6.5), ('A', 8, 6.5, 3.5, 180, 0), ('L', 11.5, 2.5)])
     g.line(3.5, 13.5, 12.5, 13.5)
 
@@ -409,6 +414,7 @@ def _vertical(g, rtl):
         w, h, stride, y, tip, arm = {
             12: (2, 2, 3, 6.5, 8, 1.5),
             16: (2, 2, 4, 8.5, 11, 2),
+            18: (2, 2, 5, 9.5, 12, 2.5),
             20: (3, 3, 5, 10.25, 13, 2.5),
         }[g.s]
         inset = 1 if g.s == 12 else 2

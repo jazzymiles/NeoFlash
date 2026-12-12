@@ -98,7 +98,7 @@ def _onion(g, solid):
     # The standard view fills just the intersection of the two frames.
     with g.native():
         c = g.s / 2
-        d, r = {12: (1.75, 3), 16: (2.5, 4), 20: (3, 5)}[g.s]
+        d, r = {12: (1.75, 3), 16: (2.5, 4), 18: (3, 4.5), 20: (3, 5)}[g.s]
         g.circle(c - d, c, r)
         g.circle(c + d, c, r)
         if solid:
@@ -635,7 +635,7 @@ def _lens(g):
 def _(g): _lens(g)
 
 
-@icon('tool-zoom', sizes=(12, 16, 20))
+@icon('tool-zoom', sizes=(12, 16, 18, 20))
 def _(g): _lens(g)
 
 
@@ -790,7 +790,7 @@ def _(g):
     # A continuous toothed ring with a clear central bore, distinct from luminance rays.
     with g.native():
         c = g.s / 2
-        outer, root, bore = {12: (4.5, 3.45, 1.5), 16: (6.5, 5, 2.25), 20: (7.75, 6, 2.75)}[g.s]
+        outer, root, bore = {12: (4.5, 3.45, 1.5), 16: (6.5, 5, 2.25), 18: (7.5, 5.75, 2.5), 20: (7.75, 6, 2.75)}[g.s]
         points = []
         teeth = 8
         for i in range(teeth):
@@ -815,12 +815,20 @@ def _lock(g, l, t, r, b, shackle_end=360):
            + ([('L', cx + rad, t)] if shackle_end == 360 else []))
 
 
+def _padlock(g, shackle_end=360):
+    if g.s == 18:
+        with g.native():
+            _lock(g, 3.5, 8.5, 14.5, 15.5, shackle_end)
+        return
+    _lock(g, 3.5, 7.5, 12.5, 13.5, shackle_end)
+
+
 @icon('lock')
-def _(g): _lock(g, 3.5, 7.5, 12.5, 13.5)
+def _(g): _padlock(g)
 
 
 @icon('unlock')
-def _(g): _lock(g, 3.5, 7.5, 12.5, 13.5, 335)
+def _(g): _padlock(g, 335)
 
 
 @icon('lock-fill')

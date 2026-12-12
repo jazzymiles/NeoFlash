@@ -1,18 +1,21 @@
 # NeoFlash design system
 
-The current NeoFlash authoring reference is [NF 3.1](../../docs/DESIGN-SYSTEM.md).
+The current NeoFlash authoring reference is [NF 3.15](../../docs/DESIGN-SYSTEM.md).
 The [Figma file](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=533-6428)
 contains the icon library, cursor previews, components and editor layouts in three densities and four themes.
+[Classic Flash](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=534-216897)
+uses 18 px tools in 24 pt cells, 20 pt controls, 18 pt lists and 13 pt checkboxes.
+The 840 icon masters cover 305 names on 12, 16, 18 and 20 px grids.
 Source SVGs are under `exports/icons` and `exports/cursors`. The current semantic palette combines
 the archived token data and `tokens/editor-colors.json`.
 
 The [Timeline panel in Classic Flash · Light](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=534-217220)
 shows the two-line ruler and aligned layer header. With seconds visible the ruler measures 36 pt in
 Normal and 33 pt in Compact and Classic Flash. For the single-line sizes, edge insets and derivation see
-[NF 3.1 editor behaviour](../../docs/DESIGN-SYSTEM.md#nf-31-editor-behaviour).
+[NF 3.15 editor behaviour](../../docs/DESIGN-SYSTEM.md#nf-315-editor-behaviour).
 
-Use the [3.1 export instructions](../figma-plugin/v3/README.md#updating-the-31-reference)
-to generate local reference files under `exports/v3/3.1`. The index lists all exported PNGs and SVGs.
+Use the [3.15 export instructions](../figma-plugin/v3/README.md#updating-the-315-reference)
+to generate local reference files under `exports/v3/3.15`. The index lists all exported PNGs and SVGs.
 The earlier outlines, PDFs and detailed v2.25 reference remain available below.
 
 | Start here | For |

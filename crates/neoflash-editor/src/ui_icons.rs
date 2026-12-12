@@ -39,14 +39,9 @@ pub(crate) enum Icon {
 }
 
 impl Icon {
-    /// Normal and Compact have a 20 pt tool grid, Classic Flash uses 16 pt.
+    /// Keep the tool identity on both tool grids, including the plain Zoom glass.
     pub(crate) fn tool_glyph(self) -> neoflash_ui::Icon {
-        let large = neoflash_ui::metrics::icon_tool() >= 20.0;
-        match self {
-            // The Zoom tool is the plain glass on both grids; `zoomin` ("+") is the command glyph.
-            Self::ZoomIn if !large => neoflash_ui::icons::i16::TOOL_ZOOM,
-            _ => self.nf2(large),
-        }
+        self.nf2(true).at(neoflash_ui::metrics::icon_tool())
     }
     /// NF2 icon for this role. `tool` picks the 20 px tool glyph where one exists.
     pub(crate) fn nf2(self, tool: bool) -> neoflash_ui::Icon {
@@ -88,15 +83,19 @@ impl Icon {
     }
 }
 
-/// Paint an NF2 icon centred in `rect`, tinted with `stroke.color`. Rects of 20 pt or more use the
-/// 20 px tool grid; smaller rects use the largest optical master that fits (16 or 12 px) and scale
+/// Paint an NF2 icon centred in `rect`, tinted with `stroke.color`. Use the density's
+/// tool grid if it fits, then the command masters (16 or 12 px), scaling
 /// only below 12.
 pub(crate) fn paint_icon(p: &Painter, rect: Rect, icon: Icon, stroke: Stroke) {
     let size = rect.width().min(rect.height());
     if !size.is_finite() || size <= 0. {
         return;
     }
-    let nf = icon.nf2(size >= neoflash_ui::metrics::ICON_TOOL);
+    let nf = if size >= neoflash_ui::metrics::icon_tool() {
+        icon.tool_glyph()
+    } else {
+        icon.nf2(false)
+    };
     let side = [nf.side(), 16.0, 12.0]
         .into_iter()
         .find(|&s| s <= size)
@@ -162,7 +161,7 @@ fn menu_row(
     checked: Option<bool>,
     submenu: bool,
 ) -> Response {
-    // NF2/Menu Item: 28 pt row, 24 pt check column, label, shortcut right-aligned, ▸ for submenus.
+    // NF2/Menu Item: density row, check column, label, shortcut right-aligned, ▸ for submenus.
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(1.), crate::theme::row_h()),
         Sense::click(),
@@ -846,7 +845,7 @@ mod tests {
             let size = ToolModifierGlyph::BrushSize(px);
             assert_eq!(size.master(), i16::MOD_BRUSH_SIZE);
             assert_eq!(size.menu_value(), Some(format!("{px} px")));
-            for grid in [16.0, 20.0] {
+            for grid in [16.0, 18.0, 20.0] {
                 assert_ne!(size.master().at(grid).svg, shape.master().at(grid).svg);
             }
         }
@@ -894,6 +893,18 @@ mod tests {
         let names: std::collections::HashSet<_> =
             icons.iter().map(|i| i.nf2(false).path()).collect();
         assert_eq!(names.len(), icons.len(), "every role has its own NF2 glyph");
+        use neoflash_ui::metrics;
+        let saved = metrics::density();
+        for density in metrics::Density::ALL {
+            metrics::set_density(density);
+            for icon in icons {
+                let tool = icon.tool_glyph();
+                assert_eq!(tool.name, icon.nf2(true).name);
+                assert_eq!(tool.side(), density.pick(20., 20., 18.), "{icon:?}");
+            }
+            assert_eq!(Icon::ZoomIn.tool_glyph().name, "tool-zoom");
+        }
+        metrics::set_density(saved);
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(24.));
         for icon in icons {
@@ -952,7 +963,7 @@ mod tests {
             ToolModifierGlyph::MagicWand,
             ToolModifierGlyph::MagicWandSettings,
         ] {
-            for size in [12, 16, 20] {
+            for size in [12, 16, 18, 20] {
                 assert_eq!(glyph.master().at(size as f32).size, size, "{glyph:?}");
             }
             let mut button = Rect::NOTHING;
@@ -1052,11 +1063,7 @@ mod tests {
             assert_eq!(master_12.size, 12, "{icon:?} 12px NF2 master");
             assert_eq!(master_16.size, 16, "{icon:?} 16px NF2 master");
             assert_eq!(master_20.size, 20, "{icon:?} 20px NF2 master");
-            assert_eq!(
-                icon.nf2(false).size,
-                16,
-                "{icon:?} Classic Flash 16px master"
-            );
+            assert_eq!(icon.nf2(false).size, 16, "{icon:?} 16px command master");
         }
         for mask_icon in [
             neoflash_ui::icons::i16::MASK_GEOMETRY,

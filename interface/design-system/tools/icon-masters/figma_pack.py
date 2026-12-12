@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack the icon masters for the Figma components `NF2 Icon/{12,16,20}/<name>`.
+"""Pack the icon masters for the Figma components `NF2 Icon/{12,16,18,20}/<name>`.
 
   python3 interface/design-system/tools/icon-masters/figma_pack.py <out dir> [chunk bytes] [name ...]
 
@@ -64,7 +64,7 @@ def compact(d):
         cur = (a[-2], a[-1])
     return ''.join(out)
 items = []
-for g in (12, 16, 20):
+for g in (12, 16, 18, 20):
     for f in sorted(glob.glob('%s/%d/*.svg' % (E, g))):
         s = open(f).read(); name = os.path.basename(f)[:-4]
         if name in ('gradient', 'gradient-transform'):

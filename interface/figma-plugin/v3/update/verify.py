@@ -1,4 +1,4 @@
-"""Check a local v3.1 export against the component sources and semantic tokens."""
+"""Check a local v3.15 export against the component sources and semantic tokens."""
 from pathlib import Path
 import json
 import struct
@@ -12,10 +12,10 @@ def read(directory, filename):
 
 
 def verify():
-    dest = EXPORTS / "v3/3.1"
+    dest = EXPORTS / "v3/3.15"
     manifest = read(dest, "manifest.json")
     index = read(dest, "index.json")
-    assert manifest["version"] == "3.1" and index["revision"] == manifest["revision"]
+    assert manifest["version"] == "3.15" and index["revision"] == manifest["revision"]
     keys = set(index["files"])
     assert len(keys) == len(index["files"]), "Repeated export path"
     for filename in keys:
@@ -30,7 +30,10 @@ def verify():
     for theme, value in read(DESIGN / "tokens", "editor-colors.json").items():
         assert manifest["variables"][theme] == value, theme
     for name, sizes in {"height/bottom-dock": [300] * 3, "pad/menu": [4, 3, 3],
-                        "radius/check": [4, 3, 2]}.items():
+                        "radius/check": [4, 3, 2], "size/control": [28, 24, 20],
+                        "size/row": [26, 22, 18], "size/check": [16, 14, 13],
+                        "size/tool": [32, 28, 24], "size/icon-tool": [20, 20, 18],
+                        "size/layer-row": [24, 20, 18], "size/timeline-ruler": [26, 22, 20]}.items():
         assert manifest["variables"][name] == sizes, name
     for category in ("icons", "cursors"):
         root = EXPORTS / category
@@ -45,13 +48,25 @@ def verify():
             assert len(svg), rel
     pages = {p["name"]: p for p in manifest["pages"]}
     assert len(pages) == 14
-    reference = pages["v3.1 · Normal · Light"]["boards"]
+    reference = pages["v3.15 · Normal · Light"]["boards"]
     titles = {b["name"] for b in reference}
     assert len(titles) == len(reference) == 97
     for density in ("Normal", "Compact", "Classic Flash"):
         for theme in ("Light", "Dark", "Mid Neutral Gray", "Dark Graphite"):
-            page = pages[f"v3.1 · {density} · {theme}"]
+            page = pages[f"v3.15 · {density} · {theme}"]
             assert {b["name"] for b in page["boards"]} == titles, page["name"]
+    samples = manifest["density"]["matrix"]
+    assert len(samples) == len({row["name"] for row in samples}) == 12
+    for row in samples:
+        mode = ["Normal", "Compact", "Classic Flash"].index(row["name"].split(" · ")[-1])
+        for target, key in {"button": "control", "field": "control", "list": "row",
+                            "menu": "row", "check": "check", "tool": "tool",
+                            "glyph": "icon-tool", "glyphHeight": "icon-tool"}.items():
+            assert abs(row[target] - manifest["variables"]["size/" + key][mode]) < .1, row
+    tools = manifest["density"]["tools"]
+    assert len(tools) == 13 and all(group["count"] > 0 for group in tools)
+    assert {group["page"] for group in tools} == {p["id"] for p in manifest["pages"][1:]}
+    assert len(manifest["icons"]) == 840 and len(manifest["cursors"]) == 39
     timelines = {p["name"]: p for p in manifest["timelines"]}
     assert len(timelines) == len(manifest["timelines"]) == 12
     for name, group in timelines.items():

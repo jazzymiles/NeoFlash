@@ -1,13 +1,13 @@
 """NF icon masters — construction kit.
 
-Every icon is drawn from exact primitives on the 16 px grid and re-fitted to the 12 and 20 px grids.
+Every icon is drawn from exact primitives on the 16 px grid and re-fitted to the 12, 18 and 20 px grids.
 Nothing is hinted point by point: a coordinate is mapped as "axis + whole steps", so a shape that is
 symmetric about its axis at 16 px is symmetric at every size, circles stay circles and arrowheads keep
 equal arms.
 
 Grid rules (owner decision 2026-11-07, checked by crates/neoflash-ui/tests/icon_masters.rs):
-  12 / 16 px — 1 pt strokes, straight strokes on half pixels, fill edges on whole pixels;
-  20 px      — 1.5 pt strokes on .25 / .75, fill edges on half points.
+  12 / 16 / 18 px — 1 pt strokes, straight strokes on half pixels, fill edges on whole pixels;
+  20 px           — 1.5 pt strokes on .25 / .75, fill edges on half points.
 
 Authoring coordinates are always 16 px space. Stroke axes sit on n + 0.5, fill edges on n.
 An icon whose axis of symmetry carries a stroke (plus, arrow, text cursor) uses the axis 8.5.
@@ -211,7 +211,7 @@ class G:
             self.g.nat = self.prev
 
     def native(self):
-        """Coordinates inside are already on this size's grid (a hand-fitted 12 or 20 px variant)."""
+        """Coordinates inside are already on this size's grid (a hand-fitted 12, 18 or 20 px variant)."""
         return G._Native(self)
 
     def rotate(self, deg, cx=8.0, cy=8.0):
@@ -487,7 +487,7 @@ FREE = 1e-4      # add to a coordinate to keep it off the grid (free-form anchor
 REGISTRY = {}
 
 
-def icon(name, sizes=(12, 16, 20)):
+def icon(name, sizes=(12, 16, 18, 20)):
     def deco(fn):
         REGISTRY[name] = (fn, sizes)
         return fn

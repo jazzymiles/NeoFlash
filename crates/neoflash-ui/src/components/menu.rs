@@ -125,7 +125,7 @@ impl Widget for MenuItem<'_> {
                 ui.painter(),
                 ui.ctx(),
                 col,
-                icon,
+                icon.in_row(),
                 if s.enabled {
                     on(p.text_secondary)
                 } else {

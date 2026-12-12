@@ -123,7 +123,7 @@ impl<'a> TreeItem<'a> {
             ui.painter(),
             ui.ctx(),
             Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), egui::vec2(16.0, 16.0)),
-            icon,
+            icon.in_row(),
             ic,
         );
         x += 16.0 + space::s2();

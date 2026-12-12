@@ -1,10 +1,10 @@
 //! T-101 / R-056: every icon grid has its own optical master.
 //!
-//! 12 and 16 px: 1 pt strokes whose straight horizontal / vertical segments sit on half pixels,
+//! 12, 16 and 18 px: 1 pt strokes whose straight horizontal / vertical segments sit on half pixels,
 //! fill edges on whole pixels. 20 px: 1.5 pt strokes on .25 / .75, fill edges on half points.
 //! A fill edge may sit on a stroke axis of the same icon (the stroke covers it). Icons asked for at
 //! another grid size come from that grid's master instead of being scaled.
-use neoflash_ui::icons::{Icon, i12, i16, i20};
+use neoflash_ui::icons::{Icon, i12, i16, i18, i20};
 
 /// (stroked, stroke width, axis-aligned straight segments as (axis, coordinate)).
 type PathFacts = (bool, Option<f32>, Vec<(usize, f32)>);
@@ -52,7 +52,7 @@ fn facts(svg: &str) -> Vec<PathFacts> {
             let tag = &rest[..rest.find("/>").unwrap()];
             let stroked = attr(tag, "stroke").is_some_and(|s| s != "none");
             // SVG's specified default stroke width is 1 user unit. Figma omits
-            // the attribute when a 12/16 px optical master uses that default.
+            // the attribute when a 12/16/18 px optical master uses that default.
             let width = attr(tag, "stroke-width")
                 .map(|w| w.parse().unwrap())
                 .or_else(|| stroked.then_some(1.0));
@@ -121,8 +121,27 @@ fn every_grid_has_its_own_optical_master() {
             small.path()
         );
     }
+    assert_eq!(i18::ALL.len(), 131);
+    assert_eq!(i18::ALL.len(), i20::ALL.len());
+    for (small, large) in i18::ALL.iter().zip(&i20::ALL) {
+        assert_eq!(small.name, large.name);
+        assert_eq!(small.size, 18);
+        assert!(
+            small.svg.contains("viewBox=\"0 0 18 18\""),
+            "{}",
+            small.path()
+        );
+        assert_eq!(Icon::by_path(&small.path()), Some(*small));
+        assert_eq!(large.at(18.0), *small);
+        assert_eq!(small.at(20.0), *large);
+    }
     let mut checked = 0;
-    for icon in i12::ALL.iter().chain(&i16::ALL).chain(&i20::ALL) {
+    for icon in i12::ALL
+        .iter()
+        .chain(&i16::ALL)
+        .chain(&i18::ALL)
+        .chain(&i20::ALL)
+    {
         let fine = icon.size == 20;
         let (width, stroke_phase, fill_step) = if fine {
             (1.5, 0.25, 0.5)
@@ -167,6 +186,7 @@ fn icons_asked_for_at_another_grid_use_that_master() {
     assert_eq!(i16::EYE.at(12.0), i12::EYE);
     assert_eq!(i12::EYE.at(16.0), i16::EYE);
     assert_eq!(i20::HAND.at(16.0), i16::HAND);
+    assert_eq!(i16::HAND.at(18.0), i18::HAND);
     assert_eq!(i16::HAND.at(20.0), i20::HAND);
     // No master of that size: the icon itself is scaled.
     assert_eq!(i16::EYE.at(14.0), i16::EYE);

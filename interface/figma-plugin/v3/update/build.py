@@ -1,4 +1,4 @@
-"""Build the incremental v3.1 Figma development plugin from the checked-in masters."""
+"""Build the incremental v3.15 Figma development plugin from the checked-in masters."""
 import json
 import re
 from pathlib import Path
@@ -23,26 +23,27 @@ def build():
     descriptions = {c["name"].split("/")[-1]: c["description"]
                     for c in raw["components"]["v2.25 · System & Components"]
                     if c["name"].startswith("NF2 Cursor/")}
-    icons = {f"{p.parent.name}/{p.stem}": p.read_text() if p.stem in UPDATED else ""
+    icons = {f"{p.parent.name}/{p.stem}": p.read_text() if p.stem in UPDATED or p.parent.name == "18" else ""
              for p in sorted((EXPORTS / "icons").glob("*/*.svg"))}
     cursors = {p.stem: [p.read_text(), descriptions[p.stem]]
                for p in sorted((EXPORTS / "cursors").glob("*.svg"))}
     colors = json.loads((DESIGN / "tokens/editor-colors.json").read_text())
-    assert len(icons) == 709 and len(cursors) == 39
-    assert {k.split("/")[1] for k, v in icons.items() if v} == UPDATED
+    assert len(icons) == 840 and len(cursors) == 39
+    assert {k.split("/")[1] for k, v in icons.items() if v and not k.startswith("18/")} == UPDATED
+    assert {k[3:] for k in icons if k.startswith("18/")} == {k[3:] for k in icons if k.startswith("20/")}
     payload = dict(icons=icons, cursors=cursors, colors=colors)
     sources = [p.read_text() for p in sorted((HERE.parent / "src").glob("*.js"))
                if p.name not in ("99-main.js", "08-setup.js")]
     # Use the same board builders as v3 but never redirect the active atoms page or rebuild it.
-    js = "\n".join(sources).replace("'v3 · Normal · Light'", "'v3.1 · Normal · Light'")
-    js = js.replace("nfPage('v3 · Concept')", "nfPage('v3.1 · Concept')")
-    js = js.replace("return 'v3 · ' + density", "return 'v3.1 · ' + density")
-    assert "const NF_MASTER = 'v3.1 · Normal · Light'" in js
+    js = "\n".join(sources).replace("'v3 · Normal · Light'", "'v3.15 · Normal · Light'")
+    js = js.replace("nfPage('v3 · Concept')", "nfPage('v3.15 · Concept')")
+    js = js.replace("return 'v3 · ' + density", "return 'v3.15 · ' + density")
+    assert "const NF_MASTER = 'v3.15 · Normal · Light'" in js
     payload["notes"] = dict(re.findall(
         r"nf3Slot\(shelf, '(Select|Search|Tool Button|Switch)', '([^']+)'", js))
     assert len(payload["notes"]) == 4
     data = json.dumps(payload, separators=(",", ":"))
-    (HERE / "code.js").write_text(js + "\nconst NF31 = " + data + ";\n" + (HERE / "sync.js").read_text())
+    (HERE / "code.js").write_text(js + "\nconst NF31 = " + data + ";\n" + (HERE / "density.js").read_text() + "\n" + (HERE / "sync.js").read_text())
 
 
 if __name__ == "__main__":

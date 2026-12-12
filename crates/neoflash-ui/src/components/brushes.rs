@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 pub const TOOL_FLYOUT_ITEM_WIDTH: f32 = 260.0;
 
 /// `NF2/Tool Flyout Item` (`96:807`) — row of a tool group flyout: 6 pt ■ mark when `Active` (the tool
-/// currently shown on the rail), 20 pt tool icon, `NF2/Body` name, `NF2/Mono Small` shortcut; 28 pt,
+/// currently shown on the rail), tool icon, `NF2/Body` name, `NF2/Mono Small` shortcut, `row()` height,
 /// radius md, hover `bg/hover`. A click closes the surrounding popup; the caller selects the tool.
 #[must_use = "add it with ui.add(…)"]
 pub struct ToolFlyoutItem<'a> {
@@ -66,7 +66,8 @@ impl Widget for ToolFlyoutItem<'_> {
         let short = (!self.shortcut.is_empty())
             .then(|| galley(ui, self.shortcut, TextStyle::MonoSmall, p.text_tertiary));
         let short_w = short.as_ref().map_or(0.0, |g| space::s2() + g.size().x);
-        let lead = space::s2() + 6.0 + space::s2() + 20.0 + space::s2();
+        let grid = crate::metrics::icon_tool();
+        let lead = space::s2() + 6.0 + space::s2() + grid + space::s2();
         let label_probe = galley(ui, self.label, TextStyle::Body, p.text_primary);
         let min_w = lead + label_probe.size().x + short_w + 10.0;
         let width = self
@@ -92,8 +93,8 @@ impl Widget for ToolFlyoutItem<'_> {
                 ui.painter().rect_filled(mark, cr(1.0), fg);
             }
             let icon = Rect::from_center_size(
-                egui::pos2(mark.right() + space::s2() + 10.0, rect.center().y),
-                egui::vec2(20.0, 20.0),
+                egui::pos2(mark.right() + space::s2() + grid / 2., rect.center().y),
+                egui::Vec2::splat(grid),
             );
             let icon_c = if !s.enabled {
                 p.text_disabled
@@ -102,7 +103,7 @@ impl Widget for ToolFlyoutItem<'_> {
             } else {
                 p.text_secondary
             };
-            icons::paint(ui.painter(), ui.ctx(), icon, self.icon, icon_c);
+            icons::paint(ui.painter(), ui.ctx(), icon, self.icon.in_row(), icon_c);
             let right = rect.right() - 10.0;
             let x = icon.right() + space::s2();
             let room = (right - short_w - x).max(0.0);
