@@ -1410,7 +1410,11 @@ fn preflight_swf_with_strict(
     strict: bool,
 ) -> FlaCompatibilityReport {
     let published = publication_view(project, options.movie.export_hidden_layers);
-    preflight::preflight_swf_publish_inner(&published, options, strict)
+    let mut report = preflight::preflight_swf_publish_inner(&published, options, strict);
+    if report.can_proceed() {
+        companions::check(&published, options, strict, &mut report);
+    }
+    report
 }
 
 /// Resolve the library defaults once, before both validation and code generation.
@@ -1557,7 +1561,12 @@ fn compile_swf_document(
     strict: bool,
 ) -> Result<(Vec<u8>, FlaCompatibilityReport, usize), ExportError> {
     let published = publication_view(project, options.movie.export_hidden_layers);
-    compile_movie(&published, options, strict, "", None)
+    let (bytes, mut report, bitmap_bytes) = compile_movie(&published, options, strict, "", None)?;
+    // The byte-only API keeps authored URLs and validates the same dependency
+    // graph. The file API instead materializes and validates it before writing.
+    companions::check(&published, options, strict, &mut report);
+    check_compatibility(&report, options.profile)?;
+    Ok((bytes, report, bitmap_bytes))
 }
 
 fn check_compatibility(

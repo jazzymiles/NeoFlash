@@ -14,7 +14,7 @@ mod tables;
 use std::cmp::Ordering;
 use std::ops::{Add, BitAnd, BitOr, BitOrAssign, Not};
 
-use neoflash_core::DecodedImage;
+use crate::DecodedImage;
 use thiserror::Error;
 
 use self::bitstream::SorensonBitReader;
@@ -495,7 +495,7 @@ fn strip_optional_flv_sorenson_prefix(raw: &[u8]) -> &[u8] {
 }
 
 /// Stateful Sorenson Spark (`codec_id == 2`) decoder for SWF `VideoFrame` and FLV `VideoTag` streams.
-pub(crate) struct SorensonSparkDecoder {
+pub struct SorensonSparkDecoder {
     state: H263State,
 }
 
@@ -513,19 +513,19 @@ impl Default for SorensonSparkDecoder {
 }
 
 impl SorensonSparkDecoder {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: H263State::new(DecoderOption::SORENSON_SPARK_BITSTREAM),
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.state.reset();
     }
 
     /// Inspect a Sorenson Spark packet header and return `Some(true)` for an `IFrame`,
     /// `Some(false)` for `PFrame` / `DisposablePFrame`, or `None` if malformed.
-    pub(crate) fn inspect_is_keyframe(raw: &[u8]) -> Option<bool> {
+    pub fn inspect_is_keyframe(raw: &[u8]) -> Option<bool> {
         let pkt = strip_optional_flv_sorenson_prefix(raw);
         let mut reader = SorensonBitReader::new(pkt);
         let pic =
@@ -539,7 +539,7 @@ impl SorensonSparkDecoder {
     }
 
     /// Decode one Sorenson Spark packet into straight `RGBA8` (`DecodedImage`).
-    pub(crate) fn decode_frame(
+    pub fn decode_frame(
         &mut self,
         raw: &[u8],
         force_deblock: Option<bool>,

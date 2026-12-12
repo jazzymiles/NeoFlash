@@ -414,7 +414,7 @@
       const mediaType=({mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg',m4a:'audio/mp4',aac:'audio/aac',flac:'audio/flac',mp4:'video/mp4',m4v:'video/mp4',webm:'video/webm',flv:'video/x-flv',ogv:'video/ogg',swf:'application/x-shockwave-flash'})[ext]||'application/octet-stream';
       return {path:key,data_base64:encoded,media_type:mediaType,byteLength,local:true};
     }
-    function resourceFor(url,explicitPrefix){
+    function resourceFor(url,explicitPrefix,exact=false){
       if(/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)||url.startsWith('/'))return null;
       let path;try{path=decodeURIComponent(url.split(/[?#]/,1)[0]).replace(/^(?:\.\/)+/,'');}catch(_){throw new TypeError('Resource URL contains an invalid percent escape.');}
       if(path.includes('\\')||path.split('/').some(part=>part==='..'))throw new TypeError('Resource paths cannot traverse directories or use backslashes.');
@@ -422,7 +422,7 @@
       const pfx=explicitPrefix!==undefined?normalizeScopePrefix(explicitPrefix):currentResourceScopePrefix();
       if(pfx){
         const scopedRes=lookupExactResource(pfx+path);
-        if(scopedRes)return scopedRes;
+        if(scopedRes||exact)return scopedRes;
       }
       return lookupExactResource(path);
     }
@@ -748,7 +748,7 @@
     }
     function reset(){open();resourceScopeStack.length=0;for(const operation of [...active])cancel(operation.record);for(const p of [...probes]){probes.delete(p);try{p.controller.abort();}catch(_){}}generation++;hub.clear();resourceCache.clear();}
     function dispose(){if(disposed)return;reset();disposed=true;}
-    return Object.freeze({URLRequest,URLRequestHeader,URLRequestMethod,URLVariables,URLLoader,URLLoaderDataFormat,ProgressEvent,IOErrorEvent,HTTPStatusEvent,LoadVars,legacyRequestHeaders,loadBytes,mediaSource,probeMediaBytes,publicationOrigin,preflightResources,registerResources,unregisterResources,withResourcePrefix,scoped,prepareNavigation,navigateToURL,sendToURL,getURL,reset,dispose});
+    return Object.freeze({URLRequest,URLRequestHeader,URLRequestMethod,URLVariables,URLLoader,URLLoaderDataFormat,ProgressEvent,IOErrorEvent,HTTPStatusEvent,LoadVars,legacyRequestHeaders,loadBytes,hasResource:(url,prefix)=>Boolean(resourceFor(url,prefix,true)),mediaSource,probeMediaBytes,publicationOrigin,preflightResources,registerResources,unregisterResources,withResourcePrefix,scoped,prepareNavigation,navigateToURL,sendToURL,getURL,reset,dispose});
   }
   const api=Object.freeze({create});if(typeof module!=='undefined'&&module.exports)module.exports=api;else global.NeoFlashNet=api;
 })(globalThis);

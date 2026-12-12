@@ -7,9 +7,8 @@ use crate::swf::media::{
     apply_screen_video_packet, collect_swf_video_streams, encode_rgba_png,
     is_screen_video_keyframe, is_screen_video_v2_keyframe,
 };
-use crate::swf::video_sorenson::SorensonSparkDecoder;
-use crate::swf::video_vp6::Vp6StreamDecoder;
 use neoflash_core::ResourceUnit;
+use neoflash_core::swf_video::{SorensonSparkDecoder, Vp6StreamDecoder};
 use std::ops::Bound::{Excluded, Included};
 
 const MAX_SCANLINE_VIDEO_PIXELS: usize = 16_384;

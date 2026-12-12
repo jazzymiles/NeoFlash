@@ -2,14 +2,20 @@
 //! resolve the author's in-memory library. Only rewrite complete literal URL
 //! arguments backed by that library, never source strings in general.
 use super::*;
-use neoflash_core::ResourceUnit;
+use neoflash_core::{MAX_BUNDLE_RESOURCE_TOTAL_BYTES, MAX_BUNDLE_RESOURCES, ResourceUnit};
 use std::borrow::Cow;
 use std::fs;
 
 #[derive(Default)]
 pub(super) struct Companions {
+    check_only: bool,
     files: BTreeMap<String, Vec<u8>>,
-    urls: BTreeMap<String, String>,
+    // A logical path belongs to its containing library. Sibling movies may
+    // both include "data.xml" without sharing its contents.
+    urls: BTreeMap<Vec<String>, String>,
+    active: Vec<Vec<String>>,
+    output_bytes: usize,
+    dynamic_loaders: BTreeSet<(String, String)>,
 }
 
 fn external_kind(r: &ResourceUnit) -> Option<&'static str> {
@@ -33,7 +39,7 @@ fn external_kind(r: &ResourceUnit) -> Option<&'static str> {
         "application/x-shockwave-flash" => Some("swf"),
         "text/javascript" | "application/javascript"
             if r.decoded_bundle_slice()
-                .is_ok_and(|b| b.starts_with(BUNDLE_MARKER)) =>
+                .is_ok_and(|b| bundle_json(b).is_some()) =>
         {
             Some("bundle")
         }
@@ -41,7 +47,106 @@ fn external_kind(r: &ResourceUnit) -> Option<&'static str> {
     }
 }
 
-const BUNDLE_MARKER: &[u8] = b"globalThis.NeoFlashBundle = ";
+fn bundle_json(bytes: &[u8]) -> Option<&[u8]> {
+    Some(
+        bytes
+            .trim_ascii_start()
+            .strip_prefix(b"globalThis.NeoFlashBundle")?
+            .trim_ascii_start()
+            .strip_prefix(b"=")?
+            .trim_ascii_start(),
+    )
+}
+
+// Bound both the call stack and the graph, including sibling bundles that
+// refer to each other through their containing project's resource library.
+const MAX_CHILD_DEPTH: usize = 16;
+
+struct Library<'a> {
+    parent: Option<(&'a Library<'a>, &'a str)>,
+    resources: HashMap<&'a str, (&'a ResourceUnit, &'static str)>,
+}
+
+struct Link<'a> {
+    library: &'a Library<'a>,
+    resource: &'a ResourceUnit,
+    kind: &'static str,
+}
+
+impl<'a> Library<'a> {
+    fn new(project: &'a Project, parent: Option<(&'a Self, &'a str)>) -> Self {
+        let resources = project
+            .resources
+            .iter()
+            .filter_map(|r| external_kind(r).map(|k| (r.path.as_str(), (r, k))))
+            .collect();
+        Self { parent, resources }
+    }
+
+    fn key(&self, path: &str) -> Vec<String> {
+        let mut key = vec![path.to_owned()];
+        let mut scope = self;
+        while let Some((parent, bundle_path)) = scope.parent {
+            key.push(bundle_path.to_owned());
+            scope = parent;
+        }
+        key.reverse();
+        key
+    }
+
+    // Only resolve paths inside the in-memory resource libraries. A child
+    // uses its own files first, then paths relative to its published folder.
+    fn resolve(&self, method: &str, path: &str) -> Option<Link<'_>> {
+        if path.is_empty() || path.starts_with('/') || path.contains([':', '\\']) {
+            return None;
+        }
+        let mut relative = path.to_owned();
+        let mut scope = self;
+        loop {
+            if let Some(key) = local_path(&relative) {
+                let mut hit = scope.resources.get(key.as_str());
+                if hit.is_none()
+                    && let Some(base) = key.strip_suffix("index.html")
+                    && (base.is_empty() || base.ends_with('/'))
+                {
+                    hit = scope
+                        .resources
+                        .get(format!("{base}bundle.js").as_str())
+                        .filter(|(_, kind)| *kind == "bundle");
+                }
+                if let Some(&(resource, kind)) = hit {
+                    return is_loader(method, kind).then_some(Link {
+                        library: scope,
+                        resource,
+                        kind,
+                    });
+                }
+            }
+            let (parent, bundle_path) = scope.parent?;
+            if let Some((dir, _)) = bundle_path.rsplit_once('/') {
+                relative = format!("{dir}/{relative}");
+            }
+            scope = parent;
+        }
+    }
+}
+
+fn local_path(path: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    if path.ends_with('/') {
+        parts.push("bundle.js");
+    }
+    Some(parts.join("/"))
+}
 
 fn is_loader(method: &str, kind: &str) -> bool {
     match method {
@@ -56,49 +161,71 @@ fn is_loader(method: &str, kind: &str) -> bool {
     }
 }
 
-// Byte positions come from the compiler lexer. Comments, quoted examples,
-// trace strings and expressions such as play("x" + suffix) are not URLs.
+struct Request<'a> {
+    range: std::ops::Range<usize>,
+    link: Link<'a>,
+    suffix: String,
+}
+
+// The compiler lexer distinguishes literal arguments (including string +
+// string) from comments, quoted examples and dynamic expressions.
 fn find_literals<'a>(
     source: &str,
-    resources: &HashMap<&'a str, (&'a ResourceUnit, &'static str)>,
-) -> Vec<(std::ops::Range<usize>, &'a ResourceUnit, &'static str)> {
+    library: &'a Library<'a>,
+    mut dynamic: impl FnMut(&str),
+) -> Vec<Request<'a>> {
     let mut found = Vec::new();
-    if !source.contains(['\'', '"']) {
+    if !source.contains("loadMovie")
+        && !source.contains("loadClip")
+        && ((library.parent.is_none() && library.resources.is_empty())
+            || !source.contains(['\'', '"']))
+    {
         return found;
     }
     let Ok((tokens, offsets)) = tokenize_swf_script_with_offsets(source) else {
         return found;
     };
-    for (i, win) in tokens.windows(4).enumerate() {
-        let [
-            SwfToken::Ident(method),
-            SwfToken::LParen,
-            SwfToken::Str(path),
-            SwfToken::RParen | SwfToken::Comma,
-        ] = win
-        else {
+    for (i, win) in tokens.windows(3).enumerate() {
+        let [SwfToken::Ident(method), SwfToken::LParen, arg] = win else {
             continue;
         };
-        if path.starts_with('/') || path.contains([':', '?', '#']) {
+        let movie = matches!(method.as_str(), "loadMovie" | "loadMovieNum" | "loadClip");
+        if !movie
+            && !matches!(
+                method.as_str(),
+                "load" | "loadVariables" | "loadVariablesNum" | "loadSound" | "play" | "URLRequest"
+            )
+        {
             continue;
         }
-        let Some(&(r, kind)) = resources.get(path.strip_prefix("./").unwrap_or(path)) else {
-            continue;
-        };
-        if !is_loader(method, kind) {
-            continue;
-        }
-        let start = offsets[i + 2];
-        let quote = source.as_bytes()[start];
-        let mut end = start + 1;
-        while end < source.len() && source.as_bytes()[end] != quote {
-            if source.as_bytes()[end] == b'\\' {
-                end += 1;
+        let SwfToken::Str(first) = arg else {
+            if movie
+                && !matches!(arg, SwfToken::RParen)
+                && !(i > 0 && matches!(&tokens[i-1], SwfToken::Ident(id) if id == "function"))
+            {
+                dynamic(method);
             }
-            end += 1;
+            continue;
+        };
+        let mut value = first.clone();
+        let mut end = i + 3;
+        while let [SwfToken::Plus, SwfToken::Str(part), ..] = &tokens[end..] {
+            value.push_str(part);
+            end += 2;
         }
-        if end < source.len() {
-            found.push((start + 1..end, r, kind));
+        if !matches!(tokens.get(end), Some(SwfToken::RParen | SwfToken::Comma)) {
+            if movie {
+                dynamic(method);
+            }
+            continue;
+        }
+        let (path, suffix) = value.split_at(value.find(['?', '#']).unwrap_or(value.len()));
+        if let Some(link) = library.resolve(method, path) {
+            found.push(Request {
+                range: offsets[i + 2]..offsets[end],
+                link,
+                suffix: suffix.to_owned(),
+            });
         }
     }
     found
@@ -111,8 +238,10 @@ fn recover_child(bytes: &[u8], path: &str) -> Result<Project, ExportError> {
     struct Bundle {
         project: Project,
     }
-    let raw = std::str::from_utf8(&bytes[BUNDLE_MARKER.len()..])
-        .map_err(|e| ExportError::Options(format!("Bundle '{path}' is not UTF-8: {e}")))?;
+    let raw = std::str::from_utf8(bundle_json(bytes).ok_or_else(|| {
+        ExportError::Options(format!("Invalid child bundle header in '{path}'."))
+    })?)
+    .map_err(|e| ExportError::Options(format!("Bundle '{path}' is not UTF-8: {e}")))?;
     let bundle: Bundle = serde_json::from_str(raw.trim().trim_end_matches(';')).map_err(|e| {
         ExportError::Options(format!(
             "Cannot recover the source project from '{path}': {e}"
@@ -122,15 +251,6 @@ fn recover_child(bytes: &[u8], path: &str) -> Result<Project, ExportError> {
     child
         .validate()
         .map_err(|e| ExportError::InvalidProject(format!("Child '{path}': {e}")))?;
-    if child
-        .resources
-        .iter()
-        .any(|r| external_kind(r) == Some("bundle"))
-    {
-        return Err(ExportError::Options(format!(
-            "Nested HTML bundles in '{path}' must be published as separate SWF movies."
-        )));
-    }
     Ok(child)
 }
 
@@ -146,41 +266,69 @@ pub(super) fn check(
         publish: options.clone(),
         strict,
     };
-    if let Err(error) = Companions::default().prepare_inner(project, &options, Some(report)) {
+    let mut companions = Companions {
+        check_only: true,
+        ..Default::default()
+    };
+    if let Err(error) = companions.prepare(project, &options) {
+        let location = companions
+            .active
+            .last()
+            .map(|key| format!("resource:{}", key.join(" → ")))
+            .unwrap_or_else(|| "project.resources".into());
         report.push(
             "swf_companion_unavailable",
             FlaCompatibilityCategory::MediaAndSound,
             FlaCompatibilityStatus::Blocking,
-            "project.resources",
+            location,
             error.to_string(),
         );
     }
+    companions.report_dynamic_loaders(report);
 }
 
 impl Companions {
+    fn report_dynamic_loaders(&self, report: &mut FlaCompatibilityReport) {
+        for (location, method) in &self.dynamic_loaders {
+            report.push(
+                "swf_dynamic_movie_url",
+                FlaCompatibilityCategory::Scripts,
+                FlaCompatibilityStatus::Omitted,
+                location,
+                format!(
+                    "{method} resolves its URL at runtime. Automatic packaging was skipped for this request. Deploy the requested movies separately or use literal paths to bundled resources."
+                ),
+            );
+        }
+    }
+
     pub(super) fn prepare<'a>(
         &mut self,
         project: &'a Project,
         options: &SwfExportOptions,
     ) -> Result<Cow<'a, Project>, ExportError> {
-        self.prepare_inner(project, options, None)
+        self.prepare_inner(project, options, &Library::new(project, None))
+            .map_err(|error| {
+                if self.active.is_empty() {
+                    return error;
+                }
+                let chain = self
+                    .active
+                    .iter()
+                    .filter_map(|key| key.last().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                ExportError::Options(format!("Cannot publish '{chain}' beside the SWF. {error}"))
+            })
     }
 
     fn prepare_inner<'a>(
         &mut self,
         project: &'a Project,
         options: &SwfExportOptions,
-        mut checking: Option<&mut FlaCompatibilityReport>,
+        library: &Library,
     ) -> Result<Cow<'a, Project>, ExportError> {
         if options.publish.scriptless_mode {
-            return Ok(Cow::Borrowed(project));
-        }
-        let resources: HashMap<_, _> = project
-            .resources
-            .iter()
-            .filter_map(|r| external_kind(r).map(|k| (r.path.as_str(), (r, k))))
-            .collect();
-        if resources.is_empty() {
             return Ok(Cow::Borrowed(project));
         }
         // Select the same code as the bytecode compiler. A skipped foreign
@@ -200,103 +348,70 @@ impl Companions {
                 })
         };
         let mut view = Cow::Borrowed(project);
-        let mut checked = HashSet::new();
         let mut rewrite = |src: &str,
-                           lang: ScriptLanguage|
+                           lang: ScriptLanguage,
+                           location: &str|
          -> Result<Option<String>, ExportError> {
             if !allowed(lang) {
                 return Ok(None);
             }
-            let matches = find_literals(src, &resources);
+            // The slim HTML packager replaces longer sources with dispatch
+            // keys. A key alone would compile as an empty ActionScript.
+            if library.parent.is_some()
+                && src
+                    .strip_prefix("/*nf:")
+                    .and_then(|s| s.strip_suffix("*/"))
+                    .is_some_and(|index| index.parse::<usize>().is_ok())
+            {
+                return Err(ExportError::Options(format!(
+                    "Missing ActionScript source at {location}. Republish the child bundle with minification disabled or supply its compiled SWF."
+                )));
+            }
+            let matches = find_literals(src, library, |method| {
+                self.dynamic_loaders
+                    .insert((library.key(location).join(" → "), method.to_owned()));
+            });
             if matches.is_empty() {
                 return Ok(None);
             }
-            if let Some(report) = checking.as_deref_mut() {
-                for (_, resource, kind) in matches {
-                    if !checked.insert(&resource.path) {
-                        continue;
-                    }
-                    let data = resource.decoded_bundle_slice().map_err(|e| e.to_string());
-                    let result = data.and_then(|data| match kind {
-                        "wav" | "avi" | "mp4" if options.strict => Err(
-                            "Strict SWF export cannot transcode this media. Supply MP3 or FLV."
-                                .into(),
-                        ),
-                        "wav" | "avi" | "mp4" if crate::detect_ffmpeg().is_none() => Err(
-                            "Install FFmpeg or supply a player-compatible MP3 or FLV file.".into(),
-                        ),
-                        "bundle" => {
-                            let child =
-                                recover_child(data, &resource.path).map_err(|e| e.to_string())?;
-                            let child_report = preflight_swf_export(&child, options);
-                            if let Some(first) = child_report.items.iter().find(|i| {
-                                i.disposition.is_blocking()
-                                    || i.code == "swf_skipped_foreign_script"
-                            }) {
-                                Err(format!(
-                                    "Child movie at {} cannot be published. {}",
-                                    first.location, first.message
-                                ))
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        _ => Ok(()),
-                    });
-                    if let Err(reason) = result {
-                        report.push(
-                            "swf_companion_unavailable",
-                            FlaCompatibilityCategory::MediaAndSound,
-                            FlaCompatibilityStatus::Blocking,
-                            format!("resource:{}", resource.path),
-                            format!(
-                                "Cannot publish '{}' beside the SWF. {reason}",
-                                resource.path
-                            ),
-                        );
-                    }
-                }
-                return Ok(None);
-            }
-            let mut out = String::with_capacity(src.len());
+            let mut out = String::new();
             let mut pos = 0;
-            for (range, r, kind) in matches {
-                if !self.urls.contains_key(&r.path) {
-                    let bytes = r.decoded_bundle_slice().map_err(|e| {
-                        ExportError::Options(format!("Cannot publish '{}': {e}", r.path))
-                    })?;
-                    let (ext, output) = match kind {
-                        "bundle" => ("swf", self.child(bytes, options, &r.path)?),
-                        "wav" | "avi" | "mp4" => {
-                            if options.strict {
-                                return Err(ExportError::Options(format!(
-                                    "Strict SWF export cannot transcode '{}'. Supply MP3 or FLV.",
-                                    r.path
-                                )));
-                            }
-                            transcode(bytes, kind, &r.path)?
-                        }
-                        _ => (kind, bytes.to_vec()),
-                    };
-                    let filename = format!("nf-{}.{}", crate::sha256_hex(&output), ext);
-                    self.files.entry(filename.clone()).or_insert(output);
-                    self.urls.insert(r.path.clone(), filename);
+            for Request {
+                range,
+                link,
+                suffix,
+            } in matches
+            {
+                let filename = self.visit(link, options)?;
+                if self.check_only {
+                    continue;
                 }
                 out.push_str(&src[pos..range.start]);
-                out.push_str(&self.urls[&r.path]);
+                out.push_str(&serde_json::to_string(&format!("{filename}{suffix}"))?);
                 pos = range.end;
+            }
+            if self.check_only {
+                return Ok(None);
             }
             out.push_str(&src[pos..]);
             Ok(Some(out))
         };
         for (i, unit) in project.sources.iter().enumerate() {
-            if let Some(s) = rewrite(&unit.source, unit.language)? {
+            if let Some(s) = rewrite(&unit.source, unit.language, &unit.path)? {
                 view.to_mut().sources[i].source = s;
             }
         }
         for (i, symbol) in project.symbols.iter().enumerate() {
             for (j, frame) in symbol.timeline.scripts.iter().enumerate() {
-                if let Some(s) = rewrite(&frame.script.source, frame.script.language)? {
+                if let Some(s) = rewrite(
+                    &frame.script.source,
+                    frame.script.language,
+                    &format!(
+                        "symbol:{}/frame:{}",
+                        symbol.id,
+                        frame.frame.saturating_add(1)
+                    ),
+                )? {
                     view.to_mut().symbols[i].timeline.scripts[j].script.source = s;
                 }
             }
@@ -307,7 +422,17 @@ impl Companions {
                 for (k, key) in layer.keyframes.iter().enumerate() {
                     for (n, item) in key.elements.iter().enumerate() {
                         for (m, os) in item.scripts.iter().enumerate() {
-                            if let Some(s) = rewrite(&os.script.source, os.script.language)? {
+                            if let Some(s) = rewrite(
+                                &os.script.source,
+                                os.script.language,
+                                &format!(
+                                    "symbol:{}/layer:{}/frame:{}/object:{}",
+                                    symbol.id,
+                                    layer.id,
+                                    key.frame.saturating_add(1),
+                                    item.id
+                                ),
+                            )? {
                                 view.to_mut().symbols[i].timeline.layers[j].keyframes[k].elements
                                     [n]
                                     .scripts[m]
@@ -322,36 +447,121 @@ impl Companions {
         Ok(view)
     }
 
-    fn child(
-        &mut self,
-        bytes: &[u8],
-        options: &SwfExportOptions,
-        path: &str,
-    ) -> Result<Vec<u8>, ExportError> {
-        let child = recover_child(bytes, path)?;
-        let mut nested = Self::default();
-        let published = publication_view(&child, options.publish.movie.export_hidden_layers);
-        let view = nested.prepare(&published, options)?;
-        let prefix = format!(
-            "_NF{}_",
-            &crate::sha256_hex(&serde_json::to_vec(&child)?)[..16]
-        );
-        let (bytes, report, bitmap_bytes) =
-            compile_movie(&view, &options.publish, options.strict, &prefix, None)
-                .map_err(|e| ExportError::Options(format!("Cannot compile child '{path}': {e}")))?;
-        if report
-            .items
-            .iter()
-            .any(|i| i.code == "swf_skipped_foreign_script")
-        {
+    fn visit(&mut self, link: Link, options: &SwfExportOptions) -> Result<String, ExportError> {
+        let key = link.library.key(&link.resource.path);
+        if let Some(filename) = self.urls.get(&key) {
+            return Ok(filename.clone());
+        }
+        if self.active.contains(&key) {
             return Err(ExportError::Options(format!(
-                "Child '{path}' has scripts outside its selected language. Publish it separately."
+                "Cyclic movie request to '{}'.",
+                key.join(" → ")
             )));
         }
-        neoflash_import::verify_swf_publication(&bytes, bitmap_bytes)
-            .map_err(|e| ExportError::RoundTripVerification(format!("Child '{path}': {e}")))?;
-        self.files.extend(nested.files);
-        Ok(bytes)
+        if self.active.len() >= MAX_CHILD_DEPTH && link.kind == "bundle" {
+            return Err(ExportError::Options(format!(
+                "Child movie nesting exceeds {MAX_CHILD_DEPTH} levels at '{}'.",
+                key.join(" → ")
+            )));
+        }
+        if self.active.len() + self.urls.len() >= MAX_BUNDLE_RESOURCES {
+            return Err(ExportError::Options(format!(
+                "SWF publication exceeds {MAX_BUNDLE_RESOURCES} linked resources."
+            )));
+        }
+        self.active.push(key.clone());
+        // Stop on the first failure, retaining the complete dependency
+        // chain for diagnostics in both preflight and file publication.
+        let name = self.materialize(link, options)?;
+        self.active.pop();
+        self.urls.insert(key, name.clone());
+        Ok(name)
+    }
+
+    fn materialize(
+        &mut self,
+        link: Link,
+        options: &SwfExportOptions,
+    ) -> Result<String, ExportError> {
+        let path = &link.resource.path;
+        let bytes = link
+            .resource
+            .decoded_bundle_slice()
+            .map_err(|e| ExportError::Options(e.to_string()))?;
+        let (ext, output) = match link.kind {
+            "bundle" => {
+                let child = recover_child(bytes, path)?;
+                let published =
+                    publication_view(&child, options.publish.movie.export_hidden_layers);
+                let child_library = Library::new(&published, Some((link.library, path)));
+                if self.check_only {
+                    let report = preflight::preflight_swf_publish_inner(
+                        &published,
+                        &options.publish,
+                        options.strict,
+                    );
+                    if let Some(first) = report.items.iter().find(|i| {
+                        i.disposition.is_blocking() || i.code == "swf_skipped_foreign_script"
+                    }) {
+                        return Err(ExportError::Options(format!(
+                            "Child movie at {} cannot be published. {}",
+                            first.location, first.message
+                        )));
+                    }
+                    self.prepare_inner(&published, options, &child_library)?;
+                    return Ok(String::new());
+                }
+                let view = self.prepare_inner(&published, options, &child_library)?;
+                let prefix = format!(
+                    "_NF{}_",
+                    &crate::sha256_hex(&serde_json::to_vec(&*view)?)[..16]
+                );
+                let (movie, report, bitmap_bytes) =
+                    compile_movie(&view, &options.publish, options.strict, &prefix, None)?;
+                if report
+                    .items
+                    .iter()
+                    .any(|i| i.code == "swf_skipped_foreign_script")
+                {
+                    return Err(ExportError::Options(format!(
+                        "Child '{path}' has scripts outside its selected language. Publish it separately."
+                    )));
+                }
+                neoflash_import::verify_swf_publication(&movie, bitmap_bytes).map_err(|e| {
+                    ExportError::RoundTripVerification(format!("Child '{path}': {e}"))
+                })?;
+                ("swf", movie)
+            }
+            "wav" | "avi" | "mp4" => {
+                if options.strict {
+                    return Err(ExportError::Options(format!(
+                        "Strict SWF export cannot transcode '{path}'. Supply MP3 or FLV."
+                    )));
+                }
+                if self.check_only {
+                    if crate::detect_ffmpeg().is_none() {
+                        return Err(ExportError::Options(
+                            "Install FFmpeg or supply a player-compatible MP3 or FLV file.".into(),
+                        ));
+                    }
+                    return Ok(String::new());
+                }
+                transcode(bytes, link.kind, path)?
+            }
+            _ if self.check_only => return Ok(String::new()),
+            _ => (link.kind, bytes.to_vec()),
+        };
+        let filename = format!("nf-{}.{}", crate::sha256_hex(&output), ext);
+        if !self.files.contains_key(&filename) {
+            self.output_bytes = self.output_bytes.saturating_add(output.len());
+            if self.output_bytes > MAX_BUNDLE_RESOURCE_TOTAL_BYTES {
+                return Err(ExportError::Options(
+                    "SWF linked files exceed the 512 MiB project resource budget.".into(),
+                ));
+            }
+            self.files.insert(filename.clone(), output);
+        }
+        Ok(filename)
     }
 
     pub(super) fn publish(
@@ -361,6 +571,7 @@ impl Companions {
         report: &mut FlaCompatibilityReport,
         sizes: Option<&str>,
     ) -> Result<(), ExportError> {
+        self.report_dynamic_loaders(report);
         if self.files.is_empty() && sizes.is_none() {
             return Ok(crate::atomic_write(dest, bytes)?);
         }
@@ -414,7 +625,8 @@ impl Companions {
         guards.push(crate::TemporaryPathGuard::new(tmp.clone()));
         staged.push((tmp, dest.to_owned()));
         crate::commit_staged_files_atomically(&staged)?;
-        for (src, name) in self.urls {
+        for (key, name) in self.urls {
+            let src = key.join(" → ");
             report.push(
                 "swf_linked_resource",
                 FlaCompatibilityCategory::MediaAndSound,
@@ -515,3 +727,6 @@ fn transcode(bytes: &[u8], kind: &str, path: &str) -> Result<(&'static str, Vec<
     }
     Ok((ext, data))
 }
+
+#[cfg(test)]
+mod tests;

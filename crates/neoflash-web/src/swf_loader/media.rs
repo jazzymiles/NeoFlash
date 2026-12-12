@@ -6,7 +6,10 @@ use super::{
     BitReader, MAX_BITMAP_RAW_BYTES, MAX_SWF_FRAMES, SwfDecodeCtx, encode_rgba_png,
     make_default_element,
 };
-use neoflash_core::swf_video::{SwfVideoStreamDef, VideoProxies, build_flv_from_video_frames};
+use neoflash_core::swf_video::{
+    SorensonSparkDecoder, SwfVideoStreamDef, VideoProxies, Vp6StreamDecoder,
+    build_flv_from_video_frames,
+};
 use neoflash_core::{
     ElementKind, FrameSound, Keyframe, Layer, LayerProperties, ResourceUnit, SoundEffect,
     SoundSync, Symbol, SymbolKind, Timeline,
@@ -569,111 +572,147 @@ pub(super) fn build_event_sound_layers(
     out
 }
 
-fn decode_screen_video_layer(ctx: &mut SwfDecodeCtx, def: &SwfVideoStreamDef) -> Option<Layer> {
-    let w = usize::from(def.width);
-    let h = usize::from(def.height);
-    if w == 0 || h == 0 || w * h * 4 > MAX_BITMAP_RAW_BYTES {
-        return None;
+fn apply_screen_video_packet(raw: &[u8], def: &SwfVideoStreamDef, canvas_rgba: &mut [u8]) -> bool {
+    let (w, h) = (usize::from(def.width), usize::from(def.height));
+    let pkt = if raw.len() >= 5
+        && (raw[0] & 0x0F) == 3
+        && (u16::from_be_bytes([raw[1], raw[2]]) & 0x0FFF) == def.width
+        && (u16::from_be_bytes([raw[3], raw[4]]) & 0x0FFF) == def.height
+    {
+        &raw[1..]
+    } else {
+        raw
+    };
+    if pkt.len() < 4 {
+        return false;
     }
-    let mut canvas_rgba = vec![0u8; w * h * 4];
-    for px in canvas_rgba.as_chunks_mut::<4>().0 {
-        px[3] = 255;
+    let h0 = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let h1 = u16::from_be_bytes([pkt[2], pkt[3]]);
+    let block_w = usize::from(((h0 >> 12) & 0x0F) + 1) * 16;
+    let img_w = usize::from(h0 & 0x0FFF);
+    let block_h = usize::from(((h1 >> 12) & 0x0F) + 1) * 16;
+    let img_h = usize::from(h1 & 0x0FFF);
+    if img_w != w || img_h != h || block_w == 0 || block_h == 0 {
+        return false;
     }
-    let mut keyframes = Vec::new();
-    let mut image_budget = ctx.resources.iter().filter(|r| r.is_image()).count();
 
-    for (&frame_num, raw) in &def.frames {
-        if image_budget >= 220 || ctx.resources.len() >= 960 {
-            break;
-        }
-        let pkt = if raw.len() >= 5
-            && (raw[0] & 0x0F) == 3
-            && (u16::from_be_bytes([raw[1], raw[2]]) & 0x0FFF) == def.width
-            && (u16::from_be_bytes([raw[3], raw[4]]) & 0x0FFF) == def.height
-        {
-            &raw[1..]
-        } else {
-            raw.as_slice()
-        };
-        if pkt.len() < 4 {
-            continue;
-        }
-        let h0 = u16::from_be_bytes([pkt[0], pkt[1]]);
-        let h1 = u16::from_be_bytes([pkt[2], pkt[3]]);
-        let block_w = usize::from(((h0 >> 12) & 0x0F) + 1) * 16;
-        let img_w = usize::from(h0 & 0x0FFF);
-        let block_h = usize::from(((h1 >> 12) & 0x0F) + 1) * 16;
-        let img_h = usize::from(h1 & 0x0FFF);
-        if img_w != w || img_h != h || block_w == 0 || block_h == 0 {
-            continue;
-        }
+    let cols = w.div_ceil(block_w);
+    let rows = h.div_ceil(block_h);
+    let mut pos = 4usize;
+    let mut decoded_any = false;
 
-        let cols = w.div_ceil(block_w);
-        let rows = h.div_ceil(block_h);
-        let mut pos = 4usize;
-        let mut decoded_any = false;
-
-        for br in 0..rows {
-            let cur_h = block_h.min(h - br * block_h);
-            for bc in 0..cols {
-                if pos + 2 > pkt.len() {
-                    break;
-                }
-                let cur_w = block_w.min(w - bc * block_w);
-                let data_size = usize::from(u16::from_be_bytes([pkt[pos], pkt[pos + 1]]));
-                pos += 2;
-                if data_size == 0 {
-                    decoded_any = true;
-                    continue;
-                }
-                if pos + data_size > pkt.len() {
-                    break;
-                }
-                let zslice = &pkt[pos..pos + data_size];
-                pos += data_size;
-                if let Ok(bgr) = neoflash_core::as_binary::binary_transform(
-                    "uncompress",
-                    zslice,
-                    "",
-                    "zlib",
-                    cur_w * cur_h * 3 + 64,
-                ) {
-                    decoded_any = true;
-                    for by in 0..cur_h {
-                        // ScreenVideo blocks and scanlines inside each block are bottom-up
-                        let bottom_y = br * block_h + by;
-                        let top_y = h - 1 - bottom_y;
-                        for bx in 0..cur_w {
-                            let si = (by * cur_w + bx) * 3;
-                            if si + 3 <= bgr.len() {
-                                let dst_x = bc * block_w + bx;
-                                let di = (top_y * w + dst_x) * 4;
-                                canvas_rgba[di] = bgr[si + 2];
-                                canvas_rgba[di + 1] = bgr[si + 1];
-                                canvas_rgba[di + 2] = bgr[si];
-                                canvas_rgba[di + 3] = 255;
-                            }
+    for br in 0..rows {
+        let cur_h = block_h.min(h - br * block_h);
+        for bc in 0..cols {
+            if pos + 2 > pkt.len() {
+                break;
+            }
+            let cur_w = block_w.min(w - bc * block_w);
+            let data_size = usize::from(u16::from_be_bytes([pkt[pos], pkt[pos + 1]]));
+            pos += 2;
+            if data_size == 0 {
+                decoded_any = true;
+                continue;
+            }
+            if pos + data_size > pkt.len() {
+                break;
+            }
+            let zslice = &pkt[pos..pos + data_size];
+            pos += data_size;
+            if let Ok(bgr) = neoflash_core::as_binary::binary_transform(
+                "uncompress",
+                zslice,
+                "",
+                "zlib",
+                cur_w * cur_h * 3 + 64,
+            ) {
+                decoded_any = true;
+                for by in 0..cur_h {
+                    // ScreenVideo blocks and scanlines inside each block are bottom-up
+                    let bottom_y = br * block_h + by;
+                    let top_y = h - 1 - bottom_y;
+                    for bx in 0..cur_w {
+                        let si = (by * cur_w + bx) * 3;
+                        if si + 3 <= bgr.len() {
+                            let dst_x = bc * block_w + bx;
+                            let di = (top_y * w + dst_x) * 4;
+                            canvas_rgba[di] = bgr[si + 2];
+                            canvas_rgba[di + 1] = bgr[si + 1];
+                            canvas_rgba[di + 2] = bgr[si];
+                            canvas_rgba[di + 3] = 255;
                         }
                     }
                 }
             }
         }
+    }
 
-        if !decoded_any {
-            continue;
+    decoded_any
+}
+
+// For SWFs received at runtime there may be no publisher-prepared video.
+// Decode short legacy streams in packet order (P-frames depend on earlier
+// frames). Limit total work across the whole movie before allocating rasters.
+fn decode_video_layer(
+    ctx: &mut SwfDecodeCtx,
+    def: &SwfVideoStreamDef,
+    budget: &mut usize,
+) -> Option<Layer> {
+    let dims = (u32::from(def.width), u32::from(def.height));
+    let frame_bytes = usize::from(def.width) * usize::from(def.height) * 4;
+    if frame_bytes == 0 || frame_bytes > MAX_BITMAP_RAW_BYTES || !matches!(def.codec_id, 2..=5) {
+        return None;
+    }
+    let mut image_budget = ctx.resources.iter().filter(|r| r.is_image()).count();
+    let screen = def.codec_id == 3;
+    if !screen {
+        if image_budget + def.frames.len() > 220 || ctx.resources.len() + def.frames.len() > 960 {
+            return None;
         }
-        let Ok(png_bytes) =
-            encode_rgba_png(u32::from(def.width), u32::from(def.height), &canvas_rgba)
-        else {
-            continue;
+        *budget = budget.checked_sub(frame_bytes.checked_mul(def.frames.len())?)?;
+    }
+    let mut canvas_rgba = if screen {
+        vec![0u8; frame_bytes]
+    } else {
+        Vec::new()
+    };
+    for px in canvas_rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let mut spark = (def.codec_id == 2).then(SorensonSparkDecoder::new);
+    let mut vp6 = matches!(def.codec_id, 4 | 5).then(|| Vp6StreamDecoder::new(def.codec_id == 5));
+    let mut keyframes = Vec::new();
+    let mut resources = Vec::new();
+    for (&frame_num, raw) in &def.frames {
+        if image_budget >= 220
+            || ctx.resources.len() + resources.len() >= 960
+            || u32::from(frame_num) >= MAX_SWF_FRAMES
+        {
+            break;
+        }
+        let frame;
+        let rgba: &[u8] = if screen {
+            if !apply_screen_video_packet(raw, def, &mut canvas_rgba) {
+                continue;
+            }
+            &canvas_rgba
+        } else {
+            frame = if let Some(decoder) = spark.as_mut() {
+                decoder.decode_frame(raw, None)
+            } else {
+                vp6.as_mut()?.decode_frame(raw, (0, 0), Some(dims))
+            }
+            .ok()?;
+            if (frame.width, frame.height) != dims {
+                return None;
+            }
+            &frame.rgba
         };
+        let png_bytes = encode_rgba_png(dims.0, dims.1, rgba).ok()?;
         let res_id = format!("swf-{}-svbmp-{}-{frame_num}", ctx.mount_seq, def.stream_id);
         let path = format!("swf_sv_{}_{}_{frame_num}.png", ctx.mount_seq, def.stream_id);
-        let Ok(unit) = ResourceUnit::from_bytes(res_id.clone(), path, "image/png", &png_bytes)
-        else {
-            continue;
-        };
-        ctx.resources.push(unit);
+        resources
+            .push(ResourceUnit::from_bytes(res_id.clone(), path, "image/png", &png_bytes).ok()?);
         image_budget += 1;
 
         if keyframes.is_empty() && frame_num > 0 {
@@ -703,9 +742,15 @@ fn decode_screen_video_layer(ctx: &mut SwfDecodeCtx, def: &SwfVideoStreamDef) ->
     if keyframes.is_empty() {
         return None;
     }
+    ctx.resources.extend(resources);
     Some(Layer {
         id: format!("swf-{}-svlyr-{}", ctx.mount_seq, def.stream_id),
-        name: "ScreenVideo Frames".into(),
+        name: if screen {
+            "ScreenVideo Frames"
+        } else {
+            "Legacy Video Frames"
+        }
+        .into(),
         visible: true,
         locked: false,
         keyframes,
@@ -719,6 +764,7 @@ pub(super) fn finalize_video_streams(
     defs: BTreeMap<u16, SwfVideoStreamDef>,
     mut proxies: VideoProxies,
 ) {
+    let mut raster_budget = MAX_BITMAP_RAW_BYTES;
     for def in defs.into_values() {
         let stream_id = def.stream_id;
         if def.frames.is_empty() {
@@ -795,13 +841,11 @@ pub(super) fn finalize_video_streams(
 
         let layers = if is_timed {
             vec![viewport_layer]
-        } else if def.codec_id == 3
-            && let Some(sv_layer) = decode_screen_video_layer(ctx, &def)
-        {
+        } else if let Some(sv_layer) = decode_video_layer(ctx, &def, &mut raster_budget) {
             vec![sv_layer, viewport_layer]
         } else {
             ctx.warn(format!(
-                "SWF DefineVideoStream {stream_id} uses legacy FLV video codec {} which browsers cannot play natively without offline transcoding; retaining viewport placeholder.",
+                "SWF DefineVideoStream {stream_id} could not decode legacy FLV video codec {} within the runtime budget. Publish this SWF as a local asset for offline transcoding. Retaining viewport placeholder.",
                 def.codec_id
             ));
             vec![viewport_layer]

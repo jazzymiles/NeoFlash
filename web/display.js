@@ -2156,6 +2156,7 @@
       return result;
     }
     const knownDisplayNames=new Set([
+      '_lockroot',
       '_target','_framesloaded','_url','_focusrect',
       ...Object.keys(inputNames),
       'accessibilityProperties','contextMenu','accessibilityImplementation',
@@ -2179,6 +2180,7 @@
       if(name==='_target'){ownerInfo(target);return player.as2_target_path(referenceOf(target).key,true);}
       if(name==='_framesloaded')return descriptor(target).total_frames;
       if(name==='_url'){descriptor(target);const loadedUrl=getLoader()?.urlForDisplay?.(target);if(loadedUrl)return loadedUrl;if(!global.location)throw new TypeError('AS2 _url requires a browser publication URL.');return global.location.href;}
+      if(name==='_lockroot'&&owner==='movie_clip')return as2Ref(target,name).get();
       if(name==='_focusrect'&&['movie_clip','button'].includes(owner)){const value=as2Input(target).focus_rect;return value===null?undefined:value;}
 
       if(Object.hasOwn(inputNames,name)){if(staticText||!ownsInputProperty(owner,name))return UNHANDLED;descriptor(target);const input=nativeInput(target);return name==='hitArea'?(input.hit_area?proxyForRef(input.hit_area):null):input[inputNames[name]];}
@@ -2322,6 +2324,7 @@
     function set(target,name,value) {
       const {owner,staticText}=ownerInfo(target);
       if(!knownDisplayNames.has(name)&&!['text','video','text_line','morph_shape'].includes(owner))return false;
+      if(name==='_lockroot'&&owner==='movie_clip'){as2Ref(target,name).set(value);return true;}
       if(name==='_focusrect'&&['movie_clip','button'].includes(owner)){as2Input(target,{op:'set',name:'_focusrect',value:value===undefined?null:value});as2TabActive=true;return true;}
       if(name==='enabled'&&owner==='movie_clip'){inputWrite(target,name,value);return true;}
       if(name==='trackAsMenu'&&owner==='movie_clip'){inputWrite(target,'track_as_menu',value);return true;}

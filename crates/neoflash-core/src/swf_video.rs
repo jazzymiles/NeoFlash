@@ -1,6 +1,13 @@
 //! Bounded SWF media extraction shared by the HTML5 publisher and Loader.
 //! Never interprets actions or follows URLs contained in a movie.
 
+mod video_sorenson;
+mod video_vp6;
+mod video_yuv;
+
+pub use video_sorenson::SorensonSparkDecoder;
+pub use video_vp6::Vp6StreamDecoder;
+
 use std::collections::BTreeMap;
 
 pub const MAX_SWF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;

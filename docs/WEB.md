@@ -2,6 +2,8 @@
 
 NeoFlash publishes an authored stage using the shared Rust/WASM timeline engine with Canvas or Web App · DOM rendering. Both modes expose placement metadata to browser accessibility APIs; DOM mode also provides native text and form controls. See the [compatibility matrix](COMPATIBILITY.md) for layout and rendering limits.
 
+In **Publish settings → HTML5 → Runtime**, choose **Canvas** or **DOM** independently of the size level. **Web App · DOM** starts with Balanced. Change the mode after choosing a preset to override it. The document remembers its renderer. Save a named profile to carry the size and other settings with the project. Acceleration is available for Canvas.
+
 ## Custom HTML publish profiles
 
 A publish profile can supply an HTML wrapper. Place `$TITLE` in the title element and `$PROJECT_JSON` inside a `<script type="application/json">` element. NeoFlash expands tokens only where they appear in the template. The published title and decoded JSON preserve authored text, including literal `$WIDTH` and `</script>`.
@@ -97,6 +99,8 @@ These families use captured browser-backed adapters. AS3 supports both `new RegE
 ## Scripted image & SWF loading
 
 [loader-gallery.nflash](../examples/graphics-and-filters/loader-gallery.nflash) loads original image resources through AS3 Loader/LoaderInfo, ByteArray loadBytes and AS2 MovieClipLoader. Loaded images (`PNG`, `JPEG`, `GIF`, `WebP`, `BMP`, `TIFF`, `JPEG-XR`, and `SVG`) use the shared Rust pixel buffers and normal scene transforms/input, while `Loader.load` / `loadBytes` and `loadMovie` also mount published NeoFlash bundles (`loadPublish`) and bounded `FWS`/`CWS`/`ZWS` SWF movies (`swf_loader`, with child/same/isolated `ApplicationDomain` isolation). Loader owns its content child; unload detaches that content, so saved AS3 Bitmap references remain usable. AS2 loadClip replaces the original target artwork and unloadClip leaves it empty. The same resource/HTTP rules and cancellation lifetime apply as for data loading.
+
+For a multi-file movie, add the folder containing the child SWFs under **Local assets**. Keep the directory structure. A call to `loadMovie("parts/detail.swf", slot)` inside `chapters/start.swf` can load `chapters/parts/detail.swf`. An embedded file in the calling movie takes precedence. Use `unloadMovie(slot)` to clear just that clip. Include the nested files for an offline publication.
 
 ## Local saved state
 

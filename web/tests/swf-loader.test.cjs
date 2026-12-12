@@ -377,6 +377,118 @@ function makeAvm2DoAbc2Tag() {
   return makeSwfTag(82, Buffer.concat([prefix, Buffer.from(abc)]));
 }
 
+const avm1PushStr = str => {
+  const b = Buffer.from(str + '\0', 'utf8');
+  const out = Buffer.alloc(1 + 2 + 1 + b.length);
+  out[0] = 0x96; // ActionPush
+  out.writeUInt16LE(1 + b.length, 1);
+  out[3] = 0; // string type
+  b.copy(out, 4);
+  return out;
+};
+
+test('AVM1 loadMovie resolves nested SWFs from their declaring file and unloads only the requested clip', async () => {
+  const { runtimeWasm } = await import('../../crates/neoflash-script/tests/rust-runtime-host.mjs');
+  const { createRuntimeHost } = await import('../../crates/neoflash-script/tests/host-integration.mjs');
+  const frame = (...actions) => [
+    makeSwfTag(12, Buffer.concat([...actions, Buffer.from([0x07, 0])])), // stop, end
+    makeSwfTag(1, Buffer.alloc(0)),
+  ];
+  const getMovie = (url, target) => Buffer.concat([
+    avm1PushStr(url), avm1PushStr(target), Buffer.from([0x9a, 1, 0, 0x40]), // GetURL2, LoadTargetFlag
+  ]);
+  const clip = (message, child, target) => wrapSwf('FWS', 8, 120, 80, 24, 2, [
+    makeSwfTag(39, Buffer.from([1, 0, 1, 0, 0x40, 0, 0, 0])),
+    makePlaceObject2({ depth: 1, charId: 1, name: 'slot' }),
+    ...frame(avm1PushStr(message), Buffer.from([0x26]), ...(child ? [getMovie(child, target)] : [])),
+    ...frame(getMovie('', 'slot')),
+  ]);
+  const files = {
+    'chapters/start.swf': clip('first', './sub/next.swf?v=1', '_root.slot'),
+    'chapters/sub/next.swf': clip('second', '../last.swf', 'slot'),
+    'chapters/last.swf': clip('third'),
+    'sub/next.swf': clip('wrong root file'),
+  };
+  const project = {
+    format_version: 3, name: 'SWF chain', width: 320, height: 240, fps: 24,
+    background: [255, 255, 255, 255], root: 'root',
+    resources: Object.entries(files).map(([path, bytes], i) => ({
+      id: 'movie-' + i, path, media_type: 'application/x-shockwave-flash', data_base64: bytes.toString('base64'),
+    })),
+    symbols: [{ id: 'root', name: 'Main', kind: 'movie_clip', timeline: {
+      frame_count: 1, layers: [{ id: 'l0', name: 'L0', visible: true, locked: false,
+        keyframes: [{ frame: 0, elements: [], label: '', tween: null }] }], scripts: [],
+    }}],
+  };
+  // The same names can also occur in a nested publish. The redirect
+  // index.html -> bundle.js and the second SWF must stay inside its scope.
+  const inside = structuredClone(project);
+  inside.resources[2].data_base64 = clip('inside').toString('base64');
+  inside.symbols[0].timeline.scripts = [
+    { frame: 0, script: { language: 'java_script', source: 'start' } },
+  ];
+  const bundle = (proj, url) => 'globalThis.NeoFlashBundle = ' + JSON.stringify({
+    project: proj, scripts: [{
+      language: 'java_script', source: 'start', location: 'frame1',
+      code: "const m = this.createEmptyMovieClip('embed', 1); m._lockroot=true; m.loadMovie(" + JSON.stringify(url) + ");",
+    }],
+  }) + ';';
+  const outer = structuredClone(inside);
+  outer.resources = [
+    { id: 'index', path: 'mini/index.html', media_type: 'text/html',
+      data_base64: Buffer.from('<!doctype html><html><script src="bundle.js"></script></html>').toString('base64')},
+    { id: 'bundle', path: 'mini/bundle.js', media_type: 'text/javascript',
+      data_base64: Buffer.from(bundle(inside, 'chapters/start.swf')).toString('base64')},
+  ];
+  project.resources.push({ id: 'outer', path: 'parent.js', media_type: 'text/javascript',
+    data_base64: Buffer.from(bundle(outer, 'mini/index.html')).toString('base64')});
+  const player = new runtimeWasm.WebPlayer(JSON.stringify(project));
+  const tasks = [];
+  const schedule = fn => tasks.push(fn);
+  const { host, traceCalls } = createRuntimeHost(root, player, [], {
+    project, bundle: { project }, net: { schedule }, loader: { schedule },
+  });
+  async function flush() {
+    for (let i = 0; i < 80; i++) {
+      if (tasks.length) tasks.shift()();
+      await Promise.resolve();
+    }
+    assert.equal(tasks.length, 0);
+  }
+  try {
+    const stage = host.proxyFor([]);
+    const unrelated = stage.createEmptyMovieClip('slot', 1);
+    const holder = stage.createEmptyMovieClip('holder', 2);
+    holder._lockroot = true;
+    assert.equal(holder._root, holder);
+    for (let pass = 0; pass < 2; pass++) {
+      traceCalls.length = 0;
+      holder.loadMovie('chapters/start.swf');
+      await flush();
+      assert.deepEqual(traceCalls.map(row => row[0]), ['first', 'second', 'third']);
+      assert.equal(unrelated.getBytesLoaded(), 0);
+      assert.equal(holder.slot.slot.getBytesLoaded(), files['chapters/last.swf'].length);
+      holder.gotoAndStop(2);
+      host.dispatchScripts();
+      assert.equal(holder.slot.getBytesLoaded(), 0);
+      assert.equal(holder.getBytesLoaded(), files['chapters/start.swf'].length);
+      holder.unloadMovie();
+    }
+    traceCalls.length = 0;
+    holder._lockroot = false;
+    assert.equal(holder._root, stage);
+    holder.loadMovie('parent.js');
+    await flush();
+    assert.deepEqual(traceCalls.map(row => row[0]), ['first', 'second', 'inside']);
+    holder.unloadMovie();
+    await flush();
+    assert.ok(!project.resources.some(r => r.path.startsWith('__nfpub/')));
+  } finally {
+    host.disposeFamily();
+    player.free();
+  }
+});
+
 test('Loader.loadBytes and Loader.load execute FWS, CWS, and ZWS SWFs with timeline, shapes/sprites/text, AVM1/AVM2 actions, and clean unloadAndStop', async () => {
   const { runtimeWasm } = await import('../../crates/neoflash-script/tests/rust-runtime-host.mjs');
   const { createRuntimeHost } = await import('../../crates/neoflash-script/tests/host-integration.mjs');
@@ -388,15 +500,6 @@ test('Loader.loadBytes and Loader.load execute FWS, CWS, and ZWS SWFs with timel
   // - Frame 1 ("intro"): Place Shape 1 at (10,10), DoAction: this.avm1State = "f1"; trace("avm1-1"); stop();
   // - Frame 2 ("mid"): Move Shape 1 to (60,10), DoAction: this.avm1State = "f2"; trace("avm1-2");
   // - Frame 3 ("done"): Place Sprite 3 at (10,40) + EditText 4 at (40,40), DoAction: this.avm1State = "f3";
-  const avm1PushStr = str => {
-    const b = Buffer.from(str + '\0', 'utf8');
-    const out = Buffer.alloc(1 + 2 + 1 + b.length);
-    out[0] = 0x96; // ActionPush
-    out.writeUInt16LE(1 + b.length, 1);
-    out[3] = 0; // string type
-    b.copy(out, 4);
-    return out;
-  };
   const doActionF1 = Buffer.concat([
     avm1PushStr('avm1-1'), Buffer.from([0x26]), // trace("avm1-1")
     avm1PushStr('avm1State'), avm1PushStr('f1'), Buffer.from([0x1d]), // SetVariable

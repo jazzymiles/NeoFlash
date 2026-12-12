@@ -445,7 +445,7 @@
       record.rawBytes=record.as2?null:new Uint8Array(bytes);
       if(record.as2&&!legacyNotify(op,'onLoadComplete',[record.target,op.status]))return;
       if(!current(op))return;
-      const mounted=options.mountPublishedBundle(record,bundleObj,record.url,()=>current(op),op.callerPrefix);
+      const mounted=options.mountPublishedBundle(record,bundleObj,record.url,()=>current(op),op.callerPrefix,op.sourcePrefix);
       if(mounted&&typeof mounted.then==='function'){
         Promise.resolve(mounted).then(value=>{
           if(!current(op))return;
@@ -475,7 +475,7 @@
           op.redirectDepth=(op.redirectDepth||0)+1;
           op.seenUrls?.add(redirectUrl);
           record.url=redirectUrl;
-          op.transport=net.loadBytes(new net.URLRequest(redirectUrl),{
+          op.transport=loadFromSource(op,new net.URLRequest(redirectUrl),{
             onEvent:event=>{try{transportEvent(op,event);}catch(error){throw retireCallbackFailure(op,error);}},
             onComplete:nextBytes=>decode(op,nextBytes)
           });
@@ -511,8 +511,8 @@
               if(Array.isArray(op.extraTransports)){for(const t of op.extraTransports){try{t?.close();}catch(_){}}op.extraTransports=null;}
               failLoad(op,ev.text||'Failed to load child bundle sprite sheet.');
             };
-            const t1=net.loadBytes(new net.URLRequest(imgUrl),{onEvent:onSheetErr,onComplete:b=>{gotPng=b;checkSheetDone();}});
-            const t2=net.loadBytes(new net.URLRequest(jsonUrl),{onEvent:onSheetErr,onComplete:b=>{gotJson=utf8Decoder.decode(b);checkSheetDone();}});
+            const t1=loadFromSource(op,new net.URLRequest(imgUrl),{onEvent:onSheetErr,onComplete:b=>{gotPng=b;checkSheetDone();}});
+            const t2=loadFromSource(op,new net.URLRequest(jsonUrl),{onEvent:onSheetErr,onComplete:b=>{gotJson=utf8Decoder.decode(b);checkSheetDone();}});
             op.extraTransports=[t1,t2];
             return;
           }
@@ -576,6 +576,33 @@
       if(pathPart.endsWith('/'))return pathPart+'bundle.js'+query+hash;
       return rawUrl;
     }
+    // A mounted bundle owns its embedded resources. Files alongside its SWF
+    // belong to the namespace it was loaded FROM, including after a redirect.
+    function movieSource(url){
+      const caller=options.currentMountResourcePrefix?.()||'';
+      if(!caller||typeof url!=='string'||!url||/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(url))
+        return {url,prefix:caller};
+      const climbs=url.split(/[?#]/,1)[0].split('/').includes('..');
+      if(!climbs&&net.hasResource?.(url,caller))return {url,prefix:caller};
+      let relative=url,prefix=caller;
+      const seen=new Set();
+      while(prefix&&!seen.has(prefix)){
+        seen.add(prefix);
+        const source=options.mountSource?.(prefix);
+        if(!source?.url)break;
+        relative=resolveRelativeBundleUrl(relative,source.url);
+        prefix=source.prefix||'';
+        if(net.hasResource?.(relative,prefix))return {url:relative,prefix};
+        if(/^https?:/i.test(relative))break;
+      }
+      // Some old projects use publication-root paths in every child.
+      if(!climbs&&net.hasResource?.(url,''))return {url,prefix:''};
+      return {url:relative,prefix};
+    }
+    function loadFromSource(op,request,callbacks){
+      const start=()=>net.loadBytes(request,callbacks);
+      return net.withResourcePrefix?net.withResourcePrefix(op.sourcePrefix||'',start):start();
+    }
     function load(record,request,context=null){
       applyContext(record,context);
       if(!net.URLRequest.__nfIs(request))throw new TypeError('Loader.load requires a URLRequest.');
@@ -589,14 +616,16 @@
       }
       // The transport snapshots URLRequest before async work. Its validation is
       // synchronous; use the actual request string for metadata, never fetch it.
-      const normalizedUrl=normalizeRequestUrl(request.url);
+      const source=movieSource(normalizeRequestUrl(request.url));
+      const normalizedUrl=source.url;
       if(normalizedUrl!==request.url){
         const nextReq=new net.URLRequest(normalizedUrl);
         nextReq.method=request.method;nextReq.data=request.data;nextReq.contentType=request.contentType;nextReq.requestHeaders=request.requestHeaders.slice();
         request=nextReq;
       }
       const op=begin(record,request.url);
-      try{op.transport=net.loadBytes(request,{swfLoader:true,swfVideoKey:options.swfVideoKey,onEvent:event=>{try{transportEvent(op,event);}catch(error){throw retireCallbackFailure(op,error);}},onComplete:(bytes,previewVideo)=>decode(op,bytes,previewVideo)});}
+      op.sourcePrefix=source.prefix;
+      try{op.transport=loadFromSource(op,request,{swfLoader:true,swfVideoKey:options.swfVideoKey,onEvent:event=>{try{transportEvent(op,event);}catch(error){throw retireCallbackFailure(op,error);}},onComplete:(bytes,previewVideo)=>decode(op,bytes,previewVideo)});}
       catch(error){throw retireCallbackFailure(op,error);}
     }
     function loadBytes(record,value,context=null){

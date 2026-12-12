@@ -510,6 +510,29 @@ impl Editor {
         ok
     }
 
+    /// Test Movie and Test Scene use the document's renderer and profile, but
+    /// keep the local player for previews of externally hosted Shared runtimes.
+    pub(crate) fn preview_publish_settings(
+        &self,
+        project: &mut Project,
+    ) -> (
+        neoflash_export::HtmlPublishConfig,
+        neoflash_export::PublishOptions,
+    ) {
+        let settings = self.effective_publish_preferences();
+        if project.html_render_mode() != settings.render_mode {
+            project.set_html_render_mode(settings.render_mode);
+        }
+        let config = settings.preview_html_config();
+        let options = settings
+            .options
+            .validated()
+            .ok()
+            .filter(|opts| !matches!(opts.size, neoflash_export::SizeLevel::Shared(_)))
+            .unwrap_or_default();
+        (config, options)
+    }
+
     pub fn export(&mut self, test: bool) {
         use crate::output_pipeline::{OutputLocation, OutputSeverity, OutputSource};
 
@@ -524,20 +547,12 @@ impl Editor {
                 .join("neoflash-preview")
                 .join(std::process::id().to_string());
             self.finish_edits();
-            let resolved_project = self
+            let mut resolved_project = self
                 .project_with_hydrated_includes()
                 .with_resolved_script_language()
                 .into_owned();
-            let preview_config = self.workspace.publish.preview_html_config();
-            let preview_options = self
-                .workspace
-                .publish
-                .options
-                .clone()
-                .validated()
-                .ok()
-                .filter(|opts| !matches!(opts.size, neoflash_export::SizeLevel::Shared(_)))
-                .unwrap_or_default();
+            let (preview_config, preview_options) =
+                self.preview_publish_settings(&mut resolved_project);
             match neoflash_export::export_project_with_config_and_report(
                 &resolved_project,
                 &output,
@@ -1339,20 +1354,11 @@ impl Editor {
             return;
         }
         self.finish_edits();
-        let project = self.test_scene_project();
+        let mut project = self.test_scene_project();
         let output = std::env::temp_dir()
             .join("neoflash-preview-scene")
             .join(std::process::id().to_string());
-        let preview_config = self.workspace.publish.preview_html_config();
-        let preview_options = self
-            .workspace
-            .publish
-            .options
-            .clone()
-            .validated()
-            .ok()
-            .filter(|opts| !matches!(opts.size, neoflash_export::SizeLevel::Shared(_)))
-            .unwrap_or_default();
+        let (preview_config, preview_options) = self.preview_publish_settings(&mut project);
         match neoflash_export::export_project_with_config_and_report(
             &project,
             &output,

@@ -3243,7 +3243,9 @@
           }
           subCtor.prototype=newProto;
           swfProtoOwner.set(newProto,subCtor);
-          if(supFn)swfSuperMap.set(subCtor,supFn);
+          // Remember the end of the chain too. Otherwise super() in a
+          // base class falls back to the receiver's most derived class.
+          swfSuperMap.set(subCtor,supFn);
         },null);
         const __nfSwfSuper=hardenSwfCallable((selfFn,curThis)=>{
           const ownerCtor=(typeof selfFn==='function'&&(swfMethodOwner.get(selfFn)||(swfSuperMap.has(selfFn)?selfFn:null)))||(curThis&&(typeof curThis==='object'||typeof curThis==='function')?swfInstanceClass.get(curThis):null);
@@ -3380,9 +3382,28 @@
         const runSwfGetURL=(owner,url,target,flags,swfEnv)=>{
           if(url===undefined||url===null)return undefined;
           const stripped=String(url).replace(/^[\x00-\x20]+|[\x00-\x20]+$/g,'');
-          if(!stripped||stripped.length>8192)return undefined;
+          if(stripped.length>8192)return undefined;
           const schemeProbe=stripped.replace(/[\x00-\x20]+/g,'');
           if(/^(?:javascript|vbscript|data|blob|file|about|asfunction):/i.test(schemeProbe))return undefined;
+          const method=(Number(flags)&3)===1?'GET':((Number(flags)&3)===2?'POST':undefined);
+          // GetURL2's LoadTarget and LoadVariables bits address a display
+          // object. Even a failed load must never navigate the browser.
+          if((Number(flags)&0xc0)!==0){
+            if(/^fscommand:/i.test(schemeProbe))return;
+            try{
+              const root=swfEnv?.root;
+              const caller=references.has(owner)&&display.alive(owner)?owner:root;
+              if(!references.has(caller)||!display.alive(caller))return;
+              // Use the display graph's own _lockroot and relative-path rules.
+              const receiver=resolveLegacyMovieTarget(caller,target);
+              if(Number(flags)&0x80){
+                if(stripped)legacyGlobals.loadVariables.call(caller,stripped,receiver,method);
+              }else if(stripped)as2.method(receiver,'loadMovie')(stripped,method);
+              else as2.method(receiver,'unloadMovie')();
+            }catch(error){global.console?.warn?.('AVM1 GetURL2: '+describeThrown(error));}
+            return;
+          }
+          if(!stripped)return;
           const rawTarget=target===undefined||target===null?'':String(target);
           if(/^fscommand:/i.test(schemeProbe)){
             const colonIdx=stripped.indexOf(':');
@@ -3404,8 +3425,6 @@
             }
             return undefined;
           }
-          if((Number(flags)&0x40)!==0)return undefined;
-          const method=(Number(flags)&3)===1?'GET':((Number(flags)&3)===2?'POST':undefined);
           try{netHost?.getURL?.(references.has(owner)?owner:proxyFor([]),stripped,rawTarget||undefined,method);}catch(_){}
           return undefined;
         };
@@ -3510,6 +3529,7 @@
         const releaseCleanEntry=clean=>{
           if(!clean||clean.swfEnv.retired)return;
           clean.swfEnv.retired=true;
+          clean.swfEnv.avm1?.releaseInput?.();
           // Bound callbacks outlive the frame script that created the stream.
           // Retire only media created by this movie, before removing its resources.
           const owned=media=>swfMediaOwners.get(media)===clean.swfEnv;
@@ -3622,26 +3642,36 @@
           getFrameRate:()=>runtimeFrameRate,getRootDisplay:()=>proxyFor([]),
           getStageSize:()=>{const [w,h]=logicalSize();return {width:w,height:h};},
           currentMountResourcePrefix,
-          mountPublishedBundle:(record,childBundle,childUrl='',isCurrent,callerPrefix='')=>{
+          mountSource:prefix=>{
+            for(const entry of mountedByPrefix.values()){
+              if(entry.resourcePrefix===prefix)return {url:entry.sourceUrl,prefix:entry.sourcePrefix};
+            }
+            return null;
+          },
+          mountPublishedBundle:(record,childBundle,childUrl='',isCurrent,callerPrefix='',sourcePrefix='')=>{
             const mount=()=>{
             if(typeof player.loader_mount_project!=='function')throw new Error('Published bundle mounting requires the NeoFlash WASM runtime.');
             if(!childBundle||typeof childBundle.project!=='object'||childBundle.project===null){
               throw new TypeError('Published bundle is missing a valid project definition.');
             }
             const normUrl=String(childUrl||'').split('#')[0];
+            const sourceKeyUrl=sourcePrefix+normUrl;
             if(display?.nodes&&record?.ref){
               const nodes=display.nodes(),byRef=new Map(nodes.map(n=>[JSON.stringify(n.object_ref),n]));
               let cur=byRef.get(JSON.stringify(record.ref)),mountDepth=0;
               // A root script may replace the movie in an existing AS2 holder
               // with the same URL. It adds no nesting level. A child loading
               // itself or an ancestor is still a recursive mount.
-              if(record.as2&&!callerPrefix&&cur?.parent_ref)cur=byRef.get(JSON.stringify(cur.parent_ref));
+              const previous=mountedByTargetKey.get(JSON.stringify(record.ref));
+              if(record.as2&&cur?.parent_ref&&(!callerPrefix||previous?.resourcePrefix!==callerPrefix)){
+                cur=byRef.get(JSON.stringify(cur.parent_ref));
+              }
               while(cur){
                 const k=JSON.stringify(cur.object_ref);
                 if(mountedTargetUrl.has(k)){
                   mountDepth++;
                   if(mountDepth>=8)throw new RangeError('Nested published bundle mounting exceeds the 8-level depth limit.');
-                  if(normUrl&&mountedTargetUrl.get(k)===normUrl)throw new TypeError(`Recursive published bundle cycle detected for '${normUrl}'.`);
+                  if(normUrl&&mountedTargetUrl.get(k)===sourceKeyUrl)throw new TypeError(`Recursive published bundle cycle detected for '${normUrl}'.`);
                 }
                 cur=cur.parent_ref?byRef.get(JSON.stringify(cur.parent_ref)):null;
               }
@@ -3766,7 +3796,7 @@
             }
             const mut=mounted.mutation||mounted;
             const contentTargetKey=JSON.stringify(mut.content_ref||record.ref);
-            if(normUrl)mountedTargetUrl.set(contentTargetKey,normUrl);
+            if(normUrl)mountedTargetUrl.set(contentTargetKey,sourceKeyUrl);
             const mountScopeKey=mountedPrefix||contentTargetKey||'__nfpub_child__';
             const scriptKeys=[];
             const swfEnv=Object.create(null);
@@ -3808,6 +3838,8 @@
             const cleanEntry={
               prefix:mountedPrefix,
               scopeKey:mountScopeKey,
+              sourceUrl:normUrl,
+              sourcePrefix,
               resourcePrefix:mountResourcePrefix,
               targetKey:contentTargetKey,
               resourcePaths:addedPaths,
@@ -3822,6 +3854,7 @@
             record.publishedCleanup=cleanEntry;
             const initReceiver=mut.content_ref?proxyForRef(mut.content_ref):proxyFor([]);
             cleanEntry.root=initReceiver;
+            swfEnv.root=initReceiver;
             const childLegacyGlobals=(mountResourcePrefix&&netHost?.scoped&&legacyGlobals)?Object.freeze({...legacyGlobals,LoadVars:netHost.scoped(mountResourcePrefix).LoadVars}):legacyGlobals;
             cleanEntry.legacyGlobals=childLegacyGlobals;
             for(const unit of childBundle.scripts||[]){

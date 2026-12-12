@@ -102,6 +102,11 @@ pub(super) const SWF_ISOLATED_MATH_JS: &str = "\
     __nfSwfEnv.mathObj = __m;\n\
   }\n";
 
+// The FP8 exporter binds its document class via this.__proto__ = Main.prototype.
+// Keep that association and AS2 addProperty descriptors inside the mount. The
+// native display proxy must never take on a script-controlled JS prototype.
+// Input bridges similarly keep legacy singletons and parent listener lists
+// private. They forward only locally defined handlers and scalar input data.
 pub(super) const AVM1_RUNTIME_INIT_JS: &str = "\
 const __avm1 = (() => {\n\
   if (!__nfSwfEnv) return null;\n\
@@ -133,6 +138,7 @@ const __avm1 = (() => {\n\
   if (!__nfSwfEnv.avm1Global) {\n\
     const __g = Object.create(null);\n\
     __g.Math = __nfSwfEnv.mathObj;\n\
+    __g.Stage = __nfSwfEnv.avm1Stage = Object.create(null);\n\
     __nfSwfEnv.avm1Global = __g;\n\
   }\n\
   if (!__nfSwfEnv.avm1) {\n\
@@ -147,6 +153,79 @@ const __avm1 = (() => {\n\
       symLinkage: Object.create(null),\n\
       exportLinkages: new Set(),\n\
       constructedClips: new WeakSet(),\n\
+      inputCleanup: [],\n\
+      releaseInput() {\n\
+        for (const cleanup of this.inputCleanup.splice(0)) cleanup();\n\
+      },\n\
+      definedFns: new WeakSet(),\n\
+      prototypeOwners: new WeakMap(),\n\
+      clipPrototypes: new WeakMap(),\n\
+      accessors: null,\n\
+      implementors: new WeakMap(),\n\
+      rememberCtor(fn) {\n\
+        this.definedFns.add(fn);\n\
+        const proto = __nfSwfGet(fn, 'prototype');\n\
+        if (proto && typeof proto === 'object') this.prototypeOwners.set(proto, fn);\n\
+      },\n\
+      bindClip(target, ctor) {\n\
+        const proto = __nfSwfGet(ctor, 'prototype');\n\
+        if (proto && typeof proto === 'object') {\n\
+          if (this.prototypeOwners.get(proto) === ctor) this.clipPrototypes.set(target, proto);\n\
+          for (const pk of __nfSwfKeys(proto)) {\n\
+            if (!__nfSwfHasOwn(target, pk)) this.setProp(target, pk, __nfSwfGet(proto, pk));\n\
+          }\n\
+        }\n\
+        __nfSwfTagInstance(target, ctor);\n\
+      },\n\
+      addProperty(holder, [name, get, set]) {\n\
+        const key = String(name ?? '');\n\
+        if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') return false;\n\
+        if (!this.definedFns.has(get) || (set != null && !this.definedFns.has(set))) return false;\n\
+        if (!this.accessors) this.accessors = new WeakMap();\n\
+        if (!this.accessors.has(holder)) this.accessors.set(holder, new Map());\n\
+        this.accessors.get(holder).set(key, {get, set});\n\
+        return true;\n\
+      },\n\
+      accessor(obj, key) {\n\
+        if (!this.accessors || !obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;\n\
+        let cur = this.clipPrototypes.get(obj) || obj;\n\
+        for (let depth = 0; depth < 32; depth++) {\n\
+          const pair = this.accessors.get(cur)?.get(key);\n\
+          if (pair) return pair;\n\
+          cur = Object.getPrototypeOf(cur);\n\
+          if (!this.prototypeOwners.has(cur)) return;\n\
+        }\n\
+      },\n\
+      getProp(obj, key) {\n\
+        if (key === '__proto__') return this.clipPrototypes.get(obj);\n\
+        if (obj && obj === __nfSwfEnv.avm1Stage && (key === 'width' || key === 'height')) {\n\
+          const stage = __nfSwfGet(__nfSwfEnv.root, 'stage');\n\
+          const value = __nfSwfGet(stage, key === 'width' ? 'stageWidth' : 'stageHeight');\n\
+          return typeof value === 'number' ? value : undefined;\n\
+        }\n\
+        const pair = this.accessor(obj, key);\n\
+        return pair ? __nfSwfApply(pair.get, obj, []) : __nfSwfGet(obj, key);\n\
+      },\n\
+      implement(ctor, iface) {\n\
+        if (!this.definedFns.has(ctor) || !this.definedFns.has(iface)) return;\n\
+        if (!this.implementors.has(iface)) this.implementors.set(iface, new Set());\n\
+        const impl = this.implementors.get(iface);\n\
+        if (impl.size < 256) impl.add(ctor);\n\
+      },\n\
+      instanceOf(obj, ctor) {\n\
+        if (__nfSwfInstanceOf(obj, ctor)) return true;\n\
+        if (!this.implementors.has(ctor)) return false;\n\
+        const seen = new Set([ctor]);\n\
+        for (const iface of seen) {\n\
+          for (const impl of this.implementors.get(iface) || []) {\n\
+            if (seen.has(impl)) continue;\n\
+            if (seen.size >= 256) return false;\n\
+            if (__nfSwfInstanceOf(obj, impl)) return true;\n\
+            seen.add(impl);\n\
+          }\n\
+        }\n\
+        return false;\n\
+      },\n\
       registerClass(linkageId, ctorFn) {\n\
         if (linkageId === undefined || linkageId === null) return false;\n\
         const id = String(linkageId);\n\
@@ -173,13 +252,7 @@ const __avm1 = (() => {\n\
         const ctor = Object.hasOwn(this.registeredClasses, lid) ? this.registeredClasses[lid] : null;\n\
         if (typeof ctor !== 'function') return;\n\
         this.constructedClips.add(target);\n\
-        const proto = __nfSwfGet(ctor, 'prototype');\n\
-        if (proto && typeof proto === 'object') {\n\
-          for (const pk of __nfSwfKeys(proto)) {\n\
-            if (!__nfSwfHasOwn(target, pk)) this.setProp(target, pk, __nfSwfGet(proto, pk));\n\
-          }\n\
-        }\n\
-        __nfSwfTagInstance(target, ctor);\n\
+        this.bindClip(target, ctor);\n\
         __nfSwfApply(ctor, target, []);\n\
       },\n\
       constructPendingTimelineClips(rootProxy) {\n\
@@ -339,6 +412,11 @@ const __avm1 = (() => {\n\
       },\n\
       setProp(obj, k, v) {\n\
         const ks = String(k);\n\
+        const pair = this.accessor(obj, ks);\n\
+        if (pair) {\n\
+          if (pair.set) __nfSwfApply(pair.set, obj, [v]);\n\
+          return v;\n\
+        }\n\
         if (obj != null && __nfDisplay?.alive?.(obj) && (v == null || typeof v === 'function')) {\n\
           if (ks === 'onEnterFrame') {\n\
             if (typeof v === 'function') {\n\
@@ -366,9 +444,58 @@ const __avm1 = (() => {\n\
         return __nfSwfSet(obj, ks, v);\n\
       },\n\
     };\n\
+    if (typeof __nfLegacy !== 'undefined' && __nfLegacy) {\n\
+      const vm = __nfSwfEnv.avm1, globals = __nfSwfEnv.avm1Global;\n\
+      const connect = (local, host, names) => {\n\
+        if (!host?.addListener || !host?.removeListener) return;\n\
+        const listeners = new Map();\n\
+        const remove = listener => {\n\
+          const bridge = listeners.get(listener);\n\
+          if (!bridge) return false;\n\
+          listeners.delete(listener);\n\
+          return host.removeListener(bridge);\n\
+        };\n\
+        local.addListener = __nfSwfFn(listener => {\n\
+          if (__nfSwfEnv.retired || listeners.has(listener) || !listener ||\n\
+              (typeof listener !== 'object' && typeof listener !== 'function')) return;\n\
+          const clip = __nfDisplay?.alive?.(listener), bridge = Object.create(null);\n\
+          for (const name of names) {\n\
+            Object.defineProperty(bridge, name, { get() {\n\
+              if (__nfSwfEnv.retired) return;\n\
+              if (clip && !__nfDisplay.alive(listener)) { remove(listener); return; }\n\
+              const fn = vm.getProp(listener, name);\n\
+              if (!vm.definedFns.has(fn)) return;\n\
+              return delta => {\n\
+                if (!__nfSwfEnv.retired) __nfSwfApply(fn, listener, name === 'onMouseWheel' ? [Number(delta)] : []);\n\
+              };\n\
+            }});\n\
+          }\n\
+          host.addListener(bridge);\n\
+          listeners.set(listener, bridge);\n\
+        });\n\
+        local.removeListener = __nfSwfFn(remove);\n\
+        vm.inputCleanup.push(() => { for (const listener of listeners.keys()) remove(listener); });\n\
+      };\n\
+      const key = globals.Key = Object.create(null), mouse = globals.Mouse = Object.create(null);\n\
+      connect(key, __nfLegacy.Key, ['onKeyDown','onKeyUp']);\n\
+      connect(mouse, __nfLegacy.Mouse, ['onMouseDown','onMouseUp','onMouseMove','onMouseWheel','onRightMouseDown','onRightMouseUp']);\n\
+      connect(globals.Stage, __nfLegacy.Stage, ['onResize']);\n\
+      if (__nfLegacy.Key) {\n\
+        for (const k of Object.keys(__nfLegacy.Key)) {\n\
+          if (/^[A-Z]+$/.test(k) && typeof __nfLegacy.Key[k] === 'number') key[k] = __nfLegacy.Key[k];\n\
+        }\n\
+        for (const k of ['isDown','getCode','getAscii','isToggled','isAccessible']) {\n\
+          if (typeof __nfLegacy.Key[k] === 'function') key[k] = __nfSwfFn(v => __nfSwfEnv.retired ? undefined : __nfLegacy.Key[k](v));\n\
+        }\n\
+      }\n\
+    }\n\
   }\n\
   return __nfSwfEnv.avm1;\n\
-})();\n";
+})();\n\
+const __avm1Root = target => {\n\
+  const owner = __nfSwfEnv && __nfDisplay?.alive?.(target) ? target : __nfSwfEnv?.root;\n\
+  return (owner && __nfSwfGet(owner, '_root')) ?? _root;\n\
+};\n";
 
 pub(super) fn compile_avm1_actions(
     ctx: &mut SwfDecodeCtx,
@@ -480,8 +607,9 @@ fn compile_avm1_block(
         "const __withStack = [], __tryStack = [];\n\
 let __cp = __parentCp, __pc = 0, __steps = 0, __curTarget = __baseTarget;\n\
 const __propNames = ['x','y','scaleX','scaleY','currentFrame','totalFrames','alpha','visible','width','height','rotation','_target','_framesloaded','name','_droptarget','_url','_highquality','_focusrect','_soundbuftime','_quality','_xmouse','_ymouse'];\n\
-const __builtinCtors = new Set(['Object','Array','String','Number','Boolean','Date','Error','TypeError','RangeError','ReferenceError','SyntaxError','URIError','EvalError','ArgumentError']);\n\
+const __builtinCtors = new Set(['MovieClip','Object','Array','String','Number','Boolean','Date','Error','TypeError','RangeError','ReferenceError','SyntaxError','URIError','EvalError','ArgumentError']);\n\
 const __isSafeLocal = k => k !== '__proto__' && k !== 'constructor' && k !== 'prototype';\n\
+const __avm1GetProp = (o,k) => __avm1 ? __avm1.getProp(o,k) : __nfSwfGet(o,k);\n\
 const __readVar = k => {\n\
   if (!__isSafeLocal(k)) return undefined;\n\
   for (let __wi = __withStack.length - 1; __wi >= 0; __wi--) {\n\
@@ -493,19 +621,27 @@ const __readVar = k => {\n\
     if (Object.hasOwn(__outerLocals[__si], k)) return __outerLocals[__si][k];\n\
   }\n\
   if (k === 'this') return __curThis;\n\
-  if (k === '_root' || k === '_level0') return _root;\n\
+  if (k === '_root') return __avm1Root(__curTarget !== __baseTarget ? __curTarget : __curThis);\n\
+  if (k === '_level0') return _root;\n\
   if (k === '_parent') return (__curTarget && __nfSwfGet(__curTarget, '_parent')) ?? (__curThis && __nfSwfGet(__curThis, '_parent')) ?? _parent;\n\
   if (k === '_global') return __global;\n\
   if (k === 'Math') return Object.hasOwn(__global, 'Math') ? __global.Math : __nfSwfEnv?.mathObj;\n\
   if (k === 'NaN') return NaN;\n\
   if (k === 'Infinity') return Infinity;\n\
-  const __tv = __nfSwfGet(__curTarget ?? __baseTarget, k);\n\
+  const __tv = __avm1GetProp(__curTarget ?? __baseTarget, k);\n\
   if (__tv !== undefined) return __tv;\n\
   if (Object.hasOwn(__global, k)) return __global[k];\n\
   if (__builtinCtors.has(k)) return k;\n\
   return undefined;\n\
 };\n\
-const __avm1SetProp = (o, k, v) => __avm1 ? __avm1.setProp(o, k, v) : __nfSwfSet(o, k, v);\n\
+const __avm1SetProp = (o, k, v) => {\n\
+  if (k === '__proto__') {\n\
+    const ctor = __avm1?.prototypeOwners.get(v);\n\
+    if (ctor && o === __baseTarget && __nfDisplay?.alive?.(o) && __nfSwfGet(ctor,'prototype') === v) __avm1.bindClip(o, ctor);\n\
+    return;\n\
+  }\n\
+  return __avm1 ? __avm1.setProp(o, k, v) : __nfSwfSet(o, k, v);\n\
+};\n\
 const __writeVar = (k, v) => {\n\
   if (!__isSafeLocal(k)) return;\n\
   for (let __wi = __withStack.length - 1; __wi >= 0; __wi--) {\n\
@@ -642,6 +778,8 @@ while (__pc < ",
             0x27 => js.push_str("      { const __tgt = __st.pop(), __lock = Boolean(__st.pop()), __constrain = Number(__st.pop()) !== 0; let __b = []; if (__constrain) { const __y2 = Number(__st.pop()), __x2 = Number(__st.pop()), __y1 = Number(__st.pop()), __x1 = Number(__st.pop()); __b = [__x1, __y1, __x2, __y2]; } if (__tgt) __nfSwfCall(__tgt, 'startDrag', [__lock, ...__b]); }\n"),
             0x28 => js.push_str("      if (__curTarget) __nfSwfCall(__curTarget, 'stopDrag', []);\n"),
             0x29 => js.push_str("      { const __b = String(__st.pop() ?? ''), __a = String(__st.pop() ?? ''); __st.push(__a < __b); }\n"),
+            0x2B => js.push_str("      { const __obj = __st.pop(), __ctor = __st.pop(); __st.push((__avm1 ? __avm1.instanceOf(__obj, __ctor) : __nfSwfInstanceOf(__obj, __ctor)) ? __obj : null); }\n"),
+            0x2C => js.push_str("      { const __ctor = __st.pop(), __n = Math.min(256, Math.max(0, Number(__st.pop()) | 0)); for (let __i = 0; __i < __n; __i++) { const __iface = __st.pop(); __avm1?.implement(__ctor, __iface); } }\n"),
             0x30 => js.push_str("      { const __m = Number(__st.pop()) | 0; __st.push(__m > 0 ? Math.floor(Math.random() * __m) : 0); }\n"),
             0x32 | 0x36 => js.push_str("      { const __s = String(__st.pop() ?? ''); __st.push(__s.length > 0 ? __s.charCodeAt(0) : 0); }\n"),
             0x33 | 0x37 => js.push_str("      __st.push(String.fromCharCode(Number(__st.pop()) & 0xffff));\n"),
@@ -711,8 +849,13 @@ while (__pc < ",
             0x9A => {
                 // ActionGetURL2 (stack: url, target)
                 let flags = p.first().copied().unwrap_or(0);
+                let base = if flags & 0x40 != 0 {
+                    "__curTarget !== __baseTarget ? __curTarget : (__curThis ?? __baseTarget)"
+                } else {
+                    "__curThis ?? __baseTarget"
+                };
                 js.push_str(&format!(
-                    "      {{ const __tgt = __st.pop(), __url = __st.pop(); __nfSwfGetURL(__curThis ?? __baseTarget, __url, __tgt, {flags}); }}\n"
+                    "      {{ const __tgt = __st.pop(), __url = __st.pop(); __nfSwfGetURL({base}, __url, __tgt, {flags}); }}\n"
                 ));
             }
             0x88 if p.len() >= 2 => {
@@ -814,7 +957,7 @@ while (__pc < ",
             0x3C => js.push_str("      { const __v = __st.pop(), __k = String(__st.pop() ?? ''); if (__isSafeLocal(__k)) __locals[__k] = __v; }\n"),
             0x41 => js.push_str("      { const __k = String(__st.pop() ?? ''); if (__isSafeLocal(__k) && !Object.hasOwn(__locals, __k)) __locals[__k] = undefined; }\n"),
             0x44 => js.push_str("      { const __v = __st.pop(); __st.push(__v === null ? 'null' : typeof __v === 'function' ? 'function' : typeof __v); }\n"),
-            0x4E => js.push_str("      { const __m = String(__st.pop() ?? ''), __o = __st.pop(); __st.push(__nfSwfGet(__o, __m)); }\n"),
+            0x4E => js.push_str("      { const __m = String(__st.pop() ?? ''), __o = __st.pop(); __st.push(__avm1GetProp(__o, __m)); }\n"),
             0x4F => js.push_str("      { const __v = __st.pop(), __m = String(__st.pop() ?? ''), __o = __st.pop(); __avm1SetProp(__o, __m, __v); }\n"),
             0x22 => js.push_str("      { const __pi = Number(__st.pop()) | 0, __t = __st.pop() || __baseTarget, __pn = __propNames[__pi]; __st.push(__pn ? (__pi === 2 || __pi === 3 || __pi === 6 ? __nfSwfGet(__t, __pn) * 100 : __nfSwfGet(__t, __pn)) : undefined); }\n"),
             0x23 => js.push_str("      { const __v = __st.pop(), __pi = Number(__st.pop()) | 0, __t = __st.pop() || __baseTarget, __pn = __propNames[__pi]; if (__pn) __nfSwfSet(__t, __pn, (__pi === 2 || __pi === 3 || __pi === 6) ? Number(__v) / 100 : __v); }\n"),
@@ -852,11 +995,56 @@ while (__pc < ",
             0x43 => js.push_str("      { const __n = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __obj = {}; for (let __i = 0; __i < __n; __i++) { const __v = __st.pop(), __k = String(__st.pop() ?? ''); __nfSwfSet(__obj, __k, __v); } __st.push(__obj); }\n"),
             0x40 => js.push_str("      { const __cName = String(__st.pop() ?? ''), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); const __ctor = __readVar(__cName) ?? __cName; __st.push(__nfSwfNew(__ctor, undefined, __args)); }\n"),
             0x53 => js.push_str("      { const __mRaw = __st.pop(), __obj = __st.pop(), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); const __mName = (__mRaw === undefined || __mRaw === null || __mRaw === '') ? undefined : String(__mRaw); __st.push(__nfSwfNew(__obj, __mName, __args)); }\n"),
-            0x54 => js.push_str("      { const __ctor = __st.pop(), __obj = __st.pop(); __st.push(__nfSwfInstanceOf(__obj, __ctor)); }\n"),
+            0x54 => js.push_str("      { const __ctor = __st.pop(), __obj = __st.pop(); __st.push(__avm1 ? __avm1.instanceOf(__obj, __ctor) : __nfSwfInstanceOf(__obj, __ctor)); }\n"),
             0x46 => js.push_str("      { const __k = String(__st.pop() ?? ''), __obj = __readVar(__k); __st.push(null); if (__obj != null && (typeof __obj === 'object' || typeof __obj === 'function')) { const __eks = __nfSwfKeys(__obj); for (let __ei = __eks.length - 1; __ei >= 0; __ei--) __st.push(__eks[__ei]); } }\n"),
             0x55 => js.push_str("      { const __obj = __st.pop(); __st.push(null); if (__obj != null && (typeof __obj === 'object' || typeof __obj === 'function')) { const __eks = __nfSwfKeys(__obj); for (let __ei = __eks.length - 1; __ei >= 0; __ei--) __st.push(__eks[__ei]); } }\n"),
-            0x69 => js.push_str("      { const __sup = __st.pop(), __sub = __st.pop(); __nfSwfExtends(__sub, __sup); }\n"),
-            0x3D => js.push_str("      { const __fnName = String(__st.pop() ?? ''), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); if (__fnName === 'fscommand') { __nfSwfGetURL(__curThis ?? __baseTarget, 'FSCommand:' + String(__args[0] ?? ''), String(__args[1] ?? ''), 0); __st.push(undefined); } else if (__fnName === 'getURL') { __nfSwfGetURL(__curThis ?? __baseTarget, __args[0], __args[1], 0); __st.push(undefined); } else if (__fnName === 'stopAllSounds') { if (__nfLegacy && typeof __nfLegacy.stopAllSounds === 'function') __nfLegacy.stopAllSounds(); __st.push(undefined); } else if (__fnName === 'attachMovie' && __avm1) { __st.push(__avm1.attachMovie(__curTarget ?? __curThis ?? __baseTarget, __args)); } else { const __fn = __fnName === 'stop' ? stop : __fnName === 'play' ? play : __fnName === 'gotoAndStop' ? gotoAndStop : __fnName === 'gotoAndPlay' ? gotoAndPlay : __fnName === 'nextFrame' ? nextFrame : __fnName === 'prevFrame' ? prevFrame : __fnName === 'trace' ? trace : __fnName === 'Number' ? (v => Number(v)) : __fnName === 'String' ? (v => String(v ?? '')) : __fnName === 'Boolean' ? (v => Boolean(v)) : __fnName === 'int' ? (v => Number(v) | 0) : __fnName === 'parseInt' ? parseInt : __fnName === 'parseFloat' ? parseFloat : __fnName === 'isNaN' ? isNaN : __fnName === 'isFinite' ? isFinite : __readVar(__fnName); __st.push((__fn === parseInt || __fn === parseFloat || __fn === isNaN || __fn === isFinite) ? __fn(...__args) : __nfSwfApply(__fn, __curThis ?? __baseTarget, __args)); } }\n"),
+            0x69 => js.push_str("      { const __sup = __st.pop(), __sub = __st.pop(); __nfSwfExtends(__sub, __sup); if (__avm1?.definedFns.has(__sub)) __avm1.rememberCtor(__sub); }\n"),
+            // The global loadMovie(url, target, method) has a different signature
+            // from MovieClip.loadMovie(url, method), which lives on the proxy.
+            0x3D => js.push_str(
+                r#"      {
+        const __fnName = String(__st.pop() ?? ''), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = [];
+        for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop());
+        const __receiver = __curThis ?? __baseTarget;
+        if (__fnName === 'fscommand') {
+          __nfSwfGetURL(__receiver, 'FSCommand:' + String(__args[0] ?? ''), String(__args[1] ?? ''), 0);
+          __st.push(undefined);
+        } else if (__fnName === 'getURL') {
+          __nfSwfGetURL(__receiver, __args[0], __args[1], 0);
+          __st.push(undefined);
+        } else if (__fnName === 'stopAllSounds') {
+          if (__nfLegacy && typeof __nfLegacy.stopAllSounds === 'function') __nfLegacy.stopAllSounds();
+          __st.push(undefined);
+        } else if (__fnName === 'attachMovie' && __avm1) {
+          __st.push(__avm1.attachMovie(__curTarget ?? __receiver, __args));
+        } else if (['loadMovie', 'unloadMovie', 'loadMovieNum', 'unloadMovieNum'].includes(__fnName)) {
+          const __fn = __readVar(__fnName);
+          if (__avm1?.definedFns.has(__fn)) {
+            __st.push(__nfSwfApply(__fn, __receiver, __args));
+          } else {
+            const __unload = __fnName.startsWith('unload');
+            const __target = __args[__unload ? 0 : 1];
+            const __method = __unload ? '' : String(__args[2] ?? '').toUpperCase();
+            __nfSwfGetURL(__curTarget !== __baseTarget ? __curTarget : __receiver,
+              __unload ? '' : __args[0], __fnName.endsWith('Num') ? '_level' + String(__target) : __target,
+              0x40 | (__method === 'GET' ? 1 : __method === 'POST' ? 2 : 0));
+            __st.push(undefined);
+          }
+        } else {
+          const __fn = __fnName === 'stop' ? stop : __fnName === 'play' ? play :
+            __fnName === 'gotoAndStop' ? gotoAndStop : __fnName === 'gotoAndPlay' ? gotoAndPlay :
+            __fnName === 'nextFrame' ? nextFrame : __fnName === 'prevFrame' ? prevFrame :
+            __fnName === 'trace' ? trace : __fnName === 'Number' ? (v => Number(v)) :
+            __fnName === 'String' ? (v => String(v ?? '')) : __fnName === 'Boolean' ? (v => Boolean(v)) :
+            __fnName === 'int' ? (v => Number(v) | 0) : __fnName === 'parseInt' ? parseInt :
+            __fnName === 'parseFloat' ? parseFloat : __fnName === 'isNaN' ? isNaN :
+            __fnName === 'isFinite' ? isFinite : __readVar(__fnName);
+          __st.push((__fn === parseInt || __fn === parseFloat || __fn === isNaN || __fn === isFinite) ?
+            __fn(...__args) : __nfSwfApply(__fn, __receiver, __args));
+        }
+      }
+"#,
+            ),
             // ActionCallMethod consumes an explicit receiver. A missing child
             // cannot redirect a timeline command to the currently running clip.
             0x52 => js.push_str(
@@ -873,6 +1061,8 @@ while (__pc < ",
             __st.push(String.fromCharCode(...__args.map(__c => Number(__c) & 0xffff)));
           } else if (__obj === 'Object' && __mStr === 'registerClass') {
             __st.push(__avm1 ? __avm1.registerClass(__args[0], __args[1]) : false);
+          } else if (__mStr === 'addProperty' && (__avm1?.prototypeOwners.has(__obj) || __avm1?.definedFns.has(__obj))) {
+            __st.push(__avm1.addProperty(__obj, __args));
           } else if (__mStr === 'attachMovie' && __avm1) {
             __st.push(__avm1.attachMovie(__obj, __args));
           } else {
@@ -1081,7 +1271,9 @@ fn emit_avm1_define_function(
         setup.push_str("__locals['super'] = __superCtor;\n");
     }
     if preload_root {
-        setup.push_str(&format!("__regs[{next_preload_reg}] = _root;\n"));
+        setup.push_str(&format!(
+            "__regs[{next_preload_reg}] = __avm1Root(__curThis);\n"
+        ));
         next_preload_reg = next_preload_reg.saturating_add(1);
     }
     if preload_parent {
@@ -1124,6 +1316,7 @@ fn emit_avm1_define_function(
     }}\n\
     return undefined;\n\
   }});\n\
+  __avm1?.rememberCtor(__self);\n\
   return __self;\n\
 }})()"
     );

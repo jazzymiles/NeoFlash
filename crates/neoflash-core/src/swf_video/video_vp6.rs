@@ -12,7 +12,7 @@ mod decode;
 mod dsp_and_huff;
 mod tables;
 
-use neoflash_core::DecodedImage;
+use crate::DecodedImage;
 use thiserror::Error;
 
 use self::decode::VP56CoreDecoder;
@@ -33,7 +33,7 @@ pub(crate) enum Vp6Error {
 pub(super) type Vp6Result<T> = Result<T, Vp6Error>;
 
 /// Stateful On2 VP6 (`has_alpha = false`) / VP6A (`has_alpha = true`) stream decoder.
-pub(crate) struct Vp6StreamDecoder {
+pub struct Vp6StreamDecoder {
     core: Box<VP56CoreDecoder>,
 }
 
@@ -46,23 +46,23 @@ impl std::fmt::Debug for Vp6StreamDecoder {
 }
 
 impl Vp6StreamDecoder {
-    pub(crate) fn new(has_alpha: bool) -> Self {
+    pub fn new(has_alpha: bool) -> Self {
         Self {
             core: Box::new(VP56CoreDecoder::new(has_alpha)),
         }
     }
 
-    pub(crate) fn has_alpha(&self) -> bool {
+    pub fn has_alpha(&self) -> bool {
         self.core.has_alpha()
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.core.reset();
     }
 
     /// Return `Some(true)` if `raw` (without FLV tag/crop prefix) is an Intra keyframe,
     /// `Some(false)` if Inter, or `None` if truncated/malformed.
-    pub(crate) fn inspect_is_keyframe(raw: &[u8], has_alpha: bool) -> Option<bool> {
+    pub fn inspect_is_keyframe(raw: &[u8], has_alpha: bool) -> Option<bool> {
         if has_alpha {
             if raw.len() < 7 {
                 return None;
@@ -84,7 +84,7 @@ impl Vp6StreamDecoder {
     /// Decode one raw VP6 (`VP6SWFVIDEOPACKET`) or VP6A (`VP6SWFALPHAVIDEOPACKET`) frame into
     /// straight `RGBA8`, applying either explicit `display_dims` (from SWF `DefineVideoStream` /
     /// FLV `onMetaData`) or FLV `(crop_x, crop_y)` right/bottom cropping.
-    pub(crate) fn decode_frame(
+    pub fn decode_frame(
         &mut self,
         raw: &[u8],
         crop_xy: (u8, u8),

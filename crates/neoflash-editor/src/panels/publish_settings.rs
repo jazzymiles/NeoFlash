@@ -14,6 +14,7 @@ use crate::{
     workspace::{PublishPrefs, PublishProfilePreset, PublishTarget},
 };
 use eframe::egui::{self, Ui};
+use neoflash_core::HtmlRenderMode;
 use neoflash_export::{
     AtlasFormat, AtlasImageFormat, AudioExportPolicy, BannerOptions, FontExportPolicy,
     HtmlScaleMode, HtmlStageAlign, HtmlTemplate, ImageExportFormat, NetworkPreset,
@@ -493,12 +494,6 @@ fn apply_publish_profile_to_prefs(settings: &mut PublishPrefs, profile: &Publish
     if profile.effective_delivery_route() == neoflash_export::PublishDeliveryRoute::DesktopApp {
         settings.desktop_app_enabled = true;
     }
-    if !matches!(
-        settings.profile,
-        PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
-    ) {
-        sync_publish_profile_with_render_mode(settings, profile.render_mode);
-    }
 }
 
 fn active_document_profile(project: &neoflash_core::Project) -> Option<PublishProfile> {
@@ -529,26 +524,45 @@ pub(crate) fn sync_document_publish_preferences(
     sync_publish_profile_with_render_mode(settings, project.html_render_mode());
 }
 
-fn sync_publish_profile_with_render_mode(
-    publish: &mut PublishPrefs,
-    doc_mode: neoflash_core::HtmlRenderMode,
-) {
-    publish.render_mode = doc_mode;
-    if publish.profile == PublishProfilePreset::Criteo {
+fn sync_publish_profile_with_render_mode(publish: &mut PublishPrefs, doc_mode: HtmlRenderMode) {
+    // Infer the legacy DOM shortcut only when switching documents from the default
+    // preset. A size/quality preset and an explicit mode can coexist.
+    if publish.render_mode == doc_mode {
         return;
     }
-    match doc_mode {
-        neoflash_core::HtmlRenderMode::Dom => {
-            if publish.profile != PublishProfilePreset::WebAppDom {
-                publish.profile = PublishProfilePreset::WebAppDom;
+    publish.render_mode = doc_mode;
+    publish.profile = match (publish.profile, doc_mode) {
+        (PublishProfilePreset::Default, HtmlRenderMode::Dom) => PublishProfilePreset::WebAppDom,
+        (PublishProfilePreset::WebAppDom, HtmlRenderMode::Canvas) => PublishProfilePreset::Default,
+        (preset, _) => preset,
+    };
+}
+
+pub(super) fn acceleration_select(
+    ui: &mut Ui,
+    publish: &mut PublishPrefs,
+    prefix: &str,
+    width: f32,
+) {
+    ui.add_enabled_ui(publish.render_mode == HtmlRenderMode::Canvas, |ui| {
+        c::Select::new(
+            ui.id().with("publish-acceleration"),
+            publish.acceleration.label(),
+        )
+        .prefix(prefix)
+        .width(width)
+        .show(ui, |ui| {
+            for accel in neoflash_export::HtmlAcceleration::ALL {
+                if ui
+                    .add(c::MenuItem::new(accel.label()).checked(publish.acceleration == accel))
+                    .clicked()
+                {
+                    publish.acceleration = accel;
+                    ui.close();
+                }
             }
-        }
-        neoflash_core::HtmlRenderMode::Canvas => {
-            if publish.profile == PublishProfilePreset::WebAppDom {
-                publish.profile = PublishProfilePreset::Default;
-            }
-        }
-    }
+        });
+    });
 }
 
 fn stored_profiles_changed(
@@ -613,6 +627,9 @@ impl Editor {
         let mut settings = self.workspace.publish.clone();
         if let Some(profile) = active_document_profile(&self.project) {
             apply_publish_profile_to_prefs(&mut settings, &profile);
+        } else {
+            // Undo/redo restores the document independently of the workspace.
+            sync_publish_profile_with_render_mode(&mut settings, self.project.html_render_mode());
         }
         settings
     }
@@ -1001,6 +1018,23 @@ impl Editor {
                 }
             });
         } else {
+            form_row(ui, "Render mode", |ui| {
+                if c::Segmented::show(
+                    ui,
+                    &mut draft.settings.render_mode,
+                    &[
+                        (HtmlRenderMode::Canvas, "Canvas"),
+                        (HtmlRenderMode::Dom, "DOM"),
+                    ],
+                    false,
+                )
+                .is_some()
+                {
+                    draft.error = None;
+                    let _ = draft.simulate_network(&self.project);
+                }
+                acceleration_select(ui, &mut draft.settings, "Acceleration", metrics::field_l());
+            });
             form_row(ui, "Size level", |ui| {
                 let mut selected = if draft.custom() {
                     usize::MAX

@@ -807,105 +807,61 @@ impl PublishPrefs {
             .then_some(self.criteo_max_zip_kib as usize * 1024)
     }
 
-    /// Apply a built-in [`PublishProfilePreset`] to these preferences.
+    /// Apply a built-in [`PublishProfilePreset`]. Size and quality presets keep
+    /// the selected renderer. Default and Web App · DOM are explicit shortcuts.
     pub fn apply_profile(&mut self, preset: PublishProfilePreset) {
+        // The CLI and the editor share the runtime, font and audio presets.
+        // Only a deliberate preset selection applies these defaults. Opening
+        // an existing document never resets its chosen size or runtime URL.
+        let Ok(Some(profile)) =
+            neoflash_export::resolve_builtin_publish_profile(preset.label(), None)
+        else {
+            debug_assert!(false, "Unregistered publish preset: {preset:?}");
+            return;
+        };
         self.profile = preset;
+        self.options = profile.options;
         if matches!(
             preset,
-            PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+            PublishProfilePreset::Default | PublishProfilePreset::WebAppDom
         ) {
+            self.render_mode = profile.render_mode;
+        }
+        let banner = matches!(
+            preset,
+            PublishProfilePreset::Criteo | PublishProfilePreset::WebBannerNative
+        );
+        if banner {
             self.single_file = false;
             self.html_asset_root = None;
         }
-        match preset {
-            PublishProfilePreset::Default => {
-                self.options.size = neoflash_export::SizeLevel::Full;
-                self.options.fonts = neoflash_export::FontExportPolicy::Embed;
-                self.options.audio = neoflash_export::AudioExportPolicy::Original;
-                self.render_mode = neoflash_core::HtmlRenderMode::Canvas;
-                self.html_wrapper = true;
-                self.source_maps = false;
-                self.jpeg_quality = 80;
-                self.include_trace = false;
-                self.minify = true;
-                self.publish_clean = true;
-            }
-            PublishProfilePreset::WebCompact => {
-                self.options.size = neoflash_export::SizeLevel::Compact;
-                self.options.fonts = neoflash_export::FontExportPolicy::Subset;
-                self.options.audio = neoflash_export::AudioExportPolicy::Mp3_128;
-                self.render_mode = neoflash_core::HtmlRenderMode::Canvas;
-                self.html_wrapper = true;
-                self.source_maps = false;
-                self.jpeg_quality = 75;
-                self.include_trace = false;
-                self.minify = true;
-                self.publish_clean = true;
-            }
-            PublishProfilePreset::WebBalanced => {
-                self.options.size = neoflash_export::SizeLevel::Balanced;
-                self.options.fonts = neoflash_export::FontExportPolicy::Embed;
-                self.options.audio = neoflash_export::AudioExportPolicy::Mp3_160;
-                self.render_mode = neoflash_core::HtmlRenderMode::Canvas;
-                self.html_wrapper = true;
-                self.source_maps = false;
-                self.jpeg_quality = 85;
-                self.include_trace = false;
-                self.minify = true;
-                self.publish_clean = true;
-            }
-            PublishProfilePreset::WebAppDom => {
-                self.options.size = neoflash_export::SizeLevel::Full;
-                self.options.fonts = neoflash_export::FontExportPolicy::Embed;
-                self.options.audio = neoflash_export::AudioExportPolicy::Original;
-                self.render_mode = neoflash_core::HtmlRenderMode::Dom;
-                self.html_wrapper = true;
-                self.source_maps = false;
-                self.jpeg_quality = 85;
-                self.include_trace = false;
-                self.minify = true;
-                self.publish_clean = true;
-                self.html5_enabled = true;
-            }
-            PublishProfilePreset::WebBannerNative | PublishProfilePreset::Criteo => {
-                self.options.size = neoflash_export::SizeLevel::Compact;
-                self.options.fonts = neoflash_export::FontExportPolicy::Subset;
-                self.options.audio = neoflash_export::AudioExportPolicy::Mp3_128;
-                if preset == PublishProfilePreset::WebBannerNative {
-                    self.render_mode = neoflash_core::HtmlRenderMode::Canvas;
-                }
-                self.html_wrapper = true;
-                self.source_maps = false;
-                self.jpeg_quality = 75;
-                self.include_trace = false;
-                self.minify = true;
-                self.publish_clean = true;
-                self.html5_enabled = true;
-            }
-            PublishProfilePreset::HighQuality => {
-                self.options.size = neoflash_export::SizeLevel::Full;
-                self.options.fonts = neoflash_export::FontExportPolicy::Embed;
-                self.options.audio = neoflash_export::AudioExportPolicy::Original;
-                self.render_mode = neoflash_core::HtmlRenderMode::Canvas;
-                self.html_wrapper = true;
-                self.source_maps = false;
-                self.jpeg_quality = 95;
-                self.include_trace = false;
-                self.minify = true;
-                self.publish_clean = true;
-            }
-            PublishProfilePreset::DebugPreview => {
-                self.options.size = neoflash_export::SizeLevel::Full;
-                self.options.fonts = neoflash_export::FontExportPolicy::Embed;
-                self.options.audio = neoflash_export::AudioExportPolicy::Original;
-                self.render_mode = neoflash_core::HtmlRenderMode::Canvas;
-                self.html_wrapper = true;
-                self.source_maps = true;
-                self.jpeg_quality = 85;
-                self.include_trace = true;
-                self.minify = false;
-                self.publish_clean = false;
-            }
+        if banner || preset == PublishProfilePreset::WebAppDom {
+            self.html5_enabled = true;
+        }
+        let debug = preset == PublishProfilePreset::DebugPreview;
+        self.html_wrapper = true;
+        self.source_maps = debug;
+        self.include_trace = debug;
+        self.minify = !debug;
+        self.publish_clean = !debug;
+        self.jpeg_quality = match preset {
+            PublishProfilePreset::Default => 80,
+            PublishProfilePreset::WebCompact
+            | PublishProfilePreset::WebBannerNative
+            | PublishProfilePreset::Criteo => 75,
+            PublishProfilePreset::HighQuality => 95,
+            PublishProfilePreset::WebBalanced
+            | PublishProfilePreset::WebAppDom
+            | PublishProfilePreset::DebugPreview => 85,
+        };
+    }
+
+    fn html_acceleration(&self) -> neoflash_export::HtmlAcceleration {
+        // DOM still has an internal, hidden canvas. Give it the player default
+        // without discarding the user's preference for the visible Canvas stage.
+        match self.render_mode {
+            neoflash_core::HtmlRenderMode::Canvas => self.acceleration,
+            neoflash_core::HtmlRenderMode::Dom => Default::default(),
         }
     }
 
@@ -937,7 +893,7 @@ impl PublishPrefs {
             strict_mode: self.strict,
             include_trace: self.include_trace,
             minify: self.minify,
-            acceleration: self.acceleration,
+            acceleration: self.html_acceleration(),
             chrome,
             render_mode: self.render_mode,
             breakpoints: Vec::new(),
@@ -970,7 +926,7 @@ impl PublishPrefs {
             strict_mode: self.strict,
             include_trace: true,
             minify: true,
-            acceleration: self.acceleration,
+            acceleration: self.html_acceleration(),
             chrome,
             render_mode: self.render_mode,
             breakpoints: Vec::new(),

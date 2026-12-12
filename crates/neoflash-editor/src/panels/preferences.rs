@@ -285,7 +285,10 @@ impl PreferencesDraft {
             }
             PAGE_SHORTCUTS => self.shortcuts = defaults.shortcuts,
             PAGE_PUBLISH => {
-                self.publish = defaults.publish;
+                self.publish = PublishPrefs {
+                    render_mode: self.publish.render_mode,
+                    ..defaults.publish
+                };
                 self.sequence_import_options = defaults.sequence_import_options;
             }
             PAGE_TIMELINE => {
@@ -383,13 +386,18 @@ impl Editor {
     pub(crate) fn open_preferences(&mut self, page: usize) {
         self.ai_manager.clear_secret_presence_cache();
         let has_ready_ai = self.has_ready_ai_connection();
-        self.preferences = Some(PreferencesDraft::from_prefs(
+        let mut draft = PreferencesDraft::from_prefs(
             &self.workspace,
             page.min(PREFERENCE_PAGES.len() - 1),
             self.fonts.families.clone(),
             self.stage_view.prefs.pixels_snap,
             has_ready_ai,
-        ));
+        );
+        if self.has_document() {
+            // The current document may have changed renderer via Undo/Redo.
+            draft.publish.render_mode = self.effective_publish_preferences().render_mode;
+        }
+        self.preferences = Some(draft);
     }
 
     /// Apply and persist a confirmed draft (Save).
@@ -2363,25 +2371,12 @@ fn prefs_publish(ui: &mut Ui, draft: &mut PreferencesDraft) {
         });
     });
     row(ui, "Acceleration", |ui| {
-        c::Select::new(
-            ui.id().with("prefs-publish-acceleration"),
-            draft.publish.acceleration.label(),
-        )
-        .width(metrics::field_m())
-        .show(ui, |ui| {
-            for accel in neoflash_export::HtmlAcceleration::ALL {
-                if ui
-                    .add(
-                        c::MenuItem::new(accel.label())
-                            .checked(draft.publish.acceleration == accel),
-                    )
-                    .clicked()
-                {
-                    draft.publish.acceleration = accel;
-                    ui.close();
-                }
-            }
-        });
+        super::publish_settings::acceleration_select(
+            ui,
+            &mut draft.publish,
+            "",
+            metrics::field_m(),
+        );
     });
     row(ui, "Sequences", |ui| {
         c::Select::new(

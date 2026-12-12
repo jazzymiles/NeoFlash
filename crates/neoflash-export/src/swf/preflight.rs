@@ -2212,9 +2212,6 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     if strict {
         enforce_strict(&mut report);
     }
-    if report.can_proceed() {
-        companions::check(project, options, strict, &mut report);
-    }
     report
 }
 

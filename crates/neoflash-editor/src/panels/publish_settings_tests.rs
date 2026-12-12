@@ -666,6 +666,9 @@ fn publish_button_in_publish_settings_persists_all_edited_settings_without_reset
         draft.settings.strict = true;
     }
     d.settle();
+    if has_wasm {
+        d.click("DOM");
+    }
     d.click("Publish");
 
     assert!(
@@ -678,8 +681,9 @@ fn publish_button_in_publish_settings_persists_all_edited_settings_without_reset
     );
     if has_wasm {
         let html = std::fs::read_to_string(publish_dir.join("index.html")).unwrap();
+        assert!(html.contains(r#"<neoflash-stage id="stage-dom-root" data-render-mode="dom""#));
         assert!(
-            html.contains("<body data-clean=\"true\">"),
+            html.contains(r#"<body data-render-mode="dom" data-clean="true">"#),
             "Publish produces clean stage output without technical preview bar"
         );
         let bindings = std::fs::read_to_string(publish_dir.join("neoflash_web.js")).unwrap();
@@ -716,6 +720,10 @@ fn publish_button_in_publish_settings_persists_all_edited_settings_without_reset
     d.open();
     let reopened = d.editor.publish_settings.as_ref().unwrap();
     assert!(reopened.settings.html5_enabled);
+    if has_wasm {
+        assert_eq!(reopened.settings.render_mode, HtmlRenderMode::Dom);
+        assert_eq!(reopened.settings.profile, PublishProfilePreset::Default);
+    }
     assert_eq!(reopened.settings.options.size, SizeLevel::Compact);
     assert_eq!(reopened.settings.jpeg_quality, 65);
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -967,6 +975,13 @@ fn publish_profiles_and_all_registered_targets() {
         assert!(!preset.label().is_empty());
         d.editor.workspace.publish.apply_profile(preset);
         assert!(d.editor.workspace.publish.has_any_enabled_target());
+        let cli = neoflash_export::resolve_builtin_publish_profile(preset.label(), None)
+            .unwrap()
+            .expect("registered preset");
+        assert_eq!(
+            d.editor.workspace.publish.options, cli.options,
+            "{preset:?}"
+        );
     }
     d.editor
         .workspace
@@ -1341,6 +1356,156 @@ fn save_as_fla_supports_all_seven_version_profiles_logs_compatibility_and_preser
 }
 
 #[test]
+fn r104_renderer_does_not_reset_profile_size_or_canvas_acceleration() {
+    for density in metrics::Density::ALL {
+        let mut d = Driver::new(ThemeMode::Dark);
+        metrics::set_density(density);
+        d.open();
+        d.click("Acceleration, GPU (WebGL)");
+        d.click("Software");
+        d.click("DOM");
+        assert!(d.node("Acceleration, Software").is_disabled());
+        d.click("Profile, Default");
+        d.click("Web Compact");
+        let draft = d.editor.publish_settings.as_ref().unwrap();
+        assert_eq!(draft.settings.render_mode, HtmlRenderMode::Dom);
+        assert_eq!(draft.settings.options.size, SizeLevel::Compact);
+        let options = draft.settings.options.clone();
+        d.click("Canvas");
+        assert!(!d.node("Acceleration, Software").is_disabled());
+        d.click("DOM");
+        d.click("OK");
+        let saved = d.editor.effective_publish_preferences();
+        assert_eq!(saved.render_mode, HtmlRenderMode::Dom);
+        assert_eq!(saved.profile, PublishProfilePreset::WebCompact);
+        assert_eq!(saved.options, options);
+        assert_eq!(
+            saved.acceleration,
+            neoflash_export::HtmlAcceleration::Software
+        );
+        for config in [saved.publish_html_config(), saved.preview_html_config()] {
+            assert_eq!(
+                config.acceleration,
+                neoflash_export::HtmlAcceleration::default()
+            );
+        }
+
+        d.open();
+        assert_eq!(
+            d.node("DOM").toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert_eq!(
+            d.editor
+                .publish_settings
+                .as_ref()
+                .unwrap()
+                .active_profile_label(),
+            "Web Compact"
+        );
+        for level in ["Full", "Balanced", "Compact", "Shared"] {
+            d.click(level);
+            assert_eq!(
+                d.node("DOM").toggled(),
+                Some(egui::accesskit::Toggled::True)
+            );
+        }
+        d.set_url("../runtime");
+        d.click("Canvas");
+        assert_eq!(
+            d.editor
+                .publish_settings
+                .as_ref()
+                .unwrap()
+                .settings
+                .options
+                .size,
+            SizeLevel::Shared("../runtime".into())
+        );
+        d.click("Cancel");
+        assert_eq!(d.editor.effective_publish_preferences(), saved);
+        d.editor.undo();
+        assert_eq!(
+            d.editor.effective_publish_preferences().render_mode,
+            HtmlRenderMode::Canvas
+        );
+        let (preview, _) = d
+            .editor
+            .preview_publish_settings(&mut d.editor.test_scene_project());
+        assert_eq!(preview.render_mode, HtmlRenderMode::Canvas);
+        assert_eq!(
+            preview.acceleration,
+            neoflash_export::HtmlAcceleration::Software
+        );
+        d.editor
+            .open_preferences(crate::panels::preferences::PAGE_PUBLISH);
+        assert_eq!(
+            d.editor.preferences.take().unwrap().publish.render_mode,
+            HtmlRenderMode::Canvas
+        );
+        d.editor.redo();
+        assert_eq!(d.editor.effective_publish_preferences(), saved);
+    }
+    metrics::set_density(metrics::Density::Comfortable);
+}
+
+#[test]
+fn r104_custom_profile_survives_reopen_and_drives_preview_and_publish() {
+    let mut d = Driver::new(ThemeMode::Light);
+    d.open();
+    d.click("Compact");
+    d.editor
+        .publish_settings
+        .as_mut()
+        .unwrap()
+        .duplicate_active_profile(Some("Portal"));
+    d.click("DOM");
+    d.click("OK");
+    let project = Project::from_json(&d.editor.project.to_json().unwrap()).unwrap();
+    let mut fresh = Editor::from_project(&d.ctx, project);
+    fresh.open_publish_settings();
+    let draft = fresh.publish_settings.take().unwrap();
+    assert_eq!(draft.active_profile_label(), "Portal");
+    assert_eq!(draft.settings.render_mode, HtmlRenderMode::Dom);
+    assert_eq!(draft.settings.options.size, SizeLevel::Compact);
+    let prefs = fresh.effective_publish_preferences();
+    assert_eq!(prefs.publish_html_config().render_mode, HtmlRenderMode::Dom);
+    let (preview, options) = fresh.preview_publish_settings(&mut fresh.test_scene_project());
+    assert_eq!(preview.render_mode, HtmlRenderMode::Dom);
+    assert_eq!(options.size, SizeLevel::Compact);
+}
+
+#[test]
+fn r104_banner_exports_have_no_canvas_runtime_controls() {
+    for preset in [
+        PublishProfilePreset::Criteo,
+        PublishProfilePreset::WebBannerNative,
+    ] {
+        let mut d = Driver::new(ThemeMode::Light);
+        d.editor.workspace.publish.apply_profile(preset);
+        d.open();
+        assert!(
+            !painted_text(&d.output)
+                .iter()
+                .any(|text| text == "Render mode")
+        );
+        assert!(
+            !d.output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| matches!(
+                    node.label(),
+                    Some("DOM" | "Canvas" | "Acceleration, GPU (WebGL)")
+                ))
+        );
+    }
+}
+
+#[test]
 fn web_app_dom_profile_persists_across_nflash_save_reopen_and_drives_publish_and_test_movie() {
     use crate::workspace::PublishProfilePreset;
     use neoflash_core::HtmlRenderMode;
@@ -1393,6 +1558,13 @@ fn web_app_dom_profile_persists_across_nflash_save_reopen_and_drives_publish_and
     d.open();
     d.click("Profile, Default");
     d.click("Web App · DOM");
+    assert_eq!(
+        d.node("Balanced").toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "The explicit Web App · DOM shortcut uses the same Balanced default as the CLI"
+    );
+    // A user-selected size overrides the shortcut and survives reopening the dialog.
+    d.click("Full");
     assert_eq!(
         d.editor.publish_settings.as_ref().unwrap().settings.profile,
         PublishProfilePreset::WebAppDom
@@ -1468,16 +1640,14 @@ fn web_app_dom_profile_persists_across_nflash_save_reopen_and_drives_publish_and
     assert!(dom_bundle.contains("\"renderMode\":\"dom\""));
 
     let test_movie_dir = temp_dir.join("dom-test-movie");
+    let mut project = reopened.project.clone();
+    let (config, options) = reopened.preview_publish_settings(&mut project);
     neoflash_export::export_project_with_config(
-        &reopened.project,
+        &project,
         &test_movie_dir,
         &rt_dir,
-        &reopened
-            .workspace
-            .publish
-            .export_options(&reopened.project)
-            .unwrap(),
-        &reopened.workspace.publish.preview_html_config(),
+        &options,
+        &config,
     )
     .unwrap();
     let preview_html = std::fs::read_to_string(test_movie_dir.join("index.html")).unwrap();
@@ -1488,6 +1658,10 @@ fn web_app_dom_profile_persists_across_nflash_save_reopen_and_drives_publish_and
 
     // 5. Switching back to Profile: Default restores byte-identical Canvas output.
     d.open();
+    assert_eq!(
+        d.node("Full").toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
     d.click("Profile, Web App · DOM");
     d.click("Default");
     d.click("OK");
@@ -1551,8 +1725,8 @@ fn t311_publish_settings_single_undo_unchanged_clean_and_session_tab_profile_syn
         "Publish settings confirmation must record at most 1 Undo step"
     );
 
-    // 3. Switching between Canvas and DOM document tabs keeps workspace.publish.profile synchronized.
-    d.editor.workspace.publish.profile = PublishProfilePreset::WebBalanced;
+    // 3. The default profile still infers the legacy shortcut on a DOM document switch.
+    d.editor.workspace.publish.profile = PublishProfilePreset::Default;
     d.editor.workspace.publish.render_mode = neoflash_core::HtmlRenderMode::Canvas;
 
     let mut dom_project = Project::blank();
@@ -1579,6 +1753,21 @@ fn t311_publish_settings_single_undo_unchanged_clean_and_session_tab_profile_syn
         PublishProfilePreset::Default,
         "Canvas tab must clear stale WebAppDom preset on tab switch"
     );
+
+    // 4. Explicit quality presets now work with either mode, even across tabs.
+    d.editor
+        .workspace
+        .publish
+        .apply_profile(PublishProfilePreset::WebBalanced);
+    for (tab, mode) in [(dom_tab, HtmlRenderMode::Dom), (0, HtmlRenderMode::Canvas)] {
+        assert!(d.editor.switch_session_tab(&d.ctx, tab));
+        assert_eq!(d.editor.workspace.publish.render_mode, mode);
+        assert_eq!(
+            d.editor.workspace.publish.profile,
+            PublishProfilePreset::WebBalanced
+        );
+        assert_eq!(d.editor.workspace.publish.options.size, SizeLevel::Balanced);
+    }
 }
 
 #[test]

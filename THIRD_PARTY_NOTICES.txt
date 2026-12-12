@@ -1440,8 +1440,8 @@ h263-rs (Sorenson Spark / ITU-T H.263 video codec, BT.601 YUV and Annex J debloc
 =======================================================================================================
 
 Source: https://github.com/ruffle-rs/h263-rs (pinned commit 8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82)
-Adapted in: crates/neoflash-import/src/swf/video_yuv.rs, crates/neoflash-import/src/swf/video_sorenson.rs,
-            crates/neoflash-import/src/swf/video_sorenson/{tables,bitstream,decode}.rs
+Adapted in: crates/neoflash-core/src/swf_video/video_yuv.rs, crates/neoflash-core/src/swf_video/video_sorenson.rs,
+            crates/neoflash-core/src/swf_video/video_sorenson/{tables,bitstream,decode}.rs
 License selected: MIT (upstream dual-licensed MIT OR Apache-2.0)
 
 Copyright (c) 2018-2021 Michael R. Welsh <mwelsh@gmail.com> and h263-rs contributors
@@ -1476,8 +1476,8 @@ nihav-vp6 (On2 VP6 / VP6-Alpha video codec adapted to safe Rust)
 ================================================================
 
 Source: https://github.com/ruffle-rs/nihav-vp6 (pinned commit b412f20bb62d3e84a022e34a2cdb08f84584a58f)
-Adapted in: crates/neoflash-import/src/swf/video_vp6.rs,
-            crates/neoflash-import/src/swf/video_vp6/{tables,dsp_and_huff,decode}.rs
+Adapted in: crates/neoflash-core/src/swf_video/video_vp6.rs,
+            crates/neoflash-core/src/swf_video/video_vp6/{tables,dsp_and_huff,decode}.rs
 
 Copyright (c) 2021 Kostya Shishkov
 

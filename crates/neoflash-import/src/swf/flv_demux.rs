@@ -11,8 +11,7 @@ use neoflash_core::DecodedImage;
 use super::media::{
     apply_screen_video_packet, is_screen_video_keyframe, is_screen_video_v2_keyframe,
 };
-use super::video_sorenson::SorensonSparkDecoder;
-use super::video_vp6::Vp6StreamDecoder;
+use neoflash_core::swf_video::{SorensonSparkDecoder, Vp6StreamDecoder};
 
 const MAX_FLV_INDEXED_FRAMES: usize = 216_000;
 

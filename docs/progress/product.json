@@ -2474,8 +2474,8 @@
       "category": "web",
       "title": "DOM websites and apps",
       "status": "implemented",
-      "scope": "Opt-in HTML5 DOM publishing mode (`Publish settings ▸ Profile: Web App · DOM`, `HtmlRenderMode::Dom`, `neoflash-export --render-mode dom`, `neoflash-editor --headless export html5 --render-mode dom`) wires `NeoFlashDomLayout` (`web/dom-layout.js`) into `web/runtime.js` across `Full`, `Balanced`, `Compact` and `Shared` size levels on both `file://` and HTTP(S). Static and dynamic text render as semantic selectable DOM nodes, input `TextBox` fields mount real `<input>`/`<textarea>` form controls with live two-way binding back into runtime text/variable state, grapheme-safe selection/replacement syncing, mixed-run IME composition commit/cancel, `useRichTextClipboard`, `TextInteractionMode` and Tab/focus navigation, responsive viewport breakpoints reflow stage containers, custom `<neoflash-stage>` Web Components mount and clean up deterministically once across `Restart` and page unload without listener or node leaks, and unsupported procedural vector/filter/blend subtrees render inside scoped `<canvas>` islands while leaving default `Canvas` output byte-identical when DOM mode is not enabled.",
-      "limitations": "Canvas remains the default rendering mode unless `Web App · DOM` or `--render-mode dom` is explicitly selected. Procedural vector paths, bitmap effects, display filters, soft masks and non-CSS blend modes render inside scoped `<canvas>` islands or report structured diagnostics rather than claiming pure-DOM vector parity.",
+      "scope": "Opt-in HTML5 DOM publishing mode (`Publish settings ▸ HTML5 ▸ Render mode: DOM`, `HtmlRenderMode::Dom`, `neoflash-export --render-mode dom`, `neoflash-editor --headless export html5 --render-mode dom`) wires `NeoFlashDomLayout` (`web/dom-layout.js`) into `web/runtime.js` across `Full`, `Balanced`, `Compact` and `Shared` size levels on both `file://` and HTTP(S). Static and dynamic text render as semantic selectable DOM nodes, input `TextBox` fields mount real `<input>`/`<textarea>` form controls with live two-way binding back into runtime text/variable state, grapheme-safe selection/replacement syncing, mixed-run IME composition commit/cancel, `useRichTextClipboard`, `TextInteractionMode` and Tab/focus navigation, responsive viewport breakpoints reflow stage containers, custom `<neoflash-stage>` Web Components mount and clean up deterministically once across `Restart` and page unload without listener or node leaks, and unsupported procedural vector/filter/blend subtrees render inside scoped `<canvas>` islands while leaving default `Canvas` output byte-identical when DOM mode is not enabled.",
+      "limitations": "Canvas is the default. Choose DOM independently of the size preset. The document stores the renderer, and named profiles can also store the size. Procedural vector paths, bitmap effects, display filters, soft masks and non-CSS blend modes render inside scoped `<canvas>` islands or report structured diagnostics rather than claiming pure-DOM vector parity.",
       "items": [
         {
           "id": "dom-text",
@@ -3441,8 +3441,8 @@
         "docs/IMPORTS.md",
         "crates/neoflash-import/src/swf/player.rs",
         "crates/neoflash-import/src/swf/player/video.rs",
-        "crates/neoflash-import/src/swf/video_sorenson.rs",
-        "crates/neoflash-import/src/swf/video_vp6.rs",
+        "crates/neoflash-core/src/swf_video/video_sorenson.rs",
+        "crates/neoflash-core/src/swf_video/video_vp6.rs",
         "crates/neoflash-import/src/swf/flv_demux.rs",
         "crates/neoflash-import/tests/import_capabilities_and_corpus.rs",
         "crates/neoflash-import/tests/swf_fidelity.rs",

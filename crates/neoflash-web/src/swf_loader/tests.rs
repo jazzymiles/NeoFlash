@@ -56,14 +56,71 @@ fn minimal_place_object2_tag(depth: u16, char_id: u16) -> Vec<u8> {
     make_tag(26, &p)
 }
 
+fn push_string(actions: &mut Vec<u8>, value: &str) {
+    actions.extend_from_slice(&[0x96, (value.len() + 2) as u8, 0, 0]);
+    actions.extend_from_slice(value.as_bytes());
+    actions.push(0);
+}
+
 #[test]
-fn avm1_missing_child_cannot_redirect_a_label_jump_to_the_caller() {
-    fn push_string(actions: &mut Vec<u8>, value: &str) {
-        actions.extend_from_slice(&[0x96, (value.len() + 2) as u8, 0, 0]);
-        actions.extend_from_slice(value.as_bytes());
-        actions.push(0);
+fn avm1_load_movie_preserves_object_targets_tell_target_and_method_bits() {
+    fn call(actions: &mut Vec<u8>, name: &str, count: u8) {
+        actions.extend([0x96, 5, 0, 7, count, 0, 0, 0]);
+        push_string(actions, name);
+        actions.extend([0x3D, 0x17]); // CallFunction, Pop
     }
 
+    let mut actions = Vec::new();
+    push_string(&mut actions, "panel");
+    actions.extend([0x1C, 0x20]); // tellTarget(panel)
+    push_string(&mut actions, "first.swf");
+    push_string(&mut actions, "slot");
+    actions.extend([0x1C, 0x9A, 1, 0, 0x41]); // GetURL2, GET, object target
+    push_string(&mut actions, "POST");
+    push_string(&mut actions, "slot");
+    actions.push(0x1C);
+    push_string(&mut actions, "second.swf");
+    call(&mut actions, "loadMovie", 3);
+    push_string(&mut actions, "slot");
+    actions.push(0x1C);
+    call(&mut actions, "unloadMovie", 1);
+    actions.extend([0x8B, 1, 0, 0]); // SetTarget("") resets tellTarget
+    actions.extend([0x96, 5, 0, 7, 0, 0, 0, 0]);
+    push_string(&mut actions, "third.swf");
+    call(&mut actions, "loadMovieNum", 2);
+    actions.extend([0x96, 5, 0, 7, 0, 0, 0, 0]);
+    call(&mut actions, "unloadMovieNum", 1);
+    actions.push(0);
+
+    let swf = wrap_fws(8, 1, &[make_tag(12, &actions), make_tag(1, &[])]);
+    let bundle = decode_swf_bundle(&swf).unwrap();
+    let code = &bundle.scripts[0].code;
+    let harness = format!(
+        r#"
+"use strict";
+const __nfSwfEnv = null, __nfSwfGet = (o,k) => o?.[k];
+const slot = {{}}, panel = {{slot, loadMovie() {{ throw Error("wrong receiver"); }} }};
+const root = {{panel}};
+const __nfSwfGetURL = (owner,url,target,flags) =>
+  console.log([owner === panel ? 'panel' : owner === root ? 'root' : '?',
+               url,target === slot ? 'object' : target,flags].join(':'));
+(function() {{ {code} }}).call(root);
+"#
+    );
+    assert_eq!(
+        run_swf_test_js(&harness).lines().collect::<Vec<_>>(),
+        [
+            "panel:first.swf:object:65",
+            "panel:second.swf:object:66",
+            "panel::object:64",
+            "root:third.swf:_level0:64",
+            "root::_level0:64",
+        ]
+    );
+}
+
+#[test]
+fn avm1_missing_child_cannot_redirect_a_label_jump_to_the_caller() {
     let mut sprite = vec![7, 0, 2, 0]; // DefineSprite 7, two frames.
     sprite.extend(make_tag(1, &[]));
     sprite.extend(make_tag(43, b"open\0"));
@@ -465,7 +522,10 @@ fn swf_loader_decodes_avm1_define_function2_preload_flags_with_try_and_geturl() 
     assert!(code.contains("__regs[1] = __curThis;"), "{code}");
     assert!(code.contains("__regs[2] = __argsObj;"), "{code}");
     assert!(code.contains("__regs[3] = __superCtor;"), "{code}");
-    assert!(code.contains("__regs[4] = _root;"), "{code}");
+    assert!(
+        code.contains("__regs[4] = __avm1Root(__curThis);"),
+        "{code}"
+    );
     assert!(code.contains("__regs[5] = "), "{code}");
     assert!(code.contains("__regs[6] = __global;"), "{code}");
     assert!(code.contains("__regs[7] = __callArgs[0];"), "{code}");
@@ -765,6 +825,77 @@ fn swf_loader_non_root_only_symbol_class_does_not_attach_child_class_to_root() {
         "unexpected root AVM2 script unit: {:?}",
         bundle.scripts
     );
+}
+
+#[test]
+fn loaded_swf_decodes_short_legacy_video_without_a_publisher_proxy() {
+    // Same RGB, motion and alpha samples as the native SWF player.
+    let spark: &[u8] = [
+        0x00, 0x00, 0x84, 0x00, 0x08, 0x08, 0x15, 0x26, 0xe0, 0xe0, 0xe0, 0xe1, 0x50, 0xb0,
+    ]
+    .as_slice();
+    let vp6: &[u8] = [
+        61, 64, 0, 16, 1, 2, 1, 2, 0, 0, 3, 176, 0, 0, 0, 0, 253, 229, 224, 217, 224, 172, 62, 88,
+        139, 153, 42, 200, 100, 21, 0, 0, 0, 0, 0,
+    ]
+    .as_slice();
+    let delta: &[u8] = [
+        189, 0, 16, 0, 0, 0, 11, 76, 87, 115, 28, 128, 0, 0, 0, 0, 0, 0, 0, 4, 160, 0, 0, 0, 0,
+    ]
+    .as_slice();
+    let alpha: &[u8] = [
+        61, 64, 0, 16, 1, 2, 1, 2, 0, 0, 3, 176, 0, 0, 0, 0, 253, 191, 16, 7, 106, 64, 164, 90,
+        129, 248, 0, 0, 0, 0,
+    ]
+    .as_slice();
+    let rgba = [&[0, 0, vp6.len() as u8], vp6, alpha].concat();
+    let load = |codec: u8, width: u16, packets: &[&[u8]]| {
+        let mut def = vec![1, 0, packets.len() as u8, 0];
+        def.extend_from_slice(&width.to_le_bytes());
+        def.extend_from_slice(&[16, 0, 0, codec]);
+        let mut tags = vec![make_tag(60, &def), minimal_place_object2_tag(1, 1)];
+        for (frame, packet) in packets.iter().enumerate() {
+            tags.push(make_tag(61, &[&[1, 0, frame as u8, 0], *packet].concat()));
+            tags.push(make_tag(1, &[]));
+        }
+        let bundle = decode_swf_bundle(&wrap_fws(8, packets.len() as u16, &tags)).unwrap();
+        bundle.project.validate_published_bundle().unwrap();
+        bundle
+    };
+    for (codec, width, packets, colors) in [
+        (2, 16, vec![spark], vec![[48, 129, 192, 255]]),
+        (
+            4,
+            32,
+            vec![vp6, delta],
+            vec![[206, 206, 206, 255], [55, 55, 55, 255]],
+        ),
+        (5, 32, vec![rgba.as_slice()], vec![[206, 206, 206, 79]]),
+    ] {
+        let bundle = load(codec, width, &packets);
+        assert!(bundle.warnings.is_empty(), "{:?}", bundle.warnings);
+        let pixels: Vec<_> = bundle
+            .project
+            .resources
+            .iter()
+            .filter(|r| r.is_image())
+            .map(|r| {
+                let img = r.decode_image().unwrap();
+                let pos = (4 * img.width as usize + 4) * 4;
+                <[u8; 4]>::try_from(&img.rgba[pos..pos + 4]).unwrap()
+            })
+            .collect();
+        assert_eq!(pixels, colors, "codec {codec}");
+    }
+    for broken in [load(4, 32, &[vp6, &[0]]), load(2, 4096, &[spark; 65])] {
+        assert!(!broken.project.resources.iter().any(|r| r.is_image()));
+        assert!(
+            broken
+                .warnings
+                .iter()
+                .any(|w| w.contains("offline transcoding"))
+        );
+    }
 }
 
 #[test]
