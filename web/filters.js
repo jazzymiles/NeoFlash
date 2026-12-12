@@ -11,6 +11,13 @@
 (function(global){
   'use strict';
   const states=new WeakMap(),token=Symbol('filter'),MIB=1024*1024,shaderCache=new Map();
+  const paths = typeof module !== 'undefined' && module.exports ? require('./path.js') : global.NeoFlashPaths;
+  function filterKeyItem(item) {
+    // Frozen command IDs are unique for this host. Keep every other input in
+    // the key, including paint, bitmap revision, clips and relative geometry.
+    const id = paths?.snapshotPathId?.(item.kind?.commands);
+    return id === undefined ? item : {...item, kind: {...item.kind, commands: id}};
+  }
   const identity=[1,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,0,0,1,0];
   const names={blurX:'blur_x',blurY:'blur_y',hideObject:'hide_object',matrixX:'matrix_x',matrixY:'matrix_y',preserveAlpha:'preserve_alpha',highlightColor:'highlight_color',highlightAlpha:'highlight_alpha',shadowColor:'shadow_color',shadowAlpha:'shadow_alpha',type:'placement',leftExtension:'left_extension',topExtension:'top_extension',rightExtension:'right_extension',bottomExtension:'bottom_extension'};
   function getShaderInspector(){return global.NeoFlashFte3D?.inspectShaderForFilter||(typeof require==='function'?(()=>{try{return require('./as3-fte-3d.js').inspectShaderForFilter;}catch(_){return null;}})():null);}
@@ -129,7 +136,7 @@
   }
   function rectangle(value){if(!value)return null;if(!['left','top','right','bottom'].every(key=>typeof value[key]==='number'&&Number.isFinite(value[key])))throw new RangeError('Filter geometry bounds must be finite.');return value.right>value.left&&value.bottom>value.top?value:null;}
   class Renderer {
-    constructor({player,createCanvas,maxSurfacePixels=4*MIB,maxPoolPixels=8*MIB,maxFramePixels=16*MIB,maxSurfaces=16}={}){
+    constructor({player,createCanvas,maxSurfacePixels=4*MIB,maxPoolPixels=8*MIB,maxFramePixels=16*MIB,maxSurfaces=64}={}){
       if(!player?.filter_rgba||!player?.filter_padding)throw new TypeError('Filters require the shared Rust RGBA kernel.');
       for(const value of [maxSurfacePixels,maxPoolPixels,maxFramePixels,maxSurfaces])if(!Number.isSafeInteger(value)||value<1)throw new RangeError('Filter raster budgets must be positive safe integers.');
       Object.assign(this,{player,maxSurfacePixels,maxPoolPixels,maxFramePixels,maxSurfaces});
@@ -215,7 +222,7 @@
           filters,displacements,operation:node.composite_operation,background:node.opaque_background,cache:node.cache_as_bitmap,bounds:keyBounds,
           entries:node.entries.map((entry,idx)=>entry.group
             ?{group:entry.group.id,version:entry.group.record.version,rel:canTranslateInvariantly&&entry.group.bounds?[snapCoord(entry.group.bounds.left-ax),snapCoord(entry.group.bounds.top-ay)]:null,clips:entryClips[idx]}
-            :{item:canTranslateInvariantly?{...entry.item,transform:shiftTransform(entry.item.transform,ax,ay)}:entry.item,clips:entryClips[idx]})
+            :{item:filterKeyItem(canTranslateInvariantly?{...entry.item,transform:shiftTransform(entry.item.transform,ax,ay)}:entry.item),clips:entryClips[idx]})
         });
         const key=compactCacheKey(rawKey,32768);
         let record=this.records.get(node.id);if(!record||record.key!==key){if(record?.surface)this.discard(record.surface);record={key,version:++this.version,surface:null};this.records.set(node.id,record);}node.record=record;node.filtersJSON=filters;

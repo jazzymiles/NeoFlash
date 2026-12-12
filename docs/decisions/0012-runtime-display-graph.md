@@ -38,6 +38,8 @@ Each draw carries its owning object ref separately from primitive identity. Seve
 
 ## Ownership and integration
 
+The graph remains authoritative across timeline ticks. A linked player may pass its ordered placements directly to the parent for the same synchronization. The HTML5 host can acknowledge a single previous scene to avoid retransmitting identical rows and vector paths. An object ID alone cannot establish equivalence. Masks and script overrides are applied to a separate view, and unknown tokens force a fresh scene.
+
 1. **Core graph/WASM owner:** arena and authored reconciliation, refs, transactional mutations, clocks, Graphics storage, composed snapshots and Rust/WASM bindings. Existing path APIs remain compatibility wrappers where useful.
 2. **Compiler/linkage owner:** Sprite/Shape constructor recognition, a native allocation hook that supplies the runtime proxy before a project constructor runs, AS2 creation calls and explicit symbol linkage resolution. Constructors must run once on the actual receiver.
 3. **Browser facade/events owner:** one proxy per ref, stable Graphics wrapper, parent/children queries without path-prefix assumptions, event routes, bounds, input and semantics. The browser translates operations; it does not own a second display graph.

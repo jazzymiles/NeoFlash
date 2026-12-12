@@ -477,8 +477,16 @@
       let bus=typeof Type?.__nfStreamBus==='function'?Type.__nfStreamBus():null;
       if(!bus||typeof bus.context?.createMediaElementSource!=='function')bus=ensureOwnAudioBus();
       if(!bus||typeof bus.context?.createMediaElementSource!=='function'||typeof bus.context?.createGain!=='function')return false;
-      const ctx=bus.context,dest=ctx.destination;
-      if(unlocked&&ctx.state==='suspended'){try{Promise.resolve(ctx.resume?.()).catch(()=>{});}catch(_){}}
+      const ctx=bus.context,dest=bus.destination||ctx.destination;
+      // The shared destination already applies movie volume. An independent
+      // context and direct media elements need the same factor locally.
+      const movieGain=dest===ctx.destination?(plan.movieGain??1):1;
+      if(unlocked&&!bus.muted){
+        try{
+          if(bus.resume&&(!bus.unlocked||ctx.state==='suspended'))Promise.resolve(bus.resume()).catch(()=>{});
+          else if(ctx.state==='suspended')Promise.resolve(ctx.resume?.()).catch(()=>{});
+        }catch(_){}
+      }
       if(!r.webAudioSource){
         try{
           r.webAudioSource=ctx.createMediaElementSource(mediaEl);
@@ -499,7 +507,7 @@
           r.webAudioPanner=null;
           const splitter=ctx.createChannelSplitter(2),merger=ctx.createChannelMerger(2);
           const gains=[0,1,2,3].map(()=>{const g=ctx.createGain();g.gain.value=0;return g;});
-          r.webAudioGain.gain.value=shouldMute?0:1;
+          r.webAudioGain.gain.value=shouldMute?0:movieGain;
           r.webAudioGain.channelCount=2;r.webAudioGain.channelCountMode='explicit';r.webAudioGain.channelInterpretation='speakers';
           r.webAudioGain.connect(splitter);
           for(const [i,inp,out] of [[0,0,0],[1,1,0],[2,0,1],[3,1,1]]){splitter.connect(gains[i],inp);gains[i].connect(merger,0,out);}
@@ -507,7 +515,7 @@
           r.webAudioMatrixNodes=[splitter,merger,...gains];
           r.webAudioMatrixGains=gains;
         }
-        r.webAudioGain.gain.value=shouldMute?0:1;
+        r.webAudioGain.gain.value=shouldMute?0:movieGain;
         for(let i=0;i<4;i++)r.webAudioMatrixGains[i].gain.value=shouldMute?0:plan.gains[i];
       }else{
         if(r.webAudioMatrixNodes){
@@ -523,7 +531,7 @@
           try{r.webAudioGain.disconnect();}catch(_){}
           r.webAudioGain.connect(dest);
         }
-        r.webAudioGain.gain.value=shouldMute?0:plan.volume;
+        r.webAudioGain.gain.value=shouldMute?0:plan.volume*movieGain;
         if(r.webAudioPanner)r.webAudioPanner.pan.value=plan.pan;
       }
       mediaEl.muted=shouldMute;
@@ -539,12 +547,13 @@
       const targetTf=ancestorStreamTransform(r,Type);
       const plan=typeof Type?.__nfPlan==='function'?Type.__nfPlan(r.soundTransform,targetTf,true):localStreamTransformPlan(r.soundTransform,targetTf);
       r.volume=plan.volume;
-      const shouldMute=!unlocked||muted||r.timelineMuted===true||plan.volume===0||r.receiveState?.audio===false;
+      const volume=Math.max(0,Math.min(1,plan.volume*(plan.movieGain??1)));
+      const shouldMute=!unlocked||muted||r.timelineMuted===true||volume===0||r.receiveState?.audio===false;
       const targetMedia=r.media||r.aviAudio;
       const needsWebAudio=Boolean(targetMedia&&(r.webAudioSource||(!shouldMute&&(plan.is_matrix||Math.abs(plan.pan)>1e-6))));
       if(needsWebAudio&&applyStreamWebAudio(r,targetMedia,plan,shouldMute,Type))return;
-      if(r.media){r.media.muted=shouldMute;r.media.volume=shouldMute?0:Math.max(0,Math.min(1,plan.volume));}
-      if(r.aviAudio){r.aviAudio.muted=shouldMute;r.aviAudio.volume=shouldMute?0:Math.max(0,Math.min(1,plan.volume));}
+      if(r.media){r.media.muted=shouldMute;r.media.volume=shouldMute?0:volume;}
+      if(r.aviAudio){r.aviAudio.muted=shouldMute;r.aviAudio.volume=shouldMute?0:volume;}
     }
     function completeCleanup(operations,errors=[]){
       for(const operation of operations)try{operation();}catch(error){errors.push(error);}

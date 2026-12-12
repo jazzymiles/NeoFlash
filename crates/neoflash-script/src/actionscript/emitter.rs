@@ -925,7 +925,9 @@ impl Emitter<'_> {
                 format!("__nfLegacyStringOperator({op:?}, {left}, {right})")
             }
         } else if !self.as3 && op == "<>" {
-            format!("__nfLegacyStringOperator(\"unequal\", {left}, {right})")
+            // The deprecated inequality operator has the same value/reference
+            // semantics as !=, including two strings and undefined operands.
+            format!("({left} != {right})")
         } else if self.as3 && matches!(op, "+" | "==" | "!=" | "===" | "!==") {
             format!("__nfXMLBinary({op:?}, {left}, {right})")
         } else if !self.as3

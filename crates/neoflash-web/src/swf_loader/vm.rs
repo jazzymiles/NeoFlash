@@ -857,7 +857,31 @@ while (__pc < ",
             0x55 => js.push_str("      { const __obj = __st.pop(); __st.push(null); if (__obj != null && (typeof __obj === 'object' || typeof __obj === 'function')) { const __eks = __nfSwfKeys(__obj); for (let __ei = __eks.length - 1; __ei >= 0; __ei--) __st.push(__eks[__ei]); } }\n"),
             0x69 => js.push_str("      { const __sup = __st.pop(), __sub = __st.pop(); __nfSwfExtends(__sub, __sup); }\n"),
             0x3D => js.push_str("      { const __fnName = String(__st.pop() ?? ''), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); if (__fnName === 'fscommand') { __nfSwfGetURL(__curThis ?? __baseTarget, 'FSCommand:' + String(__args[0] ?? ''), String(__args[1] ?? ''), 0); __st.push(undefined); } else if (__fnName === 'getURL') { __nfSwfGetURL(__curThis ?? __baseTarget, __args[0], __args[1], 0); __st.push(undefined); } else if (__fnName === 'stopAllSounds') { if (__nfLegacy && typeof __nfLegacy.stopAllSounds === 'function') __nfLegacy.stopAllSounds(); __st.push(undefined); } else if (__fnName === 'attachMovie' && __avm1) { __st.push(__avm1.attachMovie(__curTarget ?? __curThis ?? __baseTarget, __args)); } else { const __fn = __fnName === 'stop' ? stop : __fnName === 'play' ? play : __fnName === 'gotoAndStop' ? gotoAndStop : __fnName === 'gotoAndPlay' ? gotoAndPlay : __fnName === 'nextFrame' ? nextFrame : __fnName === 'prevFrame' ? prevFrame : __fnName === 'trace' ? trace : __fnName === 'Number' ? (v => Number(v)) : __fnName === 'String' ? (v => String(v ?? '')) : __fnName === 'Boolean' ? (v => Boolean(v)) : __fnName === 'int' ? (v => Number(v) | 0) : __fnName === 'parseInt' ? parseInt : __fnName === 'parseFloat' ? parseFloat : __fnName === 'isNaN' ? isNaN : __fnName === 'isFinite' ? isFinite : __readVar(__fnName); __st.push((__fn === parseInt || __fn === parseFloat || __fn === isNaN || __fn === isFinite) ? __fn(...__args) : __nfSwfApply(__fn, __curThis ?? __baseTarget, __args)); } }\n"),
-            0x52 => js.push_str("      { const __mRaw = __st.pop(), __obj = __st.pop(), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = []; for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop()); if (__mRaw === undefined || __mRaw === null || __mRaw === '') { __st.push(__nfSwfApply(__obj, __curThis ?? __baseTarget, __args)); } else { const __mStr = String(__mRaw); if (__obj === 'String' && __mStr === 'fromCharCode') { __st.push(String.fromCharCode(...__args.map(__c => Number(__c) & 0xffff))); } else if (__obj === 'Object' && __mStr === 'registerClass') { __st.push(__avm1 ? __avm1.registerClass(__args[0], __args[1]) : false); } else if (__mStr === 'attachMovie' && __avm1) { const __tMc = (typeof __obj === 'string' && !__builtinCtors.has(__obj)) ? __obj : (__obj ?? __curThis ?? __baseTarget); __st.push(__avm1.attachMovie(__tMc, __args)); } else { const __tObj = (typeof __obj === 'string' && !__builtinCtors.has(__obj)) ? __obj : (__obj ?? __curThis ?? __baseTarget); __st.push(__nfSwfCall(__tObj, __mStr, __args)); } } }\n"),
+            // ActionCallMethod consumes an explicit receiver. A missing child
+            // cannot redirect a timeline command to the currently running clip.
+            0x52 => js.push_str(
+                r#"      {
+        const __mRaw = __st.pop(), __obj = __st.pop(), __argc = Math.min(4096, Math.max(0, Number(__st.pop()) | 0)), __args = [];
+        for (let __i = 0; __i < __argc; __i++) __args.push(__st.pop());
+        if (__obj == null) {
+          __st.push(undefined);
+        } else if (__mRaw == null || __mRaw === '') {
+          __st.push(__nfSwfApply(__obj, __curThis ?? __baseTarget, __args));
+        } else {
+          const __mStr = String(__mRaw);
+          if (__obj === 'String' && __mStr === 'fromCharCode') {
+            __st.push(String.fromCharCode(...__args.map(__c => Number(__c) & 0xffff)));
+          } else if (__obj === 'Object' && __mStr === 'registerClass') {
+            __st.push(__avm1 ? __avm1.registerClass(__args[0], __args[1]) : false);
+          } else if (__mStr === 'attachMovie' && __avm1) {
+            __st.push(__avm1.attachMovie(__obj, __args));
+          } else {
+            __st.push(__nfSwfCall(__obj, __mStr, __args));
+          }
+        }
+      }
+"#,
+            ),
             0x9B | 0x8E => {
                 emit_avm1_define_function(ctx, &mut js, inst, in_fn, depth);
             }

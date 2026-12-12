@@ -338,6 +338,196 @@ test('NeoFlashAudio timeline honors in_point and out_point trim windows and loop
   audio.dispose();
 });
 
+test('NeoFlashAudio shares only original embedded AS2 attachments, including pending decodes', async () => {
+  const events=require('../events.js'),binary=require('../byte-array.js').create();
+  const resource={id:'music',path:'music.wav',media_type:'audio/wav',data_base64:'AQ=='};
+  const net=require('../net.js').create({events,binary,resources:[resource]});
+  const pending=[],sources=[],calls=[];
+  const node=()=>({gain:{value:1},pan:{value:0},connect(){},disconnect(){}});
+  const context={
+    state:'running',sampleRate:44100,currentTime:0,destination:node(),close(){return Promise.resolve();},
+    createGain:node,createStereoPanner:node,
+    createBufferSource(){
+      const source={...node(),start(){},stop(){},connect(gain){this.gainNode=gain;}};
+      sources.push(source);return source;
+    },
+    decodeAudioData(bytes){
+      return new Promise((resolve,reject)=>pending.push({first:new Uint8Array(bytes)[0],resolve,reject}));
+    },
+  };
+  const audio=require('../audio.js').create({
+    events,binary,net,resources:[resource],maxDecodedBytes:96,
+    player:{as2_sound_resource:id=>JSON.stringify(id==='music'?resource.path:null)},
+    wasm:{as2_sound_metadata:bytes=>JSON.stringify({warnings:[],snapshots:[{track:bytes[0]}]})},
+    formats:{inspect:()=>({decodedBytes:64})},createContext:()=>context,isUserGesture:()=>true,
+  });
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const buffer={duration:1,length:8,numberOfChannels:1,sampleRate:44100,getChannelData:()=>new Float32Array(8)};
+  const sound=name=>{
+    const item=new audio.LegacySound({});
+    item.onID3=()=>calls.push([name,'id3',item.id3.track]);
+    item.onLoad=ok=>calls.push([name,ok]);
+    return item;
+  };
+  try{
+    await audio.resumeFromGesture();
+    const first=sound('first'),second=sound('second');
+    first.attachSound('music');second.attachSound('music');
+    second.setVolume(50);first.start();second.start();
+    await flush();
+    assert.equal(pending.length,1);
+    assert.equal(audio.status().decodedBytes,64,'concurrent listeners reserve once');
+    assert.equal(audio.status().pending,2);
+    first.attachSound('missing');
+    pending.shift().resolve(buffer);await flush();
+    assert.deepEqual(calls,[['second','id3',1],['second',true]],'cancelling the first waiter leaves the second live');
+    assert.equal(audio.status().decodedBytes,32);
+    assert.equal(audio.status().active,1);
+    const third=sound('third');
+    third.attachSound('music');third.start();
+    assert.equal(third.duration,0,'cache hit remains asynchronous');
+    await flush();
+    assert.deepEqual(calls.slice(-2),[['third','id3',1],['third',true]]);
+    assert.notEqual(third.id3,second.id3);
+    assert.equal(third.duration,1000);assert.equal(third.getBytesLoaded(),1);assert.equal(third.getBytesTotal(),1);
+    assert.equal(pending.length,0);
+    assert.equal(audio.status().decodedBytes,32);
+    assert.deepEqual(sources.map(source=>source.gainNode.gain.value),[0.5,1],'channels keep separate transforms');
+
+    const movie=new audio.LegacySound(undefined),master=audio.SoundTransform.__nfStreamBus().destination.gain;
+    movie.attachSound('music');movie.setVolume(0);await flush();
+    assert.equal(master.value,0,'an untargeted attached sound silences existing channels');
+    const next=new audio.LegacySound();
+    next.attachSound('music');next.start();await flush();
+    assert.equal(next.getVolume(),0,'movie volume survives creation of new sounds');
+    assert.equal(sources.at(-1).gainNode.gain.value,0,'a silent untargeted source connects at zero');
+    assert.equal(second.getVolume(),50,'the clip retains its own level');
+    next.setVolume(50);
+    assert.equal(movie.getVolume(),50);
+    assert.equal(master.value*sources[0].gainNode.gain.value,0.25);
+    assert.equal(master.value*sources.at(-1).gainNode.gain.value,0.5,'movie volume is applied once');
+    await audio.setMuted(true);movie.setVolume(25);
+    assert.equal(master.value,0,'script changes cannot override host mute');
+    await audio.setMuted(false);
+    assert.equal(master.value,0.25,'host unmute restores the script volume');
+    movie.attachSound('missing');next.attachSound('missing');
+    second.attachSound('missing');
+    third.attachSound('music');await flush();
+    assert.equal(pending.length,0,'a single owner can reattach the same linkage');
+    assert.equal(audio.status().decodedBytes,32);
+
+    second.loadSound('music.wav');await flush();
+    assert.equal(pending.length,1,'loadSound never joins an attached resource');
+    pending.shift().resolve(buffer);await flush();
+    assert.equal(audio.status().decodedBytes,64);
+    second.attachSound('missing');
+    const child={...resource,id:'child',path:'child/music.wav',data_base64:'Ag=='};
+    net.registerResources([child]);audio.registerResources([child]);
+    net.withResourcePrefix('child/',()=>second.attachSound('music'));await flush();
+    assert.equal(pending[0].first,2,'a child can shadow an original path with different bytes of the same size');
+    pending.shift().resolve(buffer);await flush();
+    assert.equal(second.id3.track,2);
+    audio.unregisterResources(['child']);net.unregisterResources([child.path]);
+    second.attachSound('missing');third.attachSound('missing');
+    assert.equal(audio.status().decodedBytes,0,'last release retires the shared allocation');
+
+    first.attachSound('music');second.attachSound('music');await flush();
+    pending.shift().reject(new Error('decode failure'));await flush();
+    assert.deepEqual(calls.slice(-2),[['first',false],['second',false]]);
+    assert.equal(audio.status().decodedBytes,0);
+    first.attachSound('music');second.attachSound('music');await flush();
+    const retired=pending.shift(),before=calls.length;
+    audio.reset();
+    assert.equal(audio.status().decodedBytes,64,'Restart retains one outstanding native reservation');
+    const fresh=sound('fresh');
+    assert.equal(new audio.LegacySound().getVolume(),100,'Restart clears movie volume');
+    fresh.attachSound('music');await flush();
+    assert.deepEqual(calls.slice(before),[['fresh',false]],'new playback respects the pre-Restart reservation');
+    retired.resolve(buffer);await flush();
+    assert.equal(audio.status().decodedBytes,0);
+    fresh.attachSound('music');await flush();pending.shift().resolve(buffer);await flush();
+    assert.deepEqual(calls.slice(before),[['fresh',false],['fresh','id3',1],['fresh',true]]);
+  }finally{audio.dispose();net.dispose();}
+  assert.equal(audio.status().decodedBytes,0);
+});
+
+test('NeoFlashAudio reclaims discarded AS2 sounds without losing live or stopped script handles', () => {
+  // Use real collection in an isolated process so a hidden strong reference
+  // from a MovieClip, native channel or attachment is a regression here.
+  async function checkCollection(){
+    const assert=require('node:assert/strict');
+    const events=require('../events.js'),binary=require('../byte-array.js').create();
+    const resources=['menu','click'].map((id,i)=>({id,path:id+'.wav',media_type:'audio/wav',data_base64:i?'Ag==':'AQ=='}));
+    const net=require('../net.js').create({events,binary,resources});
+    const target={},sources=[];
+    let decodes=0,ended=0;
+    const node=()=>({gain:{value:1},pan:{value:0},connect(){},disconnect(){}});
+    const context={
+      state:'running',sampleRate:44100,currentTime:0,destination:node(),close(){return Promise.resolve();},
+      createGain:node,createStereoPanner:node,
+      createBufferSource(){
+        const source={...node(),start(){},stop(){}};
+        sources.push(source);return source;
+      },
+      async decodeAudioData(){decodes++;return {duration:1,length:8,numberOfChannels:1};},
+    };
+    const audio=require('../audio.js').create({
+      events,binary,net,resources,maxSounds:2,maxDecodedBytes:64,
+      player:{as2_sound_resource:id=>JSON.stringify(id+'.wav')},
+      formats:{inspect:()=>({decodedBytes:32})},createContext:()=>context,isUserGesture:()=>true,
+    });
+    const turn=()=>new Promise(resolve=>setImmediate(resolve));
+    const collect=async ref=>{
+      for(let i=0;i<12;i++){
+        await turn();global.gc();
+        if(!ref.deref())return;
+      }
+      assert.fail('an idle AS2 Sound is still strongly reachable from the audio host');
+    };
+    function temporary(id,external=false){
+      const sound=new audio.LegacySound(target);
+      sound.onSoundComplete=()=>ended++;
+      if(external)sound.loadSound(id+'.wav');else sound.attachSound(id);
+      sound.start();
+      return new WeakRef(sound);
+    }
+    try{
+      await audio.resumeFromGesture();
+      const kept=new audio.LegacySound(target);
+      kept.attachSound('menu');kept.setVolume(35);kept.start();
+      await turn();kept.stop();
+      const first=temporary('menu');
+      await turn();global.gc();
+      assert.ok(first.deref(),'playing channels retain their callback recipient');
+      assert.throws(()=>new audio.LegacySound(target),/at most 2 Sound objects/);
+      sources.at(-1).onended();
+      assert.equal(ended,1);
+      await collect(first);
+      const different=temporary('click'); // creation must reclaim the dead slot even without status()
+      await turn();
+      assert.equal(audio.status().decodedBytes,64);
+      audio.stopAllChannels();
+      await collect(different);
+      assert.equal(audio.status().decodedBytes,32,'only the retained menu allocation remains');
+      const external=temporary('click',true);
+      await turn();kept.stop();
+      assert.equal(audio.status().active,0,'targeted stop still finds live peers');
+      await collect(external);
+      assert.equal(audio.status().decodedBytes,32,'collected loadSound releases its private reservation');
+      assert.equal(audio.status().loaded,1);
+      assert.equal(kept.duration,1000);assert.equal(kept.getVolume(),35);
+      kept.start();
+      assert.equal(audio.status().active,1);
+      assert.equal(decodes,3,'replaying a stopped Sound keeps its decoded buffer');
+      assert.equal(ended,1,'manual stops do not synthesize completion callbacks');
+    }finally{audio.dispose();net.dispose();}
+    assert.equal(audio.status().decodedBytes,0);
+  }
+  require('node:child_process').execFileSync(process.execPath,['--expose-gc','-e',
+    '('+checkCollection.toString()+')().catch(error=>{console.error(error);process.exitCode=1;})',
+  ],{cwd:__dirname});
+});
+
 test('NeoFlashAudio timeline releases failed PCM reservations and retires replaced or restarted decodes', async () => {
   const pending=[],errors=[],sources=[];
   let failState=false,closed=0;
@@ -1093,7 +1283,12 @@ test('AS2 showRedrawRegions renders and clears Canvas/DOM dirty outlines and Con
   let loopFlag = true;
   let qualityVal = 'HIGH';
   let zoomCalls = [];
+  const stageDiagnostics = [];
   const stageMod = NeoFlashAS2Stage.create({
+    document: {fullscreenEnabled: true},
+    viewport: {requestFullscreen: async () => { throw new TypeError('not granted'); }},
+    onError: error => assert.fail(error.message),
+    onDiagnostic: error => stageDiagnostics.push(error.message),
     wasm,
     width: 400,
     height: 300,
@@ -1111,6 +1306,10 @@ test('AS2 showRedrawRegions renders and clears Canvas/DOM dirty outlines and Con
     toggleLoop: () => { loopFlag = !loopFlag; return loopFlag; },
     onZoom: (dir, scale) => zoomCalls.push([dir, scale]),
   });
+  stageMod.Stage.displayState = 'fullScreen';
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(stageDiagnostics[0], /Fullscreen request was rejected.*not granted/);
+  assert.equal(stageMod.Stage.displayState, 'normal');
   const cm = new stageMod.ContextMenu();
   const allEight = ['save', 'zoom', 'quality', 'play', 'loop', 'rewind', 'forward_back', 'print'];
   for (const key of allEight) {

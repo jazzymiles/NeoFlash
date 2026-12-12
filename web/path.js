@@ -2,6 +2,19 @@
 (function (global) {
   'use strict';
 
+  // Only JSON command arrays taken into the display bridge are immutable.
+  // Ordinary caller-owned arrays may be edited in place between cache reads.
+  const snapshotPaths = new WeakMap();
+  let nextPathId = 1;
+  function freezeSnapshotPath(commands) {
+    for (const command of commands) Object.freeze(command);
+    Object.freeze(commands);
+    if (!snapshotPaths.has(commands) && Number.isSafeInteger(nextPathId)) {
+      snapshotPaths.set(commands, nextPathId++);
+    }
+  }
+  const snapshotPathId = commands => snapshotPaths.get(commands);
+
   function createPath(commands) {
     const path = new Path2D();
     for (const command of commands) {
@@ -23,15 +36,21 @@
         throw new Error('Path cache budgets must be non-negative safe integers.');
       }
       this.paths = new Map();
+      this.immutable = new WeakMap();
       this.keyBytes = 0;
       this.maxKeyBytes = maxKeyBytes;
       this.maxEntries = maxEntries;
       this.pathFactory = pathFactory;
     }
     get(commands) {
+      const known = this.immutable.get(commands);
+      if (known?.path) return known.path;
       const key = JSON.stringify(commands);
       const cached = this.paths.get(key);
-      if (cached) return cached.path;
+      if (cached) {
+        if (snapshotPaths.has(commands)) this.immutable.set(commands, cached);
+        return cached.path;
+      }
       const path = this.pathFactory(commands);
       // Count UTF-16 bytes conservatively. Native Path2D allocation is browser-dependent;
       // bounding geometry keys plus entry count also bounds the retained input complexity.
@@ -39,10 +58,14 @@
       if (keyBytes > this.maxKeyBytes || this.maxEntries <= 0) return path;
       while (this.paths.size >= this.maxEntries || this.keyBytes + keyBytes > this.maxKeyBytes) {
         const oldestKey = this.paths.keys().next().value;
-        this.keyBytes -= this.paths.get(oldestKey).keyBytes;
+        const oldest = this.paths.get(oldestKey);
+        this.keyBytes -= oldest.keyBytes;
+        oldest.path = null; // Release native geometry even if a command array is still live.
         this.paths.delete(oldestKey);
       }
-      this.paths.set(key, { path, keyBytes });
+      const record = { path, keyBytes };
+      this.paths.set(key, record);
+      if (snapshotPaths.has(commands)) this.immutable.set(commands, record);
       this.keyBytes += keyBytes;
       return path;
     }
@@ -733,7 +756,7 @@
     }
   }
 
-  const api = { createPath, PathCache, contains, paintVisible, paintAlpha, visibleBounds, GradientRenderer, clipTable, clipsContain, ClipRenderer };
+  const api = { createPath, PathCache, freezeSnapshotPath, snapshotPathId, contains, paintVisible, paintAlpha, visibleBounds, GradientRenderer, clipTable, clipsContain, ClipRenderer };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else global.NeoFlashPaths = api;
 })(globalThis);

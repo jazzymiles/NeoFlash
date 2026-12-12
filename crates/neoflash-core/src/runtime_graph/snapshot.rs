@@ -1,6 +1,8 @@
 //! Runtime display snapshot assembly, camera layer projection, draw emission, and post-processing.
 use super::*;
+use std::borrow::Cow;
 
+#[derive(Default)]
 struct SnapshotEvalInputs {
     authored: HashMap<ObjectRef, DisplayNode>,
     layer_masks: Vec<crate::authored_layers::RuntimeLayerMask>,
@@ -25,8 +27,8 @@ struct SnapshotDrawContext<'a> {
     display: &'a DisplayNode,
     source_path: Option<&'a [Id]>,
     concatenated_color_transform: ColorTransform,
-    items: &'a HashMap<ObjectRef, DrawItem>,
-    promoted_symbol_draws: &'a HashMap<ObjectRef, Vec<DrawItem>>,
+    source: Option<Cow<'a, DrawItem>>,
+    promoted_symbol_draws: Option<Vec<DrawItem>>,
     video: Option<&'a VideoState>,
     text: Option<&'a TextFieldState>,
     bitmap: Option<&'a PixelDescriptor>,
@@ -212,52 +214,67 @@ impl Player {
         }
     }
 
+    fn collect_snapshot_scope(
+        &self,
+        project: &Project,
+        player: &Player,
+        namespace: Option<&ObjectRef>,
+        inputs: &mut SnapshotEvalInputs,
+    ) {
+        let scene = player.authored_snapshot(project);
+        let resolve = |path: &[Id]| match namespace {
+            Some(namespace) => self.graph.linked_ref(namespace, path),
+            None => self.object_ref(path),
+        };
+        if scene.has_camera {
+            self.collect_eval_camera_layers(
+                project,
+                &scene.nodes,
+                &mut inputs.camera_by_ref,
+                resolve,
+            );
+        }
+        if !scene.masks.is_empty() {
+            let scope = namespace.map_or_else(|| "root".to_owned(), |id| format!("{id:?}"));
+            inputs
+                .layer_masks
+                .extend(scene.masks.iter().map(|plan| plan.resolve(&scope, resolve)));
+        }
+        inputs.items.reserve(scene.items.len());
+        for item in scene.items {
+            if let Some(reference) = resolve(&item.instance_path) {
+                inputs.items.insert(reference, item);
+            }
+        }
+        inputs.authored.reserve(scene.nodes.len());
+        for mut node in scene.nodes {
+            let Some(reference) = resolve(&node.path) else {
+                continue;
+            };
+            if node.symbol_kind == Some(SymbolKind::Button)
+                && let Some(symbol_id) = &node.symbol_id
+            {
+                inputs
+                    .button_symbols
+                    .insert(reference.clone(), symbol_id.clone());
+            }
+            if let Some(accessibility) = node.accessibility.take() {
+                inputs.metadata.insert(reference.clone(), accessibility);
+            }
+            let Some(display) = player.display_node_from_evaluation(project, node) else {
+                continue;
+            };
+            if namespace.is_some() && display.path.is_empty() {
+                inputs.linked_roots.insert(reference, display);
+            } else {
+                inputs.authored.insert(reference, display);
+            }
+        }
+    }
+
     fn collect_snapshot_eval_inputs(&self, project: &Project) -> SnapshotEvalInputs {
-        let base = self.authored_snapshot(project);
-        let mut authored: HashMap<_, _> = self
-            .display_nodes_from_evaluation(project, &base)
-            .into_iter()
-            .filter_map(|node| self.object_ref(&node.path).map(|id| (id, node)))
-            .collect();
-        let mut layer_masks: Vec<_> = base
-            .masks
-            .iter()
-            .map(|plan| plan.resolve("root", |path| self.object_ref(path)))
-            .collect();
-        let mut items: HashMap<_, _> = base
-            .items
-            .into_iter()
-            .filter_map(|item| self.object_ref(&item.instance_path).map(|id| (id, item)))
-            .collect();
-        let mut button_symbols: HashMap<_, _> = base
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                let symbol = node.symbol_id.as_ref().and_then(|id| project.symbol(id))?;
-                (node.symbol_kind.unwrap_or(symbol.kind) == SymbolKind::Button)
-                    .then(|| {
-                        self.object_ref(&node.path)
-                            .map(|id| (id, symbol.id.clone()))
-                    })
-                    .flatten()
-            })
-            .collect();
-        let mut camera_by_ref: HashMap<ObjectRef, ([f64; 6], ColorTransform)> = HashMap::new();
-        self.collect_eval_camera_layers(project, &base.nodes, &mut camera_by_ref, |path| {
-            self.object_ref(path)
-        });
-        let mut metadata: HashMap<_, _> = base
-            .nodes
-            .into_iter()
-            .filter_map(|node| {
-                node.accessibility.and_then(|accessibility| {
-                    self.object_ref(&node.path).map(|id| (id, accessibility))
-                })
-            })
-            .collect();
-        let mut linked_roots = HashMap::new();
-        let mut promoted_symbol_draws: HashMap<ObjectRef, Vec<DrawItem<ElementKind>>> =
-            HashMap::new();
+        let mut inputs = SnapshotEvalInputs::default();
+        self.collect_snapshot_scope(project, self, None, &mut inputs);
         for (reference, state) in &self.graph.promoted_symbols {
             if !self.graph.namespaces.contains_key(reference) {
                 let eval = crate::evaluate::snapshot(
@@ -277,58 +294,19 @@ impl Player {
                             .iter()
                             .find_map(|(p, ov)| (p.as_slice() == sub_path).then(|| ov.clone()))
                     },
+                    crate::evaluate::EvaluationPurpose::RuntimeGraph,
                 );
                 if !eval.items.is_empty() {
-                    promoted_symbol_draws.insert(reference.clone(), eval.items);
+                    inputs
+                        .promoted_symbol_draws
+                        .insert(reference.clone(), eval.items);
                 }
             }
         }
         for (namespace, scope) in &self.graph.namespaces {
-            let source = scope.player.authored_snapshot(project);
-            for node in scope.player.display_nodes_from_evaluation(project, &source) {
-                if node.path.is_empty() {
-                    linked_roots.insert(namespace.clone(), node);
-                } else if let Some(reference) = self.graph.linked_ref(namespace, &node.path) {
-                    authored.insert(reference, node);
-                }
-            }
-            layer_masks.extend(source.masks.iter().map(|plan| {
-                plan.resolve(&format!("{:?}", namespace), |path| {
-                    self.graph.linked_ref(namespace, path)
-                })
-            }));
-            for item in source.items {
-                if let Some(reference) = self.graph.linked_ref(namespace, &item.instance_path) {
-                    items.insert(reference, item);
-                }
-            }
-            self.collect_eval_camera_layers(project, &source.nodes, &mut camera_by_ref, |path| {
-                self.graph.linked_ref(namespace, path)
-            });
-            for node in source.nodes {
-                if let Some(symbol) = node.symbol_id.as_ref().and_then(|id| project.symbol(id))
-                    && node.symbol_kind.unwrap_or(symbol.kind) == SymbolKind::Button
-                    && let Some(reference) = self.graph.linked_ref(namespace, &node.path)
-                {
-                    button_symbols.insert(reference, symbol.id.clone());
-                }
-                if let Some(accessibility) = node.accessibility
-                    && let Some(reference) = self.graph.linked_ref(namespace, &node.path)
-                {
-                    metadata.insert(reference, accessibility);
-                }
-            }
+            self.collect_snapshot_scope(project, &scope.player, Some(namespace), &mut inputs);
         }
-        SnapshotEvalInputs {
-            authored,
-            layer_masks,
-            items,
-            button_symbols,
-            camera_by_ref,
-            metadata,
-            linked_roots,
-            promoted_symbol_draws,
-        }
+        inputs
     }
 
     fn snapshot_traversal_roots(
@@ -366,11 +344,11 @@ impl Player {
     fn resolve_snapshot_display_node(
         &self,
         reference: &ObjectRef,
-        authored: &HashMap<ObjectRef, DisplayNode>,
+        authored: &mut HashMap<ObjectRef, DisplayNode>,
         linked_roots: &HashMap<ObjectRef, DisplayNode>,
     ) -> Option<ResolvedSnapshotNode> {
         let (mut display, authored_path, namespace_ref, source_path, graphics) =
-            if let Some(node) = authored.get(reference) {
+            if let Some(mut node) = authored.remove(reference) {
                 let linked = linked_roots.get(reference);
                 let namespace = if linked.is_some() {
                     Some(reference.clone())
@@ -380,32 +358,24 @@ impl Player {
                         .get(reference)
                         .map(|address| address.namespace.clone())
                 };
-                let mut merged = node.clone();
                 if let Some(meta) = self.graph.as2_promoted.get(reference) {
-                    merged.visible = meta.visible;
-                    merged.name = meta.name.clone();
+                    node.visible = meta.visible;
+                    node.name = meta.name.clone();
                 }
                 if let Some(source) = linked {
-                    merged.frame = source.frame;
-                    merged.total_frames = source.total_frames;
-                    merged.symbol_id = source.symbol_id.clone();
-                    merged.independent = source.owner == "movie_clip";
+                    node.frame = source.frame;
+                    node.total_frames = source.total_frames;
+                    node.symbol_id = source.symbol_id.clone();
+                    node.independent = source.owner == "movie_clip";
                 }
-                (
-                    merged,
-                    if self.graph.linked_paths.contains_key(reference) {
-                        None
-                    } else {
-                        Some(node.path.clone())
-                    },
-                    namespace,
-                    if linked.is_some() {
-                        Some(vec![])
-                    } else {
-                        Some(node.path.clone())
-                    },
-                    vec![],
-                )
+                let authored_path =
+                    (!self.graph.linked_paths.contains_key(reference)).then(|| node.path.clone());
+                let source_path = if linked.is_some() {
+                    vec![]
+                } else {
+                    node.path.clone()
+                };
+                (node, authored_path, namespace, Some(source_path), vec![])
             } else {
                 let node = self.graph.dynamic.get(reference)?;
                 let owner = match node.kind {
@@ -528,7 +498,7 @@ impl Player {
 
     fn emit_snapshot_node_draws(
         &self,
-        ctx: &SnapshotDrawContext<'_>,
+        ctx: SnapshotDrawContext<'_>,
         draws: &mut Vec<RuntimeDrawItem>,
     ) {
         let reference = ctx.reference;
@@ -538,39 +508,13 @@ impl Player {
             ctx.source_path
                 .map_or_else(Vec::new, |slice| slice.to_vec())
         };
-        let item_layer_id = || {
-            ctx.items
-                .get(reference)
-                .map_or_else(String::new, |item| item.layer_id.clone())
+        // Media replacements read the original layer and element IDs even if
+        // this placement also emits a regular draw.
+        let media = match &ctx.source {
+            Some(Cow::Borrowed(source)) => Some(*source),
+            _ => None,
         };
-
-        if let Some(source) = ctx.items.get(reference) {
-            let mut item = source.clone().map_kind(RuntimeDrawKind::Element);
-            item.transform = display.world;
-            item.alpha = 1.;
-            item.color_transform = ColorTransform::default();
-            if let RuntimeDrawKind::Element(kind) = &mut item.kind {
-                concatenated_color_transform.transform_kind(kind);
-                if let Some(mesh) = &mut item.mesh_fill {
-                    for patch in &mut mesh.patches {
-                        for col in &mut patch.colors {
-                            *col = concatenated_color_transform.apply(*col);
-                        }
-                    }
-                    for tri in &mut mesh.triangles {
-                        for col in &mut tri.colors {
-                            *col = concatenated_color_transform.apply(*col);
-                        }
-                    }
-                }
-                if let Some(paint) = &item.bitmap_fill
-                    && let Some(painted) =
-                        self.graph
-                            .authored_bitmap_shape(kind, paint, concatenated_color_transform)
-                {
-                    item.kind = painted;
-                }
-            }
+        if let Some(source) = ctx.source {
             if !matches!(
                 source.kind,
                 ElementKind::Bitmap { .. }
@@ -578,6 +522,34 @@ impl Player {
                     | ElementKind::Text { .. }
                     | ElementKind::TextBox { .. }
             ) {
+                let mut item = source.into_owned().map_kind(RuntimeDrawKind::Element);
+                item.transform = display.world;
+                item.alpha = 1.;
+                item.color_transform = ColorTransform::default();
+                if let RuntimeDrawKind::Element(kind) = &mut item.kind {
+                    concatenated_color_transform.transform_kind(kind);
+                    if let Some(mesh) = &mut item.mesh_fill {
+                        for patch in &mut mesh.patches {
+                            for col in &mut patch.colors {
+                                *col = concatenated_color_transform.apply(*col);
+                            }
+                        }
+                        for tri in &mut mesh.triangles {
+                            for col in &mut tri.colors {
+                                *col = concatenated_color_transform.apply(*col);
+                            }
+                        }
+                    }
+                    if let Some(paint) = &item.bitmap_fill
+                        && let Some(painted) = self.graph.authored_bitmap_shape(
+                            kind,
+                            paint,
+                            concatenated_color_transform,
+                        )
+                    {
+                        item.kind = painted;
+                    }
+                }
                 draws.push(RuntimeDrawItem {
                     item,
                     owner_ref: reference.clone(),
@@ -620,6 +592,7 @@ impl Player {
                 },
             });
         }
+        let item_layer_id = || media.map_or_else(String::new, |item| item.layer_id.clone());
         if let Some(video) = ctx.video {
             draws.push(RuntimeDrawItem {
                 owner_ref: reference.clone(),
@@ -687,7 +660,7 @@ impl Player {
                 filter_id: None,
                 procedural_graphics: false,
                 item: DrawItem {
-                    element_id: ctx.items.get(reference).map_or_else(
+                    element_id: media.map_or_else(
                         || format!("runtime-{}-text", reference.id),
                         |item| item.element_id.clone(),
                     ),
@@ -715,7 +688,7 @@ impl Player {
                 filter_id: None,
                 procedural_graphics: false,
                 item: DrawItem {
-                    element_id: ctx.items.get(reference).map_or_else(
+                    element_id: media.map_or_else(
                         || format!("runtime-{}-bitmap", reference.id),
                         |item| item.element_id.clone(),
                     ),
@@ -770,8 +743,8 @@ impl Player {
                 },
             });
         }
-        if let Some(sym_items) = ctx.promoted_symbol_draws.get(reference) {
-            for (index, source_item) in sym_items.iter().enumerate() {
+        if let Some(sym_items) = ctx.promoted_symbol_draws {
+            for (index, source_item) in sym_items.into_iter().enumerate() {
                 if matches!(
                     source_item.kind,
                     ElementKind::Bitmap { .. }
@@ -785,9 +758,9 @@ impl Player {
                     .color_transform
                     .with_alpha(source_item.alpha)
                     .then(concatenated_color_transform);
-                let mut item = source_item.clone().map_kind(RuntimeDrawKind::Element);
+                let mut item = source_item.map_kind(RuntimeDrawKind::Element);
                 item.element_id = format!("runtime-{}-sym-{index}", reference.id);
-                item.transform = affine_multiply(display.world, source_item.transform);
+                item.transform = affine_multiply(display.world, item.transform);
                 item.alpha = 1.;
                 item.color_transform = ColorTransform::default();
                 if let RuntimeDrawKind::Element(kind) = &mut item.kind {
@@ -912,6 +885,9 @@ impl Player {
         crate::mask_composition::factor_alpha_clip_groups(&mut result.clips);
         self.graph.apply_filters(result);
         crate::authored_layers::isolate_runtime_alpha_layers(result, layer_masks);
+        if result.semantics.is_empty() {
+            return;
+        }
         // Eligibility follows final descendant paint alpha. A signed parent
         // transform may hide 0..255 itself while a child's unclamped transform
         // produces a visible concatenation, so never prune whole subtrees early.
@@ -947,10 +923,23 @@ impl Player {
         project: &Project,
         capture: Option<(&ObjectRef, [f64; 6], ColorTransform)>,
     ) -> RuntimeSnapshot {
-        let inputs = self.collect_snapshot_eval_inputs(project);
+        let mut inputs = self.collect_snapshot_eval_inputs(project);
         let mut result = RuntimeSnapshot::default();
+        if capture.is_none() {
+            result
+                .objects
+                .reserve(inputs.authored.len() + self.graph.dynamic.len());
+            result.draws.reserve(inputs.items.len());
+        }
         let root = self.object_ref(&[]);
         let roots = self.snapshot_traversal_roots(capture);
+        // An explicit hitTestState can reference artwork already visited by the
+        // painter. Otherwise each source has a single owner and can be moved.
+        let preserve_hit_sources = self
+            .graph
+            .button_states
+            .values()
+            .any(|state| matches!(state.slots[3], Some(Some(_))));
         let mut pending: Vec<_> = roots
             .into_iter()
             .rev()
@@ -980,7 +969,7 @@ impl Player {
         {
             let Some(resolved) = self.resolve_snapshot_display_node(
                 &reference,
-                &inputs.authored,
+                &mut inputs.authored,
                 &inputs.linked_roots,
             ) else {
                 continue;
@@ -1073,13 +1062,21 @@ impl Player {
             let children = self.graph.children(&reference);
             if on_stage && display.effective_visible {
                 self.emit_snapshot_node_draws(
-                    &SnapshotDrawContext {
+                    SnapshotDrawContext {
                         reference: &reference,
                         display: &display,
                         source_path: resolved.source_path.as_deref(),
                         concatenated_color_transform,
-                        items: &inputs.items,
-                        promoted_symbol_draws: &inputs.promoted_symbol_draws,
+                        source: if preserve_hit_sources
+                            || bitmap.is_some()
+                            || video.is_some()
+                            || text.is_some()
+                        {
+                            inputs.items.get(&reference).map(Cow::Borrowed)
+                        } else {
+                            inputs.items.remove(&reference).map(Cow::Owned)
+                        },
+                        promoted_symbol_draws: inputs.promoted_symbol_draws.remove(&reference),
                         video: video.as_ref(),
                         text: text.as_ref(),
                         bitmap: bitmap.as_ref(),

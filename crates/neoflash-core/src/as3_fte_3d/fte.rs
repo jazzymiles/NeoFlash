@@ -316,7 +316,7 @@ pub struct FteMirrorRegionOut {
     pub bounds: [f64; 4],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FteDrawRunOut {
     pub x: f64,
     pub y: f64,

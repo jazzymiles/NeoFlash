@@ -978,15 +978,20 @@
           : ((Number.isInteger(accTab) && accTab > 0)
             ? accTab
             : undefined);
-        const [bx, by, bw, bh] = elementStageBounds(element);
-        const rtx = Number(safeGet(runtimeTarget, 'x'));
-        const rty = Number(safeGet(runtimeTarget, 'y'));
-        const rtw = Number(safeGet(runtimeTarget, 'width'));
-        const rth = Number(safeGet(runtimeTarget, 'height'));
-        const x = Number.isFinite(rtx) ? rtx : bx;
-        const y = Number.isFinite(rty) ? rty : by;
-        const width = Number.isFinite(rtw) && rtw > 0 ? rtw : bw;
-        const height = Number.isFinite(rth) && rth > 0 ? rth : bh;
+        // Reading a display proxy's dimensions walks its entire subtree. Graph
+        // renderers already have the actual clipped bounds of the painted leaves.
+        let x, y, width, height;
+        if (options?.includeBounds !== false) {
+          const [bx, by, bw, bh] = elementStageBounds(element);
+          const rtx = Number(safeGet(runtimeTarget, 'x'));
+          const rty = Number(safeGet(runtimeTarget, 'y'));
+          const rtw = Number(safeGet(runtimeTarget, 'width'));
+          const rth = Number(safeGet(runtimeTarget, 'height'));
+          x = Number.isFinite(rtx) ? rtx : bx;
+          y = Number.isFinite(rty) ? rty : by;
+          width = Number.isFinite(rtw) && rtw > 0 ? rtw : bw;
+          height = Number.isFinite(rth) && rth > 0 ? rth : bh;
+        }
 
         entries.push({
           id: String(element.id || `el-${entries.length + 1}`),

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogSha256": "40bb76a91a649b62c19e8bd0c24c00015f24579da78c4e636e0421ee63285849",
+  "catalogSha256": "ec781116a3e78bd7ea7d9a7333a2123e08e3b95a5becb023fa14b3ac6e5d42dc",
   "metadata": {
     "auditId": "neoflash-as-2026-10-27-f05cd2e",
     "auditedAt": "2026-10-26T23:21:26.344721+00:00",
@@ -41163,6 +41163,14 @@
         "reviewIds": [
           "AS3-PLAYER-BACKLOG-COMPLETE-20261122"
         ]
+      },
+      {
+        "path": "docs/progress/reviews/2026-12-12-as2-movie-loading.json",
+        "sha256": "5f12c31d1b886ec23ce02413b58bfd908ed859b130f8050446aa4471ba6bd993",
+        "baseCatalogSha256": "40bb76a91a649b62c19e8bd0c24c00015f24579da78c4e636e0421ee63285849",
+        "reviewIds": [
+          "AS2-MOVIE-LOADING-20261212"
+        ]
       }
     ],
     "statusReviews": [
@@ -41674,21 +41682,30 @@
           "partial": 2,
           "working": 113
         }
+      },
+      {
+        "id": "AS2-MOVIE-LOADING-20261212",
+        "date": "2026-12-12",
+        "commit": "ce86b87117f21ac187b9f917e42fd5ca2025aef7",
+        "path": "docs/progress/reviews/2026-12-12-as2-movie-loading.json",
+        "changes": {
+          "partial": 1
+        }
       }
     ]
   },
   "summary": {
     "total": {
-      "implemented_subset": 6280,
-      "partial": 1137,
+      "implemented_subset": 6279,
+      "partial": 1138,
       "missing": 38630,
       "needs_review": 0,
       "total": 46047
     },
     "byLanguage": {
       "AS2": {
-        "implemented_subset": 1236,
-        "partial": 433,
+        "implemented_subset": 1235,
+        "partial": 434,
         "missing": 638,
         "needs_review": 0,
         "total": 2307
@@ -41738,8 +41755,8 @@
         "total": 171
       },
       "runtime": {
-        "implemented_subset": 5450,
-        "partial": 582,
+        "implemented_subset": 5449,
+        "partial": 583,
         "missing": 126,
         "needs_review": 0,
         "total": 6158
@@ -41783,8 +41800,8 @@
           "total": 10
         },
         "runtime": {
-          "implemented_subset": 906,
-          "partial": 2,
+          "implemented_subset": 905,
+          "partial": 3,
           "missing": 0,
           "needs_review": 0,
           "total": 908
@@ -183708,6 +183725,53 @@
           "catalogId": "AS3:method:flash/net/SharedObject.html#connect()",
           "status": "implemented_subset",
           "ruleId": "AS3-JXR-AREA8-CONFORMANCE-20261122",
+          "evidenceKind": "test_backed_review"
+        }
+      ]
+    },
+    {
+      "id": "AS2-MOVIE-LOADING-20261212",
+      "title": "AS2 loaded movies, pointer callbacks and sound ownership",
+      "reason": "Tests exercise nested publication cleanup, transparent hit areas, untargeted Sound.stop(), and legacy string inequality. Imported SWFs with code-defined controllers can load without running their complete navigation logic.",
+      "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
+      "evidence": [
+        {
+          "path": "web/tests/load-publish-and-media.test.cjs",
+          "sha256": "a218da64c14bea70d88102314a9d2f9296e32c304c43fdb40d349d0aea154354"
+        },
+        {
+          "path": "web/tests/swf-loader.test.cjs",
+          "sha256": "41a8e7fb58afb1d88935a04b34684853154f4e98004b7ac7b393e6feb07e7671"
+        },
+        {
+          "path": "crates/neoflash-web/src/swf_loader/tests.rs",
+          "sha256": "b61a089883f4fc6c9016a75bb314ba9785bda02cedc899aeb8b45c307164696b"
+        },
+        {
+          "path": "web/tests/as2-timeline.test.cjs",
+          "sha256": "dea6cec829fbdd9b6572b041926bfa7c54c04a7871bf2bfba7449e0276c86de1"
+        },
+        {
+          "path": "web/tests/display-hit.test.cjs",
+          "sha256": "96afb4a3206d8b64eb3d7737717513ac0781627a423e6cab9fbe4341d1118cc5"
+        },
+        {
+          "path": "crates/neoflash-script/tests/legacy-import.mjs",
+          "sha256": "694ef7b570739641f73fa58f369bea2034017ee99d9fcd776db1d87c317f843c"
+        }
+      ],
+      "reviewedEntries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "partial",
+          "scopeNote": "Loads supported SWFs and published projects. Some AVM1 class initializers and prototype methods still need a converted publication for child layout and navigation."
+        }
+      ],
+      "previousEntries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "implemented_subset",
+          "ruleId": "AS2-WAVE6-GENUINE-CONFORMANCE-20261102",
           "evidenceKind": "test_backed_review"
         }
       ]

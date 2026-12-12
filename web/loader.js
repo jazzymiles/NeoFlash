@@ -180,7 +180,7 @@
     Object.defineProperties(LoaderInfo,{__nfIs:{value:value=>infos.has(value)},__nfInitialize:{value:()=>unsupported('LoaderInfo native subclassing')}});
     function begin(record,url){
       cancel(record);record.url=url;record.bytesLoaded=record.bytesTotal=0;
-      const op={record,generation,transport:null,extraTransports:null,status:0,redirectDepth:0,seenUrls:new Set(url?[String(url)]:[]),onCancel:null};record.operation=op;return op;
+      const op={record,generation,callerPrefix:options.currentMountResourcePrefix?.()||'',transport:null,extraTransports:null,status:0,redirectDepth:0,seenUrls:new Set(url?[String(url)]:[]),onCancel:null};record.operation=op;return op;
     }
     function transportEvent(op,event){
       if(!current(op))return;
@@ -431,7 +431,7 @@
       record.bytesLoaded=record.bytesTotal=bytes.length;record.rawBytes=new Uint8Array(bytes);
       if(record.as2&&!legacyNotify(op,'onLoadComplete',[record.target,op.status]))return;
       if(!current(op))return;
-      const mounted=options.mountPublishedBundle(record,bundleObj,record.url,()=>current(op));
+      const mounted=options.mountPublishedBundle(record,bundleObj,record.url,()=>current(op),op.callerPrefix);
       if(mounted&&typeof mounted.then==='function'){
         Promise.resolve(mounted).then(value=>{
           if(!current(op))return;

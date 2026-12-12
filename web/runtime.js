@@ -2671,6 +2671,11 @@
       let invokeAsfunction=()=>{};
       if(textHost&&global.NeoFlashAS2Text)as2TextHost=global.NeoFlashAS2Text.create({broadcaster:global.NeoFlashBroadcaster,wasm,player,text:textHost,getNet:()=>netHost,onAsfunction:(ref,spec)=>{const tf=proxyForRef(JSON.parse(ref));invokeAsfunction(tf?._parent||proxyFor([]),spec);afterTimerEvent();},targetForRef:key=>proxyForRef(JSON.parse(key)),afterCallback:afterTimerEvent,project:typeof project==='undefined'?null:project,document:activeDoc});
       display=global.NeoFlashDisplay.create({player,geometry:geometryHost,getGeom3D:()=>geometry3dHost,proxyFor,proxyForRef,onObserveUnload:observeTimelineEvents,onMutation:deliverDisplayEvents,onDiscardProvisional:(receiver,ref)=>{if(ref?.key){attachedClasses.delete(ref.key);constructedNodes.delete(ref.key);superConstructedNodes.delete(ref.key);offstageLinkedTargets.delete(ref.key);boundTextVariables.delete(ref.key);proxies.delete(ref.key);}constructedNames.delete(receiver);},onSuperConstruct:handleSuperConstruct,isRetiring:target=>retiringTargets.has(target),isRetiringReference:key=>pendingRetirementRefs.has(key)||retiringTargets.has(proxies.get(key)?.proxy),onTabChange:(target,type)=>{if(eventHub&&global.NeoFlashEvents)eventHub.dispatch(target,new global.NeoFlashEvents.Event(type,true,false));},onTextLink:(target,text)=>{if(eventHub&&global.NeoFlashEvents&&display.alive(target)){eventHub.dispatch(target,new global.NeoFlashEvents.TextEvent('link',true,false,text));afterTimerEvent();}},project:typeof project==='undefined'?undefined:project,prepareLinked,getBitmap:()=>bitmapHost,getText:()=>textHost,getAS2Text:()=>as2TextHost,getLoader:()=>loaderHost,getVideo:()=>videoHost,getFilters:()=>filterHost,getNet:()=>netHost,getNetSys:()=>as3NetSysHost,getAudio:()=>audioHost,getFte3D:()=>fte3dHost,as2,getLegacyCaller:()=>activeLegacyCaller,onRedrawRegionsChange:next=>{if(!next?.redraw_regions)clearRedrawRegions();else{prevRedrawSignatures.clear();lastRedrawFrame=-1;}if(!inDispatch&&typeof context!=='undefined'&&typeof render==='function')render();},
+        isFilteredEditingTarget,
+        hasPointerObserver:(target,types)=>{
+          const listeners=eventHub?.methods(target);
+          return Boolean(listeners&&types.some(type=>listeners.hasEventListener(type)));
+        },
         shapeContains:(kind,x,y,world)=>{const hasCanvas=typeof context!=='undefined'&&typeof context.isPointInPath==='function'&&typeof Path2D==='function';if(hasCanvas)inputPaths??=new global.NeoFlashPaths.PathCache();return global.NeoFlashPaths.contains(hasCanvas?context:null,kind,x,y,hasCanvas?inputPaths.get(kind.commands):null,world);},
         clipsContain:(snapshot,ids,x,y)=>{const hasCanvas=typeof context!=='undefined'&&typeof context.isPointInPath==='function'&&typeof Path2D==='function';if(hasCanvas)inputPaths??=new global.NeoFlashPaths.PathCache();return global.NeoFlashPaths.clipsContain(hasCanvas?context:null,ids,global.NeoFlashPaths.clipTable(snapshot.clips||[],snapshot.filter_groups||[]),x,y,hasCanvas?inputPaths:null,bitmapHost?.cache);},
         beforeRaster:target=>assertUnfilteredEditing(stageHost?.stage.focus,target),beforeFilters:(target,specs)=>{if(specs.length)assertUnfilteredEditing(stageHost?.stage.focus,target);},referenceOf:target=>references.get(target),getStage:()=>stageHost?.stage||null,getStageHost:()=>stageHost||null,
@@ -2725,7 +2730,7 @@
             exitPointerLock:()=>stageHost?.exitOptInPointerLock?.(),
             isPointerLocked:()=>stageHost?.isPointerLocked?.(),
             onVisibility:visible=>{legacyCursorVisible=visible;updateCursor();},onError:inputFailure});
-          if(global.NeoFlashAS2Stage)as2StageHost=global.NeoFlashAS2Stage.create({wasm,legacy:legacyHost,geometry:geometryHost,width:typeof project==='undefined'?800:project.width,height:typeof project==='undefined'?600:project.height,scaleMode:initialFlashScaleMode,align:initialFlashAlign,allowsFullScreen:allowFullscreen,wmode:hostPlayerConfig.wmode,acceleration:runtimeAccel,wmodeGPU:isWmodeGpu,preview:typeof preview==='undefined'?null:preview,viewport:typeof viewport==='undefined'?null:viewport,canvas:typeof canvas==='undefined'?null:canvas,stageSurface:typeof stageSurface!=='undefined'?stageSurface:null,display,getRoot:()=>proxyFor([]),getLoop:()=>loopTimeline,toggleLoop:()=>{loopTimeline=!loopTimeline;hostPlayerConfig.loop_timeline=loopTimeline;return loopTimeline;},toggleQuality:()=>display.toggleHighQuality(),contextTarget:event=>{if(typeof hitAt==='function')return hitAt(event,true)?.target||proxyFor([]);const p=stagePointFromEvent(event);if(p&&p.inside&&display?.pickDetails)return display.pickDetails(p.x,p.y)?.target||proxyFor([]);return proxyFor([]);},onError:inputFailure,afterEvent:afterTimerEvent});
+          if(global.NeoFlashAS2Stage)as2StageHost=global.NeoFlashAS2Stage.create({wasm,legacy:legacyHost,geometry:geometryHost,width:typeof project==='undefined'?800:project.width,height:typeof project==='undefined'?600:project.height,scaleMode:initialFlashScaleMode,align:initialFlashAlign,allowsFullScreen:allowFullscreen,wmode:hostPlayerConfig.wmode,acceleration:runtimeAccel,wmodeGPU:isWmodeGpu,preview:typeof preview==='undefined'?null:preview,viewport:typeof viewport==='undefined'?null:viewport,canvas:typeof canvas==='undefined'?null:canvas,stageSurface:typeof stageSurface!=='undefined'?stageSurface:null,display,getRoot:()=>proxyFor([]),getLoop:()=>loopTimeline,toggleLoop:()=>{loopTimeline=!loopTimeline;hostPlayerConfig.loop_timeline=loopTimeline;return loopTimeline;},toggleQuality:()=>display.toggleHighQuality(),contextTarget:event=>{if(typeof hitAt==='function')return hitAt(event,true)?.target||proxyFor([]);const p=stagePointFromEvent(event);if(p&&p.inside&&display?.pickDetails)return display.pickDetails(p.x,p.y)?.target||proxyFor([]);return proxyFor([]);},onError:inputFailure,onDiagnostic:error=>console.warn?.('NeoFlash Stage:',error),afterEvent:afterTimerEvent});
           legacyGlobals=Object.freeze({Key:legacyHost.Key,Mouse:legacyHost.Mouse,Stage:as2StageHost?.Stage||legacyHost.Stage,...(as2StageHost?{ContextMenu:as2StageHost.ContextMenu,ContextMenuItem:as2StageHost.ContextMenuItem}:{})});
         }
       }
@@ -3471,12 +3476,14 @@
             for(const k of clean.scriptKeys)functions.delete(k);
           }
           if(clean.targetKey){
-            if(mountedByTargetKey.get(clean.targetKey)===clean)mountedByTargetKey.delete(clean.targetKey);
-            mountedTargetUrl.delete(clean.targetKey);
+            if(mountedByTargetKey.get(clean.targetKey)===clean){
+              mountedByTargetKey.delete(clean.targetKey);
+              mountedTargetUrl.delete(clean.targetKey);
+            }
           }
         };
         const drainRetiredPublished=()=>{
-          if(typeof player.drain_retired_published_prefixes!=='function')return;
+          if(typeof player.drain_retired_published_prefixes!=='function'||player.has_pending_published_retirements?.()===false)return;
           let prefixes;
           try{prefixes=JSON.parse(player.drain_retired_published_prefixes());}catch(_){prefixes=[];}
           for(const pfx of prefixes||[]){
@@ -3549,7 +3556,8 @@
           },
           getFrameRate:()=>runtimeFrameRate,getRootDisplay:()=>proxyFor([]),
           getStageSize:()=>{const [w,h]=logicalSize();return {width:w,height:h};},
-          mountPublishedBundle:(record,childBundle,childUrl='',isCurrent)=>{
+          currentMountResourcePrefix,
+          mountPublishedBundle:(record,childBundle,childUrl='',isCurrent,callerPrefix='')=>{
             const mount=()=>{
             if(typeof player.loader_mount_project!=='function')throw new Error('Published bundle mounting requires the NeoFlash WASM runtime.');
             if(!childBundle||typeof childBundle.project!=='object'||childBundle.project===null){
@@ -3559,6 +3567,10 @@
             if(display?.nodes&&record?.ref){
               const nodes=display.nodes(),byRef=new Map(nodes.map(n=>[JSON.stringify(n.object_ref),n]));
               let cur=byRef.get(JSON.stringify(record.ref)),mountDepth=0;
+              // A root script may replace the movie in an existing AS2 holder
+              // with the same URL. It adds no nesting level. A child loading
+              // itself or an ancestor is still a recursive mount.
+              if(record.as2&&!callerPrefix&&cur?.parent_ref)cur=byRef.get(JSON.stringify(cur.parent_ref));
               while(cur){
                 const k=JSON.stringify(cur.object_ref);
                 if(mountedTargetUrl.has(k)){
@@ -3798,7 +3810,11 @@
               cleanupPublishedResources(record);
               return {events:[]};
             }
-            const out=JSON.parse(player.loader_unload_published(JSON.stringify(record.ref),Boolean(record.as2),Boolean(stopDetached)));
+            // Unloading a parent can retire a nested target before its loader is reset.
+            // Its publication still needs the same resource and media cleanup.
+            const target=JSON.stringify(record.ref);
+            const retired=typeof player.object_alive==='function'&&!player.object_alive(target);
+            const out=retired?{events:[]}:JSON.parse(player.loader_unload_published(target,Boolean(record.as2),Boolean(stopDetached)));
             drainRetiredPublished();
             detachOrCleanupRecord(record);
             drainSounds();drainVideos();
@@ -3859,7 +3875,9 @@
             else proxyFor([])?.gotoAndStop?.(target+1);
           }
         };
-        as3MediaEventsHost=global.NeoFlashAS3MediaEvents.create({wasm,events:{...global.NeoFlashEvents,...eventFamilies},eventHub,binary:binaryHost,geometry:geometryHost,net:netHost,getAudio:()=>audioHost,getStage:()=>stageHost?.stage||null,StageClass:global.NeoFlashStage?.Stage,LoaderInfoClass:loaderHost?.LoaderInfo,getDRMContentData:()=>as3NetSysHost?.builtins?.['flash.net.drm.DRMContentData']||null,airBuiltins:airHost?.builtins||null,canvas:typeof canvas==='undefined'?null:canvas,menuContainer:typeof viewport==='undefined'?null:viewport,document:activeDoc,editTextTarget,hitTest:event=>{if(typeof canvas==='undefined')return stageHost?.stage||null;const h=hitAt(event,true);return h?.target||(h?(graphMode?proxyForRef(h):proxyFor(h)):stageHost?.stage||null);},coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:[Number(event?.clientX)||0,Number(event?.clientY)||0];},localPoint:(target,x,y)=>{if(!target||target===stageHost?.stage||!display)return[x,y];const p=display.convert(target,{x,y},false);return[p.x,p.y];},onBuiltInMenuAction:key=>{if(key==='play'){if(typeof player.set_playing==='function')player.set_playing(!player.is_playing());else if(typeof player.play==='function')player.play();}else if(key==='rewind'){if(typeof player.set_playing==='function')player.set_playing(false);else if(typeof player.stop==='function')player.stop();if(typeof player.seek==='function')player.seek(0);else rootProxy.seek(0);}else if(key==='forwardAndBack'){const next=Math.min(player.total_frames()-1,player.current_frame()+1);if(typeof player.seek==='function')player.seek(next);else rootProxy.seek(next);}drainSounds();drainVideos();if(typeof context!=='undefined')render();},getAccessibilityActive:()=>Boolean(typeof semanticLayer!=='undefined'&&semanticLayer?.container),onAccessibilityUpdate:()=>updateAs2Accessibility(),afterEvent:afterTimerEvent,onError:netFailure});
+        as3MediaEventsHost=global.NeoFlashAS3MediaEvents.create({wasm,
+          hasAccessibilityImplementations:()=>display?.hasAccessibilityImplementations?.()??true,
+          events:{...global.NeoFlashEvents,...eventFamilies},eventHub,binary:binaryHost,geometry:geometryHost,net:netHost,getAudio:()=>audioHost,getStage:()=>stageHost?.stage||null,StageClass:global.NeoFlashStage?.Stage,LoaderInfoClass:loaderHost?.LoaderInfo,getDRMContentData:()=>as3NetSysHost?.builtins?.['flash.net.drm.DRMContentData']||null,airBuiltins:airHost?.builtins||null,canvas:typeof canvas==='undefined'?null:canvas,menuContainer:typeof viewport==='undefined'?null:viewport,document:activeDoc,editTextTarget,hitTest:event=>{if(typeof canvas==='undefined')return stageHost?.stage||null;const h=hitAt(event,true);return h?.target||(h?(graphMode?proxyForRef(h):proxyFor(h)):stageHost?.stage||null);},coordinates:event=>{const p=stagePointFromEvent(event);return p?[p.x,p.y]:[Number(event?.clientX)||0,Number(event?.clientY)||0];},localPoint:(target,x,y)=>{if(!target||target===stageHost?.stage||!display)return[x,y];const p=display.convert(target,{x,y},false);return[p.x,p.y];},onBuiltInMenuAction:key=>{if(key==='play'){if(typeof player.set_playing==='function')player.set_playing(!player.is_playing());else if(typeof player.play==='function')player.play();}else if(key==='rewind'){if(typeof player.set_playing==='function')player.set_playing(false);else if(typeof player.stop==='function')player.stop();if(typeof player.seek==='function')player.seek(0);else rootProxy.seek(0);}else if(key==='forwardAndBack'){const next=Math.min(player.total_frames()-1,player.current_frame()+1);if(typeof player.seek==='function')player.seek(next);else rootProxy.seek(next);}drainSounds();drainVideos();if(typeof context!=='undefined')render();},getAccessibilityActive:()=>Boolean(typeof semanticLayer!=='undefined'&&semanticLayer?.container),onAccessibilityUpdate:()=>updateAs2Accessibility(),afterEvent:afterTimerEvent,onError:netFailure});
       }
       if(textHost)legacyGlobals=Object.freeze({...legacyGlobals,TextFormat:textHost.As2TextFormat||textHost.TextFormat});
       if(as2TextHost){
@@ -4268,13 +4286,22 @@
       display?.clear(); eventHub?.clear();
     }
     function nodeKeyOf(node) {
-      return graphMode ? JSON.stringify(node.object_ref) : JSON.stringify(node.path);
+      if (!graphMode) return JSON.stringify(node.path);
+      return typeof fastRefKey === 'function' ? fastRefKey(node.object_ref) : JSON.stringify(node.object_ref);
     }
     function nodeLifetimeOf(node) {
       return graphMode ? node.object_ref.generation : node.lifetime_id;
     }
+    // The authored symbol definitions are fixed for the lifetime of this mount.
+    // Avoid walking every keyframe on each construction phase.
+    let authoredTextVariables;
     function hasAnyAuthoredTextVariables() {
-      return Boolean(graphMode&&as2ObjectHost&&typeof project!=='undefined'&&project?.symbols?.some(s=>s?.timeline?.layers?.some(l=>l?.keyframes?.some(kf=>kf?.elements?.some(el=>el?.kind?.format?.fieldOptions?.variable||el?.kind?.format?.field_options?.variable)))));
+      if (!graphMode || !as2ObjectHost || typeof project === 'undefined') return false;
+      return authoredTextVariables ??= Boolean(project?.symbols?.some(s => s?.timeline?.layers?.some(l =>
+        l?.keyframes?.some(k => k?.elements?.some(el => {
+          const format = el?.kind?.format;
+          return format?.fieldOptions?.variable || format?.field_options?.variable;
+        })))));
     }
     function assignTimelineChild(parentProxy, childNode, childProxy) {
       const name = childNode?.name;
@@ -4315,6 +4342,9 @@
       }
       if (pending.length) deliverDisplayEvents(pending);
     }
+    function referenceAlive(key) {
+      return display?.referenceAlive?.(key) ?? player.object_alive(key);
+    }
     function pruneDeadRuntimeCaches() {
       if (!graphMode) {
         for (const key of constructedNodes.keys()) {
@@ -4322,12 +4352,12 @@
         }
         return;
       }
-      for (const key of attachedClasses.keys()) if (!player.object_alive(key)) attachedClasses.delete(key);
-      for (const key of constructedNodes.keys()) if (!player.object_alive(key)) constructedNodes.delete(key);
-      for (const key of superConstructedNodes.keys()) if (!player.object_alive(key)) superConstructedNodes.delete(key);
-      for (const key of offstageLinkedTargets.keys()) if (!player.object_alive(key)) offstageLinkedTargets.delete(key);
-      for (const key of boundTextVariables.keys()) if (!player.object_alive(key)) boundTextVariables.delete(key);
-      for (const [key,entry] of proxies) if (!player.object_alive(key)&&!pendingRetirementRefs.has(key)&&!retiringTargets.has(entry.proxy)) proxies.delete(key);
+      for (const key of attachedClasses.keys()) if (!referenceAlive(key)) attachedClasses.delete(key);
+      for (const key of constructedNodes.keys()) if (!referenceAlive(key)) constructedNodes.delete(key);
+      for (const key of superConstructedNodes.keys()) if (!referenceAlive(key)) superConstructedNodes.delete(key);
+      for (const key of offstageLinkedTargets.keys()) if (!referenceAlive(key)) offstageLinkedTargets.delete(key);
+      for (const key of boundTextVariables.keys()) if (!referenceAlive(key)) boundTextVariables.delete(key);
+      for (const [key,entry] of proxies) if (!referenceAlive(key)&&!pendingRetirementRefs.has(key)&&!retiringTargets.has(entry.proxy)) proxies.delete(key);
       display?.prune();
       if(!pendingRetirementRefs.size)eventHub?.prune();
       drainRetiredPublishedHook();
@@ -4548,7 +4578,7 @@
         if(graphMode)for(const key of boundTextVariables.keys())if(!player.object_alive(key))boundTextVariables.delete(key);
       }
       const hasSymbolClasses=Boolean((typeof project!=='undefined'&&project?.symbols?.some(s=>s.class_name))||hasMountedSwfClassesHook());
-      const hasAuthoredTextVariables=Boolean(graphMode&&as2ObjectHost&&typeof project!=='undefined'&&project?.symbols?.some(s=>s?.timeline?.layers?.some(l=>l?.keyframes?.some(kf=>kf?.elements?.some(el=>el?.kind?.format?.fieldOptions?.variable||el?.kind?.format?.field_options?.variable)))));
+      const hasAuthoredTextVariables=hasAnyAuthoredTextVariables();
       const needRootClass=Boolean(typeof project!=='undefined'&&project?.document_class&&attachedClasses.size===0);
       const needNodeScan=!graphMode||Boolean(scope)||hasSymbolClasses||hasAuthoredTextVariables||registeredClasses.size>0||needRootClass;
       if(needNodeScan){
@@ -5063,6 +5093,9 @@
           }
           if(name==='menu'&&as2StageHost&&display&&['movie_clip','button','text'].includes(proxyOwner())){as2StageHost.menuRef(proxy,'menu').set(value);return true;}
           if(airHost?.hasDisplayProperty?.(proxy,name)){assertAlive();if(airHost.setDisplayProperty(proxy,name,value))return true;}
+          // An unbound AS2 instance name evaluates to undefined. Assigning it
+          // to hitArea restores the clip's own hit area, just like null.
+          if(name==='hitArea'&&value===undefined&&activeLegacyCaller)value=null;
           if(display&&display.set(proxy,name,value)){if(name==='text')as2ObjectHost?.textChanged(proxy);return true;}
           if (ownsTimelineMetadata(name)||['currentFrame', 'totalFrames', '_currentframe', '_totalframes', '_root', '_parent', 'root', 'parent'].includes(name)) {
             throw new Error(`${name} is read-only.`);
@@ -5132,8 +5165,13 @@
     }
     let lifecycleStepCount = 0;
     function executeDispatchedScript(item, clickTargetScope) {
-      if (!item.script.source.trim() || !player.is_dispatch_current(JSON.stringify(item))) return;
+      const rebind = item.event === 'load' && item.visit_id;
+      if ((!rebind && !item.script.source.trim()) || !player.is_dispatch_current(JSON.stringify(item))) return;
       const scope = item.target_ref ? proxyForRef(item.target_ref) : proxyFor(item.target_path);
+      if (rebind) {
+        display.rebindLegacyEvents(scope, item.visit_id);
+        if (!item.script.source) return;
+      }
       const owningMount = resolveMountedBundleHook(item, scope);
       const rawScriptKey = sourceKey(item.script);
       const compiled = owningMount
@@ -5335,26 +5373,21 @@
     function prepareStageAccessibility(semNodes = [], snapshot = null) {
       const currentFrame = typeof player.current_frame === 'function' ? player.current_frame() : 0;
       const objects = snapshot?.objects || (graphMode && display?.nodes ? display.nodes() : []);
-      const byRef = new Map();
+      const indexed = graphMode && objects.__byKey;
+      const byRef = indexed || new Map();
+      const keyOf = typeof fastRefKey === 'function' ? fastRefKey : JSON.stringify;
       const depthOneByAuthoredId = new Map();
       for (const object of objects) {
-        if (object.object_ref) byRef.set(JSON.stringify(object.object_ref), object);
-        if (graphMode && Array.isArray(object.authored_path) && object.authored_path.length === 1) {
-          const id = object.authored_path[0];
+        if (!indexed && object.object_ref) byRef.set(keyOf(object.object_ref), object);
+        const path = graphMode && object.authored_path;
+        if (Array.isArray(path) && path.length === 1) {
+          const id = path[0];
           depthOneByAuthoredId.set(id, depthOneByAuthoredId.has(id) ? null : object);
         }
       }
-      let lazyByTarget = null;
-      const objectForTarget = target => {
-        if (!target) return null;
-        const refKey = references.get(target)?.key;
-        if (refKey) return byRef.get(refKey) || null;
-        if (!lazyByTarget) {
-          lazyByTarget = new Map();
-          for (const object of objects) if (object.object_ref) lazyByTarget.set(proxyForRef(object.object_ref), object);
-        }
-        return lazyByTarget.get(target) || null;
-      };
+      // createProxy registers every proxy. Unresolved authored elements have no
+      // live reference and must not trigger proxy creation for the entire graph.
+      const objectForTarget = target => byRef.get(references.get(target)?.key) || null;
       const raw = (Array.isArray(semNodes) ? semNodes : []).filter(node => node && typeof node === 'object');
       const targetFor = node => node.owner_ref ? proxyForRef(node.owner_ref) : proxyFor(node.instance_path || []);
       const rawTargets = new Map(raw.map(node => [node, targetFor(node)]));
@@ -5370,6 +5403,9 @@
       }
       const entries = global.NeoFlashStage?.collectProjectAccessibilityEntries
         ? global.NeoFlashStage.collectProjectAccessibilityEntries(project, currentFrame, {
+            // Graph targets use painted coverage. Only the legacy fallback overlay
+            // consumes authored rectangles and display-object dimensions.
+            includeBounds: !graphMode,
             resolveTarget: el => {
               if (!el) return null;
               if (graphMode) {
@@ -5407,7 +5443,7 @@
           activateButton: Boolean(base.activateButton || base.role === 'button'),
         } : base;
         const ancestry_refs = [];
-        for (let parent = object; parent; parent = byRef.get(JSON.stringify(parent.parent_ref))) ancestry_refs.push(parent.object_ref);
+        for (let parent = object; parent; parent = byRef.get(keyOf(parent.parent_ref))) ancestry_refs.push(parent.object_ref);
         return {...node, accessibility, ...(object ? {input:object.input, ancestry_refs} : {})};
       };
       const nodes = raw.map(node => {
@@ -5430,11 +5466,13 @@
     }
     function syncStageAccessibilityOverlay(entries = [], semanticScene = []) {
       if (typeof a11yOverlay === 'undefined' || !a11yOverlay || !global.NeoFlashStage?.syncAccessibilityOverlay) return 0;
-      const [width,height]=logicalSize(),[x,y]=stageOrigin();
-      const visible = global.NeoFlashAccessibility.sceneBoundsByPath(semanticScene,width,height,(line,kind)=>{context.font=font(kind);return context.measureText(line).width;},{x,y});
-      // Legacy static-only fallback requires actual visible draw coverage too. A missing graph
-      // object or a clipped semantic target must never reappear as an inert overlay tab stop.
-      entries = entries.filter(entry => !entry.silent && (visible.has(JSON.stringify([entry.id])) || (entry.name && visible.has(JSON.stringify([entry.name])))));
+      if (entries.length) {
+        const [width,height]=logicalSize(),[x,y]=stageOrigin();
+        const visible = global.NeoFlashAccessibility.sceneBoundsByPath(semanticScene,width,height,(line,kind)=>{context.font=font(kind);return context.measureText(line).width;},{x,y});
+        // Legacy static-only fallback requires visible draw coverage too.
+        entries = entries.filter(entry => !entry.silent && (visible.has(JSON.stringify([entry.id])) || (entry.name && visible.has(JSON.stringify([entry.name])))));
+      }
+      // Sync even an empty list to retire the previous frame's overlay.
       if (typeof stageHost !== 'undefined' && stageHost?.syncAccessibilityOverlay) {
         stageHost.syncAccessibilityOverlay(a11yOverlay, entries);
       } else {
@@ -5952,7 +5990,17 @@
             accumulated += Math.min(now - lastTime, 250);
             const interval = 1000 / runtimeFrameRate;
             let ticks = 0;
-            while (accumulated >= interval && ticks++ < 12) {
+            // rAF timestamps are rounded (e.g. 16.7, 33.3, 50.0 at 60 Hz).
+            // Keep the signed remainder so an early tick never compounds into drift.
+            const tolerance = Math.min(0.25, interval / 10);
+            // At ordinary movie rates preserve every authored frame. When drawing
+            // falls behind, slow the clock instead of running unseen frame scripts
+            // in a catch-up burst. Keep fractional time for non-divisor rates.
+            if (runtimeFrameRate <= 60 && accumulated + tolerance >= 2 * interval) {
+              accumulated = interval;
+            }
+            while (accumulated + tolerance >= interval && ticks < 12) {
+              ticks++;
               accumulated -= interval;
               if ((loopTimeline === false || playerConfig.loop_timeline === false) && player.total_frames() > 1 && player.current_frame() + 1 >= player.total_frames()) {
                 player.set_playing(false);
@@ -5974,7 +6022,7 @@
             // Avoid a runaway catch-up after a suspended browser tab.
             if (ticks >= 12) accumulated = 0;
             if (advanced) {
-              syncTimelineStreams(player.is_playing() ? accumulated / 1000 : 0);
+              syncTimelineStreams(player.is_playing() ? Math.max(0, accumulated) / 1000 : 0);
             }
           }
           lastTime = now;

@@ -1,4 +1,5 @@
-use crate::evaluate::{DisplayPatch, Evaluation, Node, snapshot};
+use crate::evaluate::{DisplayPatch, Evaluation, EvaluationPurpose, Node, snapshot};
+use crate::runtime_graph::{AuthoredLeafKind, AuthoredPlacement};
 use crate::runtime_lifecycle::LifecycleScope;
 use crate::*;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ pub struct ScriptDispatch {
     pub target_lifetime: u64,
     pub event: ScriptEvent,
     pub script: Script,
+    /// Frame visit or, for display-host Load registrations, the revision of
+    /// an updated AS1/AS2 wrapper set. Initial Load always uses zero.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub visit_id: u64,
 }
@@ -139,6 +142,7 @@ pub struct Player {
     pub(crate) overrides: HashMap<Vec<Id>, DisplayPatch>,
     pub(crate) previous: HashMap<Vec<Id>, Node>,
     lifetimes: HashMap<Vec<Id>, u64>,
+    handler_visits: HashMap<Vec<Id>, u64>,
     next_lifetime: u64,
     pub(crate) next_visit_id: u64,
     pub(crate) reset_generation: u64,
@@ -255,7 +259,7 @@ fn skip_balanced_as2_group(bytes: &[u8], start: usize, open: u8, close: u8) -> O
 /// and/or `onClipEvent(...) { ... }` event-wrapper blocks (plus comments/whitespace).
 ///
 /// `neoflash-script` compiles those blocks into `__nfDisplay.addLegacyEvent(...)` registration
-/// stubs, so `Player` must enqueue them once on placement (`ScriptEvent::Load`) regardless of
+/// stubs, so `Player` must enqueue them on placement and again if their definitions change, regardless of
 /// whether the author or importer stored them under `ObjectEvent::Load`, `ObjectEvent::Click`, or
 /// `ObjectEvent::EnterFrame`, and must not re-enqueue them on every click or frame.
 pub(crate) fn is_as2_legacy_event_wrapper_script(script: &Script) -> bool {
@@ -417,6 +421,7 @@ impl Player {
             overrides: HashMap::new(),
             previous: HashMap::new(),
             lifetimes: HashMap::new(),
+            handler_visits: HashMap::new(),
             next_lifetime: 1,
             next_visit_id: 1,
             reset_generation: 0,
@@ -452,6 +457,7 @@ impl Player {
 
     fn reset_display_graph(&mut self, project: &Project) {
         self.graph.reset();
+        self.handler_visits.clear();
         self.suppressed_content.clear();
         if self.source_root.is_none() {
             self.graph.prepare_bitmaps(project);
@@ -570,7 +576,11 @@ impl Player {
                     .find_map(|n| clocks.get(&path[..n]))
                     .is_some_and(|clock| clock.playing)
         };
-        let mut nodes: Vec<_> = self.previous.values().collect();
+        let mut nodes: Vec<_> = self
+            .previous
+            .values()
+            .filter(|node| node.symbol_id.is_some())
+            .collect();
         nodes.sort_by(|a, b| a.path.cmp(&b.path));
         self.sound.sync_streams(project, nodes.into_iter(), running);
     }
@@ -595,12 +605,75 @@ impl Player {
         let scene = self.snapshot(project);
         self.sync_video_scene(project, &scene);
     }
+
+    /// Play/Stop do not enter a frame. Only stream audio and authored video
+    /// can need an immediate update. Check the current document so a new span
+    /// (including Stop without a Video placement) is seen before the next tick.
+    /// Previously active channels also need cleanup after their last key is gone.
+    fn sync_playback_media(&mut self, project: &Project) {
+        let mut audio = self.sound.has_started();
+        let mut video = self.video.has_started();
+        for key in project
+            .symbols
+            .iter()
+            .flat_map(|symbol| &symbol.timeline.layers)
+            .flat_map(|layer| &layer.keyframes)
+        {
+            if audio && video {
+                break;
+            }
+            audio |= key
+                .sound
+                .as_ref()
+                .is_some_and(|s| s.sync == SoundSync::Stream);
+            video |= key.video.is_some();
+        }
+        if audio {
+            self.sync_sound_streams(project);
+        }
+        if video {
+            self.sync_timeline_videos(project);
+        }
+    }
+
     pub fn script_overflowed(&self) -> bool {
         self.overflowed
     }
 
     pub fn tick(&mut self, project: &Project) {
-        self.tick_budgeted(project, SCRIPT_BUDGET);
+        self.tick_budgeted(project, SCRIPT_BUDGET, false);
+    }
+
+    /// Advance a published movie whose authored timelines cannot be edited
+    /// between calls. Loading and unloading a child synchronize its graph
+    /// immediately. Mutable authoring previews must use `tick` instead.
+    pub fn tick_published(&mut self, project: &Project) {
+        self.tick_budgeted(project, SCRIPT_BUDGET, true);
+    }
+
+    pub(crate) fn stationary_linked_timeline(&self, project: &Project) -> bool {
+        !self.lifecycle_mode
+            && self.scripts.is_empty()
+            && self.runtime_scripts.is_empty()
+            && !self.overflowed
+            && self.graph.namespaces.is_empty()
+            && self.graph.promoted_symbols.is_empty()
+            && self.graph.as2_promoted.is_empty()
+            && self.suppressed_content.is_empty()
+            && !self.has_started_sounds()
+            && !self.has_started_videos()
+            && self.clocks.values().all(|clock| {
+                !clock.playing
+                    || project
+                        .symbol(&clock.symbol_id)
+                        .is_some_and(|s| s.timeline.frame_count <= 1)
+            })
+            && !self.previous.values().any(|node| {
+                node.scripts.iter().any(|handler| {
+                    handler.event == ObjectEvent::EnterFrame
+                        && !is_as2_legacy_event_wrapper_script(&handler.script)
+                })
+            })
     }
 
     pub(crate) fn snapshot_subtree_playback_state(
@@ -706,9 +779,16 @@ impl Player {
         }
     }
 
-    pub(crate) fn tick_budgeted(&mut self, project: &Project, budget: usize) {
+    /// Return this tick's ordered placements for immediate reconciliation by
+    /// the enclosing player. A paused player has no fresh evaluation to share.
+    pub(crate) fn tick_budgeted(
+        &mut self,
+        project: &Project,
+        budget: usize,
+        published: bool,
+    ) -> Option<Vec<AuthoredPlacement>> {
         if !self.playing {
-            return;
+            return None;
         }
         self.sync_promoted_authored_state();
         self.budget = budget;
@@ -734,12 +814,13 @@ impl Player {
         }
         self.next_visit_id = next_visit;
         self.video.mark_tick_pending();
-        self.refresh(project, true, &entered);
-        self.tick_linked(project);
+        let placements = self.refresh(project, true, &entered);
+        self.tick_linked(project, published);
         if self.lifecycle_mode {
             self.lifecycle_steps = 0;
             self.push_lifecycle_scope(false);
         }
+        Some(placements)
     }
 
     /// Explicit preview seek resets nested runtime state. Authoring scrub uses evaluate().
@@ -786,13 +867,21 @@ impl Player {
     }
 
     fn snapshot(&self, project: &Project) -> Evaluation {
+        self.evaluate_placements(project, EvaluationPurpose::Playback)
+    }
+
+    fn evaluate_placements(&self, project: &Project, purpose: EvaluationPurpose) -> Evaluation {
         let mut scene = snapshot(
             project,
             self.root_id(project),
             self.frame(),
             &|path| Some(self.clocks.get(path).map_or(0, |c| c.frame)),
             &|path| self.overrides.get(path).cloned(),
+            purpose,
         );
+        if self.suppressed_content.is_empty() {
+            return scene;
+        }
         let blocked: HashSet<_> = scene
             .nodes
             .iter()
@@ -825,7 +914,7 @@ impl Player {
     }
 
     pub(crate) fn authored_snapshot(&self, project: &Project) -> Evaluation {
-        self.snapshot(project)
+        self.evaluate_placements(project, EvaluationPurpose::RuntimeGraph)
     }
 
     pub fn evaluate(&self, project: &Project) -> Vec<DrawItem<RuntimeDrawKind>> {
@@ -837,13 +926,20 @@ impl Player {
     }
 
     pub fn display_nodes(&self, project: &Project) -> Vec<DisplayNode> {
-        let scene = self.snapshot(project);
-        self.display_nodes_from_evaluation(project, &scene)
+        self.snapshot(project)
+            .nodes
+            .into_iter()
+            .filter_map(|node| self.display_node_from_evaluation(project, node))
+            .collect()
     }
 
     pub(crate) fn node_owner(project: &Project, node: &Node) -> &'static str {
-        let symbol = node.symbol_id.as_ref().and_then(|id| project.symbol(id));
-        match node.symbol_kind.or_else(|| symbol.map(|s| s.kind)) {
+        match node.symbol_kind.or_else(|| {
+            node.symbol_id
+                .as_ref()
+                .and_then(|id| project.symbol(id))
+                .map(|s| s.kind)
+        }) {
             Some(SymbolKind::MovieClip) => "movie_clip",
             Some(SymbolKind::Graphic) => "graphic",
             Some(SymbolKind::Button) => "button",
@@ -860,52 +956,45 @@ impl Player {
         }
     }
 
-    /// Add runtime identity and class metadata to the nodes of an evaluation that the
-    /// caller already owns. Runtime snapshots use this to avoid evaluating the same
-    /// authored tree once for display metadata and again for draw/mask metadata.
-    pub(crate) fn display_nodes_from_evaluation(
+    /// Move the sampled placement and its potentially large path geometry into
+    /// the display graph. The corresponding draw owns its own copy for tinting.
+    pub(crate) fn display_node_from_evaluation(
         &self,
         project: &Project,
-        scene: &Evaluation,
-    ) -> Vec<DisplayNode> {
-        scene
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                let lifetime_id = self.lifetime_id(&node.path)?.to_string();
-                let symbol = node.symbol_id.as_ref().and_then(|id| project.symbol(id));
-                let owner = Self::node_owner(project, node);
-                let class_name = if node.path.is_empty() && self.source_root.is_none() {
-                    project.document_class.clone()
-                } else {
-                    symbol.and_then(|s| s.class_name.clone())
-                };
-                let symbol_id = if node.path.is_empty() && self.source_root.is_none() {
-                    None
-                } else {
-                    node.symbol_id.clone()
-                };
-                Some(DisplayNode {
-                    path: node.path.clone(),
-                    lifetime_id,
-                    name: node.name.clone(),
-                    owner: owner.into(),
-                    symbol_id,
-                    class_name,
-                    transform: node.transform,
-                    world: node.world,
-                    visible: node.visible,
-                    effective_visible: node.effective_visible,
-                    frame: node.frame,
-                    total_frames: symbol.map_or(0, |s| s.timeline.frame_count),
-                    independent: node.independent,
-                    blend_mode: node.blend_mode,
-                    cache_as_bitmap: node.cache_as_bitmap,
-                    filters: node.filters.clone(),
-                    kind: node.kind.clone(),
-                })
-            })
-            .collect()
+        node: Node,
+    ) -> Option<DisplayNode> {
+        let lifetime_id = self.lifetime_id(&node.path)?.to_string();
+        let symbol = node.symbol_id.as_ref().and_then(|id| project.symbol(id));
+        let owner = Self::node_owner(project, &node);
+        let class_name = if node.path.is_empty() && self.source_root.is_none() {
+            project.document_class.clone()
+        } else {
+            symbol.and_then(|s| s.class_name.clone())
+        };
+        let symbol_id = if node.path.is_empty() && self.source_root.is_none() {
+            None
+        } else {
+            node.symbol_id
+        };
+        Some(DisplayNode {
+            path: node.path,
+            lifetime_id,
+            name: node.name,
+            owner: owner.into(),
+            symbol_id,
+            class_name,
+            transform: node.transform,
+            world: node.world,
+            visible: node.visible,
+            effective_visible: node.effective_visible,
+            frame: node.frame,
+            total_frames: symbol.map_or(0, |s| s.timeline.frame_count),
+            independent: node.independent,
+            blend_mode: node.blend_mode,
+            cache_as_bitmap: node.cache_as_bitmap,
+            filters: node.filters,
+            kind: node.kind,
+        })
     }
 
     /// Stable authored order breaks equal tab-order ties. A semantic target's
@@ -1007,7 +1096,7 @@ impl Player {
                 let Some(symbol_id) = &node.symbol_id else {
                     continue;
                 };
-                alive.insert(node.path.clone());
+                alive.insert(node.path.as_slice());
                 match self.clocks.get_mut(&node.path) {
                     Some(clock) if clock.symbol_id == *symbol_id => {
                         let count = project
@@ -1021,7 +1110,9 @@ impl Player {
                     _ => {
                         let visit_id = self.next_visit_id.max(1);
                         self.next_visit_id = visit_id.wrapping_add(1).max(1);
-                        self.clocks.insert(
+                        // Missing independent clocks already sampled frame zero.
+                        // Only replacing a stale clock can change that evaluation.
+                        let previous = self.clocks.insert(
                             node.path.clone(),
                             Clock {
                                 symbol_id: symbol_id.clone(),
@@ -1031,13 +1122,18 @@ impl Player {
                                 visit_id,
                             },
                         );
-                        changed = true;
+                        changed |= previous.is_some();
                     }
                 }
             }
-            self.clocks.retain(|path, _| alive.contains(path));
-            let active_paths: HashSet<_> = scene.nodes.iter().map(|n| n.path.clone()).collect();
-            self.overrides.retain(|path, _| active_paths.contains(path));
+            self.clocks
+                .retain(|path, _| alive.contains(path.as_slice()));
+            if !self.overrides.is_empty() {
+                let active_paths: HashSet<_> =
+                    scene.nodes.iter().map(|n| n.path.as_slice()).collect();
+                self.overrides
+                    .retain(|path, _| active_paths.contains(path.as_slice()));
+            }
             if !changed {
                 return scene;
             }
@@ -1046,8 +1142,23 @@ impl Player {
     }
 
     pub(crate) fn enqueue(&mut self, target_path: Vec<Id>, event: ScriptEvent, script: Script) {
+        let visit_id = if matches!(event, ScriptEvent::Frame(_)) {
+            self.clocks.get(&target_path).map_or(0, |c| c.visit_id)
+        } else {
+            0
+        };
+        self.enqueue_visit(target_path, event, script, visit_id);
+    }
+
+    fn enqueue_visit(
+        &mut self,
+        target_path: Vec<Id>,
+        event: ScriptEvent,
+        script: Script,
+        visit_id: u64,
+    ) {
         if (0..=target_path.len()).any(|n| self.suppressed_content.contains_key(&target_path[..n]))
-            || script.source.trim().is_empty()
+            || (script.source.trim().is_empty() && !(event == ScriptEvent::Load && visit_id != 0))
         {
             return;
         }
@@ -1056,11 +1167,6 @@ impl Player {
             return;
         }
         self.budget -= 1;
-        let visit_id = if matches!(event, ScriptEvent::Frame(_)) {
-            self.clocks.get(&target_path).map_or(0, |c| c.visit_id)
-        } else {
-            0
-        };
         self.scripts.push_back(ScriptDispatch {
             target_lifetime: self.lifetimes.get(&target_path).copied().unwrap_or(0),
             target_path,
@@ -1070,23 +1176,46 @@ impl Player {
         });
     }
 
+    pub(crate) fn snapshot_authored_placements(&self, project: &Project) -> Vec<AuthoredPlacement> {
+        self.authored_placements(&self.snapshot(project))
+    }
+
+    fn authored_placements(&self, scene: &Evaluation) -> Vec<AuthoredPlacement> {
+        scene
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                Some(AuthoredPlacement {
+                    lifetime: *self.lifetimes.get(&node.path)?,
+                    path: node.path.clone(),
+                    blend_mode: node.blend_mode,
+                    cache_as_bitmap: node.cache_as_bitmap,
+                    filters: node.filters.clone(),
+                    leaf_kind: AuthoredLeafKind::from_element_kind(node.kind.as_ref()),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn refresh(
         &mut self,
         project: &Project,
         enter_frame: bool,
         forced: &HashSet<Vec<Id>>,
-    ) {
+    ) -> Vec<AuthoredPlacement> {
         let scene = self.stabilized(project);
-        let current_symbols: HashMap<_, _> = scene
-            .nodes
-            .iter()
-            .map(|node| (node.path.as_slice(), &node.symbol_id))
-            .collect();
-        self.suppressed_content.retain(|path, symbol| {
-            current_symbols
-                .get(path.as_slice())
-                .is_some_and(|current| *current == &*symbol)
-        });
+        if !self.suppressed_content.is_empty() {
+            let current_symbols: HashMap<_, _> = scene
+                .nodes
+                .iter()
+                .map(|node| (node.path.as_slice(), &node.symbol_id))
+                .collect();
+            self.suppressed_content.retain(|path, symbol| {
+                current_symbols
+                    .get(path.as_slice())
+                    .is_some_and(|current| *current == &*symbol)
+            });
+        }
         let mut created = HashSet::new();
         for node in &scene.nodes {
             let is_new = self.previous.get(&node.path).is_none_or(|old| {
@@ -1094,6 +1223,7 @@ impl Player {
             }) || (0..node.path.len()).any(|n| created.contains(&node.path[..n]));
             if is_new {
                 created.insert(node.path.clone());
+                self.handler_visits.remove(&node.path);
                 self.lifetimes.insert(node.path.clone(), self.next_lifetime);
                 self.next_lifetime = self.next_lifetime.wrapping_add(1);
                 if node.symbol_kind != Some(SymbolKind::Graphic) {
@@ -1107,6 +1237,36 @@ impl Player {
                                 handler.script.clone(),
                             );
                         }
+                    }
+                }
+            } else if node.symbol_kind != Some(SymbolKind::Graphic)
+                && let Some(old) = self.previous.get(&node.path)
+                && old.scripts != node.scripts
+            {
+                // A continuous placement can have different on(...) blocks
+                // across keys. Keep its identity and ordinary Load callbacks.
+                let wrappers =
+                    |handler: &&ObjectScript| is_as2_legacy_event_wrapper_script(&handler.script);
+                let mut next = node.scripts.iter().filter(wrappers).peekable();
+                if old.scripts.iter().filter(wrappers).ne(next.clone()) {
+                    let visit = self.alloc_visit_id();
+                    self.handler_visits.insert(node.path.clone(), visit);
+                    if next.peek().is_none() {
+                        // The display host must also clear the final removed wrapper.
+                        self.enqueue_visit(
+                            node.path.clone(),
+                            ScriptEvent::Load,
+                            Script::default(),
+                            visit,
+                        );
+                    }
+                    for handler in next {
+                        self.enqueue_visit(
+                            node.path.clone(),
+                            ScriptEvent::Load,
+                            handler.script.clone(),
+                            visit,
+                        );
                     }
                 }
             }
@@ -1172,24 +1332,7 @@ impl Player {
                 }
             }
         }
-        let placements = scene
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                self.lifetimes.get(&node.path).map(|lifetime| {
-                    crate::runtime_graph::AuthoredPlacement {
-                        path: node.path.clone(),
-                        lifetime: *lifetime,
-                        blend_mode: node.blend_mode,
-                        cache_as_bitmap: node.cache_as_bitmap,
-                        filters: node.filters.clone(),
-                        leaf_kind: crate::runtime_graph::AuthoredLeafKind::from_element_kind(
-                            node.kind.as_ref(),
-                        ),
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
+        let placements = self.authored_placements(&scene);
         self.sync_video_scene(project, &scene);
         let (retired_sound_commands, retired_video_commands) = self.graph.reconcile(&placements);
         self.previous = scene
@@ -1199,9 +1342,12 @@ impl Player {
             .collect();
         self.lifetimes
             .retain(|path, _| self.previous.contains_key(path));
+        self.handler_visits
+            .retain(|path, _| self.previous.contains_key(path));
         self.sync_sound_streams(project);
         self.sound.extend(retired_sound_commands);
         self.video.extend(retired_video_commands);
+        placements
     }
 
     /// Changes when a placement is recreated; stays stable across continuous keys.
@@ -1270,9 +1416,9 @@ impl Player {
                 true
             }
         };
-        self.sync_sound_streams(project);
+        // A goto already reconciled both schedulers in refresh().
         if !refreshed {
-            self.sync_timeline_videos(project);
+            self.sync_playback_media(project);
         }
         true
     }
@@ -1386,6 +1532,15 @@ impl Player {
     }
 
     pub fn drain_scripts(&mut self) -> Vec<ScriptDispatch> {
+        // The raw preview API has no display-host registration table. A
+        // revision packet must never look like a second placement Load.
+        self.scripts
+            .drain(..)
+            .filter(|item| item.event != ScriptEvent::Load || item.visit_id == 0)
+            .collect()
+    }
+
+    pub(crate) fn drain_display_scripts(&mut self) -> Vec<ScriptDispatch> {
         self.scripts.drain(..).collect()
     }
 
@@ -1421,6 +1576,22 @@ impl Player {
                     })
             }
             ScriptEvent::Load | ScriptEvent::Click | ScriptEvent::EnterFrame => {
+                if dispatch.event == ScriptEvent::Load
+                    && (dispatch.visit_id != 0
+                        || is_as2_legacy_event_wrapper_script(&dispatch.script))
+                {
+                    let current = self
+                        .handler_visits
+                        .get(&dispatch.target_path)
+                        .copied()
+                        .unwrap_or(0);
+                    if current != dispatch.visit_id {
+                        return false;
+                    }
+                    if current != 0 && dispatch.script.source.is_empty() {
+                        return true;
+                    }
+                }
                 let event = match dispatch.event {
                     ScriptEvent::Load => ObjectEvent::Load,
                     ScriptEvent::Click => ObjectEvent::Click,

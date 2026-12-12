@@ -791,7 +791,17 @@ impl Player {
             );
         }
         if let Some(address) = self.graph.source_address(reference) {
-            self.sync_promoted_authored_state();
+            // Play/Stop only change the scoped clock and its media. Rebuilding
+            // every namespace here would re-evaluate the whole loaded movie
+            // for each child that stops on its first frame. Keep the existing
+            // handoff path for depth-promoted clips and explicit frame visits.
+            let reconcile = !matches!(command, PlaybackCommand::Play | PlaybackCommand::Stop)
+                || !self.graph.promoted_symbols.is_empty()
+                || !self.graph.as2_promoted.is_empty()
+                || !self.graph.retired_promoted_slots.is_empty();
+            if reconcile {
+                self.sync_promoted_authored_state();
+            }
             let result = self
                 .graph
                 .namespaces
@@ -800,7 +810,9 @@ impl Player {
                 .player
                 .control(project, &address.path, command);
             if result {
-                self.sync_linked(project);
+                if reconcile {
+                    self.sync_linked(project);
+                }
                 self.collect_linked_scripts(&address.namespace);
             }
             return result;

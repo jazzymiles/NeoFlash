@@ -19,7 +19,20 @@
     const root = Math.sqrt(discriminant);
     return [(-b + root) / (2*a), (-b - root) / (2*a)];
   }
+  // The paint, mask and accessibility passes often measure the same
+  // curve. Remember one exact transform per immutable snapshot path.
+  const pathMeasurements = new WeakMap();
   function pathBounds(commands, matrix) {
+    if (!paints.snapshotPathId?.(commands)) return measurePath(commands, matrix);
+    const cached = pathMeasurements.get(commands);
+    if (cached && matrix.every((v, i) => v === cached.matrix[i])) {
+      return cached.bounds && {...cached.bounds};
+    }
+    const bounds = measurePath(commands, matrix);
+    pathMeasurements.set(commands, {matrix: matrix.slice(), bounds: bounds && {...bounds}});
+    return bounds;
+  }
+  function measurePath(commands, matrix) {
     let current = null, start = null, bounds = null;
     const include = p => { bounds = union(bounds, { left:p[0], top:p[1], right:p[0], bottom:p[1] }); };
     for (const op of commands) {
@@ -133,20 +146,32 @@
     return cached;
   };
   function sceneBoundsByPath(scene, width, height, measureText, origin = null) {
+    return collectSceneBounds(scene, width, height, measureText, origin, null);
+  }
+  function collectSceneBounds(scene, width, height, measureText, origin, wantedRefs) {
     const ox = Number(origin?.x) || 0, oy = Number(origin?.y) || 0;
     const minX = -ox, minY = -oy, maxX = width - ox, maxY = height - oy;
     const result=new Map();
-    for (const item of scene) {
+    const clippedBounds = item => {
       const child=itemBounds(item,measureText);
-      if (!child) continue;
+      if (!child) return null;
       const clipped={left:Math.max(minX,child.left),top:Math.max(minY,child.top),right:Math.min(maxX,child.right),bottom:Math.min(maxY,child.bottom)};
-      if (!(clipped.right>clipped.left && clipped.bottom>clipped.top)) continue;
-      // Stable object references distinguish identical relative paths in linked
-      // symbol namespaces; ancestry comes from the authoritative runtime graph.
+      return clipped.right>clipped.left && clipped.bottom>clipped.top ? clipped : null;
+    };
+    for (const item of scene) {
+      // In graph-only scenes, measure a leaf once at the first semantic ancestor.
+      // Unrelated artwork needs neither geometry nor serialized path prefixes.
+      let clipped = wantedRefs ? null : clippedBounds(item);
+      if (!wantedRefs && !clipped) continue;
       for(const reference of item.ancestry_refs||(item.owner_ref?[item.owner_ref]:[])){
-        const key=referenceKey(reference);result.set(key,union(result.get(key),clipped));
+        const key=referenceKey(reference);
+        if (wantedRefs && !wantedRefs.has(key)) continue;
+        clipped ??= clippedBounds(item);
+        if (!clipped) break;
+        result.set(key,union(result.get(key),clipped));
       }
-      // Legacy path-only projects/tests retain their original lookup contract.
+      if (wantedRefs) continue;
+      // Public queries and mixed or legacy scenes also need path lookups.
       for (let depth=0; depth<=(item.instance_path||[]).length; depth++) {
         const key=JSON.stringify((item.instance_path||[]).slice(0,depth));
         result.set(key,union(result.get(key),clipped));
@@ -278,9 +303,11 @@
       const scaleX=typeof scale==='object'?scale.x:scale,scaleY=typeof scale==='object'?scale.y:scale;
       const originX=Number(origin?.x)||0,originY=Number(origin?.y)||0;
       const doc=this.container.ownerDocument, previouslyFocused=doc.activeElement, wanted=[];
-      const boundsByPath=sceneBoundsByPath(scene,project.width,project.height,measureText,origin);
       const collapsedPaths=[], collapsedRefs=new Set();
+      let wantedRefs = new Set();
       for (const node of nodes) {
+        if (!node?.owner_ref) wantedRefs = null;
+        else wantedRefs?.add(referenceKey(node.owner_ref));
         if (node && Number(node.childID) > 0) continue;
         const meta=node&&node.accessibility;
         if (!meta) continue;
@@ -289,6 +316,7 @@
           if (node.owner_ref) collapsedRefs.add(referenceKey(node.owner_ref));
         }
       }
+      const boundsByPath=collectSceneBounds(scene,project.width,project.height,measureText,origin,wantedRefs);
       const isSuppressedByAncestor=node=>{
         if (node && Number(node.childID) > 0) return false;
         if (!node.owner_ref && Array.isArray(node.instance_path)) {

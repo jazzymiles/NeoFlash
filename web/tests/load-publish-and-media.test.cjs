@@ -439,6 +439,7 @@ test('T-248: loadPublish mounts published NeoFlash bundles (bundle.js and index.
     root: 'root',
     resources: [
       { id: 'p_sub_bundle', path: 'subapp/bundle.js', media_type: 'text/javascript', data_base64: Buffer.from(childBundleJs, 'utf8').toString('base64') },
+      { id: 'p_nested_bundle', path: 'nested/bundle.js', media_type: 'text/javascript', data_base64: Buffer.from(childBundleJs, 'utf8').toString('base64') },
       { id: 'p_sub_html', path: 'subapp/index.html', media_type: 'text/html', data_base64: Buffer.from(childIndexHtml, 'utf8').toString('base64') },
       { id: 'p_loop_a', path: 'loop/index.html', media_type: 'text/html', data_base64: Buffer.from(loopHtml, 'utf8').toString('base64') },
       { id: 'p_loop_b', path: 'loop/bundle.js', media_type: 'text/html', data_base64: Buffer.from('<!doctype html><html><head><title>NeoFlash</title></head><body><script src="index.html?bundle.js"></script></body></html>', 'utf8').toString('base64') },
@@ -526,11 +527,27 @@ test('T-248: loadPublish mounts published NeoFlash bundles (bundle.js and index.
   assert.equal(holder._currentframe, 2);
   assert.ok(traceCalls.some(args => args[0] === 'child-f2:30'), `expected tweened child frame 2 trace, got: ${JSON.stringify(traceCalls)}`);
 
-  // Unload published child app and verify clean teardown
+  const firstSpinner = holder.spinner;
+  const reload = host.legacy().loadPublish('subapp/index.html', holder);
+  await flushTasks();
+  assert.equal(await reload, holder, 'a host can replace a movie at the same URL');
+  assert.notEqual(holder.spinner, firstSpinner, 'the reloaded movie has new children');
+  assert.equal(holder._currentframe, 1);
+  const cycle = assert.rejects(host.legacy().loadPublish('subapp/index.html', holder.spinner), /cycle/i);
+  await flushTasks();
+  await cycle;
+
+  // The outer unload retires the inner MovieClip before the loader service resets.
+  const nested = host.legacy().loadPublish('nested/bundle.js', holder.spinner);
+  await flushTasks();
+  assert.equal(await nested, holder.spinner);
+  assert.ok(holder.spinner.spinner, 'the nested publication mounted inside the first child');
   holder.unloadMovie();
   await flushTasks();
   assert.equal(holder.spinner, undefined, 'child instances removed after unloadMovie');
   assert.equal(holder._totalframes, 1, 'holder restored to empty 1-frame clip after unloadMovie');
+  assert.doesNotThrow(() => host.loader().reset());
+  assert.ok(!parentProject.resources.some(resource => resource.path.startsWith('__nfpub/')));
 
   // 2. Also verify AS3 Loader mounting and unloadAndStop()
   const LoaderCtor = host.loader().Loader;

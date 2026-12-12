@@ -49,7 +49,7 @@ test('the actual host keeps scheduling after a startup script failure so Restart
     document: { getElementById: element, hidden: false, addEventListener() {} },
     atob: value => Buffer.from(value, 'base64').toString('binary'),
     NeoFlashWasm: wasm,
-    NeoFlashBundle: { wasm: '', project: { width: 320, height: 200, fps: 24, background: [255, 255, 255, 255] }, warnings: [],
+    NeoFlashBundle: { wasm: '', project: { width: 320, height: 200, fps: 60, background: [255, 255, 255, 255] }, warnings: [],
       scripts: [{ ...script, location: 'Startup / frame 1', code: 'if (!globalThis.hasAttempted) { globalThis.hasAttempted = true; throw null; }' }] },
     NeoFlashPaths: { ...paths,
       GradientRenderer: class extends paths.GradientRenderer {
@@ -100,6 +100,14 @@ test('the actual host keeps scheduling after a startup script failure so Restart
   assert.equal(errors.length, 2);
   assert.equal(animation.length, 1, 'recovery does not install a duplicate animation loop');
   const viewport = element('viewport');
+  animation.shift()(300);
+  const startFrame = player.frame;
+  for (let i=1;i<=60;i++) animation.shift()(300 + Math.round(i * 10000 / 60) / 10);
+  assert.equal(player.frame - startFrame,60,'rounded 60 Hz callbacks present every frame');
+  animation.shift()(1550);
+  assert.equal(player.frame - startFrame,61,'a long stall must not hide a burst of timeline ticks');
+  animation.shift()(1566.6);
+  assert.equal(player.frame - startFrame,62,'the stalled movie has no backlog');
   const animationTick = animation.shift();
   const flushResizeFrame = () => animation.splice(0).forEach(callback => callback());
   viewport.clientWidth = 320;

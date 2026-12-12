@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- AS2 `Sound.stop()` on an untargeted sound now stops other movie loops when switching sections. Clip-scoped and named stops keep unrelated audio playing. Movie volume persists across section changes. Attachments of the same bundled audio share a decoded buffer.
+- HTML5 playback up to 60 fps now shows each timeline step before advancing again after a stall. Large scenes reuse unchanged vector artwork across frames. Slow devices can still take longer to play a movie.
+- AS2 buttons respond through passive legacy captions and transparent hit areas, and the deprecated inequality operator compares strings by value. A missing AVM1 method receiver no longer navigates the calling clip. The host can reload the same movie into an AS2 clip. Removing a nested publication no longer recreates its children. Large opaque JPEGs that fit the native decoder budget can now appear in loaded SWFs.
+
+- HTML5 buttons update their authored handlers when their keyframe changes. A rejected browser fullscreen request leaves playback running.
 - Recovery now checks the exact snapshot it opens and rejects a copy that changed after launch. A failed checksum can no longer be bypassed by retrying the same file as a fallback.
 - Large projects save without a second full copy of the media. Opening a binary document with embedded video and resetting publish settings both preserve the document version required by the content.
 - Shared Library updates and cross-document paste distinguish video sources and media export settings, even when two resources have identical bytes.
@@ -1568,6 +1573,7 @@ See the [compatibility matrix](docs/COMPATIBILITY.md) for current support and li
 
 ## Unreleased
 
+- AS2 `Sound.stop()` on an untargeted sound now stops other movie loops when switching sections. Clip-scoped and named stops keep unrelated audio playing. Movie volume persists across section changes. Attachments of the same bundled audio share a decoded buffer.
 ### Authoring
 
 - Add pen, pencil and point editing, compound vector paths, fill rules and interpolation between compatible paths.

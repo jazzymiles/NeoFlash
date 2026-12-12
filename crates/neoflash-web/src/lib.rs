@@ -35,6 +35,7 @@ mod as_events;
 mod as_math;
 mod as_number_format;
 mod as_timers;
+mod snapshot_delta;
 pub mod swf_loader;
 
 pub use as2_strings::{as2_string_json, legacy_case_name_json};
@@ -239,6 +240,7 @@ pub fn text_to_outlines_json(field_json: &str) -> Result<String, JsValue> {
 pub struct WebPlayer {
     project: Project,
     player: Player,
+    snapshot_delta: snapshot_delta::Cache,
     authored_symbol_count: usize,
     authored_resource_count: usize,
     authored_format_version: u32,
@@ -471,6 +473,7 @@ impl WebPlayer {
         Ok(Self {
             project,
             player,
+            snapshot_delta: Default::default(),
             authored_symbol_count,
             authored_resource_count,
             authored_format_version,
@@ -584,7 +587,7 @@ impl WebPlayer {
     }
 
     pub fn tick(&mut self) {
-        self.player.tick(&self.project);
+        self.player.tick_published(&self.project);
     }
     fn restore_authored_nfpub_entries(&mut self) {
         for (idx, sym) in &self.authored_nfpub_symbols {
@@ -605,6 +608,7 @@ impl WebPlayer {
         }
     }
     pub fn reset(&mut self) -> Result<(), JsValue> {
+        self.snapshot_delta.clear();
         self.restore_authored_nfpub_entries();
         self.project.symbols.truncate(self.authored_symbol_count);
         self.project
@@ -785,6 +789,12 @@ impl WebPlayer {
 
     pub fn runtime_snapshot_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.player.runtime_snapshot(&self.project)).map_err(display_error)
+    }
+    /// Internal display bridge. A missing or stale base requests a self-contained frame.
+    pub fn runtime_snapshot_delta_json(&mut self, base: u32) -> Result<String, JsValue> {
+        self.snapshot_delta
+            .encode(self.player.runtime_snapshot(&self.project), base)
+            .map_err(display_error)
     }
     pub fn object_ref(&self, target: &str) -> Result<String, JsValue> {
         serde_json::to_string(&self.player.object_ref(&path(target)?)).map_err(display_error)
@@ -1051,6 +1061,9 @@ impl WebPlayer {
         self.player
             .hydrate_mounted_resource_rgba(resource_id, width, height, rgba.to_vec())
             .map_err(display_error)
+    }
+    pub fn has_pending_published_retirements(&self) -> bool {
+        self.player.has_pending_published_retirements()
     }
     pub fn drain_retired_published_prefixes(&mut self) -> Result<String, JsValue> {
         let prefixes = self

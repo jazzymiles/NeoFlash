@@ -1045,6 +1045,13 @@ test('RT-19: prepareStageAccessibility pre-indexes depth-1 authored_path in O(N)
   const { ctx, fakeDoc, wasmBytesB64 } = createBrowserMountVm();
 
   let authoredPathReads = 0;
+  let graphDimensionReads = 0;
+  let fallbackScans = 0;
+  const sceneBoundsByPath = ctx.NeoFlashAccessibility.sceneBoundsByPath;
+  ctx.NeoFlashAccessibility.sceneBoundsByPath = (...args) => {
+    fallbackScans++;
+    return sceneBoundsByPath(...args);
+  };
   let countReads = false;
   const origDisplayCreate = ctx.NeoFlashDisplay.create.bind(ctx.NeoFlashDisplay);
   ctx.NeoFlashDisplay = {
@@ -1069,6 +1076,10 @@ test('RT-19: prepareStageAccessibility pre-indexes depth-1 authored_path in O(N)
         });
       return {
         ...disp,
+        get(target, name) {
+          if (countReads && (name === 'width' || name === 'height')) graphDimensionReads++;
+          return disp.get(target, name);
+        },
         nodes: () => instrumentList(disp.nodes()),
         snapshot: () => {
           const snap = disp.snapshot();
@@ -1100,6 +1111,17 @@ test('RT-19: prepareStageAccessibility pre-indexes depth-1 authored_path in O(N)
   const labels = semEl.children.map((c) => c.getAttribute('aria-label') || c.textContent || '');
   assert.ok(labels.includes('item_5'), 'Unique depth-1 element el_5 resolves and renders in semantic layer');
   assert.ok(!labels.includes('item_0'), 'Ambiguous duplicate depth-1 element el_0 must NOT bind to either object');
+  const rect = semEl.children[labels.indexOf('item_5')].style;
+  assert.ok(parseFloat(rect.width) > 0 && parseFloat(rect.height) > 0);
+  assert.ok(Math.abs(parseFloat(rect.left) / parseFloat(rect.width) - 50 / 8) < 1e-6, 'Uses scaled paint coverage');
+  assert.equal(graphDimensionReads, 0, 'Paint coverage replaces per-instance dimension walks');
+  assert.equal(fallbackScans, 0, 'An empty legacy overlay never remeasures the scene');
+
+  const legacy = StageMod.collectProjectAccessibilityEntries(proj, 0, {
+    resolveTarget: () => ({ x: 12, y: 34, width: 56, height: 78 }),
+  })[0];
+  assert.deepEqual([legacy.x, legacy.y, legacy.width, legacy.height], [12, 34, 56, 78],
+    'Direct and legacy callers retain measured rectangles by default');
 
   handle.destroy();
 });

@@ -128,10 +128,18 @@ fn one_frame_timelines_keep_their_visit_while_children_and_enter_frame_keep_tick
             }],
         );
         one.linkage_id = Some("OneFrame".into());
+        let mut shifted = shape("square");
+        shifted.transform.x = 19.;
         let ticker = symbol(
             "ticker",
             2,
-            vec![key(vec![])],
+            vec![
+                key(vec![shape("square")]),
+                Keyframe {
+                    frame: 1,
+                    ..key(vec![shifted])
+                },
+            ],
             (0..2)
                 .map(|frame| FrameScript {
                     layer: None,
@@ -146,6 +154,7 @@ fn one_frame_timelines_keep_their_visit_while_children_and_enter_frame_keep_tick
         let root_ref = player.object_ref(&[]).unwrap();
         let one_ref = player.object_ref(&["one".into()]).unwrap();
         let linked_ref = player.create_linked(&project, "OneFrame").unwrap();
+        assert!(player.object_set_property(&linked_ref, "x", 100.));
         player.enable_lifecycle();
         let initial: Vec<_> = drain_phases(&mut player)
             .into_iter()
@@ -188,6 +197,37 @@ fn one_frame_timelines_keep_their_visit_while_children_and_enter_frame_keep_tick
             player.tick(&project);
             let steps = drain_phases(&mut player);
             assert_eq!(steps.last().unwrap().phase, LifecyclePhase::Render);
+            // Metadata-only queries must agree with the subsequent full paint,
+            // including the independently ticking child of the linked namespace.
+            let x = if tick % 2 == 0 { 0. } else { 19. };
+            let placements = player.display_nodes(&project);
+            let snapshot = player.runtime_snapshot(&project);
+            let squares: Vec<_> = placements.iter().filter(|n| n.name == "square").collect();
+            assert_eq!(squares.len(), 2);
+            assert!(squares.iter().all(|n| n.transform.x == x));
+            let painted: Vec<_> = snapshot
+                .draws
+                .iter()
+                .map(|draw| draw.item.transform[4])
+                .collect();
+            assert_eq!(
+                painted,
+                if tick % 2 == 0 {
+                    vec![x, x, 100. + x]
+                } else {
+                    vec![x, x]
+                }
+            );
+            let linked_square = snapshot
+                .objects
+                .iter()
+                .find(|node| {
+                    node.namespace_ref.as_ref() == Some(&linked_ref)
+                        && node.display.name == "square"
+                })
+                .unwrap();
+            assert_eq!(linked_square.display.world[4], 100. + x);
+            assert_eq!(linked_square.on_stage, tick % 2 == 0);
             let scripts: Vec<_> = steps.into_iter().flat_map(|step| step.scripts).collect();
             assert_eq!(scripts.len(), 4, "{language:?}, tick {tick}");
             assert_eq!(

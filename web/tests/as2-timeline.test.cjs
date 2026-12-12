@@ -380,9 +380,11 @@ test('DM-00..DM-04 + DM-08: >1500 frames reset lifecycleStepCount, AS2 BitmapDat
           },
           mediaSource: () => ({ kind: 'bytes', bytes: new Uint8Array(minWav) }),
         };
+        let timelineStops = 0;
         const aud = require('../audio.js').create({
           events: require('../events.js'),
           net: fakeNet,
+          onStopAll: () => timelineStops++,
           binary: fakeBinary,
           player: { as2_sound_resource: () => JSON.stringify('sfx.mp3') },
           createContext: () => fakeCtx,
@@ -402,6 +404,34 @@ test('DM-00..DM-04 + DM-08: >1500 frames reset lifecycleStepCount, AS2 BitmapDat
         assert.equal(await aud.unlockFromUserInput(), true, 'first real gesture unlocks ready/pending audio');
         assert.equal(aud.status().unlocked, true);
         assert.equal(aud.status().active, 0, 'stale pre-gesture one-shot SFX (>1.5s old) were retired cleanly on unlock');
+        const music = new aud.LegacySound(undefined);
+        const clip = new aud.LegacySound({});
+        music.attachSound('music');
+        clip.attachSound('local');
+        await new Promise(r => setTimeout(r, 10));
+        music.start(0,100);
+        clip.start(0,4);
+        sfx.start();
+        assert.equal(aud.status().active,3);
+        clip.stop();
+        assert.equal(aud.status().active,2,'a clip stop leaves unrelated music playing');
+        sfx.stop('sfx');
+        assert.equal(aud.status().active,1,'named stop leaves other linkages playing');
+        assert.equal(timelineStops,0);
+        clip.start();
+        sfx.stop();
+        assert.equal(aud.status().active,0,'an untargeted attached sound stops all movie channels');
+        assert.equal(timelineStops,1);
+        music.start();
+        const external = new aud.LegacySound();
+        external.loadSound('external.mp3');
+        await new Promise(r => setTimeout(r, 10));
+        external.start();
+        external.stop();
+        assert.equal(aud.status().active,1,'an external sound only stops its own transport');
+        new aud.LegacySound().stop();
+        assert.equal(aud.status().active,0,'a global sound also works without an attachment');
+        assert.equal(timelineStops,2);
         await aud.setMuted(true);
         assert.equal(aud.status().muted, true);
         assert.equal(await aud.unlockFromUserInput(), false, 'subsequent input respects explicit Mute state');

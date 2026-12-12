@@ -26,8 +26,52 @@
     const maxDecodedBytes=options.maxDecodedBytes??128*1024*1024,maxChannels=options.maxChannels??32,maxSounds=options.maxSounds??256;
     if(!Number.isSafeInteger(maxDecodedBytes)||maxDecodedBytes<1||maxDecodedBytes>128*1024*1024||!Number.isInteger(maxChannels)||maxChannels<1||maxChannels>32||!Number.isInteger(maxSounds)||maxSounds<1||maxSounds>256)throw new RangeError('Audio budgets exceed the supported 128 MiB PCM, 32 channels and 256 Sound objects.');
     const sounds=new WeakMap(),channels=new WeakMap(),transforms=new WeakMap(),legacy=new WeakMap(),targetStates=new WeakMap(),id3Infos=new WeakSet(),loaderContexts=new WeakMap();
-    const soundRecords=new Set(),playing=new Set(),decodes=new Set(),mixerSubscribers=new Set();
+    const soundSlots=new Set(),playing=new Set(),decodes=new Set(),mixerSubscribers=new Set();
+    let legacyVolume=100;
     let generation=1,disposed=false,resetting=false,context=null,master=null,unlocked=false,muted=false,resuming=null,decodedBytes=0,used=false,lastError='',mixerBufferTime=0,mixerTransform={volume:1,pan:0,leftToLeft:1,leftToRight:0,rightToLeft:0,rightToRight:1};
+    // AS2 scripts often overwrite a Sound after each click. Keep pending loads
+    // and playing channels alive, but let the script decide how long an idle
+    // Sound lives. A slot retains only the accounting needed after collection.
+    // Hosts without WeakRef keep the original bounded, strong registry.
+    function liveSound(slot){
+      if(!slot.ref)return slot;
+      const sound=slot.loading||slot.ref.deref();
+      if(!sound&&soundSlots.delete(slot)){
+        slot.owners?.delete(slot);
+        if(slot.attachment)releaseAttachment(slot.attachment);
+        else decodedBytes-=slot.bytes;
+      }
+      return sound;
+    }
+    function sweepSounds(){for(const slot of soundSlots)liveSound(slot);}
+    const soundRecords={
+      add(sound){soundSlots.add(sound);},
+      trackLegacy(sound){
+        if(typeof WeakRef!=='function')return;
+        const slot={ref:new WeakRef(sound),bytes:0};
+        soundSlots.delete(sound);soundSlots.add(slot);sound.legacyOwner.slot=slot;
+      },
+      delete(sound){
+        const slot=sound.legacyOwner?.slot;
+        slot?.owners?.delete(slot);
+        soundSlots.delete(slot||sound);
+      },
+      clear(){
+        for(const slot of soundSlots)if(slot.ref){slot.owners?.delete(slot);slot.attachment=null;slot.loading=null;}
+        soundSlots.clear();
+      },
+      get size(){if(soundSlots.size>=maxSounds)sweepSounds();return soundSlots.size;},
+      *[Symbol.iterator](){for(const slot of soundSlots){const sound=liveSound(slot);if(sound)yield sound;}},
+    };
+    function syncLegacySlot(sound){
+      const slot=sound.legacyOwner?.slot;
+      if(slot){
+        slot.loading=sound.load?sound:null;
+        slot.attachment=sound.attachment;
+        slot.bytes=sound.bytes;
+      }
+    }
+    function setLoad(sound,token){sound.load=token;syncLegacySlot(sound);}
     class ID3Info {
       constructor(){
         this.album=null;this.artist=null;this.comment=null;this.genre=null;this.songName=null;this.track=null;this.year=null;
@@ -83,6 +127,20 @@
       const next=options.createContext?options.createContext():new Ctor();
       if(!next||typeof next.decodeAudioData!=='function'||typeof next.createStereoPanner!=='function')throw new Error('Sound requires AudioContext decoding, gain and stereo panning support.');
       context=next;master=context.createGain();master.gain.value=0;master.connect(context.destination);return context;
+    }
+    // An untargeted AS2 Sound controls the whole movie. Keep this level
+    // separate from both MovieClip transforms and the host's mute switch.
+    function updateMaster(){
+      if(master)master.gain.value=unlocked&&!muted?legacyVolume/100:0;
+    }
+    function sourceGain(record,volume){
+      // An explicitly silent untargeted source must also connect at zero.
+      // Fractional volume is applied only once, by the master.
+      return legacyVolume===0&&record.sound.legacyOwner?.target===null?0:volume;
+    }
+    function applyOpaqueVolume(el,volume){
+      const gain=Math.max(0,Math.min(1,volume*legacyVolume/100));
+      el.muted=!unlocked||muted||gain===0;el.volume=gain;
     }
     function panGains(volume,pan){
       return {
@@ -154,12 +212,15 @@
         }
         return st;
       }},
-      __nfPlan:{value:(ch,target=null,includeMixer=true)=>computeTransformPlan(ch,target,includeMixer?mixerTransform:null)},
+      __nfPlan:{value:(ch,target=null,includeMixer=true)=>({...computeTransformPlan(ch,target,includeMixer?mixerTransform:null),movieGain:legacyVolume/100})},
       __nfStreamBus:{value(){
         if(disposed)return null;
         try{
           const ctx=ensureContext();
-          return {context:ctx,destination:master,unlocked,muted,generation,resume:()=>(!unlocked||ctx.state!=='running')&&isUserGesture()?resumeFromGesture():Promise.resolve(unlocked)};
+          return {context:ctx,destination:master,unlocked,muted,generation,resume:()=>{
+            used=true;
+            return !muted&&(!unlocked||ctx.state!=='running')&&isUserGesture()?resumeFromGesture():Promise.resolve(unlocked);
+          }};
         }catch(_){return null;}
       }},
       __nfSubscribeMixer:{value(fn){if(typeof fn!=='function')return ()=>{};mixerSubscribers.add(fn);return ()=>mixerSubscribers.delete(fn);}},
@@ -181,6 +242,7 @@
     }
     function stop(record){
       if(record.stopped)return;record.stopped=true;playing.delete(record);
+      record.sound.legacyOwner?.owned.delete(record.receiver);
       cleanupAll([
         ()=>{record.position=position(record);},
         ()=>{const source=record.source;record.started=false;if(source){source.onended=null;try{source.stop();}catch(_){}}},
@@ -190,7 +252,10 @@
     function completed(record,source){
       if(disposed||record.generation!==generation||record.stopped||(source&&record.source!==source))return;
       const dur=record.sound.buffer?record.sound.buffer.duration:(record.sound.opaqueDuration||0);
-      record.position=dur*1000;record.started=false;record.stopped=true;playing.delete(record);disconnect(record);changed();
+      record.position=dur*1000;record.started=false;record.stopped=true;playing.delete(record);
+      if(source)source.onended=null;
+      record.sound.legacyOwner?.owned.delete(record.receiver);
+      disconnect(record);changed();
       try{emit(record.receiver,new events.Event('soundComplete'));}catch(error){if(!disposed&&record.generation===generation)report(error);}
     }
     function connectMatrix(record,gain,result){
@@ -200,7 +265,7 @@
       // Only graph wiring lives here; Rust computes all matrix coefficients.
       // Web Audio duplicates mono into two logical inputs before the matrix.
       gain.disconnect();record.panner?.disconnect();record.panner=null;
-      gain.gain.value=1;gain.channelCount=2;gain.channelCountMode='explicit';gain.channelInterpretation='speakers';gain.connect(splitter);
+      gain.gain.value=sourceGain(record,1);gain.channelCount=2;gain.channelCountMode='explicit';gain.channelInterpretation='speakers';gain.connect(splitter);
       for(const [i,input,output] of [[0,0,0],[1,1,0],[2,0,1],[3,1,1]]){splitter.connect(gains[i],input);gains[i].connect(merger,0,output);}
       merger.connect(master);record.matrixNodes=[splitter,merger,...gains];record.matrixGains=gains;
     }
@@ -208,11 +273,11 @@
       if(!record.started)return;
       if(record.mediaElement){
         const plan=computeTransformPlan(record.transform,record.targetTransform,mixerTransform);
-        record.mediaElement.muted=!unlocked||muted||plan.volume===0;
-        record.mediaElement.volume=Math.max(0,Math.min(1,plan.volume));
+        applyOpaqueVolume(record.mediaElement,plan.volume);
         return;
       }
       if(!record.gain||!context)return;
+      if(record.matrixGains)record.gain.gain.value=sourceGain(record,1);
       if(record.matrix){
         const scaledGains=matMul(record.matrix.gains,[mixerTransform.leftToLeft,mixerTransform.rightToLeft,mixerTransform.leftToRight,mixerTransform.rightToRight]);
         if(!record.matrixGains)connectMatrix(record,record.gain,{gains:scaledGains});
@@ -230,12 +295,12 @@
           record.matrixNodes=null;record.matrixGains=null;
           record.gain.disconnect();
           record.panner=context.createStereoPanner();
-          record.gain.gain.value=plan.volume;
+          record.gain.gain.value=sourceGain(record,plan.volume);
           record.panner.pan.value=plan.pan;
           record.gain.connect(record.panner);
           record.panner.connect(master);
         }else{
-          record.gain.gain.value=plan.volume;
+          record.gain.gain.value=sourceGain(record,plan.volume);
           if(record.panner)record.panner.pan.value=plan.pan;
         }
       }
@@ -248,8 +313,7 @@
       const el=makeAudioElement();
       if(!el)return;
       const plan=computeTransformPlan(record.transform,record.targetTransform,mixerTransform);
-      el.muted=!unlocked||muted||plan.volume===0;
-      el.volume=Math.max(0,Math.min(1,plan.volume));
+      applyOpaqueVolume(el,plan.volume);
       el.preload='auto';
       let loopsLeft=record.loops;
       const listeners=[];
@@ -278,7 +342,7 @@
       const canMatrix=typeof context.createChannelSplitter==='function'&&typeof context.createChannelMerger==='function';
       const useMatrix=Boolean(record.matrix||(plan?.is_matrix&&canMatrix));
       const source=context.createBufferSource(),gain=context.createGain(),panner=useMatrix?null:context.createStereoPanner();
-      gain.gain.value=useMatrix?1:plan.volume;if(panner)panner.pan.value=plan.pan;
+      gain.gain.value=sourceGain(record,useMatrix?1:plan.volume);if(panner)panner.pan.value=plan.pan;
       // Set every level before any source is connected. QA uses volume zero or
       // a permanently silent injected destination; no OS volume changes occur.
       if(useMatrix){
@@ -312,7 +376,7 @@
       resuming=Promise.resolve(typeof ctx.resume==='function'?ctx.resume():undefined).then(()=>{
         if(disposed||epoch!==generation||context!==ctx)return false;
         if(ctx.state!=='running')throw new Error('The browser has not enabled audio. Use the audio control again.');
-        unlocked=true;muted=false;master.gain.value=1;flush();return true;
+        unlocked=true;muted=false;updateMaster();flush();return true;
       }).catch(error=>{if(disposed||epoch!==generation||context!==ctx)return false;throw error;}).finally(()=>{if(epoch===generation){resuming=null;changed();}});
       return resuming;
     }
@@ -322,7 +386,7 @@
     }
     // Private AS2 capture transport into the existing publication mute/output bus.
     function captureBus(){open();if(!isUserGesture())throw new Error('Microphone playback needs an actual user gesture.');const ctx=ensureContext();return {context:ctx,destination:master,ready:resumeFromGesture()};}
-    function setMuted(value){open();if(typeof value!=='boolean')throw new TypeError('Audio mute requires a Boolean.');if(!value)return resumeFromGesture();muted=true;if(master)master.gain.value=0;notifyMixerChanged();changed();return Promise.resolve(true);}
+    function setMuted(value){open();if(typeof value!=='boolean')throw new TypeError('Audio mute requires a Boolean.');if(!value)return resumeFromGesture();muted=true;updateMaster();notifyMixerChanged();changed();return Promise.resolve(true);}
     function unpackCompressed(packed){
       const view=new DataView(packed.buffer,packed.byteOffset,packed.byteLength);
       const metaLen=view.getUint32(0,true);
@@ -462,10 +526,45 @@
       if((!unlocked||context.state!=='running')&&isUserGesture())resumeFromGesture().catch(error=>{if(!disposed&&record.generation===generation)report(error);});
       return receiver;
     }
+    function reserveDecode(token,bytes){
+      if(bytes>maxDecodedBytes-decodedBytes)sweepSounds();
+      if(!Number.isSafeInteger(bytes)||bytes<1||bytes>maxDecodedBytes-decodedBytes)throw new RangeError('Decoded audio would exceed the publication PCM budget.');
+      token.reserved=bytes;decodedBytes+=bytes;decodes.add(token);
+    }
     function releaseReservation(token){if(token.reserved){decodedBytes-=token.reserved;token.reserved=0;}}
+    // Only the original publication's embedded audio can share a decode. A
+    // scoped child can shadow the same URL, so verify the bytes URLLoader
+    // actually returned before sharing. Neither URL loads nor mounted assets
+    // add keys to this table.
+    const embeddedAudio=new Map((options.resources||[]).filter(r=>r.data_base64&&r.media_type?.startsWith('audio/')).map(r=>[r.path,r.data_base64]));
+    const attachments=new Map();
+    function embeddedPath(token,bytes){
+      const owner=token.sound.legacyOwner;
+      if(!owner||owner.attachedId===null||token.http||token.sound.inaccessible)return null;
+      const path=token.sound.url,encoded=embeddedAudio.get(path);
+      if(!encoded||encoded.length!==Math.ceil(bytes.byteLength/3)*4)return null;
+      const original=global.atob(encoded);
+      if(original.length!==bytes.byteLength)return null;
+      for(let i=0;i<bytes.byteLength;i++)if(bytes[i]!==original.charCodeAt(i))return null;
+      return path;
+    }
+    function releaseAttachment(entry){
+      if(--entry.refs)return;
+      if(attachments.get(entry.path)===entry)attachments.delete(entry.path);
+      if(entry.generation===generation)decodedBytes-=entry.bytes;
+      decodes.delete(entry);releaseReservation(entry);
+    }
+    function releaseSoundData(sound,keepPath=null){
+      if(sound.attachment){
+        if(sound.attachment.path!==keepPath){releaseAttachment(sound.attachment);sound.attachment=null;}
+      }else decodedBytes-=sound.bytes;
+      sound.buffer=null;sound.pcmBytes=null;sound.bytes=0;
+      syncLegacySlot(sound);
+    }
     const current=token=>!disposed&&token.generation===generation&&token.sound.load===token;
     function cancelLoad(record){
-      const token=record.load;if(!token)return;record.load=null;
+      const token=record.load;if(!token)return;setLoad(record,null);
+      if(record.attachment)releaseSoundData(record);
       const probe=token.opaqueProbe;token.opaqueProbe=null;
       const pendingChannels=[...playing].filter(channel=>channel.sound===record&&!record.buffer&&!record.opaqueAudioUrl);
       cleanupAll([()=>probe?.cleanup?.(),()=>token.loader.close(),()=>{if(!token.decoding)releaseReservation(token);},
@@ -477,11 +576,13 @@
       return emit(record.receiver,new net.IOErrorEvent('ioError',false,false,message));
     }
     async function decode(token){
+      let allocation=token;
       try{
         const bytes=binary.toBytes(token.loader.data);token.loader.data.clear();
         if(!current(token))return;
         const inaccessible=Boolean(token.sound.inaccessible);
         const ctx=ensureContext(),profile=formats.inspect(bytes,ctx.sampleRate);
+        const path=embeddedPath(token,bytes);
         const metadata=!inaccessible&&token.sound.legacyOwner&&typeof wasm?.as2_sound_metadata==='function'?JSON.parse(wasm.as2_sound_metadata(bytes)):null;
         let emitId3=false;
         if(!inaccessible&&typeof wasm?.as3_sound_inspect_id3_json==='function'){
@@ -493,21 +594,37 @@
             }
           }catch(_){}
         }
-        if(!Number.isSafeInteger(profile.decodedBytes)||profile.decodedBytes<1||profile.decodedBytes>maxDecodedBytes-decodedBytes)throw new RangeError('Decoded audio would exceed the publication PCM budget.');
-        token.reserved=profile.decodedBytes;decodedBytes+=token.reserved;token.decoding=true;decodes.add(token);
-        const buffer=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));
-        if(!current(token))return;
-        const actual=buffer.length*buffer.numberOfChannels*4;
-        if(!Number.isSafeInteger(actual)||actual<1||actual>token.reserved||!Number.isFinite(buffer.duration)||buffer.duration<=0)throw new RangeError('Decoded audio exceeds its preflight PCM reservation.');
-        decodedBytes-=token.reserved-actual;token.reserved=0;token.sound.buffer=buffer;token.sound.bytes=actual;token.sound.load=null;token.committed=true;
-        if(inaccessible){
-          token.sound.pcmBytes=null;
-          token.sound.id3Info=createId3Info();
-        }else if(typeof buffer.getChannelData==='function'){
-          token.sound.pcmBytes=audioBufferToCanonicalPcm(buffer);
-        }else if(!token.sound.pcmBytes&&typeof wasm?.as3_sound_decode_compressed==='function'){
-          try{token.sound.pcmBytes=unpackCompressed(wasm.as3_sound_decode_compressed(bytes)).pcm;}catch(_){}
+        if(token.sound.attachment&&token.sound.attachment.path!==path)releaseSoundData(token.sound);
+        if(path){
+          // A reference belongs to this waiter until it commits to the Sound.
+          // Reattaching the same linkage can transfer its existing reference.
+          allocation=attachments.get(path)||{path,generation,refs:0,bytes:0,reserved:0};
+          if(!token.sound.attachment)allocation.refs++;
+          token.sound.attachment=null;
+          attachments.set(path,allocation);
         }
+        token.decoding=true;
+        if(!allocation.promise){
+          reserveDecode(allocation,profile.decodedBytes);
+          allocation.promise=ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));
+        }
+        const buffer=await allocation.promise;
+        if(!current(token))return;
+        if(!allocation.bytes){
+          const actual=buffer.length*buffer.numberOfChannels*4;
+          if(!Number.isSafeInteger(actual)||actual<1||actual>allocation.reserved||!Number.isFinite(buffer.duration)||buffer.duration<=0)throw new RangeError('Decoded audio exceeds its preflight PCM reservation.');
+          if(!inaccessible&&typeof buffer.getChannelData==='function'){
+            allocation.pcmBytes=audioBufferToCanonicalPcm(buffer);
+          }else if(!inaccessible&&typeof wasm?.as3_sound_decode_compressed==='function'){
+            try{allocation.pcmBytes=unpackCompressed(wasm.as3_sound_decode_compressed(bytes)).pcm;}catch(_){}
+          }
+          decodedBytes-=allocation.reserved-actual;allocation.reserved=0;allocation.bytes=actual;
+          decodes.delete(allocation);
+        }
+        if(inaccessible)token.sound.id3Info=createId3Info();
+        if(allocation!==token)token.sound.attachment=allocation;
+        token.sound.buffer=buffer;token.sound.bytes=allocation.bytes;token.sound.pcmBytes=allocation.pcmBytes||null;
+        setLoad(token.sound,null);token.committed=true;
         changed();
         if(emitId3&&!disposed&&token.generation===generation&&token.sound.loadEpoch===token.loadEpoch){
           emit(token.sound.receiver,new events.Event('id3'));
@@ -526,10 +643,16 @@
         if(emit(token.sound.receiver,new events.Event('complete'))&&token.generation===generation)flush();
       }catch(error){
         if(token.committed){if(!disposed&&token.generation===generation)report(error);return;}
+        if(allocation!==token&&attachments.get(allocation.path)===allocation)attachments.delete(allocation.path);
         if(!current(token))return;
-        token.sound.load=null;releaseReservation(token);changed();
+        if(token.sound.attachment)releaseSoundData(token.sound);
+        setLoad(token.sound,null);releaseReservation(allocation);changed();
         try{ioFailure(token.sound,message(error));}catch(callbackError){if(!disposed&&token.generation===generation)report(callbackError);}
-      }finally{decodes.delete(token);token.decoding=false;releaseReservation(token);}
+      }finally{
+        token.decoding=false;
+        if(allocation===token){decodes.delete(token);releaseReservation(token);}
+        else if(!token.committed)releaseAttachment(allocation);
+      }
     }
     function resolveCrossOriginHttpUrl(rawUrl){
       if(typeof rawUrl!=='string'||!rawUrl||/^data:/i.test(rawUrl))return null;
@@ -545,7 +668,7 @@
     function loadOpaqueAudio(token,httpUrl,fallbackText){
       const record=token.sound;
       const el=makeAudioElement();
-      if(!el){record.load=null;changed();ioFailure(record,fallbackText);return;}
+      if(!el){setLoad(record,null);changed();ioFailure(record,fallbackText);return;}
       el.muted=true;el.volume=0;el.preload='metadata';
       let cleaned=false;
       const onLoaded=()=>{
@@ -554,7 +677,7 @@
         cleanup();
         if(!current(token))return;
         record.inaccessible=true;record.opaqueAudioUrl=httpUrl;record.opaqueDuration=dur;
-        record.id3Info=createId3Info();record.pcmBytes=null;record.url=httpUrl;record.load=null;
+        record.id3Info=createId3Info();record.pcmBytes=null;record.url=httpUrl;setLoad(record,null);
         changed();
         if(emit(record.receiver,new events.Event('complete'))&&token.generation===generation)flush();
       };
@@ -562,7 +685,7 @@
         if(cleaned)return;
         cleanup();
         if(!current(token))return;
-        record.load=null;changed();
+        setLoad(record,null);changed();
         ioFailure(record,fallbackText);
       };
       const cleanup=()=>{
@@ -590,11 +713,12 @@
       cancelLoad(record);used=true;lastError='';
       record.inaccessible=false;record.opaqueAudioUrl=null;record.opaqueDuration=0;
       const loader=new net.URLLoader();loader.dataFormat='binary';record.url=request.url;
-      const token={sound:record,loader,generation,reserved:0,opaqueProbe:null,loadEpoch:record.loadEpoch=(record.loadEpoch||0)+1};record.load=token;
+      const token={sound:record,loader,generation,reserved:0,opaqueProbe:null,loadEpoch:record.loadEpoch=(record.loadEpoch||0)+1};setLoad(record,token);
       for(const name of ['open','progress','httpStatus'])loader.addEventListener(name,event=>{
         if(!current(token))return;
         record.loadedBytes=loader.bytesLoaded;record.total=loader.bytesTotal;
         if(name==='httpStatus'){
+          token.http=true;
           if(typeof event.responseURL==='string'&&event.responseURL)record.url=event.responseURL;
           if(event.__nfCorsAccessible===false)record.inaccessible=true;
         }
@@ -602,16 +726,17 @@
       });
       loader.addEventListener('ioError',event=>{
         if(!current(token))return;
+        if(record.attachment)releaseSoundData(record);
         record.loadedBytes=loader.bytesLoaded;record.total=loader.bytesTotal;
         const crossUrl=(typeof options.createAudio==='function'||typeof global.document?.createElement==='function')?resolveCrossOriginHttpUrl(request.url):null;
         if(crossUrl){
           loadOpaqueAudio(token,crossUrl,event.text);
           return;
         }
-        record.load=null;changed();ioFailure(record,event.text);
+        setLoad(record,null);changed();ioFailure(record,event.text);
       });
       loader.addEventListener('complete',()=>{if(!current(token))return;record.loadedBytes=loader.bytesLoaded;record.total=loader.bytesTotal;void decode(token);});
-      try{loader.load(request);}catch(error){record.load=null;throw error;}changed();
+      try{loader.load(request);}catch(error){if(record.attachment)releaseSoundData(record);setLoad(record,null);throw error;}changed();
     }
     class Sound extends events.EventDispatcher {
       constructor(request=null,loaderContext=null){
@@ -736,11 +861,12 @@
         st={generation,volume:100,pan:0,matrix:null,owners:new Set()};
         targetStates.set(record.target,st);
       }
-      st.owners.add(record);
+      if(record.slot)record.slot.owners=st.owners;
+      st.owners.add(record.slot||record);
       return st;
     }
     function legacyOwnersOf(st,record){
-      return st===record?[record]:[...st.owners].filter(item=>item.generation===generation);
+      return st===record?[record]:[...st.owners].map(item=>item.ref?liveSound(item)?.legacyOwner:item).filter(item=>item?.generation===generation);
     }
     function legacyMatrix(st,patch={}){
       if(typeof wasm?.as2_sound_transform!=='function')throw new Error('AS2 Sound transforms require the current Rust runtime; re-export this publication.');
@@ -759,21 +885,35 @@
         }
       }
     }
+    function replaceLegacySound(record,path=null){
+      stopLegacy(record);
+      const sound=state(record.sound,sounds);
+      cancelLoad(sound);releaseSoundData(sound,path);
+      sound.opaqueAudioUrl=null;sound.opaqueDuration=0;sound.inaccessible=false;
+      record.id3=undefined;record.channel=null;
+    }
     class LegacySound {
       constructor(...args){
         open();if(args.length>1)throw new TypeError('AS2 Sound accepts at most one optional target MovieClip.');
         const target=args.length===0?null:(typeof options.resolveSoundTarget==='function'?options.resolveSoundTarget(args[0]):(args[0]??null));
-        const sound=new Sound(),record={receiver:this,target,generation,sound,volume:100,pan:0,matrix:null,id3:undefined,channel:null,owned:new Set(),checkPolicyFile:false,streaming:false,attachedId:null};legacy.set(this,record);sounds.get(sound).legacyOwner=record;
+        const sound=new Sound(),record={receiver:this,target,generation,sound,volume:100,pan:0,matrix:null,id3:undefined,channel:null,owned:new Set(),checkPolicyFile:false,streaming:false,attachedId:null,externalSource:false};legacy.set(this,record);sounds.get(sound).legacyOwner=record;
+        soundRecords.trackLegacy(sounds.get(sound));
         if(target!==null){const st=legacyStateOf(record);record.volume=st.volume;record.pan=st.pan;record.matrix=st.matrix;}
         sound.addEventListener('complete',()=>{if(record.streaming){try{this.start(0,1);}catch(_){}}legacyCallback(record,'onLoad',[true]);});sound.addEventListener('ioError',()=>legacyCallback(record,'onLoad',[false]));
       }
-      loadSound(url,isStreaming=false){const record=state(this,legacy);if(typeof isStreaming!=='boolean')throw new TypeError('AS2 Sound.loadSound isStreaming requires a Boolean.');stopLegacy(record);const sound=state(record.sound,sounds);cancelLoad(sound);decodedBytes-=sound.bytes;sound.bytes=0;sound.buffer=null;sound.opaqueAudioUrl=null;sound.opaqueDuration=0;sound.inaccessible=false;record.id3=undefined;record.channel=null;record.attachedId=null;record.streaming=isStreaming;record.sound.load(new net.URLRequest(url),new SoundLoaderContext(1000,record.checkPolicyFile));}
+      loadSound(url,isStreaming=false){
+        const record=state(this,legacy);
+        if(typeof isStreaming!=='boolean')throw new TypeError('AS2 Sound.loadSound isStreaming requires a Boolean.');
+        replaceLegacySound(record);
+        record.attachedId=null;record.externalSource=true;record.streaming=isStreaming;
+        record.sound.load(new net.URLRequest(url),new SoundLoaderContext(1000,record.checkPolicyFile));
+      }
       start(offset=0,loops=1){
         const record=state(this,legacy);number(offset,'AS2 Sound secondOffset',0,2147483.647);if(!Number.isInteger(loops)||loops<1||loops>10001)throw new RangeError('AS2 Sound loops requires a total play count from 1 through 10001.');
         const sound=state(record.sound,sounds);if(!sound.buffer&&!sound.opaqueAudioUrl&&!sound.load)return;
         const st=legacyStateOf(record);
         const channel=play(sound,offset*1000,loops-1,new SoundTransform(st.volume/100,st.pan/100),st.matrix);record.channel=channel;record.owned.add(channel);
-        channel.addEventListener('soundComplete',()=>{record.owned.delete(channel);legacyCallback(record,'onSoundComplete',[]);});
+        channel.addEventListener('soundComplete',()=>legacyCallback(record,'onSoundComplete',[]));
       }
       stop(...args){
         const record=state(this,legacy);
@@ -792,11 +932,21 @@
           for(const owner of legacyOwnersOf(st,record))stopLegacy(owner);
           return;
         }
+        // With no target MovieClip an attached sound controls the movie.
+        // An external loadSound transport still owns only its own channels.
+        if(!record.externalSource){
+          stopAllLegacySounds();
+          options.onStopAll?.();
+          return;
+        }
         stopLegacy(record);
       }
-      getVolume(){return legacyStateOf(state(this,legacy)).volume;}
+      getVolume(){const record=state(this,legacy);return record.target===null?legacyVolume:legacyStateOf(record).volume;}
       setVolume(value){
         const record=state(this,legacy);number(value,'AS2 Sound volume',0,100);
+        if(record.target===null){
+          legacyVolume=value;updateMaster();notifyMixerChanged();return;
+        }
         const st=legacyStateOf(record);
         if(st.matrix){applyLegacyMatrix(record,legacyMatrix(st,{volume:value}));return;}
         st.volume=value;record.volume=value;
@@ -823,7 +973,8 @@
         const record=state(this,legacy);if(typeof id!=='string')throw new TypeError('AS2 attachSound requires a bundled audio resource ID.');
         if(typeof player?.as2_sound_resource!=='function')throw new Error('AS2 attachSound requires the current Rust runtime; re-export this publication.');
         const path=JSON.parse(player.as2_sound_resource(id));
-        stopLegacy(record);const sound=state(record.sound,sounds);cancelLoad(sound);decodedBytes-=sound.bytes;sound.bytes=0;sound.buffer=null;sound.opaqueAudioUrl=null;sound.opaqueDuration=0;sound.inaccessible=false;record.id3=undefined;record.channel=null;record.attachedId=path===null?null:id;record.streaming=false;
+        replaceLegacySound(record,path);
+        record.attachedId=path===null?null:id;record.externalSource=false;record.streaming=false;
         if(path===null)return;
         record.sound.load(new net.URLRequest(path));
       }
@@ -932,8 +1083,7 @@
         try{
           if(!currentEntry())return;
           const ctx=ensureContext(),profile=formats.inspect(bytes,ctx.sampleRate);
-          if(!Number.isSafeInteger(profile.decodedBytes)||profile.decodedBytes<1||profile.decodedBytes>maxDecodedBytes-decodedBytes)throw new RangeError('Decoded audio would exceed the publication PCM budget.');
-          entry.reserved=profile.decodedBytes;decodedBytes+=entry.reserved;decodes.add(entry);
+          reserveDecode(entry,profile.decodedBytes);
           const buffer=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));
           if(!currentEntry())return;
           const actual=buffer?.length*buffer?.numberOfChannels*4;
@@ -1066,7 +1216,7 @@
       open();
       const old=context,oldMaster=master,oldVoices=[...voices],oldPlaying=[...playing],oldSounds=[...soundRecords],oldBuffers=[...buffers.values()];
       // Retire first: a host cleanup hook may throw or re-enter the publication.
-      resetting=true;generation++;buffers.clear();blockedEvents=0;unlocked=false;muted=false;used=false;lastError='';resuming=null;
+      resetting=true;generation++;buffers.clear();attachments.clear();blockedEvents=0;unlocked=false;muted=false;legacyVolume=100;used=false;lastError='';resuming=null;
       try{
         cleanupAll([
           ()=>{if(oldMaster)oldMaster.gain.value=0;},
@@ -1074,7 +1224,7 @@
           ...oldVoices.map(voice=>()=>stopVoice(voice)),
           ...oldPlaying.map(record=>()=>stop(record)),
           ...oldSounds.map(record=>()=>{
-            try{cancelLoad(record);}finally{record.buffer=null;record.pcmBytes=null;record.bytes=0;record.opaqueAudioUrl=null;record.opaqueDuration=0;record.inaccessible=false;}
+            try{cancelLoad(record);}finally{record.buffer=null;record.pcmBytes=null;record.attachment=null;record.bytes=0;record.opaqueAudioUrl=null;record.opaqueDuration=0;record.inaccessible=false;}
           }),
           ()=>oldMaster?.disconnect(),
           ()=>{old?.close()?.catch(error=>{try{global.console?.error?.('NeoFlash Audio cleanup:',error);}catch(_){}});},

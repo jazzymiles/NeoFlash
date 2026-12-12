@@ -1,6 +1,7 @@
 //! Image Loader ownership and bounded AS2 content replacement. Encoded bytes
 //! cross the host boundary once; decoding and premultiplied pixels stay in Rust.
 use super::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -83,13 +84,54 @@ impl RuntimeGraph {
         }
         Ok(())
     }
+    /// An authored object can be moved outside its loader's display subtree.
+    /// It still needs its source player, so retire it with that namespace.
+    /// A moved placement may itself own a nested publication.
+    fn include_namespace_members<'a>(
+        &self,
+        retired: &'a BTreeSet<ObjectRef>,
+    ) -> Cow<'a, BTreeSet<ObjectRef>> {
+        let mut pending: Vec<_> = retired
+            .iter()
+            .filter(|id| self.namespaces.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut members = Cow::Borrowed(retired);
+        while let Some(namespace) = pending.pop() {
+            let first = SourceAddress {
+                namespace: namespace.clone(),
+                path: Vec::new(),
+            };
+            for (address, placed) in self.linked_authored.range(first..) {
+                if address.namespace != namespace {
+                    break;
+                }
+                if !members.contains(&placed.reference) {
+                    members.to_mut().insert(placed.reference.clone());
+                    if self.namespaces.contains_key(&placed.reference) {
+                        pending.push(placed.reference.clone());
+                    }
+                }
+            }
+        }
+        members
+    }
+
     pub(super) fn retire_objects(
         &mut self,
         retired: &BTreeSet<ObjectRef>,
     ) -> (Vec<crate::SoundCommand>, Vec<crate::VideoCommand>) {
         let mut sound_commands = vec![];
         let mut video_commands = vec![];
-        self.forget_hierarchy(retired);
+        let members = self.include_namespace_members(retired);
+        let retired = members.as_ref();
+        if matches!(members, Cow::Owned(_)) {
+            // Moved placements can have independently live children. Detach
+            // those children before forgetting their former parent.
+            self.retire_hierarchy(retired);
+        } else {
+            self.forget_hierarchy(retired);
+        }
         for reference in retired {
             if let Some(node) = self.dynamic.remove(reference) {
                 self.graphics_cost -= node.graphics.cost();
@@ -665,31 +707,36 @@ impl Player {
         Ok(mutation)
     }
 
+    fn orphan_publication_roots(&self) -> impl Iterator<Item = &ObjectRef> {
+        self.graph.namespaces.iter().filter_map(|(ns_root, ns)| {
+            let pfx = ns.mounted_prefix.as_deref()?;
+            let owned_by_loader = self
+                .graph
+                .loaders
+                .values()
+                .any(|s| s.mounted_prefix.as_deref() == Some(pfx));
+            if !owned_by_loader
+                && !self.graph.on_stage(ns_root)
+                && self.graph.parent(ns_root).is_none()
+            {
+                Some(ns_root)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Check without mutating the graph so hosts can retain a valid display snapshot.
+    pub fn has_pending_published_retirements(&self) -> bool {
+        !self.graph.retired_published_prefixes.is_empty()
+            || self.orphan_publication_roots().next().is_some()
+    }
+
     /// Prune any `__nfpub_<seq>_` namespaces whose owning display objects were retired by
     /// timeline navigation, `Loader.unload` / `Loader.unloadAndStop`, or `removeMovieClip` / `removeChild`,
     /// returning every prefix whose resources were removed.
     pub fn drain_retired_published_prefixes(&mut self, project: &mut Project) -> Vec<String> {
-        let orphan_roots: Vec<ObjectRef> = self
-            .graph
-            .namespaces
-            .iter()
-            .filter_map(|(ns_root, ns)| {
-                let pfx = ns.mounted_prefix.as_deref()?;
-                let owned_by_loader = self
-                    .graph
-                    .loaders
-                    .values()
-                    .any(|s| s.mounted_prefix.as_deref() == Some(pfx));
-                if !owned_by_loader
-                    && !self.graph.on_stage(ns_root)
-                    && self.graph.parent(ns_root).is_none()
-                {
-                    Some(ns_root.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let orphan_roots: Vec<_> = self.orphan_publication_roots().cloned().collect();
         for root_ref in orphan_roots {
             let subtree: BTreeSet<_> = self.graph.subtree(&root_ref).into_iter().collect();
             let (stopped_sounds, stopped_videos) = self.graph.retire_objects(&subtree);
@@ -1285,6 +1332,120 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_nested_loader_on_frame_advance_does_not_readd_its_children() {
+        let mut inner = linked_stream_project();
+        let timeline = &mut inner.symbols[0].timeline;
+        timeline.frame_count = 1;
+        timeline.layers[0].keyframes[0].elements.push(Element {
+            id: "slot".into(),
+            kind: ElementKind::Instance {
+                symbol_id: "linked-sound".into(),
+                playback: InstancePlayback::Independent,
+            },
+            ..Default::default()
+        });
+        // The outer publication drops its slot while the inner publication
+        // still has a placement ready to reconcile on the same tick.
+        let mut outer = inner.clone();
+        let timeline = &mut outer.symbols[0].timeline;
+        timeline.frame_count = 2;
+        timeline.layers[0].keyframes.push(Keyframe {
+            frame: 1,
+            ..Default::default()
+        });
+        let elements = &mut inner.symbols[0].timeline.layers[0].keyframes[0].elements;
+        elements.push(Element {
+            id: "moved".into(),
+            ..elements[0].clone()
+        });
+        let mut host = Project::blank();
+        let mut player = Player::new(&host);
+        let holder = player.create_display(DynamicKind::MovieClip).unwrap();
+        player
+            .loader_mount_project(&mut host, &holder, outer, true)
+            .unwrap();
+        let slot = player.graph.children(&holder)[0].clone();
+        let nested = player
+            .loader_mount_project(&mut host, &slot, inner, true)
+            .unwrap();
+        let leaves = player.graph.children(&slot);
+        assert_eq!(leaves.len(), 2);
+        // Moving an authored placement changes its display parent, but
+        // doesn't give it an independent source timeline.
+        let independent = player.create_display(DynamicKind::Sprite).unwrap();
+        for (parent, child) in [(&holder, &leaves[1]), (&leaves[1], &independent)] {
+            player
+                .display_mutate(
+                    &host,
+                    DisplayMutation::Add {
+                        parent: parent.clone(),
+                        child: child.clone(),
+                        index: None,
+                    },
+                )
+                .unwrap();
+        }
+        player.drain_display_events().unwrap();
+
+        player.tick_published(&host);
+        let events = player.drain_display_events().unwrap().events;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "removed" && e.target_ref == slot)
+        );
+        assert!(!events.iter().any(|e| e.kind == "added"), "{events:?}");
+        assert!(!player.object_alive(&slot));
+        assert!(leaves.iter().all(|id| !player.object_alive(id)));
+        assert!(player.object_alive(&independent));
+        assert_eq!(player.graph.parent(&independent), None);
+        assert!(player.graph.linked_paths.is_empty());
+        assert!(player.graph.linked_authored.is_empty());
+        assert_eq!(player.object_frame(&holder), Some(1));
+        assert_eq!(
+            player.drain_retired_published_prefixes(&mut host),
+            [nested.prefix]
+        );
+    }
+
+    #[test]
+    fn as3_unload_respects_adopted_publication_root() {
+        for stop_detached in [false, true] {
+            let mut project = Project::blank();
+            let mut player = Player::new(&project);
+            let loader = player.create_display(DynamicKind::Loader).unwrap();
+            let parent = player.object_ref(&[]).unwrap();
+            let mounted = player
+                .loader_mount_project(&mut project, &loader, linked_stream_project(), false)
+                .unwrap();
+            let content = mounted.mutation.content_ref.unwrap();
+            player
+                .display_mutate(
+                    &project,
+                    DisplayMutation::Add {
+                        parent: parent.clone(),
+                        child: content.clone(),
+                        index: None,
+                    },
+                )
+                .unwrap();
+            player
+                .loader_unload_published(&mut project, &loader, false, stop_detached)
+                .unwrap();
+            let pruned = player.drain_retired_published_prefixes(&mut project);
+            if stop_detached {
+                assert!(!player.object_alive(&content));
+                assert_eq!(pruned, [mounted.prefix]);
+            } else {
+                assert!(pruned.is_empty());
+                assert_eq!(player.graph.parent(&content), Some(parent));
+                player.tick_published(&project);
+                assert_eq!(player.object_frame(&content), Some(1));
+            }
+        }
+    }
+
+    #[test]
     fn loader_mount_project_isolates_ids_steps_timeline_and_prunes_on_unload() {
         let mut host_project = Project::blank();
         let initial_syms = host_project.symbols.len();
@@ -1356,7 +1517,9 @@ mod tests {
             player
                 .loader_unload_published(&mut host_project, &loader_obj, false, false)
                 .expect("plain Loader.unload()");
+            assert!(player.has_pending_published_retirements());
             let pruned = player.drain_retired_published_prefixes(&mut host_project);
+            assert!(!player.has_pending_published_retirements());
             assert_eq!(pruned, vec![m.prefix]);
         }
         assert_eq!(host_project.symbols.len(), initial_syms);

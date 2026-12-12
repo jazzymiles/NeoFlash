@@ -57,6 +57,75 @@ fn minimal_place_object2_tag(depth: u16, char_id: u16) -> Vec<u8> {
 }
 
 #[test]
+fn avm1_missing_child_cannot_redirect_a_label_jump_to_the_caller() {
+    fn push_string(actions: &mut Vec<u8>, value: &str) {
+        actions.extend_from_slice(&[0x96, (value.len() + 2) as u8, 0, 0]);
+        actions.extend_from_slice(value.as_bytes());
+        actions.push(0);
+    }
+
+    let mut sprite = vec![7, 0, 2, 0]; // DefineSprite 7, two frames.
+    sprite.extend(make_tag(1, &[]));
+    sprite.extend(make_tag(43, b"open\0"));
+    sprite.extend(make_tag(1, &[]));
+    sprite.extend(make_tag(0, &[]));
+    let mut actions = Vec::new();
+    for (name, label) in [("panel", "open"), ("missing", "out"), ("empty", "out")] {
+        push_string(&mut actions, label);
+        actions.extend_from_slice(&[0x96, 5, 0, 7, 1, 0, 0, 0]); // One argument.
+        push_string(&mut actions, "this");
+        actions.push(0x1C); // GetVariable
+        push_string(&mut actions, name);
+        actions.push(0x4E); // GetMember
+        push_string(&mut actions, "gotoAndPlay");
+        actions.extend_from_slice(&[0x52, 0x26]); // CallMethod, Trace the return value.
+    }
+    actions.push(0);
+    let swf = wrap_fws(
+        8,
+        1,
+        &[
+            make_tag(39, &sprite),
+            make_tag(26, b"\x22\x01\x00\x07\x00panel\0"),
+            make_tag(12, &actions),
+            make_tag(1, &[]),
+        ],
+    );
+    let bundle = decode_swf_bundle(&swf).unwrap();
+    let player = neoflash_core::Player::new(&bundle.project);
+    let path = player.child_path(&bundle.project, &[], "panel").unwrap();
+    assert_eq!(
+        player.resolve_frame_as2(&bundle.project, &path, "open"),
+        Some(1)
+    );
+    let unit = bundle
+        .scripts
+        .iter()
+        .find(|u| u.location == "root:frame-1")
+        .unwrap();
+    let harness = format!(
+        r#"
+"use strict";
+const __nfSwfEnv = null;
+const __nfSwfGet = (o,k) => o?.[k];
+const __nfSwfCall = (o,k,args) => o?.[k]?.(...args);
+const trace = v => console.log(String(v));
+const caller = {{
+  gotoAndPlay(label) {{ return "caller:" + label; }},
+  panel: {{ gotoAndPlay(label) {{ return "panel:" + label; }} }},
+  empty: null,
+}};
+(function() {{ {} }}).call(caller);
+"#,
+        unit.code
+    );
+    assert_eq!(
+        run_swf_test_js(&harness).lines().collect::<Vec<_>>(),
+        ["panel:open", "undefined", "undefined"]
+    );
+}
+
+#[test]
 fn swf_loader_bounds_keyframes_without_oom_on_thousands_of_placements_and_4096_frames() {
     let mut tags = Vec::with_capacity(8_010);
     tags.push(minimal_define_shape_tag(1));
@@ -1774,9 +1843,17 @@ process.stdout.write(JSON.stringify(traces));
         init_code = init_unit.code,
         ctor_code = ctor_unit.code,
     );
-    let harness_path =
-        std::env::temp_dir().join(format!("neoflash-swf-rt17-test-{}.cjs", std::process::id()));
-    std::fs::write(&harness_path, &js_harness).expect("write temporary RT-17 JS harness");
+    assert_eq!(
+        run_swf_test_js(&js_harness),
+        r#"["11"]"#,
+        "probeVal (+1) + probeUndef (+10) must equal 11 (each getter invoked once, not 22!)"
+    );
+}
+
+fn run_swf_test_js(js: &str) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let exe = if cfg!(windows) { "node.exe" } else { "node" };
     let node_bin = std::env::var_os("PATH")
         .and_then(|path_var| {
@@ -1791,19 +1868,24 @@ process.stdout.write(JSON.stringify(traces));
                 .find(|p| p.is_file())
         })
         .unwrap_or_else(|| std::path::PathBuf::from(exe));
-    let out = std::process::Command::new(node_bin)
-        .arg(&harness_path)
-        .output();
-    let _ = std::fs::remove_file(&harness_path);
-    let out = out.expect("execute RT-17 JS in node");
+    let mut child = std::process::Command::new(node_bin)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Node for SWF test");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(js.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("execute SWF test in Node");
     assert!(
         out.status.success(),
         "node failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        r#"["11"]"#,
-        "probeVal (+1) + probeUndef (+10) must equal 11 (each getter invoked once, not 22!)"
-    );
+    String::from_utf8(out.stdout).unwrap()
 }

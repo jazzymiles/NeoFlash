@@ -316,6 +316,106 @@ fn linked_streams_obey_pause_stop_seek_and_reset_lifecycle() {
 }
 
 #[test]
+fn linked_play_stop_preserves_frame_visit_and_reconciles_changed_media() {
+    use neoflash_core::{
+        Element, ElementKind, FrameScript, Script, ScriptLanguage, TimelineVideoSpan, VideoCommand,
+        VideoDeploymentMode,
+    };
+
+    let mut project = linked_stream_project();
+    project.format_version = 12;
+    let path = "video/screen.mp4";
+    project.resources.push(
+        ResourceUnit::new_video_source(
+            "screen",
+            path,
+            "video/mp4",
+            VideoDeploymentMode::External,
+            path,
+        )
+        .unwrap(),
+    );
+    let timeline = &mut project.symbol_mut("linked-sound").unwrap().timeline;
+    let music = timeline.layers[0].keyframes[0].sound.take();
+    timeline.layers.push(layer(
+        "video-layer",
+        vec![Keyframe {
+            elements: vec![Element {
+                id: "viewport".into(),
+                kind: ElementKind::Video {
+                    width: 80.,
+                    height: 60.,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    ));
+    timeline.scripts.push(FrameScript {
+        layer: None,
+        frame: 0,
+        script: Script {
+            language: ScriptLanguage::JavaScript,
+            source: "stop();".into(),
+        },
+    });
+    project.validate().unwrap();
+    let mut player = Player::new(&project);
+    let clip = player.create_linked(&project, "LinkedSound").unwrap();
+    let entry = player.drain_runtime_scripts().pop().unwrap();
+    player.drain_display_events().unwrap();
+    assert!(player.object_control(&project, &clip, PlaybackCommand::Stop));
+    assert!(player.drain_sound_commands().is_empty());
+    assert!(player.drain_video_commands().is_empty());
+
+    // Editing the current key can introduce the very first stream between
+    // clock controls. No tick or frame re-entry is needed to start it.
+    let layers = &mut project.symbol_mut("linked-sound").unwrap().timeline.layers;
+    layers[0].keyframes[0].sound = music;
+    layers[1].keyframes[0].video = Some(TimelineVideoSpan::external("screen", path));
+    project.validate().unwrap();
+    assert!(player.object_control(&project, &clip, PlaybackCommand::Play));
+    assert_eq!(ops(&player.drain_sound_commands()), ["stream song @0.0"]);
+    let commands = player.drain_video_commands();
+    let [
+        VideoCommand::SeekAndPresent {
+            playing: true,
+            channel,
+            target_path,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one playing video stream, got {commands:?}");
+    };
+    let viewport = player.object_ref(target_path).unwrap();
+    assert!(player.object_control(&project, &clip, PlaybackCommand::Stop));
+    assert_eq!(ops(&player.drain_sound_commands()), ["stream-stop"]);
+    assert!(matches!(
+        player.drain_video_commands().as_slice(),
+        [VideoCommand::SeekAndPresent { playing: false, channel: ch, .. }] if ch == channel
+    ));
+    assert!(player.object_control(&project, &clip, PlaybackCommand::Play));
+    player.drain_sound_commands();
+    player.drain_video_commands();
+
+    // The last stream key can disappear while a channel is still active.
+    let layers = &mut project.symbol_mut("linked-sound").unwrap().timeline.layers;
+    layers[0].keyframes[0].sound = None;
+    layers[1].keyframes[0].video = None;
+    assert!(player.object_control(&project, &clip, PlaybackCommand::Stop));
+    assert_eq!(ops(&player.drain_sound_commands()), ["stream-stop"]);
+    assert!(matches!(
+        player.drain_video_commands().as_slice(),
+        [VideoCommand::StopChannel { channel: ch }] if ch == channel
+    ));
+    assert_eq!(player.object_ref(target_path), Some(viewport));
+    assert!(player.is_runtime_dispatch_current(&project, &entry));
+    assert!(player.drain_runtime_scripts().is_empty());
+    assert!(player.drain_display_events().unwrap().events.is_empty());
+}
+
+#[test]
 fn linked_stream_created_while_parent_paused_waits_for_advance() {
     let mut project = linked_stream_project();
     project

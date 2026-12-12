@@ -4466,7 +4466,11 @@
         }
       }
       const stg = typeof options.getStage === 'function' ? options.getStage() : null;
-      if (stg && typeof stg === 'object' && typeof stg.getChildAt === 'function') {
+      // A stage traversal only discovers additional non-semantic children
+      // with custom accessibility implementations. Ordinary metadata above
+      // and the semantic node pass below are independent of this walk.
+      if (stg && typeof stg === 'object' && typeof stg.getChildAt === 'function'
+          && options.hasAccessibilityImplementations?.() !== false) {
         const queue = [stg];
         const visitedWalk = new Set([stg]);
         while (queue.length > 0 && visitedWalk.size < 2048) {

@@ -307,50 +307,58 @@ impl Player {
     }
 
     pub(crate) fn sync_linked(&mut self, project: &Project) {
+        self.sync_linked_placements(project, HashMap::new());
+    }
+
+    fn sync_linked_placements(
+        &mut self,
+        project: &Project,
+        mut refreshed: HashMap<ObjectRef, Vec<AuthoredPlacement>>,
+    ) {
         self.materialize_promoted_symbols(project);
-        let raw_placements: Vec<_> = self
+        // Walk namespaces in the graph's order and each timeline in display
+        // order. Only reuse a refresh from this exact tick. Paused, newly
+        // promoted and independently navigated clips still evaluate on demand.
+        let mut placements: Vec<_> = self
             .graph
             .namespaces
             .iter()
             .flat_map(|(namespace, scoped)| {
-                scoped
-                    .player
-                    .display_nodes(project)
+                refreshed
+                    .remove(namespace)
+                    .unwrap_or_else(|| scoped.player.snapshot_authored_placements(project))
                     .into_iter()
                     .filter(|node| !node.path.is_empty())
-                    .map(|node| {
-                        let leaf_kind = AuthoredLeafKind::from_element_kind(node.kind.as_ref());
+                    .map(move |node| {
                         (
                             SourceAddress {
                                 namespace: namespace.clone(),
                                 path: node.path,
                             },
-                            node.lifetime_id.parse::<u64>().expect("core lifetime"),
+                            node.lifetime,
                             node.blend_mode,
                             node.cache_as_bitmap,
                             node.filters,
-                            leaf_kind,
+                            node.leaf_kind,
                         )
                     })
-                    .collect::<Vec<_>>()
             })
             .collect();
-        let raw_active: HashMap<SourceAddress, u64> = raw_placements
-            .iter()
-            .map(|(address, lifetime, _, _, _, _)| (address.clone(), *lifetime))
-            .collect();
-        self.graph.retired_promoted_slots.retain(|slot| {
-            let Some(ref ns) = slot.namespace else {
-                return true;
-            };
-            raw_active.get(&SourceAddress {
-                namespace: ns.clone(),
-                path: slot.path.clone(),
-            }) == Some(&slot.lifetime)
-        });
-        let placements: Vec<_> = raw_placements
-            .into_iter()
-            .filter(|(address, _, _, _, _, _)| {
+        if !self.graph.retired_promoted_slots.is_empty() {
+            let raw_active: HashMap<SourceAddress, u64> = placements
+                .iter()
+                .map(|(address, lifetime, _, _, _, _)| (address.clone(), *lifetime))
+                .collect();
+            self.graph.retired_promoted_slots.retain(|slot| {
+                let Some(ref ns) = slot.namespace else {
+                    return true;
+                };
+                raw_active.get(&SourceAddress {
+                    namespace: ns.clone(),
+                    path: slot.path.clone(),
+                }) == Some(&slot.lifetime)
+            });
+            placements.retain(|(address, _, _, _, _, _)| {
                 !(1..=address.path.len()).any(|k| {
                     let prefix_addr = SourceAddress {
                         namespace: address.namespace.clone(),
@@ -366,8 +374,8 @@ impl Player {
                             })
                     })
                 })
-            })
-            .collect();
+            });
+        }
         let active: HashMap<_, _> = placements
             .iter()
             .map(|(address, lifetime, _, _, _, _)| (address, *lifetime))
@@ -505,6 +513,13 @@ impl Player {
         self.graph
             .color_transforms
             .retain(|reference, _| !retired.contains(reference));
+        // A parent timeline may have dropped a loader in this same refresh.
+        // Its child was sampled above, before retire_loader_children removed
+        // the namespace. Never recreate detached paths or send spurious ADDED.
+        if !retired.is_empty() {
+            placements
+                .retain(|(address, ..)| self.graph.namespaces.contains_key(&address.namespace));
+        }
         let mut added_addresses = Vec::new();
         for (address, lifetime, blend_mode, cache_as_bitmap, filters, leaf_kind) in &placements {
             if !self.graph.linked_authored.contains_key(address) {
@@ -575,7 +590,7 @@ impl Player {
             return;
         };
         let overflow = scoped.player.script_overflowed();
-        let scripts = scoped.player.drain_scripts();
+        let scripts = scoped.player.drain_display_scripts();
         self.overflowed |= overflow;
         for dispatch in scripts {
             let Some(target_ref) = self.graph.linked_ref(namespace, &dispatch.target_path) else {
@@ -626,12 +641,27 @@ impl Player {
         commands
     }
 
-    pub(crate) fn tick_linked(&mut self, project: &Project) {
+    pub(crate) fn tick_linked(&mut self, project: &Project, published: bool) {
+        // Script callbacks still run on the host. A stationary family has
+        // no timeline transitions or queued lifecycle/media work to collect.
+        if published
+            && self.graph.promoted_symbols.is_empty()
+            && self.graph.as2_promoted.is_empty()
+            && self.graph.retired_promoted_slots.is_empty()
+            && self
+                .graph
+                .namespaces
+                .values()
+                .all(|ns| ns.player.stationary_linked_timeline(project))
+        {
+            return;
+        }
         if !self.graph.promoted_symbols.is_empty() {
             self.sync_linked(project);
         }
         self.sync_promoted_authored_state();
         let namespaces: Vec<_> = self.graph.namespaces.keys().cloned().collect();
+        let mut refreshed = HashMap::with_capacity(namespaces.len());
         let mut remaining = self.budget;
         for namespace in &namespaces {
             let scoped = &mut self
@@ -640,11 +670,13 @@ impl Player {
                 .get_mut(namespace)
                 .expect("namespace")
                 .player;
-            scoped.tick_budgeted(project, remaining);
+            if let Some(placements) = scoped.tick_budgeted(project, remaining, published) {
+                refreshed.insert(namespace.clone(), placements);
+            }
             remaining = scoped.budget;
         }
         if !namespaces.is_empty() {
-            self.sync_linked(project);
+            self.sync_linked_placements(project, refreshed);
             let newly_materialized: Vec<ObjectRef> = self
                 .graph
                 .namespaces
@@ -654,7 +686,7 @@ impl Player {
                 .collect();
             for ns_ref in &newly_materialized {
                 if let Some(ns) = self.graph.namespaces.get_mut(ns_ref) {
-                    ns.player.tick_budgeted(project, remaining);
+                    ns.player.tick_budgeted(project, remaining, published);
                     remaining = ns.player.budget;
                 }
             }
@@ -672,7 +704,7 @@ impl Player {
 
     pub fn drain_runtime_scripts(&mut self) -> Vec<RuntimeScriptDispatch> {
         let mut result: Vec<_> = self
-            .drain_scripts()
+            .drain_display_scripts()
             .into_iter()
             .filter_map(|dispatch| {
                 self.object_ref(&dispatch.target_path)
@@ -768,7 +800,7 @@ impl Player {
         true
     }
     fn collect_main_scripts(&mut self) {
-        for dispatch in self.drain_scripts() {
+        for dispatch in self.drain_display_scripts() {
             let Some(target_ref) = self.object_ref(&dispatch.target_path) else {
                 continue;
             };
@@ -792,5 +824,86 @@ impl Player {
             return false;
         }
         self.object_click(project, reference)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_tick_preserves_sibling_order_and_lifetimes_across_pause_and_goto() {
+        let mut project = Project::blank();
+        let mut clip = project.symbols[0].clone();
+        clip.id = "clip".into();
+        clip.name = "Clip".into();
+        clip.linkage_id = Some("Clip".into());
+        clip.timeline.frame_count = 2;
+        clip.timeline.layers[0].id = "clip-layer".into();
+        let shape = |id: &str| Element {
+            id: id.into(),
+            kind: ElementKind::Rectangle {
+                width: 10.,
+                height: 10.,
+                fill: [0, 0, 0, 255],
+                stroke: [0; 4],
+                stroke_width: 0.,
+            },
+            ..Default::default()
+        };
+        clip.timeline.layers[0].keyframes = vec![
+            Keyframe {
+                elements: vec![shape("stay"), shape("old")],
+                ..Default::default()
+            },
+            Keyframe {
+                frame: 1,
+                elements: vec![shape("z"), shape("stay"), shape("a")],
+                ..Default::default()
+            },
+        ];
+        project.symbols.push(clip);
+        project.enable_program();
+        project.validate().unwrap();
+        let mut player = Player::new(&project);
+        let moving = player.create_linked(&project, "Clip").unwrap();
+        let paused = player.create_linked(&project, "Clip").unwrap();
+        player
+            .graph
+            .namespaces
+            .get_mut(&paused)
+            .unwrap()
+            .player
+            .set_playing(false);
+        let initial = player.graph.children(&moving);
+        let stationary = player.graph.children(&paused);
+        player.tick(&project);
+        let current = player.graph.children(&moving);
+        assert_eq!(
+            current
+                .iter()
+                .map(|id| player.graph.linked_paths[id].path[0].as_str())
+                .collect::<Vec<_>>(),
+            ["z", "stay", "a"]
+        );
+        assert_eq!(current[1], initial[0]);
+        assert!(!player.object_alive(&initial[1]));
+        assert_eq!(player.graph.children(&paused), stationary);
+
+        assert!(player.object_control(&project, &moving, PlaybackCommand::GotoAndStop(0)));
+        let rewound = player.graph.children(&moving);
+        assert_eq!(rewound[0], initial[0]);
+        assert_ne!(rewound[1], initial[1]);
+        assert!(!player.object_alive(&current[0]));
+        player.tick(&project);
+        assert_eq!(player.graph.children(&moving), rewound);
+        player.tick_published(&project);
+        assert_eq!(player.graph.children(&moving), rewound);
+        assert!(player.object_control(&project, &moving, PlaybackCommand::Play));
+        player.tick_published(&project);
+        let resumed = player.graph.children(&moving);
+        assert_eq!(resumed.len(), 3);
+        assert_eq!(resumed[1], initial[0]);
+        assert_eq!(player.graph.children(&paused), stationary);
     }
 }

@@ -118,7 +118,7 @@ pub struct MutationResult {
     pub events: Vec<DisplayEvent>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct RuntimeObject {
     #[serde(flatten)]
     pub display: DisplayNode,
@@ -294,7 +294,7 @@ impl PartialEq<ElementKind> for RuntimeDrawKind {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct RuntimeDrawItem {
     #[serde(flatten)]
     pub item: DrawItem<RuntimeDrawKind>,
@@ -749,28 +749,33 @@ impl RuntimeGraph {
         &mut self,
         placements: &[AuthoredPlacement],
     ) -> (Vec<crate::SoundCommand>, Vec<crate::VideoCommand>) {
-        let raw_active: HashMap<&[Id], u64> = placements
-            .iter()
-            .map(|p| (p.path.as_slice(), p.lifetime))
-            .collect();
-        self.retired_promoted_slots.retain(|slot| {
-            slot.namespace.is_some() || raw_active.get(slot.path.as_slice()) == Some(&slot.lifetime)
-        });
-        let effective_placements: Vec<&AuthoredPlacement> = placements
-            .iter()
-            .filter(|p| {
-                !(1..=p.path.len()).any(|k| {
-                    let prefix_slice = &p.path[..k];
-                    raw_active.get(prefix_slice).is_some_and(|lt| {
-                        self.retired_promoted_slots.contains(&RetiredAuthoredSlot {
-                            namespace: None,
-                            path: prefix_slice.to_vec(),
-                            lifetime: *lt,
+        let effective_placements: Vec<_> = if self.retired_promoted_slots.is_empty() {
+            placements.iter().collect()
+        } else {
+            let raw_active: HashMap<&[Id], u64> = placements
+                .iter()
+                .map(|p| (p.path.as_slice(), p.lifetime))
+                .collect();
+            self.retired_promoted_slots.retain(|slot| {
+                slot.namespace.is_some()
+                    || raw_active.get(slot.path.as_slice()) == Some(&slot.lifetime)
+            });
+            placements
+                .iter()
+                .filter(|p| {
+                    !(1..=p.path.len()).any(|k| {
+                        let prefix_slice = &p.path[..k];
+                        raw_active.get(prefix_slice).is_some_and(|lt| {
+                            self.retired_promoted_slots.contains(&RetiredAuthoredSlot {
+                                namespace: None,
+                                path: prefix_slice.to_vec(),
+                                lifetime: *lt,
+                            })
                         })
                     })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let active: HashMap<_, _> = effective_placements
             .iter()
             .map(|p| (p.path.as_slice(), p.lifetime))

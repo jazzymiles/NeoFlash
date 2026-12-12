@@ -476,7 +476,9 @@ test('WASM and runtime host fire AS2 on(release) on first click and onClipEvent(
 
   const releaseScript={language:'action_script2',source:'on(release) {\n  trace("BTN_CLICK");\n}'};
   const enterScript={language:'action_script2',source:'onClipEvent(enterFrame) {\n  this._x += 5;\n  trace("TICK:" + this._x);\n}'};
-  const rawList=[releaseScript,enterScript];
+  const alternate={language:'action_script2',source:'on(release) { trace("ALTERNATE"); }'};
+  const clipLoad={language:'action_script2',source:'onClipEvent(load) { trace("EXTRA_LOAD"); }'};
+  const rawList=[releaseScript,enterScript,alternate,clipLoad];
   const comp=spawnSync(cargoBin,['run','--quiet','--locked','-p','neoflash-script','--example','compile_batch'],{
     cwd:repoRoot,
     encoding:'utf8',
@@ -555,6 +557,13 @@ test('WASM and runtime host fire AS2 on(release) on first click and onClipEvent(
     ],
   };
 
+  const keys=data.symbols[0].timeline.layers[0].keyframes;
+  const [button,mover]=keys[0].elements;
+  keys.push(
+    key(1,[{...button,scripts:[{event:'load',script:alternate},{event:'load',script:clipLoad}]},mover]),
+    key(2,[{...button,scripts:[]},mover]),
+    key(3,[button,mover]),
+  );
   const {createRuntimeHost}=await import('../../crates/neoflash-script/tests/host-integration.mjs');
   const player=new wasm.WebPlayer(JSON.stringify(data));
   const {host,traceCalls}=createRuntimeHost(repoRoot,player,compiled,{
@@ -592,6 +601,19 @@ test('WASM and runtime host fire AS2 on(release) on first click and onClipEvent(
     [['TICK:5'],['TICK:10'],['TICK:15']],
     'onClipEvent(enterFrame) must fire once per frame without re-registering each tick'
   );
+
+  let releases=0;
+  host.display().setLegacyCallback(btn,'onRelease',()=>{releases++;});
+  const start=traceCalls.length;
+  for(const frame of [1,1,2,0,1]){
+    assert.ok(player.control('[]','goto_and_stop',frame));
+    host.dispatchScripts();
+    assert.equal(host.proxyFor(['btn']),btn,'a continuous placement keeps its proxy');
+    clickBtn();
+  }
+  assert.equal(releases,5,'script-assigned callbacks survive wrapper replacement and removal');
+  assert.deepEqual(traceCalls.slice(start),[['ALTERNATE'],['ALTERNATE'],['BTN_CLICK'],['ALTERNATE']],
+    'replace or clear the current wrappers without replaying clip load');
 
   host.disposeFamily();
   player.free();

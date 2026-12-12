@@ -583,7 +583,7 @@ test('T-327 Node WASM & host unit suite: NetStream reset modes (0/1/2/3), Seek.I
       close() { return Promise.resolve(); },
       decodeAudioData() { return Promise.resolve({ numberOfChannels: 2, sampleRate: 8000, length: 3600, duration: 0.45 }); },
       createGain() { const g = { gain: { value: 1 }, connect() {}, disconnect() {} }; audioCtxNodes.gains.push(g); return g; },
-      createStereoPanner() { const p = { pan: { value: 0 }, connect() {}, disconnect() {} }; audioCtxNodes.panners.push(p); return p; },
+      createStereoPanner() { const p = { pan: { value: 0 }, connect(dest) { this.destination = dest; }, disconnect() {} }; audioCtxNodes.panners.push(p); return p; },
       createChannelSplitter() { const s = { connect() {}, disconnect() {} }; audioCtxNodes.splitters.push(s); return s; },
       createChannelMerger() { const m = { connect() {}, disconnect() {} }; audioCtxNodes.mergers.push(m); return m; },
       createMediaElementSource() { return { connect() {}, disconnect() {} }; },
@@ -603,6 +603,10 @@ test('T-327 Node WASM & host unit suite: NetStream reset modes (0/1/2/3), Seek.I
   assert.equal(opaqueLoaded, true, 'browser SOP fetch failure falls back to opaque <audio> load');
   assert.equal(opaqueSound.isURLInaccessible, true);
   const opCh = opaqueSound.play(0, 0, new audioHost.SoundTransform(0.6, 0));
+  const globalSound = new audioHost.LegacySound();
+  globalSound.setVolume(50);
+  assert.ok(Math.abs(audioElements.at(-1).volume - 0.3) < 1e-6, 'opaque media applies the movie level directly');
+  globalSound.setVolume(100);
   assert.equal(audioHost.SoundMixer.areSoundsInaccessible(), true);
   const outBa = new binary.ByteArray();
   assert.throws(() => opaqueSound.extract(outBa, 32, 0), /SecurityError|#2122/);
@@ -698,6 +702,16 @@ test('T-327 Node WASM & host unit suite: NetStream reset modes (0/1/2/3), Seek.I
   ns.play('audio/cued.wav', 2, -1, 2);
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(metas.length, 1, 'reset=2 queues instead of replacing the active clip');
+  globalSound.setVolume(50);
+  assert.equal(videoElements.at(-1).volume, 0.5, 'ordinary media follows movie volume without a Web Audio graph');
+  ns.soundTransform = new audioHost.SoundTransform(0.5, 0.25);
+  const master = audioCtxNodes.gains[0];
+  assert.equal(audioCtxNodes.panners.at(-1).destination, master, 'a panned stream routes through the publication bus');
+  assert.equal(master.gain.value * audioCtxNodes.gains.at(-1).gain.value, 0.25, 'Web Audio scales stream and movie volume once each');
+  globalSound.setVolume(0);
+  assert.equal(videoElements.at(-1).muted, true);
+  globalSound.setVolume(100);
+  ns.soundTransform = new audioHost.SoundTransform();
   videoElements.at(-1).currentTime = 1.25;
   videoElements.at(-1).ended = true;
   videoElements.at(-1).emit('ended');

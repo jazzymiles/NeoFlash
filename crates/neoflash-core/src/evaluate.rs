@@ -94,6 +94,7 @@ pub(crate) struct Evaluation {
     pub nodes: Vec<Node>,
     pub masks: Vec<crate::authored_layers::LayerMaskPlan>,
     pub blend_groups: Vec<crate::authored_layers::AuthoredBlendGroupPlan>,
+    pub has_camera: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2930,25 +2931,24 @@ pub fn evaluate(project: &Project, symbol_id: &str, frame: u32) -> Vec<DrawItem>
     snapshot_mode(project, symbol_id, frame, &|_| None, &|_| None, true).items
 }
 
+/// All consumers walk the same placements. Only the graph and editor need draw
+/// geometry, while playback also needs the visible video placements for sync.
+#[derive(Clone, Copy)]
+pub(crate) enum EvaluationPurpose {
+    Authoring(EvaluationMode),
+    RuntimeGraph,
+    Playback,
+}
+
 pub(crate) fn snapshot(
     project: &Project,
     symbol_id: &str,
     frame: u32,
     clock: &dyn Fn(&[Id]) -> Option<u32>,
     patch: &dyn Fn(&[Id]) -> Option<DisplayPatch>,
+    purpose: EvaluationPurpose,
 ) -> Evaluation {
-    snapshot_mode_with_overrides(
-        project,
-        None,
-        symbol_id,
-        frame,
-        clock,
-        patch,
-        EvaluationMode {
-            publishing: true,
-            ..Default::default()
-        },
-    )
+    evaluate_scene(project, None, symbol_id, frame, clock, patch, purpose)
 }
 
 pub(crate) fn snapshot_mode(
@@ -2989,6 +2989,26 @@ pub(crate) fn snapshot_mode_with_overrides(
     patch: &dyn Fn(&[Id]) -> Option<DisplayPatch>,
     mode: EvaluationMode,
 ) -> Evaluation {
+    evaluate_scene(
+        project,
+        symbol_overrides,
+        symbol_id,
+        frame,
+        clock,
+        patch,
+        EvaluationPurpose::Authoring(mode),
+    )
+}
+
+fn evaluate_scene(
+    project: &Project,
+    symbol_overrides: Option<&std::collections::HashMap<String, Symbol>>,
+    symbol_id: &str,
+    frame: u32,
+    clock: &dyn Fn(&[Id]) -> Option<u32>,
+    patch: &dyn Fn(&[Id]) -> Option<DisplayPatch>,
+    purpose: EvaluationPurpose,
+) -> Evaluation {
     let mut result = Evaluation::default();
     let Some(root) = symbol_overrides
         .and_then(|m| m.get(symbol_id))
@@ -3028,7 +3048,14 @@ pub(crate) fn snapshot_mode_with_overrides(
         clock,
         patch,
         result: &mut result,
-        mode,
+        mode: match purpose {
+            EvaluationPurpose::Authoring(mode) => mode,
+            _ => EvaluationMode {
+                publishing: true,
+                ..Default::default()
+            },
+        },
+        purpose,
     };
     walker.walk(
         root,
@@ -3245,6 +3272,7 @@ struct Walker<'a> {
     patch: &'a dyn Fn(&[Id]) -> Option<DisplayPatch>,
     result: &'a mut Evaluation,
     mode: EvaluationMode,
+    purpose: EvaluationPurpose,
 }
 
 #[derive(Clone, Copy)]
@@ -3282,27 +3310,34 @@ impl Walker<'_> {
                 published_layers || mask_coverage,
             )
         };
-        self.result
-            .masks
-            .extend(crate::authored_layers::layer_mask_plans(
-                &symbol.timeline,
-                frame,
-                parent,
-                f64::from(self.project.fps),
-                visible_layer,
-            ));
-        self.result
-            .blend_groups
-            .extend(crate::authored_layers::layer_blend_plans(
-                &symbol.timeline,
-                frame,
-                parent,
-                self.mode.include_guides,
-                f64::from(self.project.fps),
-                published_layers,
-            ));
+        let playback = matches!(self.purpose, EvaluationPurpose::Playback);
+        let authoring = matches!(self.purpose, EvaluationPurpose::Authoring(_));
+        if !playback {
+            self.result
+                .masks
+                .extend(crate::authored_layers::layer_mask_plans(
+                    &symbol.timeline,
+                    frame,
+                    parent,
+                    f64::from(self.project.fps),
+                    visible_layer,
+                ));
+        }
+        if authoring {
+            self.result
+                .blend_groups
+                .extend(crate::authored_layers::layer_blend_plans(
+                    &symbol.timeline,
+                    frame,
+                    parent,
+                    self.mode.include_guides,
+                    f64::from(self.project.fps),
+                    published_layers,
+                ));
+        }
         // Layer zero is the backmost layer; list order is painter order everywhere.
         let active_camera = sample_timeline_camera(&symbol.timeline, frame);
+        self.result.has_camera |= active_camera.is_some();
         let stage_center = [
             self.project.width as f64 * 0.5,
             self.project.height as f64 * 0.5,
@@ -3317,16 +3352,15 @@ impl Walker<'_> {
             let layer_blend = layer_effective_blend_mode(&symbol.timeline, layer);
             let synced_layer = layer_effectively_synced(&symbol.timeline, layer);
             let active_key = layer.key_at(frame);
-            let fills_by_element =
-                active_key
-                    .filter(|key| !key.bitmap_fills.is_empty())
-                    .map(|key| {
-                        key.bitmap_fills
-                            .iter()
-                            .rev()
-                            .map(|paint| (paint.element_id.as_str(), paint))
-                            .collect::<std::collections::HashMap<_, _>>()
-                    });
+            let fills_by_element = active_key
+                .filter(|key| !playback && !key.bitmap_fills.is_empty())
+                .map(|key| {
+                    key.bitmap_fills
+                        .iter()
+                        .rev()
+                        .map(|paint| (paint.element_id.as_str(), paint))
+                        .collect::<std::collections::HashMap<_, _>>()
+                });
             let active_key_overrides = active_key
                 .map(|k| k.instance_overrides.as_slice())
                 .unwrap_or(&[]);
@@ -3391,7 +3425,8 @@ impl Walker<'_> {
                 if let Some(s9) = &inherited.scale9 {
                     s9.apply_to_element(&mut e);
                 }
-                let mut path = parent.to_vec();
+                let mut path = Vec::with_capacity(parent.len() + 1);
+                path.extend_from_slice(parent);
                 path.push(e.id.clone());
                 let patch = (self.patch)(&path);
                 let visible = patch.as_ref().and_then(|p| p.visible).unwrap_or(e.visible);
@@ -3444,9 +3479,9 @@ impl Walker<'_> {
                     symbol_kind: None,
                     frame: 0,
                     independent: false,
-                    scripts: e.scripts.clone(),
+                    scripts: std::mem::take(&mut e.scripts),
                     transform: e.transform,
-                    accessibility: e.accessibility.clone(),
+                    accessibility: e.accessibility.take(),
                     world,
                     alpha: opacity,
                     visible,
@@ -3454,7 +3489,7 @@ impl Walker<'_> {
                     blend_mode,
                     element_blend_mode,
                     cache_as_bitmap: e.cache_as_bitmap,
-                    filters: e.filters.clone(),
+                    filters: std::mem::take(&mut e.filters),
                     kind: None,
                 };
                 if let ElementKind::Instance {
@@ -3462,7 +3497,7 @@ impl Walker<'_> {
                     playback,
                 } = &e.kind
                 {
-                    if !element_blend_mode.is_normal() {
+                    if authoring && !element_blend_mode.is_normal() {
                         self.result
                             .blend_groups
                             .push(crate::authored_layers::instance_blend_plan(
@@ -3479,10 +3514,14 @@ impl Walker<'_> {
                     };
                     let effective_kind = e.effective_symbol_kind_for(child);
                     let count = child.timeline.frame_count.max(1);
-                    let age = if synced_layer {
-                        frame
-                    } else {
-                        frame.saturating_sub(placement_start(layer, frame, &e.id))
+                    // Computing the continuous placement span can scan and sort
+                    // every previous key. A live clock already owns the frame.
+                    let age = || {
+                        if synced_layer {
+                            frame
+                        } else {
+                            frame.saturating_sub(placement_start(layer, frame, &e.id))
+                        }
                     };
                     let independent_mc = effective_kind == SymbolKind::MovieClip
                         && !synced_layer
@@ -3493,12 +3532,14 @@ impl Walker<'_> {
                         ov_f.min(count - 1)
                     } else if effective_kind == SymbolKind::Button {
                         button_frame.min(2).min(count - 1)
-                    } else if effective_kind == SymbolKind::Graphic || synced_layer {
-                        instance_frame_from_age(*playback, age, count)
+                    } else if count == 1 {
+                        0
                     } else if independent_mc {
-                        (self.clock)(&path).unwrap_or(age % count) % count
+                        (self.clock)(&path).unwrap_or_else(age) % count
+                    } else if let InstancePlayback::SingleFrame(frame) = playback {
+                        (*frame).min(count - 1)
                     } else {
-                        instance_frame_from_age(*playback, age, count)
+                        instance_frame_from_age(*playback, age(), count)
                     };
                     node.symbol_id = Some(child.id.clone());
                     node.symbol_kind = Some(effective_kind);
@@ -3555,15 +3596,18 @@ impl Walker<'_> {
                         depth + 1,
                     );
                 } else {
-                    let kind = e.parametric_path_kind().unwrap_or(e.kind.clone());
-                    let mesh_fill = active_key.and_then(|k| {
-                        let fx = k.vector_effects(&e.id)?;
-                        let base_el = k.elements.iter().find(|orig| orig.id == e.id).unwrap_or(&e);
-                        fx.resolved_vector_mesh(base_el)
-                    });
-                    node.kind = Some(kind.clone());
-                    self.result.nodes.push(node);
-                    if effective_visible {
+                    let parametric = e.parametric_path_kind();
+                    if effective_visible
+                        && (!playback || matches!(e.kind, ElementKind::Video { .. }))
+                    {
+                        let mesh_fill = active_key.and_then(|k| {
+                            let fx = k.vector_effects(&e.id)?;
+                            let base_el =
+                                k.elements.iter().find(|orig| orig.id == e.id).unwrap_or(&e);
+                            fx.resolved_vector_mesh(base_el)
+                        });
+                        let kind = parametric.unwrap_or(e.kind);
+                        node.kind = Some(kind.clone());
                         self.result.items.push(DrawItem {
                             bitmap_fill: fills_by_element
                                 .as_ref()
@@ -3580,7 +3624,10 @@ impl Walker<'_> {
                             path_fingerprint: None,
                             kind,
                         });
+                    } else {
+                        node.kind = Some(parametric.unwrap_or(e.kind));
                     }
+                    self.result.nodes.push(node);
                 }
             }
         }

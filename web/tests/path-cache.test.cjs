@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict');
 const test=require('node:test');
-const {PathCache,GradientRenderer}=require('../path.js');
+const {PathCache,GradientRenderer,freezeSnapshotPath}=require('../path.js');
 const segment=x=>[{op:'move_to',x,y:0},{op:'line_to',x:x+20,y:30}];
 function cache(options={}){let calls=0;return {cache:new PathCache({...options,pathFactory:()=>({allocation:++calls})}),calls:()=>calls}}
 
@@ -263,9 +263,11 @@ test('Filter Renderer caches translation-invariant and oversized subtrees, skips
   const dest = createCanvas(200, 200).getContext('2d');
   const hugeTag = 'v'.repeat(40000);
   const composites = [];
+  const kind = {type: 'path', commands: segment(0), stroke: [0, 0, 0, 255]};
+  freezeSnapshotPath(kind.commands);
   const runAt = (tx, ty, filters, viewport = null) => renderer.draw(dest, {
     filter_groups: [{ id: 'cloud', parent_id: null, filters, composite_operation: 'source-over', cache_as_bitmap: true, clip_ids: [] }],
-    draws: [{ filter_id: 'cloud', transform: [1, 0, 0, 1, tx, ty], tag: hugeTag, clip_ids: [] }],
+    draws: [{ filter_id: 'cloud', transform: [1, 0, 0, 1, tx, ty], kind, tag: hugeTag, clip_ids: [] }],
     clips: [],
   }, {
     bounds: item => ({ left: item.transform[4], top: item.transform[5], right: item.transform[4] + 40, bottom: item.transform[5] + 30 }),
@@ -295,4 +297,43 @@ test('Filter Renderer caches translation-invariant and oversized subtrees, skips
   // 4. Identity filter stack (`filters: []` or `BlurFilter(0, 0)`) skips WASM filter_rgba.
   runAt(0, 0, [{ type: 'blur', blur_x: 0, blur_y: 0, quality: 1 }]);
   assert.equal(filterCalls, 1, 'zero-radius blur skips WASM filter_rgba');
+
+  const blur = [{ type: 'blur', blur_x: 8, blur_y: 8, quality: 1 }];
+  runAt(0, 0, blur);
+  kind.stroke[0] = 100;
+  runAt(0, 0, blur);
+  assert.equal(filterCalls, 3, 'a new material invalidates unchanged geometry');
+  kind.commands = segment(10);
+  freezeSnapshotPath(kind.commands);
+  runAt(0, 0, blur);
+  assert.equal(filterCalls, 4, 'new geometry invalidates the cached raster');
+
+  // Small, independently cached captions should fit under the pixel budget.
+  const groups = Array.from({length:42},(_,i)=>({id:String(i),parent_id:null,filters:blur,
+    composite_operation:'source-over',cache_as_bitmap:true,clip_ids:[]}));
+  const labels = {filter_groups:groups,clips:[],draws:groups.map(g=>({
+    filter_id:g.id,transform:[1,0,0,1,0,0],kind,clip_ids:[],
+  }))};
+  const paintLabels = () => renderer.draw(dest,labels,{
+    bounds:()=>({left:0,top:0,right:16,bottom:12}),paint(){},composite(){},
+  });
+  paintLabels();
+  const afterLabels=filterCalls;
+  paintLabels();
+  assert.equal(filterCalls,afterLabels);
+  assert.ok(renderer.stats().pixels <= 8 * 1024 * 1024);
+});
+
+test('path bounds follow transform and geometry changes without sharing caller mutations', () => {
+  const {itemBounds} = require('../accessibility.js');
+  const commands = segment(3);
+  const item = {alpha:1,transform:[1,0,0,1,0,0],kind:{type:'path',commands,stroke_width:2,stroke:[0,0,0,255]}};
+  assert.equal(itemBounds(item).right,24);
+  commands[1].x = 30;
+  assert.equal(itemBounds(item).right,31);
+  freezeSnapshotPath(commands);
+  itemBounds(item).right = 77;
+  assert.equal(itemBounds(item).right,31);
+  item.transform[4] = 100;
+  assert.equal(itemBounds(item).right,131);
 });

@@ -2,6 +2,47 @@
 (function (global) {
   'use strict';
   const UNHANDLED = Symbol('unhandled display member');
+  const paths = typeof module !== 'undefined' && module.exports ? require('./path.js') : global.NeoFlashPaths;
+  function freezeSnapshotValue(value) {
+    if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (key === 'commands' && Array.isArray(child) && !Object.isFrozen(child) && paths?.freezeSnapshotPath) {
+        paths.freezeSnapshotPath(child);
+      } else {
+        freezeSnapshotValue(child);
+      }
+    }
+    return Object.freeze(value);
+  }
+  function restoreSnapshotRows(rows, previous, matrix, sharedPaths = []) {
+    for (const [index, source] of sharedPaths) {
+      const commands = previous?.[source]?.kind?.commands;
+      const kind = rows[index]?.kind;
+      if (!Array.isArray(commands) || !Array.isArray(kind?.commands) || kind.commands.length) {
+        throw new Error('Invalid snapshot geometry reference.');
+      }
+      kind.commands = commands;
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row === null || Array.isArray(row) || Number.isInteger(row)) {
+        const paired = Array.isArray(row) && row.length === 2;
+        const source = paired ? row[0] : Number.isInteger(row) ? row : i;
+        const transform = paired ? row[1] : Array.isArray(row) ? row : null;
+        const old = previous?.[source];
+        if (!old || (transform && (!Array.isArray(transform) || transform.length !== 6))) {
+          throw new Error('Invalid snapshot delta.');
+        }
+        rows[i] = transform ? Object.freeze({...old, [matrix]: Object.freeze(transform)}) : old;
+      } else {
+        freezeSnapshotValue(row);
+      }
+    }
+    // Extension masks and the display proxy update their local views. They
+    // must never modify the baseline acknowledged by the next WASM call.
+    return rows.map(row => ({...row}));
+  }
   const directNativeMethods=(()=>{const key=Symbol.for('neoflash.actionscript.direct-native-methods.v1'),existing=globalThis[key];if(existing instanceof WeakSet)return existing;const registry=new WeakSet();Object.defineProperty(globalThis,key,{value:registry,configurable:true});return registry;})();
   const graphicsInstances=new WeakSet();
   class Graphics {constructor(){throw new TypeError('Graphics is created by Sprite, Shape or MovieClip; use the object.graphics property.');}}
@@ -60,7 +101,7 @@
   const unsupportedText=new Set(['htmlText','styleSheet']);
   const textValue=value=>value.replace(/\r\n?|\n/g,'\r');
 
-  function create({player,geometry,getGeom3D=()=>null,proxyFor,proxyForRef,referenceOf,getStage=()=>null,getStageHost=()=>null,measureText,pathBounds,onMutation=()=>{},onDiscardProvisional=null,onRedrawRegionsChange=null,getLegacyCaller=null,isLegacyCase=null,onObserveUnload=()=>{},onSuperConstruct=null,isRetiring=()=>false,isRetiringReference=()=>false,onTabChange=()=>{},onTextLink=null,project,prepareLinked=()=>{},getBitmap=()=>null,getText=()=>null,getLoader=()=>null,getVideo=()=>null,getFilters=()=>null,getNet=()=>null,getNetSys=()=>null,getAudio=()=>null,getAS2Text=()=>null,getFte3D=()=>null,shapeContains=null,clipsContain=null,as2=null,beforeFilters=()=>{},beforeRaster=()=>{}}) {
+  function create({player,geometry,getGeom3D=()=>null,proxyFor,proxyForRef,referenceOf,getStage=()=>null,getStageHost=()=>null,measureText,pathBounds,onMutation=()=>{},onDiscardProvisional=null,onRedrawRegionsChange=null,getLegacyCaller=null,isLegacyCase=null,onObserveUnload=()=>{},onSuperConstruct=null,isRetiring=()=>false,isRetiringReference=()=>false,onTabChange=()=>{},onTextLink=null,isFilteredEditingTarget=()=>false,hasPointerObserver=()=>false,project,prepareLinked=()=>{},getBitmap=()=>null,getText=()=>null,getLoader=()=>null,getVideo=()=>null,getFilters=()=>null,getNet=()=>null,getNetSys=()=>null,getAudio=()=>null,getAS2Text=()=>null,getFte3D=()=>null,shapeContains=null,clipsContain=null,as2=null,beforeFilters=()=>{},beforeRaster=()=>{}}) {
     if(!geometry)throw new Error('The Rust geometry family is missing. Re-export this project.');
     const {Point,Rectangle,Matrix,ColorTransform}=geometry;
     const legacy = new Map();
@@ -190,6 +231,15 @@
     let snapshotCache=null,nodesCache=null,childMapCache=null,as2SettingsCache=null;
     const extMasks=new Map(),explicitBitmapCache=new Map(),pendingGraphicsOps=new Map(),graphicsDrawStates=new Map();
     const ownerCache=new Map(),descriptorCache=new Map();
+    // Graph keys already include the generation. A legacy authored path can
+    // refer to different placements, so it still needs a separate lifetime.
+    const placementKey=(key,lifetime)=>graph?key:`${key}\0${lifetime}`;
+    function referenceAlive(key){
+      // Only a current graph snapshot proves presence. A miss may be an
+      // off-stage reference, and a mutation can invalidate the whole index.
+      // Never force a new snapshot merely to check a reference.
+      return nodesCache?.__byKey?.has(key)||player.object_alive(key);
+    }
     let flushingGraphics=false;
     const GRAPHICS_CHUNK_THRESHOLD=2048;
     function flushTargetGraphics(k){
@@ -226,6 +276,7 @@
       'enable_lifecycle','lifecycle_next_step_json','set_authored_display_events','set_playing',
       'object_ref','object_alive','lifetime_id','reset_generation','lifecycle_depth','current_frame','total_frames',
       'is_playing','script_overflowed','is_dispatch_current','timeline_sound_resources_json',
+      'stream_offsets_json','timeline_video_sources_json','video_source_spec_json','video_manifest_json',
       'property','object_property','visible','object_visible',
       'clip_frame','object_frame','clip_frame_count','object_frame_count',
       'clip_metadata','object_metadata','resolve_frame','object_resolve_frame',
@@ -243,10 +294,10 @@
       'text_layout_json','text_query_json','portable_measure_text_json',
       'parse_html_text_json','serialize_html_text_json','text_to_outlines_json',
       'loader_content','scripts_json','sound_commands_json','video_commands_json','display_events_json',
-      'object_button_sound_transform_json',
+      'object_button_sound_transform_json','has_pending_published_retirements','as2_sound_resource',
     ]);
     const graphicsFlushReadMethods=new Set([
-      'scene_json','display_nodes_json','accessibility_json',
+      'scene_json','display_nodes_json','accessibility_json','runtime_snapshot_delta_json',
       'bitmap_draw_snapshot','bitmap_render_snapshot','bitmap_render_runtime_snapshot',
     ]);
     const visualOnlyPlayerMethods=new Set([
@@ -325,7 +376,11 @@
             if(methodName==='as2_duplicate'||methodName==='graphics_copy_from'||methodName==='as2_render_command'){
               for(const fl of (player.__nfGraphicsFlushers||[]))fl();
             }
-            let isReadOnlyCmd=false;
+            // Play/stop change clock and sound transport, neither of which
+            // appears in a display snapshot. Navigation can replace children
+            // and must still invalidate the cache even on the current frame.
+            let isReadOnlyCmd=(methodName==='control'||methodName==='object_control')&&
+              (args[1]==='play'||args[1]==='stop');
             if((methodName==='as2_settings_command'||methodName==='as2_render_command'||methodName==='as2_input_command')&&typeof args[args.length-1]==='string'&&args[args.length-1].includes('"op":"get"')){
               isReadOnlyCmd=true;
             }
@@ -346,8 +401,10 @@
       if(!graph||!nodesCache?.__byKey)return false;
       const node=nodesCache.__byKey.get(key);
       if(!node||!node.transform)return false;
+      if (Object.isFrozen(node.transform)) node.transform = {...node.transform};
       if(name==='x'||name==='y'){
         node.transform[name]=value;
+        if (node.local_matrix && Object.isFrozen(node.local_matrix)) node.local_matrix = node.local_matrix.slice();
         if(node.local_matrix)node.local_matrix[name==='x'?4:5]=value;
         if(node.content_local_matrix)node.content_local_matrix=node.scroll_rect?multiply(node.local_matrix||matrix(node.transform),[1,0,0,1,-node.scroll_rect.x,-node.scroll_rect.y]):(node.local_matrix||matrix(node.transform));
       }else if((name==='rotation'||(name==='scale_x'&&value>=0)||(name==='scale_y'&&value>=0))&&!node.transform.skew){
@@ -375,13 +432,24 @@
       if(noopStep&&nodesCache&&!nodesCache.__hasMultiFrameChild)return;
       if(noopStep)player.__nfRawSnapshot=null;
       snapshotCache=null;
-      if(methodName==='object_set_property'&&result===true&&args?.length===3&&updateNodeTransformInCache(args[0],args[1],args[2])){
+      if(methodName==='object_input_update'&&nodesCache?.__byKey?.has(args[0])
+          &&typeof player.object_input_info==='function'){
+        // Pointer flags don't move a placement. Read back the normalized Rust
+        // state (including tabEnabled) before any callbacks inspect this clip.
+        // Leave the full snapshot dirty for the next paint and semantics pass.
+        try{nodesCache.__byKey.get(args[0]).input=JSON.parse(player.object_input_info(args[0]));}
+        catch(_){nodesCache=null;}
+      }else if(methodName==='object_set_visible' && result===true && typeof args?.[1]==='boolean'
+          && nodesCache?.__byKey?.get(args[0])?.visible===args[1]) {
+        // Preserve the override in the player even when it matches the local
+        // placement value. Descendants still have the same inherited visibility.
+      }else if(methodName==='object_set_property'&&result===true&&args?.length===3&&updateNodeTransformInCache(args[0],args[1],args[2])){
         // Updated transform and world matrices in-place in nodesCache.
       }else{
         nodesCache=null;
       }
       if(!visualOnly)childMapCache=null;
-      if(isReset){pendingGraphicsOps.clear();graphicsDrawStates.clear();ownerCache.clear();descriptorCache.clear();as2SettingsCache=null;extMasks.clear();explicitBitmapCache.clear();}
+      if(isReset){snapshotBase=null;pendingGraphicsOps.clear();graphicsDrawStates.clear();ownerCache.clear();descriptorCache.clear();as2SettingsCache=null;extMasks.clear();explicitBitmapCache.clear();}
     });
     if(Array.isArray(player.__nfGraphicsFlushers))player.__nfGraphicsFlushers.push(flushGraphics);
     function invalidateDisplayCaches(){
@@ -615,7 +683,7 @@
           byKey.set(k,node);
           const lifetime=graph?node.object_ref?.generation:node.lifetime_id;
           if(lifetime){
-            const ck=`${k}\0${lifetime}`;
+            const ck=placementKey(k,lifetime);
             if(!ownerCache.has(ck))ownerCache.set(ck,{owner:node.owner,staticText:isStaticTextNode(node)});
             descriptorCache.set(ck,node);
           }
@@ -625,11 +693,36 @@
       }
       return list;
     }
+    let snapshotBase = null;
+    function readSnapshot() {
+      if (typeof player.runtime_snapshot_delta_json === 'function') {
+        try {
+          const packet = JSON.parse(player.runtime_snapshot_delta_json(snapshotBase?.token || 0));
+          const {base, token, objects, draws, semantics, clips, filter_groups} = packet;
+          if (base && base !== snapshotBase?.token) throw new Error('Snapshot base is stale.');
+          if (!base && !token) {
+            snapshotBase = null;
+            return packet;
+          }
+          const previous = base ? snapshotBase : null;
+          const restored = {
+            objects: restoreSnapshotRows(objects, previous?.objects, 'world', packet.object_paths),
+            draws: restoreSnapshotRows(draws, previous?.draws, 'transform', packet.draw_paths),
+            semantics, clips, filter_groups,
+          };
+          snapshotBase = token ? {token, objects, draws} : null;
+          return restored;
+        } catch (_) {
+          snapshotBase = null;
+        }
+      }
+      return JSON.parse(player.runtime_snapshot_json());
+    }
     function snapshot(){
       if(!graph)return null;
       flushGraphics();
       if(!snapshotCache){
-        snapshotCache=JSON.parse(player.runtime_snapshot_json());
+        snapshotCache=readSnapshot();
         nodesCache=indexNodes(snapshotCache.objects);
         enrichSnapshot(snapshotCache);
       }
@@ -645,17 +738,17 @@
     function descriptor(target, list=nodes()) {
       const ref=referenceOf(target);
       if (!ref || !alive(target)) throw new ReferenceError('Display object was removed, replaced, or belongs to another player.');
+      const ck=placementKey(ref.key,ref.lifetime);
       const result=(list.__byKey?list.__byKey.get(ref.key):list.find(node=>nodeKey(node)===ref.key))
-        ||(isRetiring(target)?descriptorCache.get(`${ref.key}\0${ref.lifetime}`):null);
+        ||(isRetiring(target)?descriptorCache.get(ck):null);
       if (!result) throw new ReferenceError('Display object is no longer active.');
-      const ck=`${ref.key}\0${ref.lifetime}`;
       if(!ownerCache.has(ck))ownerCache.set(ck,{owner:result.owner,staticText:isStaticTextNode(result)});
       return result;
     }
     function ownerInfo(target, list=null) {
       const ref=referenceOf(target);
       if (!ref || !alive(target)) throw new ReferenceError('Display object was removed, replaced, or belongs to another player.');
-      const ck=`${ref.key}\0${ref.lifetime}`;
+      const ck=placementKey(ref.key,ref.lifetime);
       let info=ownerCache.get(ck);
       if(!info){
         const node=descriptor(target,list||nodes());
@@ -1375,10 +1468,10 @@
       const ref=JSON.parse(player.create_display(allocation));
       snapshotCache=null;nodesCache=null;childMapCache=null;player.__nfRawSnapshot=null;
       const owner=allocation==='text_field'?'text':allocation;
-      if(ref?.generation!==undefined)ownerCache.set(`${JSON.stringify(ref)}\0${ref.generation}`,{owner,staticText:false});
+      if(ref?.generation!==undefined)ownerCache.set(placementKey(refKey(ref),ref.generation),{owner,staticText:false});
       const proxy=proxyForRef(ref);
       const r=referenceOf(proxy);
-      if(r)ownerCache.set(`${r.key}\0${r.lifetime}`,{owner,staticText:false});
+      if(r)ownerCache.set(placementKey(r.key,r.lifetime),{owner,staticText:false});
       return proxy;
     }
     function placeAtDepth(parent,child,depth,deliver=true) {
@@ -1652,6 +1745,7 @@
 
     let dragging=null,pressed=null,hovered=null;
     const drops=new WeakMap();
+    let hasCustomAccessibility = false;
     let contextMenus=new WeakMap(),accessImpls=new WeakMap(),buttonRecords=new WeakMap(),softKeyboardNeeds=new WeakMap(),softKeyboardRects=new WeakMap();
     function buttonRecord(target){let rec=buttonRecords.get(target);if(!rec){rec={upState:null,overState:null,downState:null,hitTestState:null,volume:1,pan:0};buttonRecords.set(target,rec);}return rec;}
     function ownsInputProperty(owner,name){
@@ -1696,9 +1790,24 @@
       const mode=kind.stroke_scale_mode||'normal';
       return mode==='none'?(w*0.5)/avg:mode==='horizontal'?(w*0.5*wsx)/avg:mode==='vertical'?(w*0.5*wsy)/avg:w*0.5;
     }
-    function leafHit(node,x,y){
+    function legacyHitOwner(node,list){
+      for(let current=node;current;current=parentNode(current,list)){
+        if(current.owner!=='movie_clip'&&current.owner!=='button')continue;
+        const target=nodeProxy(current);
+        if(buttonLike(target))return inputOf(current)?.mouse_enabled&&as2Input(target).enabled;
+      }
+      return false;
+    }
+    function leafHit(node,x,y,hitGeometry=false){
       let q;try{q=point(inverse(node.world),x,y);}catch(_){return false;}
-      for(const kind of [...nodeShapes(node),...(node.graphics||[])]){
+      for(const source of [...nodeShapes(node),...(node.graphics||[])]){
+        // A transparent solid can be the entire interactive surface of a legacy
+        // clip. Keep stroke-only paths hollow and never alter the painted shape.
+        const kind=source.fill?.[3]===0&&!source.fill_gradient&&!source.fill_bitmap
+          &&!source.stroke?.[3]&&!source.stroke_gradient&&!source.stroke_bitmap
+          &&(source.type==='rectangle'||source.type==='ellipse'||source.commands?.some(op=>op.op==='close'))
+          &&(hitGeometry===true||(hitGeometry&&legacyHitOwner(node,hitGeometry)))
+          ?{...source,fill:[0,0,0,255]}:source;
         if(kind.type==='rectangle'){const stroke=leafStrokeHalf(kind,node.world);const hasFill=Boolean((kind.fill&&kind.fill[3]>0)||kind.fill_gradient||kind.fill_bitmap);const inside=q.x>=0&&q.y>=0&&q.x<=kind.width&&q.y<=kind.height,outer=q.x>=-stroke&&q.y>=-stroke&&q.x<=kind.width+stroke&&q.y<=kind.height+stroke,inner=q.x>stroke&&q.y>stroke&&q.x<kind.width-stroke&&q.y<kind.height-stroke;if((hasFill&&inside)||(stroke&&outer&&!inner))return true;}
         else if(kind.type==='fte_run'){const w=kind.width||kind.text.length*kind.font_size*0.6,h=kind.font_size*1.2;if(q.x>=kind.x&&q.x<=kind.x+w&&q.y>=kind.y&&q.y<=kind.y+h)return true;}
         else if(kind.type==='ellipse'){const stroke=leafStrokeHalf(kind,node.world);const hasFill=Boolean((kind.fill&&kind.fill[3]>0)||kind.fill_gradient||kind.fill_bitmap);if(kind.width>0&&kind.height>0){const ellipse=(rx,ry)=>rx>0&&ry>0&&Math.pow((q.x-kind.width/2)/rx,2)+Math.pow((q.y-kind.height/2)/ry,2)<=1;if((hasFill&&ellipse(kind.width/2,kind.height/2))||(stroke&&ellipse(kind.width/2+stroke,kind.height/2+stroke)&&!ellipse(kind.width/2-stroke,kind.height/2-stroke)))return true;}}
@@ -1711,14 +1820,14 @@
       return false;
     }
     function buttonHit(node,x,y) {
-      return (node.button_hits||[]).some(item=>leafHit({...node,world:multiply(node.world,item.transform),kind:item.kind,graphics:[],text:null,video:null,bitmap:null},x,y));
+      return (node.button_hits||[]).some(item=>leafHit({...node,world:multiply(node.world,item.transform),kind:item.kind,graphics:[],text:null,video:null,bitmap:null},x,y,true));
     }
-    function shapeHit(target,x,y,snap=snapshot(),respectVisibility=false){
+    function shapeHit(target,x,y,snap=snapshot(),respectVisibility=false,hitGeometry=false){
       const list=snap.objects,source=descriptor(target,list);
       if(source.owner==='button'&&(source.button_hit_authoritative||source.button_hits?.length)){
         return (!respectVisibility||source.effective_visible)&&(!source.clip_ids?.length||clipsContain?.(snap,source.clip_ids,x,y))&&buttonHit(source,x,y);
       }
-      for(const node of list)if(descendant(node,source,list)&&(!respectVisibility||node.effective_visible)&&(!node.clip_ids?.length||clipsContain?.(snap,node.clip_ids,x,y))&&leafHit(node,x,y))return true;
+      for(const node of list)if(descendant(node,source,list)&&(!respectVisibility||node.effective_visible)&&(!node.clip_ids?.length||clipsContain?.(snap,node.clip_ids,x,y))&&leafHit(node,x,y,hitGeometry))return true;
       return false;
     }
     function resolveInput(target,list=nodes(),x=null,y=null){
@@ -1733,7 +1842,7 @@
         if(input.mouse_children===false&&nodeKey(node)!==referenceOf(target).key){if(!input.mouse_enabled)return null;chosen=node;}
       }
       if(!chosen)return null;
-      if(inputOf(chosen).hit_area&&x!==null&&!shapeHit(proxyForRef(inputOf(chosen).hit_area),x,y))return null;
+      if(inputOf(chosen).hit_area&&x!==null&&!shapeHit(proxyForRef(inputOf(chosen).hit_area),x,y,snapshot(),false,true))return null;
       return nodeProxy(chosen);
     }
     function inputRoute(owner,list=nodes(),x=null,y=null){
@@ -1744,18 +1853,78 @@
       const authored=nearest&&nodeKey(nearest)===referenceOf(target).key?owner:target;
       return {owner:authored,target};
     }
+    const pointerEvents=[
+      'click','doubleClick','mouseDown','mouseUp','mouseMove','mouseOver','mouseOut','mouseWheel',
+      'rollOver','rollOut','releaseOutside','contextMenu','rightClick','rightMouseDown','rightMouseUp',
+      'middleClick','middleMouseDown','middleMouseUp','touchBegin','touchEnd','touchMove','touchTap',
+      'touchOver','touchOut','touchRollOver','touchRollOut','mouseFocusChange','link',
+    ];
+    function passiveLabel(node,route,list){
+      const field=node.text;
+      if(node.owner!=='text'||field?.field_type!=='dynamic'||route.target!==nodeProxy(node))return false;
+      if(field.format?.url||field.default_format?.url||field.format_runs?.some(run=>run.format?.url)
+        ||(field.html&&/<a\s/i.test(field.text||'')))return false;
+      if(field.as2_viewport?.active||field.selection_begin!==field.selection_end
+        ||field.always_show_selection||getStage()?.focus===route.target)return false;
+      if(field.selectable===false||isFilteredEditingTarget(route.target))return true;
+      // Legacy captions can inherit TextField's default selectable flag. Cover
+      // static caption symbols and formatted labels directly over a sibling
+      // Hit button. Never override named, bound or runtime-edited text.
+      const parent=parentNode(node,list);
+      const options=node.kind?.format?.fieldOptions||node.kind?.format?.field_options;
+      return !node.name&&node.kind?.type==='text_box'&&node.authored_path?.length
+        &&(parent?.owner==='graphic'||parent?.owner==='movie_clip')
+        &&((!parent.name&&!parent.class_name&&parent.total_frames===1&&parent.children?.length===1)
+          ||(options?.format_runs?.length>1&&parent.children?.some(child=>{
+            const item=list.__byKey.get(refKey(child));
+            return item?.owner==='button'&&item.button_hit_authoritative;
+          })))
+        &&!options?.variable&&options?.selectable===undefined
+        &&field.revision==='1'&&field.text===node.kind.text&&!field.multiline;
+    }
+    function acceptsOverlayHit(overlays,button,route,list,painted){
+      // AVM1 menus can paint captions and animated art above a Hit-only button.
+      // Restrict retargeting to the same container and an actual on(...) handler.
+      if(button.owner!=='button'||!button.button_hit_authoritative||!button.button_hits?.length
+        ||button.children?.length||painted.has(nodeKey(button))||button.input?.hit_area
+        ||button.input?.button_enabled===false||route.target!==nodeProxy(button))return false;
+      const ref=referenceOf(route.target),record=legacy.get(ref.key+'\0'+ref.lifetime);
+      if(!record?.authoredButton.some(entry=>entry.event!=='keyPress'))return false;
+      const container=parentNode(button,list);
+      if(!container)return false;
+      for(const overlay of overlays){
+        if(!descendant(overlay,container,list)||refKey(overlay.namespace_ref)!==refKey(button.namespace_ref))return false;
+        for(let node=overlay;node!==container;node=parentNode(node,list)){
+          const target=nodeProxy(node),input=node.input;
+          if(input?.button_mode||input?.hit_area||input?.tab_enabled||input?.double_click_enabled
+            ||buttonLike(target)||hasPointerObserver(target,pointerEvents))return false;
+        }
+      }
+      return typeof player.as2_input_command!=='function'||as2Input(route.target).enabled;
+    }
     function pickDetails(x,y,exclude=null){
       if(!Number.isFinite(x)||!Number.isFinite(y))return null;
       const snap=snapshot(),list=snap.objects,painted=new Set(snap.draws.map(item=>refKey(item.owner_ref))),excluded=exclude&&alive(exclude)?descriptor(exclude,list):null;
       // Runtime objects are emitted in display preorder; reversing it tests the
       // foremost child before its container and earlier siblings.
+      const overlays=[];let foreground=null;
       for(let i=list.length-1;i>=0;i--){const node=list[i];if(node.on_stage===false||node.effective_visible===false||(excluded&&descendant(node,excluded,list)))continue;
         if(node.clip_ids?.length&&!clipsContain?.(snap,node.clip_ids,x,y))continue;
         const area=node.input?.hit_area;
-        const hit=area?shapeHit(proxyForRef(area),x,y,snap):node.owner==='button'&&(node.button_hit_authoritative||node.button_hits?.length)?buttonHit(node,x,y):painted.has(nodeKey(node))&&leafHit(node,x,y);
-        if(!hit)continue;const result=inputRoute(nodeProxy(node),list,x,y);if(result)return result;
+        const hit=area?shapeHit(proxyForRef(area),x,y,snap,false,true):node.owner==='button'&&(node.button_hit_authoritative||node.button_hits?.length)?buttonHit(node,x,y):painted.has(nodeKey(node))&&leafHit(node,x,y,legacy.size?list:false);
+        if(!hit)continue;
+        const result=inputRoute(nodeProxy(node),list,x,y);
+        if(!result)continue;
+        if(exclude||!legacy.size)return result;
+        if(node.owner==='button'&&foreground){
+          return acceptsOverlayHit(overlays,node,result,list,painted)?result:foreground;
+        }
+        const art=node.owner==='shape'&&node.authored_path?.length&&!node.input&&!node.graphics?.length;
+        if(!art&&!passiveLabel(node,result,list))return foreground||result;
+        foreground??=result;
+        overlays.push(node);
       }
-      return null;
+      return foreground;
     }
     function pick(x,y,exclude=null){return pickDetails(x,y,exclude)?.target||null;}
     function hitTestPoint(target,x,y,shape=false){if(!Number.isFinite(x)||!Number.isFinite(y)||typeof shape!=='boolean')throw new TypeError('hitTestPoint requires finite Stage coordinates and a Boolean shapeFlag.');if(shape)return shapeHit(target,x,y);const b=bounds(target,null,true);return b.width>0&&b.height>0&&x>=b.x&&y>=b.y&&x<=b.x+b.width&&y<=b.y+b.height;}
@@ -2200,7 +2369,7 @@
         }
       }
       if(name==='accessibilityProperties'){descriptor(target);if(value!==null&&value!==undefined&&typeof value!=='object')throw new TypeError('DisplayObject.accessibilityProperties requires an AccessibilityProperties or null.');if(value===null||value===undefined)accProps.delete(target);else accProps.set(target,value);invalidateDisplayCaches();return true;}
-      if(name==='contextMenu'||name==='accessibilityImplementation'){if(staticText||!interactiveOwners.includes(owner))return false;descriptor(target);if(value!==null&&value!==undefined&&typeof value!=='object')throw new TypeError(`${name} requires an Object or null.`);(name==='contextMenu'?contextMenus:accessImpls).set(target,value??null);invalidateDisplayCaches();return true;}
+      if(name==='contextMenu'||name==='accessibilityImplementation'){if(staticText||!interactiveOwners.includes(owner))return false;descriptor(target);if(value!==null&&value!==undefined&&typeof value!=='object')throw new TypeError(`${name} requires an Object or null.`);if(name==='accessibilityImplementation'&&value)hasCustomAccessibility=true;(name==='contextMenu'?contextMenus:accessImpls).set(target,value??null);invalidateDisplayCaches();return true;}
       if(name==='needsSoftKeyboard'){if(staticText||!interactiveOwners.includes(owner))return false;descriptor(target);if(typeof value!=='boolean')throw new TypeError('InteractiveObject.needsSoftKeyboard requires a Boolean.');if(getFte3D())return Boolean(getFte3D().displaySet(target,name,value));softKeyboardNeeds.set(target,value);invalidateDisplayCaches();return true;}
       if(name==='softKeyboardInputAreaOfInterest'){if(staticText||!interactiveOwners.includes(owner))return false;descriptor(target);if(value!==null&&!Rectangle.__nfIs(value))throw new TypeError('InteractiveObject.softKeyboardInputAreaOfInterest requires a Rectangle or null.');if(getFte3D())return Boolean(getFte3D().displaySet(target,name,value));softKeyboardRects.set(target,value===null?null:{x:value.x,y:value.y,width:value.width,height:value.height});invalidateDisplayCaches();return true;}
       if(Object.hasOwn(inputNames,name)){if(staticText||!ownsInputProperty(owner,name))return false;inputWrite(target,name,value);return true;}
@@ -2469,6 +2638,15 @@
     function hasCallback(record,name) {
       return Boolean(authoredHandlersFor(record,name).length||callback(record,name));
     }
+    function rebindLegacyEvents(target,visit) {
+      const {record}=ensureLegacyRecord(target);
+      if(record.authoredVisit===visit)return;
+      // All wrappers on this key share a visit. Preserve dynamic callbacks,
+      // focus and pointer state across the continuous placement.
+      record.authoredVisit=visit;
+      record.authoredClip.clear();
+      record.authoredButton.length=0;
+    }
     function addLegacyEvent(target,kind,event,keySpec,fn) {
       if(!referenceOf(target))throw new TypeError('Legacy event handlers require a live display object.');
       const node=descriptor(target);
@@ -2483,7 +2661,7 @@
         let list=record.authoredClip.get(event);
         if(!list){list=[];record.authoredClip.set(event,list);}
         list.push(fn);
-        if(event==='load')pendingClipLoads.push({target,fn});
+        if(event==='load'&&!record.authoredVisit)pendingClipLoads.push({target,fn});
         if(event==='unload')onObserveUnload();
       }else{
         record.authoredButton.push({event,key:keySpec??null,fn});
@@ -2537,8 +2715,27 @@
       const handler=record?.dynamic?record.target[name]:record?.handlers.get(name);
       return typeof handler==='function'?handler:null;
     }
-    function alive(target){const ref=referenceOf(target);return !!ref&&((graph?player.object_alive(ref.key):player.lifetime_id(ref.key)===ref.lifetime)||isRetiring(target));}
-    function prune(){for(const[id,record]of legacy)if(!alive(record.target)&&!isRetiringReference(record.ref.key))legacy.delete(id);if(graph){for(const ck of descriptorCache.keys()){const k=ck.slice(0,ck.indexOf('\0'));if(!player.object_alive(k)&&!isRetiringReference(k))descriptorCache.delete(ck);}for(const ck of ownerCache.keys()){const k=ck.slice(0,ck.indexOf('\0'));if(!player.object_alive(k)&&!isRetiringReference(k))ownerCache.delete(ck);}}if(dragging&&(!alive(dragging.target)||descriptor(dragging.target).on_stage===false))dragging=null;if(pressed&&(!alive(pressed)||descriptor(pressed).on_stage===false))pressed=null;if(hovered&&(!alive(hovered)||descriptor(hovered).on_stage===false))hovered=null;}
+    function alive(target){
+      const ref=referenceOf(target);
+      return !!ref&&((graph?referenceAlive(ref.key):player.lifetime_id(ref.key)===ref.lifetime)||isRetiring(target));
+    }
+    function prune(){
+      for(const [id,record] of legacy){
+        if(!alive(record.target)&&!isRetiringReference(record.ref.key))legacy.delete(id);
+      }
+      if(graph){
+        // indexNodes always records an owner for each descriptor. Keep both
+        // entries until pending removal callbacks have seen the old placement.
+        for(const key of ownerCache.keys()){
+          if(referenceAlive(key)||isRetiringReference(key))continue;
+          descriptorCache.delete(key);
+          ownerCache.delete(key);
+        }
+      }
+      if(dragging&&(!alive(dragging.target)||descriptor(dragging.target).on_stage===false))dragging=null;
+      if(pressed&&(!alive(pressed)||descriptor(pressed).on_stage===false))pressed=null;
+      if(hovered&&(!alive(hovered)||descriptor(hovered).on_stage===false))hovered=null;
+    }
     function enterFrame(){
       prune();
       for(const record of [...legacy.values()]){
@@ -2842,7 +3039,7 @@
       }));
       return {objects:[],semantics:[],clips:mappedClips,filter_groups:mappedGroups,draws:mappedDraws};
     }
-    return {methods,get,set,builtins,stageContainer,setGraphicsVectorFactories,setSecuritySandbox,isObjectInaccessible:target=>{if(!target||target===getStage()||!alive(target))return false;const list=nodes();return isNodeInaccessible(descriptor(target,list),list);},as2Ref,readAccProps:target=>accProps.get(target),as2GlobalPropRef,toggleHighQuality,showRedrawRegions,as2RedrawRegions,as2CanFocus,as2Tab,as2FocusBounds,lifecycle:(type,target)=>{if(type==='removed_from_stage')callLegacy(target,'onUnload');},targetPath,resolveTarget,descriptor,ownerOf,ownerInfo,childByName,hasChild,snapshot,enrichSnapshot,needsCustomDrawSnapshot,buildDrawSnapshot,nodes,alive,convert,bounds,parentSpace,children,nodeProxy,addLegacyEvent,flushClipLoads,notifyData,setLegacyCallback,refreshLegacyCallbacks,enterFrame,press,pointer,cancelPointer,updateDrag,hasDrag:()=>Boolean(dragging),pick,pickDetails,inputRoute,resolveInput,handCursor,prune,clear:()=>{snapshotCache=null;nodesCache=null;childMapCache=null;as2SettingsCache=null;extMasks.clear();explicitBitmapCache.clear();ownerCache.clear();descriptorCache.clear();legacy.clear();pendingClipLoads.length=0;staticTextLifetimes.clear();accProps=new WeakMap();spriteSoundTransforms=new WeakMap();securitySandboxes=new WeakMap();touchDragId=null;contextMenus=new WeakMap();accessImpls=new WeakMap();buttonRecords=new WeakMap();softKeyboardNeeds=new WeakMap();softKeyboardRects=new WeakMap();transformMatrix3D=new WeakMap();transformPerspective=new WeakMap();as2TabActive=false;cancelPointer();},UNHANDLED};
+    return {methods,get,set,builtins,hasAccessibilityImplementations:()=>hasCustomAccessibility,stageContainer,setGraphicsVectorFactories,setSecuritySandbox,isObjectInaccessible:target=>{if(!target||target===getStage()||!alive(target))return false;const list=nodes();return isNodeInaccessible(descriptor(target,list),list);},as2Ref,readAccProps:target=>accProps.get(target),as2GlobalPropRef,toggleHighQuality,showRedrawRegions,as2RedrawRegions,as2CanFocus,as2Tab,as2FocusBounds,lifecycle:(type,target)=>{if(type==='removed_from_stage')callLegacy(target,'onUnload');},targetPath,resolveTarget,descriptor,ownerOf,ownerInfo,childByName,hasChild,snapshot,enrichSnapshot,needsCustomDrawSnapshot,buildDrawSnapshot,nodes,alive,referenceAlive,convert,bounds,parentSpace,children,nodeProxy,addLegacyEvent,rebindLegacyEvents,flushClipLoads,notifyData,setLegacyCallback,refreshLegacyCallbacks,enterFrame,press,pointer,cancelPointer,updateDrag,hasDrag:()=>Boolean(dragging),pick,pickDetails,inputRoute,resolveInput,handCursor,prune,clear:()=>{snapshotCache=null;nodesCache=null;childMapCache=null;as2SettingsCache=null;extMasks.clear();explicitBitmapCache.clear();ownerCache.clear();descriptorCache.clear();legacy.clear();pendingClipLoads.length=0;staticTextLifetimes.clear();accProps=new WeakMap();spriteSoundTransforms=new WeakMap();securitySandboxes=new WeakMap();touchDragId=null;contextMenus=new WeakMap();accessImpls=new WeakMap();buttonRecords=new WeakMap();softKeyboardNeeds=new WeakMap();softKeyboardRects=new WeakMap();transformMatrix3D=new WeakMap();transformPerspective=new WeakMap();as2TabActive=false;cancelPointer();},UNHANDLED};
   }
   const api={create,...graphicsEnums,normalizedRotation,UNHANDLED};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;else global.NeoFlashDisplay=api;

@@ -1496,6 +1496,74 @@ fn t315_migration_rule_and_foreign_script_count_messages() {
 }
 
 #[test]
+fn as2_button_rebinds_only_current_wrappers_without_recreating_placement() {
+    let button = |action: Option<&str>| {
+        let mut button = instance("toggle", "button", 0.);
+        button.scripts.push(ObjectScript {
+            event: ObjectEvent::Load,
+            script: js("initialize();"),
+        });
+        if let Some(source) = action {
+            button.scripts.push(ObjectScript {
+                event: ObjectEvent::Load,
+                script: Script {
+                    language: ScriptLanguage::ActionScript2,
+                    source: source.into(),
+                },
+            });
+        }
+        button
+    };
+    let first = button(Some("on(release) { gotoAndStop(2); }"));
+    let second = button(Some("on(release) { gotoAndStop(1); }"));
+    let mut definition = symbol("button", 4, vec![key(0, vec![shape("face", 0.)], None)]);
+    definition.kind = SymbolKind::Button;
+    let p = project(vec![
+        symbol(
+            "root",
+            4,
+            vec![
+                key(0, vec![first], None),
+                key(1, vec![second.clone()], None),
+                key(2, vec![second], None),
+                key(3, vec![button(None)], None),
+            ],
+        ),
+        definition,
+    ]);
+    p.validate().unwrap();
+    let mut player = Player::new(&p);
+    let initial = player.drain_runtime_scripts();
+    assert_eq!(initial.len(), 2);
+    let goto = |player: &mut Player, frame| {
+        assert!(player.control(&p, &[], PlaybackCommand::GotoAndStop(frame)));
+        player.drain_runtime_scripts()
+    };
+    let changed = goto(&mut player, 1);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].target_ref, initial[1].target_ref);
+    assert!(changed[0].dispatch.script.source.contains("gotoAndStop(1)"));
+    assert_ne!(changed[0].dispatch.visit_id, 0);
+    assert!(goto(&mut player, 2).is_empty());
+    assert!(player.is_runtime_dispatch_current(&p, &changed[0]));
+    let clear = goto(&mut player, 3);
+    assert_eq!(clear.len(), 1);
+    assert!(clear[0].dispatch.script.source.is_empty());
+    assert!(player.is_runtime_dispatch_current(&p, &clear[0]));
+    let restored = goto(&mut player, 0);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].dispatch.script, initial[1].dispatch.script);
+    assert!(player.is_runtime_dispatch_current(&p, &restored[0]));
+    assert!(!player.is_runtime_dispatch_current(&p, &initial[1]));
+    assert!(!player.is_runtime_dispatch_current(&p, &clear[0]));
+    assert!(player.control(&p, &[], PlaybackCommand::GotoAndStop(1)));
+    assert!(
+        player.drain_scripts().is_empty(),
+        "raw Load stays once per lifetime"
+    );
+}
+
+#[test]
 fn as2_legacy_event_wrapper_scripts_enqueue_once_at_load_in_player_and_authored_playback() {
     let mut btn_inst = instance("btn", "clip", 20.0);
     btn_inst.scripts.push(ObjectScript {

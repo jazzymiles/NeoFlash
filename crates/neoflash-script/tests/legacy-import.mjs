@@ -148,10 +148,15 @@ var equal = "four";
 var note = 7;
 var order = 9;
 var andGate = true;
+this.hitArea = this.actor;
+this.hitArea = this.undefinedArea;
+this.clearedArea = this.hitArea == null;
 this.f4Str = addItem add "-" add equal;
 this.f4Bool = (this.F4STR eq "flash-four") and (this.f4Str ne "other")
   and ("a" lt "b") and ("b" gt "a") and ("a" le "a") and ("b" ge "b")
-  and (not false or false) and (note <> order) and andGate;
+  and (not false or false) and (note <> order) and andGate
+  and !("false" <> "false") and ("0" <> "00") and !(undefined <> undefined)
+  and !(this <> this) and ({} <> {});
 
 var g = new SubGadget(20);
 this.oopCheck = (g instanceof SubGadget) and (g instanceof BaseGadget);
@@ -279,6 +284,7 @@ this.enumCount = enumSeen.length;
     // 1. AS1 #include, #initclip, prototype OOP + super, Object.registerClass & AS2 case isolation.
     assert.equal(scene.f4Str,'flash-four');
     assert.equal(scene.f4Bool,true);
+    assert.equal(scene.clearedArea,true);
     assert.equal(scene.oopCheck,true);
     assert.equal(scene.oopStep,30,'SubGadget(20)->total=25, step(4)->super.step(4)+1=30');
     assert.equal(scene.gadget.kind,'sub','Object.registerClass ran SubGadget constructor on linked clip');

@@ -112,7 +112,15 @@ function create(options={}){
   if(global.navigator?.userActivation&&!global.navigator.userActivation.isActive)throw new Error('Stage fullScreen requires a real user click or keyboard action.');activate();
  }else if(!ownsFullscreen())return;
  const born=generation;requestGeneration=born;let promise;try{promise=value==='fullScreen'?reqFs():exitFs();}catch(error){throw new Error('Fullscreen request failed: '+String(error));}
- Promise.resolve(promise).then(()=>{if((disposed||born!==generation)&&ownsFullscreen())Promise.resolve(exitFs()).catch(()=>{});},error=>{if(!disposed&&born===generation)report(new Error('Fullscreen request was rejected: '+String(error)));});
+ Promise.resolve(promise).then(()=>{if((disposed||born!==generation)&&ownsFullscreen())Promise.resolve(exitFs()).catch(()=>{});},error=>{
+  // A browser denial leaves the document in its previous display state. It
+  // must not tear down the publication or its playing audio channels.
+  if(disposed||born!==generation)return;
+  const diagnostic=new Error('Fullscreen request was rejected: '+String(error));
+  if(options.onDiagnostic)options.onDiagnostic(diagnostic);
+  else if(options.onError)report(diagnostic);
+  else global.console?.warn?.(diagnostic);
+ });
  }
  function screenSize(name){active();const value=Number((options.screen||global.screen)?.[name]);if(!Number.isFinite(value)||value<=0)throw new Error('Browser monitor dimensions are unavailable.');return value;}
  function shouldSuppressNativeMenu(){return !disposed&&(!state().showMenu||Boolean(legacy?.hasRightMouseListeners?.()));}
