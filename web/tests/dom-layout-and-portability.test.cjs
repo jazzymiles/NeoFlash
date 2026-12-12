@@ -645,7 +645,13 @@ test('DOM stage preserves pointer coordinates, native focus, semantics and targe
   });
   assert.deepEqual(picked.shift(), [200, 150]);
   assert.deepEqual(handled.shift(), ['click', 200, 150, stage]);
+  const domRoot = domStage.stageElement;
+  const wheel = {type: 'wheel', clientX: 11, clientY: 22, deltaY: 120};
+  domRoot.dispatchEvent(wheel);
+  assert.deepEqual(handled.shift(), ['wheel', 11, 22, undefined]);
   domStage.dispose();
+  domRoot.dispatchEvent(wheel);
+  assert.equal(handled.length, 0, 'disposal removes DOM wheel forwarding');
 
   // Real Stage events with browser-like native focus/blur and detach behavior.
   const events = require('../events.js');

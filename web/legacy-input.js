@@ -91,7 +91,7 @@
         lastMovementY = Number(event?.movementY) || 0;
         broadcast(mouseListeners, 'onMouseMove');
       });
-      subscribe('mouseWheel', event => broadcast(mouseListeners, 'onMouseWheel', [event.delta, event.target]));
+      subscribe('mouseWheel', event => broadcast(mouseListeners, 'onMouseWheel', [event.delta, options.wheelTarget?.(event.target) ?? event.target]));
       subscribe('resize', () => broadcast(stageListeners, 'onResize'));
     }
     function hasRightMouseListeners() {

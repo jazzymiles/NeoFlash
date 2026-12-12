@@ -1197,6 +1197,7 @@
     '[data-neoflash-module] [data-neoflash-role="stage"] { display: block; width: 100%; height: 100%; outline: none; }',
     '[data-neoflash-module][data-render-mode="dom"] [data-neoflash-role="stage"] { position: absolute; inset: 0; pointer-events: none; opacity: 0; visibility: hidden; }',
     '[data-neoflash-module] neoflash-stage[data-render-mode="dom"] { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: hidden; transform-origin: 0 0; }',
+    '[data-neoflash-module] [data-nf-hide-cursor], [data-neoflash-module] [data-nf-hide-cursor] * { cursor: none !important; }',
     '[data-neoflash-module] [data-neoflash-text-input] { outline: none; scrollbar-width: none; -ms-overflow-style: none; }',
     '[data-neoflash-module] [data-neoflash-text-input]::-webkit-scrollbar { display: none; width: 0; height: 0; }',
     '[data-neoflash-module] [data-neoflash-role="semantic-layer"] { position: absolute; inset: 0; pointer-events: none; }',
@@ -2560,7 +2561,9 @@
     function updateCursor() {
       if(familyDisposed||typeof canvas==='undefined')return;
       const as3Mouse=stageHost?.mouseState?.();
-      if(!legacyCursorVisible||(as3Mouse&&!as3Mouse.visible)){canvas.style.cursor='none';return;}
+      const hidden=!legacyCursorVisible||Boolean(as3Mouse&&!as3Mouse.visible);
+      domStageHost?.stageElement?.toggleAttribute?.('data-nf-hide-cursor',hidden);
+      if(hidden){canvas.style.cursor='none';return;}
       if(typeof preview!=='undefined'&&preview.panMode){canvas.style.cursor='grab';return;}
       const customCss=stageHost?.cursorCss?.();
       if(customCss){canvas.style.cursor=customCss;return;}
@@ -2745,6 +2748,14 @@
             requestPointerLock:()=>stageHost?.requestOptInPointerLock?.(),
             exitPointerLock:()=>stageHost?.exitOptInPointerLock?.(),
             isPointerLocked:()=>stageHost?.isPointerLocked?.(),
+            wheelTarget:target=>{
+              // AVM1 has no Shape counterpart. Return the clip containing
+              // the hit artwork while retaining buttons and text fields.
+              while(references.has(target)&&display.alive(target)&&['graphic','shape','bitmap','static_text'].includes(display.ownerOf(target))){
+                target=display.parentSpace(target);
+              }
+              return target;
+            },
             onVisibility:visible=>{legacyCursorVisible=visible;updateCursor();},onError:inputFailure});
           if(global.NeoFlashAS2Stage)as2StageHost=global.NeoFlashAS2Stage.create({wasm,legacy:legacyHost,geometry:geometryHost,width:typeof project==='undefined'?800:project.width,height:typeof project==='undefined'?600:project.height,scaleMode:initialFlashScaleMode,align:initialFlashAlign,allowsFullScreen:allowFullscreen,wmode:hostPlayerConfig.wmode,acceleration:runtimeAccel,wmodeGPU:isWmodeGpu,preview:typeof preview==='undefined'?null:preview,viewport:typeof viewport==='undefined'?null:viewport,canvas:typeof canvas==='undefined'?null:canvas,stageSurface:typeof stageSurface!=='undefined'?stageSurface:null,display,getRoot:()=>proxyFor([]),getLoop:()=>loopTimeline,toggleLoop:()=>{loopTimeline=!loopTimeline;hostPlayerConfig.loop_timeline=loopTimeline;return loopTimeline;},toggleQuality:()=>display.toggleHighQuality(),contextTarget:event=>{if(typeof hitAt==='function')return hitAt(event,true)?.target||proxyFor([]);const p=stagePointFromEvent(event);if(p&&p.inside&&display?.pickDetails)return display.pickDetails(p.x,p.y)?.target||proxyFor([]);return proxyFor([]);},onError:inputFailure,onDiagnostic:error=>console.warn?.('NeoFlash Stage:',error),afterEvent:afterTimerEvent});
           legacyGlobals=Object.freeze({Key:legacyHost.Key,Mouse:legacyHost.Mouse,Stage:as2StageHost?.Stage||legacyHost.Stage,...(as2StageHost?{ContextMenu:as2StageHost.ContextMenu,ContextMenuItem:as2StageHost.ContextMenuItem}:{})});

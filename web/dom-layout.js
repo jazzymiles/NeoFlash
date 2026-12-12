@@ -1541,6 +1541,11 @@
     function onScenePointerUp(event) {
       onSceneBackgroundPointer('pointerup', event);
     }
+    function onStageWheel(event) {
+      // The DOM scene covers the canvas. Forward the original WheelEvent
+      // through the same coordinate, hit-test and cancellation path.
+      if (!disposed) guardedCall(() => getStageHost()?.handlePointer('wheel', event));
+    }
     function onStagePointerLeave(event) {
       if (disposed) return;
       guardedCall(() => {
@@ -1579,6 +1584,7 @@
     sceneElement.addEventListener('auxclick', onSceneAuxClick);
     sceneElement.addEventListener('contextmenu', onSceneContextMenu);
     stageElement.addEventListener?.('pointerleave', onStagePointerLeave);
+    stageElement.addEventListener?.('wheel', onStageWheel, { passive: false });
     hostWin?.addEventListener?.('pagehide', onWindowPageHide);
     cleanups.push(() => {
       sceneElement.removeEventListener('pointerdown', onScenePointerDown);
@@ -1588,6 +1594,8 @@
       sceneElement.removeEventListener('auxclick', onSceneAuxClick);
       sceneElement.removeEventListener('contextmenu', onSceneContextMenu);
       stageElement.removeEventListener?.('pointerleave', onStagePointerLeave);
+      stageElement.removeEventListener?.('wheel', onStageWheel);
+      stageElement.removeAttribute?.('data-nf-hide-cursor');
       hostWin?.removeEventListener?.('pagehide', onWindowPageHide);
     });
 

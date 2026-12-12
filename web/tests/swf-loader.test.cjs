@@ -2962,6 +2962,12 @@ test('SWF parameters and movie levels are local to the load, including the first
     const topColor = () => display.snapshot().draws.at(-1).kind.fill;
     assert.deepEqual(topColor(), [0,0,255,255]);
     assert.equal(display.pick(15, 15), two.box);
+    const hits = [];
+    api.Mouse.addListener({ onMouseWheel: (delta, clip) => hits.push([delta, clip]) });
+    host.stage().handlePointer('wheel', {clientX: 15, clientY: 15, deltaY: 120}, two.box);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0][0], -1);
+    assert.equal(hits[0][1], two, 'shape artwork forwards the containing MovieClip');
     two._visible = false;
     assert.deepEqual(topColor(), [255,0,0,255]);
     assert.equal(display.pick(15, 15), one.box);
