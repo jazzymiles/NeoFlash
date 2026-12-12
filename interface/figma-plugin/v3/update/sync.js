@@ -275,11 +275,72 @@ async function polish31(pages) {
   cover.setPluginData('polished','1');
   cover.setPluginData('revision','');
 }
+// Update the ruler in existing editor boards without replacing those boards or
+// touching the archive. One named history entry covers the complete set of modes.
+const TIMELINE31 = 'frame-clearance-2';
+function timelineBoards31(p) {
+  return p.children.filter(n => n.type === 'FRAME' && (
+    n.name === 'Panel / Timeline' || n.name === 'Panel / Timeline — frame views' ||
+    (n.name.startsWith('Screen / Editor — ') && n.name !== 'Screen / Editor — Actions')));
+}
+async function timelines31(list) {
+  const cover = list[0], records = [];
+  const changed = cover.getPluginData('timeline') !== TIMELINE31;
+  const pages = list.slice(2);
+  if (pages.length !== 12) throw Error('Expected three densities and four themes');
+  for (const p of pages) {
+    await p.loadAsync();
+    if (timelineBoards31(p).length !== 14) throw Error('Check Timeline boards on ' + p.name);
+  }
+  for (const p of pages) {
+    const density = NF_DENSITIES.indexOf(p.name.split(' · ')[1]);
+    const height = 24 + NF3_DENSITY['pad/menu'][density] + NF3_DENSITY['gap/control'][density];
+    const boards = timelineBoards31(p);
+    status('Timeline · ' + p.name + ' · ' + height + ' pt');
+    if (changed) {
+      await figma.setCurrentPageAsync(p);
+      for (const b of boards) {
+        if (b.getPluginData('timeline') === TIMELINE31) continue;
+        S.upgradeTimeline(b);
+        await nfFlush();
+        b.setPluginData('timeline', TIMELINE31);
+      }
+    }
+    const group = {page:p.id, name:p.name, height, boards:[]};
+    for (const board of boards) {
+      const rulers = board.findAll(n => n.type === 'FRAME' && n.name === 'Frame ruler'
+        && n.children.some(c => c.name === 'Frame numbers') && n.children.some(c => c.name === 'Seconds'));
+      const expected = board.name === 'Panel / Timeline — frame views' ? 9 : 1;
+      const measurements = rulers.map(r => [r.id, r.height]);
+      if (rulers.length !== expected || rulers.some(r => Math.abs(r.height-height) > 0.1)) {
+        board.setPluginData('timeline','');
+        throw Error(p.name+' · '+board.name+' expected '+expected+' × '+height+' pt, measured '+JSON.stringify(measurements));
+      }
+      for (const r of rulers) {
+        if (r.parent.name !== 'Frame area') continue;
+        const header = r.parent.parent.findOne(n => n.name === 'Layers header');
+        if (!header || Math.abs(header.height - r.height) > 0.1) throw Error('Layer alignment · ' + p.name + ' · ' + board.name);
+      }
+      group.boards.push({id:board.id, rulers:measurements});
+    }
+    records.push(group);
+    await save31('checkpoint.json',JSON.stringify(group));
+  }
+  if (changed) {
+    status('Saving the updated Timeline reference…');
+    const revision = await figma.saveVersionHistoryAsync('NeoFlash · 3.1 · Timeline ruler',
+      'Frame numbers, seconds, aligned layers and playhead badges in all four themes and three densities.');
+    if (!revision || !revision.id) throw Error('Missing Figma history revision');
+    cover.setPluginData('revision',revision.id);
+    cover.setPluginData('timeline',TIMELINE31);
+  }
+  return records;
+}
 const slug31 = s => s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 const svg31 = {format:'SVG',svgOutlineText:true};
-async function output31(list,cursors,cover) {
+async function output31(list,cursors,cover,timelines) {
   const result = {name:figma.root.name, version:'3.1',before:cover.getPluginData('before'),
-    revision:cover.getPluginData('revision'), variables:variables31(false), icons:{},cursors:{},pages:[],
+    revision:cover.getPluginData('revision'), timelines, variables:variables31(false), icons:{},cursors:{},pages:[],
     warnings:Array.from(new Set(NF.warn))};
   const jobs = [];
   for (const key of keys31) {
@@ -339,14 +400,11 @@ async function run31() {
     master:page31(NF_MASTER) && page31(NF_MASTER).getPluginData('step')}));
   const list=await references31();
   await polish31(list);
-  await figma.setCurrentPageAsync(cover);
-  figma.viewport.scrollAndZoomIntoView([cover.children.find(k=>k.id===cover.getPluginData('ready'))]);
-  if(!cover.getPluginData('revision')) {
-    status('Saving version 3.1…');
-    try { cover.setPluginData('revision', await versionId31('NeoFlash · 3.1 · Editor and icons')); }
-    catch (e) { NF.warn.push('Version history: ' + String(e)); }
-  }
-  await output31(list,cursors,cover);
+  const timelines = await timelines31(list);
+  const classic = page31('v3.1 · Classic Flash · Light');
+  await figma.setCurrentPageAsync(classic);
+  figma.viewport.scrollAndZoomIntoView([classic.children.find(n => n.name === 'Panel / Timeline')]);
+  await output31(list,cursors,cover,timelines);
 }
 function report31(e) {
   status(String(e)+'\n'+String(e && e.stack || '').slice(0,520));
@@ -362,5 +420,5 @@ figma.ui.onmessage = m => {
 };
 inspect().then(async state=>{
   await nfInit(); verify31();
-  status(state.summary+'\n'+(page31(COVER31)?'Finish 3.1 and export all boards':'Save original · update 97 icon masters · 39 cursors · 12 editor pages')+'\nExport to localhost:8765',true);
+  status(state.summary+'\n'+(page31(COVER31)?'Update Timeline · 12 modes · export all boards':'Save original · update 97 icon masters · 39 cursors · 12 editor pages')+'\nExport to localhost:8765',true);
 }).catch(report31);

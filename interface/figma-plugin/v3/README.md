@@ -26,6 +26,10 @@ Each mode includes PNGs of every board. The master, concept and icon sheets also
 SVGs. All 709 icons and 39 cursors are exported individually as SVGs.
 The plugin transmits exports only to localhost.
 The manifest records page and component IDs, colours, densities and the revision.
+Its `timelines` section records the measured heights of 22 rulers on 14 boards in each of the
+twelve modes. The incremental update preserves the board IDs, layer rows and existing playhead
+positions. It checks the layer header alignment before saving the *NeoFlash · 3.1 · Timeline ruler*
+version. A repeat export checks those measurements again and reuses the saved revision.
 A completed page is reused on subsequent exports. The local icon generators remain the source
 for the application's SVGs because Figma may rewrite strokes as outlines.
 

@@ -106,12 +106,12 @@ SC.layer = (name, o) => {
 // S.timeline with its three sample layers replaced. rows: [name, layer options, spans]; o: { h: row height, head: playhead frame }.
 SC.timeline = (rows, o) => {
   o = o || {};
-  const tl = S.timeline(), lay = tl.findOne(n => n.name === 'Layer column'), fr = tl.findOne(n => n.name === 'Frame area');
+  const tl = S.timeline({ head: o.head }), lay = tl.findOne(n => n.name === 'Layer column'), fr = tl.findOne(n => n.name === 'Frame area');
   lay.children.slice(1).forEach(k => k.remove());
   fr.children.slice(1).forEach(k => k.remove());
   add(lay, rows.map(r => SC.layer(r[0], Object.assign({ h: o.h }, r[1]))));
   add(fr, rows.map(r => SC.frames(r[2], { h: o.h })));
-  if (o.head) P2.playhead(fr, (o.head - 0.5) * 12);
+  S.rulerStem(fr, 12, o.head || 12);
   return tl;
 };
 // The sample document: labels, two tweened layers around the layer "hand", a sound layer. hand = the spans of "hand".
@@ -123,7 +123,7 @@ SC.rows = hand => [
   ['music.mp3', { icon: 'sound', mode: false }, [[120, 'sound']]]];
 // Timeline at the minimum window width: the zoom slider and Centre playhead leave the controls row (they are in the
 // "more" menu there, the first two steps of the hide-by-priority order).
-SC.narrowTimeline = () => { const tl = S.timeline({ h: 'fill' }), c = tl.children[1].children, slider = c[c.length - 2], centre = c[c.length - 3]; slider.remove(); centre.remove(); return tl; };
+SC.narrowTimeline = () => { const tl = S.timeline({ h: 'fill', windowWidth: 1024 }), c = tl.children[1].children, slider = c[c.length - 2], centre = c[c.length - 3]; slider.remove(); centre.remove(); return tl; };
 // The Actions panel as a bottom-dock tab, scrolled to lines 13–20 so the code hint and the error peek are in view.
 SC.actionsDock = h => {
   const p = SC.retab(P2.actions('full'), [['Timeline', 'film'], ['Actions', 'code'], 'Output', 'Compiler errors'], 1);

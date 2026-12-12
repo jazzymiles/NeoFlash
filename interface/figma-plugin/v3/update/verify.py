@@ -52,6 +52,22 @@ def verify():
         for theme in ("Light", "Dark", "Mid Neutral Gray", "Dark Graphite"):
             page = pages[f"v3.1 · {density} · {theme}"]
             assert {b["name"] for b in page["boards"]} == titles, page["name"]
+    timelines = {p["name"]: p for p in manifest["timelines"]}
+    assert len(timelines) == len(manifest["timelines"]) == 12
+    for name, group in timelines.items():
+        page = pages[name]
+        height = {"Normal": 36, "Compact": 33, "Classic Flash": 33}[name.split(" · ")[1]]
+        assert group["page"] == page["id"] and group["height"] == height
+        boards = {b["id"]: b["name"] for b in page["boards"]}
+        assert len({b["id"] for b in group["boards"]}) == len(group["boards"]) == 14
+        rulers = set()
+        for b in group["boards"]:
+            expected = 9 if boards[b["id"]] == "Panel / Timeline — frame views" else 1
+            assert len(b["rulers"]) == expected
+            for node_id, measured in b["rulers"]:
+                assert abs(measured - height) < 0.1, (name, node_id, measured)
+                rulers.add(node_id)
+        assert len(rulers) == 22
     for page in pages.values():
         for b in page["boards"]:
             if b["path"]:

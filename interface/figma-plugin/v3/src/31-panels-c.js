@@ -96,12 +96,9 @@ P2.span = (s, px, o, li) => {
 };
 P2.frames = (px, o) => {
   o = o || {};
-  const cells = [row({ name: '1', w: 2 * px, pad: [0, 2] }, [txt('1', 'Mono Small', 'text/secondary')])];
-  for (let n = 5; n <= 30; n += 5) cells.push(row({ name: String(n), w: 5 * px, justify: 'CENTER' }, [txt(String(n), 'Mono Small', 'text/tertiary')]));
-  const c = col({ name: 'Frames ' + px, w: 30 * px, clip: true }, [
-    row({ name: 'Frame ruler', w: 'fill', h: 'size/timeline-ruler', fill: 'bg/panel', stroke: 'border/subtle', sides: [0, 0, 1, 0], clip: true, align: 'MAX', pad: [0, 0, 3, 0] }, cells)]
+  const c = col({ name: 'Frames ' + px, w: 30 * px, clip: true }, [S.frameRuler(px, 30, 13)]
     .concat(P2.LAYERS.map((l, li) => row({ name: 'Frames', w: 'fill', h: o.preview ? 40 : o.short ? 14 : 'size/layer-row', fill: 'timeline/empty', stroke: 'timeline/line', sides: [0, 0, 1, 0], clip: true }, l.map(s => P2.span(s, px, o, li))))));
-  P2.playhead(c, 12.5 * px);
+  S.rulerStem(c, px, 13);
   return c;
 };
 P2.mode = (name, hint, node) => col({ name: 'Mode / ' + name, gap: 6 }, [row({ name: 'Head', gap: 'gap/section' }, [txt(name, 'Body Strong', 'text/primary'), K.small(hint)]), node]);

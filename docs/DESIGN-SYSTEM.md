@@ -72,7 +72,9 @@ keeps the two equal). Values are logical points, Normal / Compact / Classic Flas
 | `tools_rail()`, `tools_two_columns()` · `width/tools-1`, `width/tools-2` | 44, 80 | 40, 72 | 34, 61 | 56, 80 / 48, 68 / 40, 56 |
 | `inspector()` · `width/inspector` — default and minimum right dock | 288 | 264 | 248 | 320 / 288 / 256 |
 | `timeline_controls()` · `size/timeline-controls` | 38 | 32 | 28 | 44 / 40 / 32 |
-| `timeline_ruler()`, `layers_header()` · `size/timeline-ruler` | 26 | 22 | 20 | 32 / 26 / 22 |
+| Frame numbers only · `timeline_ruler()`, `layers_header()` · `size/timeline-ruler` | 26 | 22 | 20 | 32 / 26 / 22 |
+| Frame numbers and seconds · `ruler_height(true)` | 36 | 33 | 33 | — |
+| First visible number, minimum leading inset · `space::s1()` | 4 | 3 | 3 | — |
 | default layer row (presets Normal / Short / Compact) · `size/layer-row` | 24 | 20 | 18 | 28 / 22 / 16 |
 | `layer_column()` (+ Mode 64 + Solo 20 + 8 = `layer_column_mode_solo()`) | 232 (324) | 208 (300) | 192 (284) | 280 (372) / 240 (332) / 200 (292) |
 | `breadcrumb()`, `zoom_control()` · `size/stage-bar` | 30, 34 | 26, 30 | 24, 26 | 34, 42 / 30, 36 / 26, 30 |
@@ -109,6 +111,13 @@ them; layout code calls the functions. The `pub const` metrics are the Normal va
 
 ### NF 3.1 editor behaviour
 
+- The [Timeline ruler](https://www.figma.com/design/BUz3pseopiuOg2Uiy3Fog7/Interface-test?node-id=534-217220)
+  reserves two 12 pt Mono Small lines when seconds are visible. Its height is the larger of the base
+  ruler height and `2 × line height + space::s1() + space::s2()`. In Figma these spaces use
+  `pad/menu` and `gap/control`. The inside divider contributes no extra height.
+  Centre major labels on their ticks and inset the first label at the visible edge. Keep both playhead
+  badges inside the ruler. Align the Layers controls to the bottom of the same header so the first
+  layer and its frame cells start together. Keep the frame grid, hit targets and layer heights unchanged.
 - Search, Select and editable fields expose a named keyboard target on the interactive node. Clear and
   stepper buttons keep their own names. Tab skips decoration and the menu background.
 - Density updates the draft defaults in Preferences. Subsequent choices such as a Short Timeline row
@@ -116,7 +125,7 @@ them; layout code calls the functions. The `pub const` metrics are the Normal va
 - The default bottom dock occupies 300 pt including the splitter in each density. Nested side panels
   collapse to headers when their contents no longer fit, preserving the user's preferred split.
 - Stage Fit leaves room for floating controls. The Library counts file resources when deciding whether
-  to show an empty state. Time and frame badges stay within the ruler while the stem tracks the frame.
+  to show an empty state. The playhead stem tracks the frame even when its badges shift at the edge.
   Range selection preserves the distinction between labels and comments.
 - Output caches measured line offsets for the current text, width, density and pixel scale. A wrapped
   message takes the same space on and off screen. Code and diagnostic text use semantic colours on

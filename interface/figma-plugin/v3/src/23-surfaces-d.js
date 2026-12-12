@@ -14,23 +14,125 @@ S.frameRow = (span, tween) => {
   markGrow(sp, false, true);
   return row({ name: 'Frames', w: 'fill', h: 'size/layer-row', fill: 'timeline/empty', stroke: 'timeline/line', sides: [0, 0, 1, 0], clip: true }, [sp]);
 };
-S.frameRuler = () => {
-  const cells = [row({ name: '1', w: 24, pad: [0, 3] }, [txt('1', 'Mono Small', 'text/secondary')])];
-  for (let n = 5; n <= 115; n += 5) cells.push(row({ name: String(n), w: 60, justify: 'CENTER' }, [txt(String(n), 'Mono Small', 'text/tertiary')]));
-  return row({ name: 'Frame ruler', w: 'fill', h: 'size/timeline-ruler', fill: 'bg/panel', stroke: 'border/subtle', sides: [0, 0, 1, 0], clip: true, align: 'MAX', pad: [0, 0, 3, 0] }, cells);
+// The two-line ruler follows timeline_paint::ruler_height. Two Mono Small lines, space 1
+// (pad/menu) and space 2 (gap/control) resolve to 36 / 33 / 33. Button states use one line.
+S.frameReadout = head => head + ' / 120';
+S.frameSeconds = head => ((head - 1) / 24).toFixed(2);
+S.timeReadout = head => '00:' + ('0' + S.frameSeconds(head)).slice(-5);
+S.visibleFrames = width => Math.floor((width - NF3_DENSITY['width/layer-column'][2]) / 12);
+S.frameRuler = (px, count, head) => {
+  px = px || 12; count = count || 120; head = head || 12;
+  const width = count * px, centre = (head - 0.5) * px, step = px < 9 ? 10 : 5;
+  const seconds = row({ name: 'Seconds', w: width, h: 12 });
+  const numbers = row({ name: 'Frame numbers', w: width, h: 12, align: 'MIN', pad: [2, 0, 0, 'pad/menu'] },
+    [txt('1', 'Mono Small', 'text/tertiary', { name: '1' })]);
+  const ruler = col({ name: 'Frame ruler', w: 'fill', gap: 'pad/menu', pad: [0, 0, 'gap/control', 0],
+    fill: 'bg/panel', stroke: 'border/subtle', sides: [0, 0, 1, 0], clip: true }, [seconds, numbers]);
+  // The inside divider sits on the last row of pixels. Counting it in Auto Layout
+  // would shift the frame area one point below its matching layers column.
+  ruler.strokesIncludedInLayout = false;
+  const ticks = [];
+  for (let n = 1; n <= count; n++) {
+    const x = (n - 1) * px, major = n % step === 0;
+    ticks.push(rect(1, major ? 7 : 4, n === 1 ? null : 'border/default', { name: 'Tick' }));
+    if (major && n !== head) {
+      const label = txt(n, 'Mono Small', 'text/tertiary', { name: String(n) });
+      abs(numbers, label, Math.min(x + 0.5 - label.width / 2, width - label.width), 2);
+    }
+    if ((n - 1) % 24 === 0) {
+      abs(seconds, rect(1, 12, 'border/default', { name: 'Second tick' }), x, 0);
+      // Avoid half a seconds label at the right edge on the narrower density variants.
+      if (count - n >= 2) abs(seconds, txt((n - 1) / 24 + 's', 'Mono Small', 'text/tertiary'), x + 3, 2);
+    }
+  }
+  abs(ruler, row({ name: 'Ticks', gap: px - 1, h: 7, align: 'MAX' }, ticks), 0, ruler.height - 7, { horizontal: 'MIN', vertical: 'MAX' });
+  const time = row({ name: 'Time chip', h: 13, pad: [0, 4], radius: 3, fill: 'bg/panel', stroke: 'timeline/playhead' },
+    [txt(S.frameSeconds(head) + 's', 'Mono Small', 'timeline/playhead')]);
+  const frame = row({ name: 'Frame chip', w: 20, h: 16, radius: 4, justify: 'CENTER', fill: 'timeline/playhead' },
+    [txt(head, 'Mono Small', 'timeline/marker-inverse')]);
+  const left = chip => Math.max(0, Math.min(centre - chip.width / 2, width - chip.width));
+  abs(seconds, time, left(time), 0);
+  abs(numbers, frame, left(frame), 0);
+  abs(ruler, rect(1.5, 6, 'timeline/playhead', { name: 'Playhead' }), centre - 0.75, ruler.height - 6, { horizontal: 'MIN', vertical: 'MAX' });
+  return ruler;
+};
+S.layersHeader = existing => {
+  const controls = existing || row({ name: 'Layer controls', w: 'fill', h: 'size/timeline-ruler', pad: [0, 6, 0, 8], gap: 4, stroke: 'border/subtle', sides: [0, 0, 1, 0] },
+    [txt('Layers', 'Overline', 'text/secondary', { grow: true }), txt('Mode', 'Small', 'text/tertiary'), icon('eye', 'text/tertiary', 12), icon('lock', 'text/tertiary', 12), icon('layers', 'text/tertiary', 12)]);
+  controls.name = 'Layer controls';
+  markGrow(controls, true, false);
+  // The left header keeps its single-line hit targets, aligned to the bottom of the same two-line area.
+  const height = col({ name: 'Spacer', pad: ['pad/menu', 0, 'gap/control', 0] }, [rect(1, 24, null)]);
+  const header = row({ name: 'Layers header', w: 'fill', align: 'MAX', fill: 'bg/panel' }, [controls, height]);
+  controls.layoutSizingVertical = 'FIXED';
+  controls.setBoundVariable('height', V('size/timeline-ruler'));
+  return header;
+};
+S.rulerStem = (area, px, head) => {
+  // Keep the stem on the centre of its frame. It ends at the last layer, including preview rows.
+  for (const layer of area.children.filter(n => n.name === 'Frames')) {
+    abs(layer, rect(1.5, layer.height, 'timeline/playhead', { name: 'Playhead' }), (head - 0.5) * px - 0.75, 0,
+      { horizontal: 'MIN', vertical: 'STRETCH' });
+  }
+};
+// Replace the original single-line numbered ruler only. Retain the board, original controls, all layer rows,
+// custom playhead positions and button-symbol and onion-range illustrations.
+S.upgradeTimeline = board => {
+  let changed = 0;
+  for (const ruler of board.findAll(n => n.type === 'FRAME' && n.name === 'Frame ruler')) {
+    const area = ruler.parent, sample = /^Frames (6|9|12|16|22)$/.exec(area.name);
+    if (!sample && area.name !== 'Frame area') continue;
+    if (ruler.children.some(n => n.name === 'Seconds')) {
+      ruler.strokesIncludedInLayout = false;
+      if (!sample) {
+        const controls = area.parent.findOne(n => n.name === 'Layer controls');
+        if (controls) {
+          controls.layoutSizingVertical = 'FIXED';
+          controls.setBoundVariable('height', V('size/timeline-ruler'));
+        }
+      }
+      continue;
+    }
+    const px = sample ? Number(sample[1]) : 12;
+    const old = area.children.find(n => n.name === 'Playhead');
+    const head = old ? Math.round(old.x / px + 0.5) : 12;
+    const panelWidth = board.name === 'Panel / Timeline' ? 1176 : board.name.indexOf('minimum window') >= 0 ? 1024 : NF3_DENSITY['width/window'][0];
+    const frames = sample ? 30 : S.visibleFrames(panelWidth);
+    const next = S.frameRuler(px, frames, head);
+    if (!sample) {
+      const layers = area.parent.children.find(n => n.name === 'Layer column');
+      const controls = area.parent.parent.children.find(n => n.name === 'Timeline controls');
+      const header = layers.children.find(n => n.name === 'Layers header');
+      if (!header || !controls) throw Error('Unexpected Timeline structure on ' + board.name);
+      const replacement = S.layersHeader(header);
+      layers.insertChild(0, replacement); applyGrow(replacement);
+      for (const text of controls.children.filter(n => n.type === 'TEXT')) {
+        if (text.characters === '1 / 120') text.characters = S.frameReadout(head);
+        if (text.characters === '00:00.00') text.characters = S.timeReadout(head);
+      }
+    }
+    if (old) old.remove();
+    area.insertChild(0, next); applyGrow(next); ruler.remove();
+    S.rulerStem(area, px, head);
+    changed++;
+  }
+  return changed;
 };
 S.timeline = o => {
   o = o || {};
+  const frame = o.head || 12;
   const ctl = row({ name: 'Timeline controls', w: 'fill', h: 'size/timeline-controls', pad: [0, 'pad/panel'], gap: 'gap/control', stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [
     K.ibtn('layerplus'), K.ibtn('folderplus'), K.ibtn('guideplus'), K.ibtn('trash'), divider(true),
     K.ibtn('first'), K.ibtn('stepback'), K.ibtn('play', { state: 'Selected' }), K.ibtn('stepfwd'), K.ibtn('last'), K.ibtn('loop', { state: 'Selected' }), divider(true),
-    txt('1 / 120', 'Mono', 'text/primary'), txt('00:00.00', 'Mono', 'text/tertiary'), K.select('Scene 1', { w: 'width/field-s' }), K.num('FPS', '24', null, { w: 'width/num' }), K.num('Duration', '5.00', 's', { w: 116 }),
+    txt(S.frameReadout(frame), 'Mono', 'text/primary'), txt(S.timeReadout(frame), 'Mono', 'text/tertiary'), K.select('Scene 1', { w: 'width/field-s' }), K.num('FPS', '24', null, { w: 'width/num' }), K.num('Duration', '5.00', 's', { w: 116 }),
     spacer(), K.ibtn('onion'), K.ibtn('onionoutline'), K.ibtn('editmulti'), K.ibtn('markers'), divider(true), K.ibtn('centerframe'), K.slider({ w: 96 }), K.ibtn('more')]);
   const layers = col({ name: 'Layer column', w: 'width/layer-column', stroke: 'border/subtle', sides: [0, 1, 0, 0] }, [
-    row({ name: 'Layers header', w: 'fill', h: 'size/timeline-ruler', pad: [0, 6, 0, 8], gap: 4, stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [txt('Layers', 'Overline', 'text/secondary', { grow: true }), txt('Mode', 'Small', 'text/tertiary'), icon('eye', 'text/tertiary', 12), icon('lock', 'text/tertiary', 12), icon('layers', 'text/tertiary', 12)]),
+    S.layersHeader(),
     S.layerRow('Orbit instances', '#FF8E4F'), S.layerRow('Accents', 'layer/blue'), S.layerRow('Typography', 'layer/green', true)]);
   markGrow(layers, false, true);
-  const frames = col({ name: 'Frame area', clip: true }, [S.frameRuler(), S.frameRow(120), S.frameRow(120), S.frameRow(120)]);
+  const visible = S.visibleFrames(o.w || o.windowWidth || NF3_DENSITY['width/window'][0]);
+  const frames = col({ name: 'Frame area', clip: true }, [S.frameRuler(12, visible, frame), S.frameRow(120), S.frameRow(120), S.frameRow(120)]);
+  S.rulerStem(frames, 12, frame);
   markGrow(frames, true, true);
   const body = row({ name: 'Timeline body', w: 'fill', align: 'MIN', clip: true }, [layers, frames]); markGrow(body, true, true);
   const head = row({ name: 'Dock tabs', w: 'fill', h: 'size/tab', pad: [0, 4, 0, 0], stroke: 'border/subtle', sides: [0, 0, 1, 0] }, [K.tab('Timeline', true, 'film'), K.tab('Output', false), K.tab('Compiler errors', false), spacer(), K.ibtn('more')]);
