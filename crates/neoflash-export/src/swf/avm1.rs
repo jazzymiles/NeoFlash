@@ -572,19 +572,12 @@ fn avm1_emit_target_and_reversed_args(
     Ok(())
 }
 
-// Packaged constructors live under _global. Resolve one property at a
-// time, without relying on target-path parsing in ActionGetVariable.
+// Resolve imported names like explicit package references. In particular
+// 'new flash.geom.Point()' must retain its qualified type on re-import.
 fn avm1_read_reference(out: &mut Vec<u8>, name: &str) -> Result<(), String> {
-    if name.contains('.') {
-        avm1_push_string(out, "_global")?;
-        out.push(0x1c);
-        for segment in name.split('.') {
-            avm1_push_string(out, segment)?;
-            out.push(0x4e);
-        }
-    } else {
-        avm1_push_string(out, name)?;
-        out.push(0x1c);
+    for (index, segment) in name.split('.').enumerate() {
+        avm1_push_string(out, segment)?;
+        out.push(if index == 0 { 0x1c } else { 0x4e }); // GetVariable, then GetMember
     }
     Ok(())
 }
@@ -2968,6 +2961,10 @@ mod tests {
         assert!(contains_bytes(class, b"geom\0\x4e"));
         assert!(contains_bytes(class, b"Point\0\x53")); // NewMethod
         assert!(contains_bytes(&init.actions[2], b"label\0\x52"));
+        assert_eq!(
+            compile_avm1_actions("import flash.geom.Point; var pt = new Point();").unwrap(),
+            compile_avm1_actions("var pt = new flash.geom.Point();").unwrap()
+        );
         let shadowed =
             compile_avm1_actions("import flash.geom.Point; function read(Point){return Point.x;}")
                 .unwrap();
