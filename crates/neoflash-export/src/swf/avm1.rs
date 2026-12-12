@@ -72,7 +72,9 @@ pub(super) fn collect_direct_decls_in_stmts(
                     funcs.push(name.clone());
                 }
             }
-            SwfStmt::Block(inner) | SwfStmt::While { body: inner, .. } => {
+            SwfStmt::Block(inner)
+            | SwfStmt::While { body: inner, .. }
+            | SwfStmt::With { body: inner, .. } => {
                 collect_direct_decls_in_stmts(inner, vars, funcs);
             }
             SwfStmt::If {
@@ -301,7 +303,7 @@ pub(super) fn collect_refs_and_child_free_in_stmts(
                     collect_refs_and_child_free_in_stmts(eb, direct_refs, child_free);
                 }
             }
-            SwfStmt::While { cond, body, .. } => {
+            SwfStmt::While { cond, body, .. } | SwfStmt::With { object: cond, body } => {
                 collect_refs_and_child_free_in_expr(cond, direct_refs, child_free);
                 collect_refs_and_child_free_in_stmts(body, direct_refs, child_free);
             }
@@ -570,6 +572,23 @@ fn avm1_emit_target_and_reversed_args(
     Ok(())
 }
 
+// Packaged constructors live under _global. Resolve one property at a
+// time, without relying on target-path parsing in ActionGetVariable.
+fn avm1_read_reference(out: &mut Vec<u8>, name: &str) -> Result<(), String> {
+    if name.contains('.') {
+        avm1_push_string(out, "_global")?;
+        out.push(0x1c);
+        for segment in name.split('.') {
+            avm1_push_string(out, segment)?;
+            out.push(0x4e);
+        }
+    } else {
+        avm1_push_string(out, name)?;
+        out.push(0x1c);
+    }
+    Ok(())
+}
+
 pub(super) fn avm1_compile_expr(
     out: &mut Vec<u8>,
     expr: &SwfExpr,
@@ -612,8 +631,7 @@ fn avm1_compile_expr_bounded(
             if let Some(&reg) = reg_map.get(name) {
                 avm1_push_register(out, reg);
             } else {
-                avm1_push_string(out, name)?;
-                out.push(0x1c); // ActionGetVariable
+                avm1_read_reference(out, name)?;
             }
         }
         SwfExpr::ArrayLit(elems) => {
@@ -651,6 +669,10 @@ fn avm1_compile_expr_bounded(
             return Err("ActionScript 3 E4X syntax is not supported in AVM1 SWF".to_owned());
         }
         SwfExpr::Unary { op, expr } => match op {
+            SwfUnaryOp::Void => {
+                compile_child(out, expr)?;
+                out.extend([0x17, 0x96, 1, 0, 3]); // Pop, Push Undefined
+            }
             SwfUnaryOp::Postfix { increment } => {
                 let target = expr_to_lvalue(expr.as_ref().clone())?;
                 avm1_store_lvalue_with_rhs(out, &target, reg_map, true, |buf| {
@@ -727,6 +749,29 @@ fn avm1_compile_expr_bounded(
             out.extend_from_slice(&else_bytes);
         }
         SwfExpr::Binary { op, lhs, rhs } => {
+            if let SwfBinaryOp::Legacy(legacy) = op {
+                compile_child(out, lhs)?;
+                if *legacy == As2BinaryOp::Comma {
+                    out.push(0x17);
+                    return compile_child(out, rhs);
+                }
+                compile_child(out, rhs)?;
+                // Flash 4 string operators force string comparison. Its
+                // logical operators also evaluate both sides unconditionally.
+                match legacy {
+                    As2BinaryOp::Add => out.push(0x21),
+                    As2BinaryOp::Eq => out.push(0x13),
+                    As2BinaryOp::Ne => out.extend([0x13, 0x12]),
+                    As2BinaryOp::Lt => out.push(0x29),
+                    As2BinaryOp::Ge => out.extend([0x29, 0x12]),
+                    As2BinaryOp::Gt => out.push(0x68),
+                    As2BinaryOp::Le => out.extend([0x68, 0x12]),
+                    As2BinaryOp::And => out.push(0x10),
+                    As2BinaryOp::Or => out.push(0x11),
+                    As2BinaryOp::Comma => unreachable!(),
+                }
+                return Ok(());
+            }
             if let SwfBinaryOp::Assign(store) = op {
                 let target = expr_to_lvalue(lhs.as_ref().clone())?;
                 return avm1_compile_assignment(
@@ -806,6 +851,7 @@ fn avm1_compile_expr_bounded(
                     out.push(0x12); // ActionNot
                 }
                 SwfBinaryOp::Assign(_)
+                | SwfBinaryOp::Legacy(_)
                 | SwfBinaryOp::And
                 | SwfBinaryOp::Or
                 | SwfBinaryOp::In
@@ -942,6 +988,7 @@ fn avm1_compile_call_bounded(
             "mbOrd" => Some((0x36, 1)),
             "mbChr" => Some((0x37, 1)),
             "targetPath" => Some((0x45, 1)),
+            "getProperty" => Some((0x22, 2)),
             _ => None,
         };
         if let Some((opcode, arity)) = intrinsic {
@@ -961,6 +1008,69 @@ fn avm1_compile_call_bounded(
             return Ok(());
         }
         match short_fn {
+            "setProperty" if args.len() == 3 && discard_result => {
+                for arg in args {
+                    compile_child(out, arg)?;
+                }
+                out.push(0x23);
+                return Ok(());
+            }
+            "startDrag" if discard_result => {
+                match args {
+                    [target] | [target, _] => {
+                        avm1_push_bool(out, false); // no bounds
+                        compile_child(out, target)?;
+                        if let Some(lock) = args.get(1) {
+                            compile_child(out, lock)?;
+                        } else {
+                            avm1_push_bool(out, false);
+                        }
+                        out.push(0x4d); // [constrain, lock, target]
+                    }
+                    [_, _, _, _, _, _] => {
+                        // Evaluate once in source order. InitArray pops in
+                        // reverse order, so slots 0..3 hold bottom..left.
+                        for arg in args {
+                            compile_child(out, arg)?;
+                        }
+                        avm1_push_int(out, 6);
+                        out.extend([0x42, 0x87, 1, 0, 0, 0x17]); // array -> r0
+                        for index in [3, 2, 1, 0, 4, 5] {
+                            if index == 4 {
+                                avm1_push_bool(out, true);
+                            }
+                            avm1_push_register(out, 0);
+                            avm1_push_int(out, index);
+                            out.push(0x4e);
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "AVM1 startDrag expects target, optional lock and four optional bounds"
+                                .to_owned(),
+                        );
+                    }
+                }
+                out.push(0x27);
+                return Ok(());
+            }
+            "stopDrag" if args.is_empty() && discard_result => {
+                out.push(0x28);
+                return Ok(());
+            }
+            "removeMovieClip" if args.len() == 1 && discard_result => {
+                compile_child(out, &args[0])?;
+                out.push(0x25);
+                return Ok(());
+            }
+            "duplicateMovieClip" if args.len() == 3 && discard_result => {
+                for arg in args {
+                    compile_child(out, arg)?;
+                }
+                avm1_push_int(out, 16384); // dynamic depth bias for ActionCloneSprite
+                out.extend([0x0a, 0x24]);
+                return Ok(());
+            }
             "set" if args.len() == 2 && discard_result => {
                 compile_child(out, &args[0])?;
                 compile_child(out, &args[1])?;
@@ -1074,6 +1184,12 @@ fn avm1_compile_call_bounded(
             "trace" if discard_result => {
                 if let Some(first) = args.first() {
                     compile_child(out, first)?;
+                    for arg in &args[1..] {
+                        avm1_push_string(out, " ")?;
+                        out.push(0x21); // StringAdd
+                        compile_child(out, arg)?;
+                        out.push(0x21);
+                    }
                 } else {
                     avm1_push_string(out, "")?;
                 }
@@ -1486,6 +1602,78 @@ fn avm1_emit_unwind_finally_range(
     Ok(())
 }
 
+// ActionWith runs a separate action block. A branch beyond its end just
+// exits that block, so route outer-loop exits through local jump targets
+// and dispatch them again in the caller's scope. Register 0 is scratch.
+fn avm1_compile_with(
+    out: &mut Vec<u8>,
+    object: &SwfExpr,
+    body: &[SwfStmt],
+    in_function: bool,
+    reg_map: &HashMap<String, u8>,
+    ctx: &mut Avm1FlowCtx,
+) -> Result<(), String> {
+    let set_exit = |out: &mut Vec<u8>, code| {
+        avm1_push_int(out, code);
+        out.extend([0x87, 1, 0, 0, 0x17]); // StoreRegister, Pop
+    };
+    avm1_compile_expr(out, object, reg_map)?;
+    let outer = !ctx.frames.is_empty();
+    if outer {
+        set_exit(out, 0); // a null/undefined object skips the entire body
+        ctx.frames.push(Avm1ControlFrame {
+            is_switch: ctx.frames.iter().all(|f| f.is_switch),
+            continue_target: None,
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+            finally_depth: ctx.finally_stack.len(),
+        });
+    }
+    out.extend([0x94, 2, 0, 0, 0]); // ActionWith has a UI16 body size
+    let start = out.len();
+    avm1_compile_stmt_list_with_flow(out, body, in_function, reg_map, ctx)?;
+    let mut exits = Vec::new();
+    if outer {
+        let frame = ctx.frames.pop().unwrap();
+        if !frame.break_patches.is_empty() || !frame.continue_patches.is_empty() {
+            set_exit(out, 0);
+            let mut end_patches = Vec::new();
+            for (code, stmt, patches) in [
+                (1, SwfStmt::Break, frame.break_patches),
+                (2, SwfStmt::Continue, frame.continue_patches),
+            ] {
+                if patches.is_empty() {
+                    continue;
+                }
+                end_patches.push(emit_avm1_branch_placeholder(out, 0x99));
+                let target = out.len();
+                for patch in patches {
+                    patch_avm1_branch(out, patch, target)?;
+                }
+                set_exit(out, code);
+                exits.push((code, stmt));
+            }
+            let end = out.len();
+            for patch in end_patches {
+                patch_avm1_branch(out, patch, end)?;
+            }
+        }
+    }
+    let len =
+        u16::try_from(out.len() - start).map_err(|_| "AVM1 with block exceeds 65535 bytes")?;
+    out[start - 2..start].copy_from_slice(&len.to_le_bytes());
+    for (code, stmt) in exits {
+        avm1_push_register(out, 0);
+        avm1_push_int(out, code);
+        out.extend([0x49, 0x12]); // Equals2, Not
+        let skip = emit_avm1_branch_placeholder(out, 0x9d);
+        avm1_compile_stmt_with_flow(out, &stmt, in_function, reg_map, ctx)?;
+        let end = out.len();
+        patch_avm1_branch(out, skip, end)?;
+    }
+    Ok(())
+}
+
 pub(super) fn avm1_compile_stmt_list(
     out: &mut Vec<u8>,
     stmts: &[SwfStmt],
@@ -1572,6 +1760,9 @@ fn avm1_compile_stmt_with_flow(
         }
         SwfStmt::Block(inner) => {
             avm1_compile_stmt_list_with_flow(out, inner, in_function, reg_map, ctx)?;
+        }
+        SwfStmt::With { object, body } => {
+            avm1_compile_with(out, object, body, in_function, reg_map, ctx)?;
         }
         SwfStmt::If {
             cond,
@@ -2065,6 +2256,8 @@ fn avm1_compile_stmt_with_flow(
             name,
             full_name,
             super_name,
+            interfaces,
+            is_interface,
             ctor,
             methods,
             fields,
@@ -2090,7 +2283,7 @@ fn avm1_compile_stmt_with_flow(
                 })
                 .collect();
             let empty_params: &[String] = &[];
-            let (ctor_params, synthesized_body): (&[String], Vec<SwfStmt>) = match ctor {
+            let (ctor_params, mut synthesized_body): (&[String], Vec<SwfStmt>) = match ctor {
                 Some((p, b)) => {
                     if instance_prologue.is_empty() {
                         (p.as_slice(), b.clone())
@@ -2114,6 +2307,13 @@ fn avm1_compile_stmt_with_flow(
                 }
                 None => (empty_params, instance_prologue),
             };
+            if super_name.is_some() && !synthesized_body.iter().any(|stmt|matches!(
+                stmt, SwfStmt::Expr(SwfExpr::Call {callee,..}) if matches!(callee.as_ref(),SwfExpr::Ident(name) if name=="super")
+            )){
+                synthesized_body.insert(0,SwfStmt::Expr(SwfExpr::Call{
+                    callee:Box::new(SwfExpr::Ident("super".to_owned())),args:Vec::new()
+                }));
+            }
             avm1_compile_function(out, name, None, ctor_params, &synthesized_body)?;
             // Register `_global.<pkg>.<Class> = <Class>` when packaged so both qualified
             // `pkg.Class` and short `Class` work in Flash Player 8 and round-trip on SWF import.
@@ -2159,11 +2359,33 @@ fn avm1_compile_stmt_with_flow(
             if let Some(sup) = super_name {
                 avm1_push_string(out, name)?;
                 out.push(0x1c); // ActionGetVariable(Sub)
-                avm1_push_string(out, sup)?;
-                out.push(0x1c); // ActionGetVariable(Sup)
+                avm1_read_reference(out, sup)?;
                 out.push(0x69); // ActionExtends
             }
+            if !interfaces.is_empty() {
+                for interface in interfaces.iter().rev() {
+                    avm1_read_reference(out, interface)?;
+                }
+                avm1_push_int(out, interfaces.len() as i32);
+                avm1_push_string(out, name)?;
+                out.extend([0x1c, 0x2c]); // GetVariable, ImplementsOp
+            }
+            if *is_interface {
+                return Ok(());
+            }
+            let mut accessors = BTreeMap::new();
             for (is_static, m_name, m_params, m_body) in methods {
+                let property = as2_property_name(m_name);
+                if property != m_name {
+                    let pair = accessors
+                        .entry((*is_static, property))
+                        .or_insert([None, None]);
+                    let side = usize::from(m_name.starts_with("set "));
+                    if pair[side].replace((m_params, m_body)).is_some() {
+                        return Err(format!("duplicate AS2 accessor '{m_name}' in {full_name}"));
+                    }
+                    continue;
+                }
                 avm1_push_string(out, name)?;
                 out.push(0x1c); // ActionGetVariable(Cls)
                 if !*is_static {
@@ -2173,6 +2395,30 @@ fn avm1_compile_stmt_with_flow(
                 avm1_push_string(out, m_name)?;
                 avm1_compile_function(out, "", None, m_params, m_body)?;
                 out.push(0x4f); // ActionSetMember
+            }
+            for ((is_static, property), [getter, setter]) in accessors {
+                // addProperty(name, getter, setter) consumes arguments in
+                // reverse order. A null setter makes the property read-only.
+                if let Some((params, body)) = setter {
+                    avm1_compile_function(out, "", None, params, body)?;
+                } else {
+                    out.extend([0x96, 1, 0, 2]);
+                }
+                if let Some((params, body)) = getter {
+                    avm1_compile_function(out, "", None, params, body)?;
+                } else {
+                    avm1_compile_function(out, "", None, &[], &[])?;
+                }
+                avm1_push_string(out, property)?;
+                avm1_push_int(out, 3);
+                avm1_push_string(out, name)?;
+                out.push(0x1c);
+                if !is_static {
+                    avm1_push_string(out, "prototype")?;
+                    out.push(0x4e);
+                }
+                avm1_push_string(out, "addProperty")?;
+                out.extend([0x52, 0x17]);
             }
             for (is_static, f_name, f_init) in fields {
                 if let Some(init_expr) = f_init {
@@ -2258,9 +2504,531 @@ pub(crate) fn compile_avm1_actions(source: &str) -> Result<Vec<u8>, String> {
     compile_avm1_actions_mode(source, false)
 }
 
+#[derive(Default)]
+pub(super) struct Avm1Init {
+    pub(super) movie_clips: BTreeSet<String>,
+    actions: Vec<Vec<u8>>,
+}
+
+// AS2 class declarations are executable initializers. A superclass or
+// interface must already exist when Extends or ImplementsOp runs.
+pub(super) fn avm1_project_init(
+    project: &Project,
+    prepared: &PreparedSwfProjectScripts,
+) -> Result<Avm1Init, String> {
+    let mut classes = BTreeMap::new();
+    let mut ordered = Vec::new();
+    let mut other_units = Vec::new();
+    for source in &project.sources {
+        if !matches!(
+            source.language,
+            ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2
+        ) {
+            continue;
+        }
+        let path = source
+            .path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if prepared.included_source_paths.contains(&path) {
+            continue;
+        }
+        let expanded = expand_swf_includes_with_map(
+            &prepared.include_map,
+            source.language,
+            &source.path,
+            &source.source,
+        )?;
+        let statements = parse_swf_statements_strict(&expanded, false)
+            .map_err(|err| format!("{}: {err}", source.path))?;
+        if find_event_handler_in_stmts(&statements).is_some() {
+            return Err(format!(
+                "{}: AVM1 event handlers require a placed instance",
+                source.path
+            ));
+        }
+        let mut unit = Vec::new();
+        for stmt in statements {
+            if let SwfStmt::ClassDecl { full_name, .. } = &stmt {
+                let name = full_name.clone();
+                if classes.insert(name.clone(), stmt).is_some() {
+                    return Err(format!("duplicate AS2 class or interface '{name}'"));
+                }
+                ordered.push(name);
+            } else {
+                unit.push(stmt);
+            }
+        }
+        if !unit.is_empty() {
+            other_units.push(unit);
+        }
+    }
+
+    // Normalize same-package and uniquely named references without confusing
+    // equally named classes and interfaces from different packages.
+    let mut short_names = BTreeMap::new();
+    for name in &ordered {
+        let short = name.rsplit('.').next().unwrap();
+        short_names
+            .entry(short)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(name));
+    }
+    let mut dependencies = BTreeMap::<String, usize>::new();
+    let mut dependants = BTreeMap::<String, Vec<String>>::new();
+    let mut superclasses = HashMap::new();
+    let mut ready = std::collections::VecDeque::new();
+    for name in &ordered {
+        let Some(SwfStmt::ClassDecl {
+            super_name,
+            interfaces,
+            ..
+        }) = classes.get(name)
+        else {
+            continue;
+        };
+        let mut parents = Vec::new();
+        for (index, parent) in super_name.iter().chain(interfaces).enumerate() {
+            let local = name
+                .rsplit_once('.')
+                .map(|(pkg, _)| format!("{pkg}.{parent}"));
+            let resolved = if classes.contains_key(parent) {
+                parent
+            } else if let Some(local) = local.as_ref().filter(|n| classes.contains_key(*n)) {
+                local
+            } else if let Some(Some(unique)) = short_names.get(parent.as_str()) {
+                unique
+            } else {
+                parent
+            };
+            let expects_interface = index >= usize::from(super_name.is_some());
+            if let Some(SwfStmt::ClassDecl { is_interface, .. }) = classes.get(resolved) {
+                if *is_interface != expects_interface {
+                    return Err(format!(
+                        "invalid AS2 inheritance: '{name}' expects '{}' to be {}",
+                        resolved,
+                        if expects_interface {
+                            "an interface"
+                        } else {
+                            "a class"
+                        }
+                    ));
+                }
+                dependants
+                    .entry(resolved.clone())
+                    .or_default()
+                    .push(name.clone());
+                *dependencies.entry(name.clone()).or_default() += 1;
+            } else if expects_interface {
+                return Err(format!(
+                    "unresolved AS2 interface '{resolved}' for '{name}'"
+                ));
+            }
+            parents.push(resolved.clone());
+        }
+        if !dependencies.contains_key(name) {
+            ready.push_back(name.clone());
+        }
+        if let Some(SwfStmt::ClassDecl {
+            super_name,
+            interfaces,
+            ..
+        }) = classes.get_mut(name)
+        {
+            let mut parents = parents.into_iter();
+            if super_name.is_some() {
+                *super_name = parents.next();
+            }
+            if let Some(base) = super_name {
+                superclasses.insert(name.clone(), base.clone());
+            }
+            *interfaces = parents.collect();
+        }
+    }
+
+    let mut init = Avm1Init::default();
+    let mut instance_members = HashMap::<String, HashSet<String>>::new();
+    let mut stage_members = HashMap::<String, HashSet<&str>>::new();
+    for symbol in &project.symbols {
+        let binding = if symbol.id == project.root {
+            &project.document_class
+        } else {
+            &symbol.class_name
+        };
+        if let Some(binding) = binding {
+            let children: HashSet<_> = symbol
+                .timeline
+                .layers
+                .iter()
+                .flat_map(|l| &l.keyframes)
+                .flat_map(|k| &k.elements)
+                .filter(|e| !e.name.is_empty())
+                .map(|e| e.name.as_str())
+                .collect();
+            // An inherited handler can address a child on a derived clip.
+            let mut receiver = binding.trim();
+            for _ in 0..MAX_SWF_AST_DEPTH {
+                stage_members
+                    .entry(receiver.to_owned())
+                    .or_default()
+                    .extend(&children);
+                let Some(parent) = superclasses.get(receiver) else {
+                    break;
+                };
+                receiver = parent;
+            }
+        }
+    }
+    while let Some(name) = ready.pop_front() {
+        let mut stmt = classes.remove(&name).unwrap();
+        if let SwfStmt::ClassDecl {
+            super_name,
+            ctor,
+            methods,
+            fields,
+            is_interface: false,
+            ..
+        } = &mut stmt
+        {
+            let base = super_name.as_deref().unwrap_or_default();
+            let own: HashSet<_> = fields
+                .iter()
+                .filter(|f| !f.0)
+                .map(|f| f.1.clone())
+                .chain(
+                    methods
+                        .iter()
+                        .filter(|m| !m.0)
+                        .map(|m| as2_property_name(&m.1).to_owned()),
+                )
+                .collect();
+            let mut names = own.clone();
+            let mut receiver = base;
+            for depth in 0..=MAX_SWF_AST_DEPTH {
+                let Some(inherited) = instance_members.get(receiver) else {
+                    break;
+                };
+                if depth == MAX_SWF_AST_DEPTH {
+                    return Err(format!(
+                        "AS2 class '{name}' exceeds the inheritance depth limit ({MAX_SWF_AST_DEPTH})"
+                    ));
+                }
+                names.extend(inherited.iter().cloned());
+                let Some(parent) = superclasses.get(receiver) else {
+                    break;
+                };
+                receiver = parent;
+            }
+            if base == "MovieClip" || init.movie_clips.contains(base) {
+                init.movie_clips.insert(name.clone());
+                names.extend(
+                    [
+                        "_x",
+                        "_y",
+                        "_width",
+                        "_height",
+                        "_alpha",
+                        "_visible",
+                        "_name",
+                        "_rotation",
+                        "_xscale",
+                        "_yscale",
+                        "_xmouse",
+                        "_ymouse",
+                        "_parent",
+                        "_currentframe",
+                        "_totalframes",
+                        "stop",
+                        "play",
+                        "gotoAndStop",
+                        "gotoAndPlay",
+                        "nextFrame",
+                        "prevFrame",
+                        "getBytesLoaded",
+                        "getBytesTotal",
+                        "getDepth",
+                        "createEmptyMovieClip",
+                        "attachMovie",
+                        "getNextHighestDepth",
+                    ]
+                    .map(String::from),
+                );
+            }
+            if let Some(children) = stage_members.remove(&name) {
+                names.extend(children.into_iter().map(str::to_owned));
+            }
+            let members = names
+                .into_iter()
+                .map(|name| (name, "this".to_owned()))
+                .collect();
+            if let Some((params, body)) = ctor {
+                qualify_as2_members_in_fn(&members, params, body);
+            }
+            for (_, _, params, body) in methods.iter_mut().filter(|m| !m.0) {
+                qualify_as2_members_in_fn(&members, params, body);
+            }
+            for (_, _, init) in fields.iter_mut().filter(|f| !f.0) {
+                if let Some(expr) = init {
+                    qualify_as2_members_in_expr(&members, &HashSet::new(), expr);
+                }
+            }
+            instance_members.insert(name.clone(), own);
+        }
+        init.add_unit(&[stmt])?;
+        for child in dependants.remove(&name).unwrap_or_default() {
+            let count = dependencies.get_mut(&child).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.push_back(child);
+            }
+        }
+    }
+    if let Some(name) = classes.keys().next() {
+        return Err(format!(
+            "cyclic AS2 class or interface dependencies at '{name}'"
+        ));
+    }
+    for unit in other_units {
+        init.add_unit(&unit)?;
+    }
+    Ok(init)
+}
+
+impl Avm1Init {
+    fn add_unit(&mut self, unit: &[SwfStmt]) -> Result<(), String> {
+        let mut actions = Vec::new();
+        avm1_compile_stmt_list(&mut actions, unit, false, &HashMap::new())?;
+        actions.push(0);
+        self.actions.push(actions);
+        Ok(())
+    }
+
+    pub(super) fn emit(self, compiler: &mut SwfDictionaryCompiler<'_>) -> Result<(), String> {
+        let mut registrations = Vec::new();
+        for symbol in &compiler.project.symbols {
+            let Some(name) = symbol
+                .class_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| self.movie_clips.contains(*s))
+            else {
+                continue;
+            };
+            let Some(&id) = compiler.symbol_char_ids.get(&symbol.id) else {
+                continue;
+            };
+            let link = match symbol
+                .linkage_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(link) => link.to_owned(),
+                None => {
+                    let mut link = format!("__NeoFlashClass{id}");
+                    while compiler
+                        .avm1_exports
+                        .iter()
+                        .any(|(_, other)| *other == link)
+                    {
+                        link.push('_');
+                    }
+                    compiler.avm1_exports.push((id, link.clone()));
+                    link
+                }
+            };
+            let mut actions = Vec::new();
+            avm1_read_reference(&mut actions, name)?;
+            avm1_push_string(&mut actions, &link)?;
+            avm1_push_int(&mut actions, 2);
+            avm1_push_string(&mut actions, "Object")?;
+            actions.push(0x1c);
+            avm1_push_string(&mut actions, "registerClass")?;
+            actions.extend([0x52, 0x17, 0]);
+            registrations.push((id, actions));
+        }
+        if !compiler.avm1_exports.is_empty() {
+            compiler
+                .root_tags
+                .write_tag(56, &build_export_assets_payload(&compiler.avm1_exports));
+        }
+        for actions in self.actions {
+            let id = compiler.alloc_char_id();
+            let mut sprite = SwfBitWriter::new();
+            sprite.u16(id);
+            sprite.u16(1);
+            sprite.write_tag(1, &[]);
+            sprite.write_tag(0, &[]);
+            compiler.root_tags.write_tag(39, &sprite.buf);
+            write_avm1_init(compiler, id, &actions);
+        }
+        for (id, actions) in registrations {
+            write_avm1_init(compiler, id, &actions);
+        }
+        if let Some(doc) = compiler
+            .project
+            .document_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| self.movie_clips.contains(*s))
+        {
+            // FP8 has no SymbolClass tag. Queue the root constructor once,
+            // after frame-one placements, before authored frame actions.
+            let code = format!(
+                "if(this.__proto__ !== {doc}.prototype) {{ this.__proto__ = {doc}.prototype; {doc}.call(this); }}"
+            );
+            compiler
+                .root_tags
+                .write_tag(12, &compile_avm1_actions(&code)?);
+        }
+        Ok(())
+    }
+}
+
+fn write_avm1_init(compiler: &mut SwfDictionaryCompiler<'_>, id: u16, actions: &[u8]) {
+    let mut tag = SwfBitWriter::new();
+    tag.u16(id);
+    tag.bytes(actions);
+    compiler.root_tags.write_tag(59, &tag.buf);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
+        bytes.windows(needle.len()).any(|part| part == needle)
+    }
+
+    #[test]
+    fn as2_project_classes_initialize_in_dependency_order_and_bind_clips() {
+        let mut project = Project::from_json(include_str!(
+            "../../../../examples/as2/as2-project-input.nflash"
+        ))
+        .unwrap();
+        project.sources.reverse(); // app.Widget appears before its superclass.
+        let init =
+            avm1_project_init(&project, &PreparedSwfProjectScripts::prepare(&project)).unwrap();
+        assert_eq!(init.movie_clips.len(), 3);
+        assert_eq!(init.actions.len(), 3);
+        assert!(contains_bytes(&init.actions[1], b"Base\0"));
+        assert!(contains_bytes(&init.actions[2], b"Base\0\x4e\x69"));
+        let mut child_read = Vec::new();
+        avm1_push_string(&mut child_read, "this").unwrap();
+        child_read.push(0x1c);
+        avm1_push_string(&mut child_read, "caption").unwrap();
+        child_read.push(0x4e);
+        // The superclass operates on the derived MovieClip's named child.
+        assert!(contains_bytes(&init.actions[1], &child_read));
+        let mut options = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+        options.compression = SwfCompression::UncompressedFws;
+        let (swf, report) = publish_swf_bytes(&project, &options).unwrap();
+        for marker in ["registerClass", "Widget\0\x4e", "__proto__", "Main\0\x4e"] {
+            assert!(contains_bytes(&swf, marker.as_bytes()), "{marker}");
+        }
+        for code in ["swf_avm1_document_class", "swf_avm1_symbol_class"] {
+            assert!(report.items.iter().any(|item| item.code == code));
+        }
+        project.document_class = Some("app.Missing".into());
+        assert!(publish_swf_bytes(&project, &options).is_err());
+        options.scriptless_mode = true;
+        let (plain, _) = publish_swf_bytes(&project, &options).unwrap();
+        assert!(!contains_bytes(&plain, b"registerClass"));
+        assert!(!contains_bytes(&plain, b"__proto__"));
+    }
+
+    #[test]
+    fn as2_interfaces_accessors_imports_and_chained_construction_compile_to_native_actions() {
+        let mut project = Project::blank();
+        project.sources.push(neoflash_core::SourceUnit {
+            id: "contracts".to_owned(),
+            path: "contracts.as".to_owned(),
+            language: ScriptLanguage::ActionScript2,
+            source: r#"
+                import flash.geom.*;
+                class Counter implements Named {
+                    public var raw:Number=2;
+                    public function get value():Number { return raw; }
+                    public function set value(v:Number):Void { raw=v; }
+                    public function label():String { return new Point(raw,0).toString(); }
+                }
+                interface Named { function label():String; }
+                trace(new Counter().label());
+            "#
+            .to_owned(),
+        });
+        let init =
+            avm1_project_init(&project, &PreparedSwfProjectScripts::prepare(&project)).unwrap();
+        assert_eq!(init.actions.len(), 3);
+        assert!(contains_bytes(&init.actions[0], b"Named\0"));
+        let class = &init.actions[1];
+        assert!(contains_bytes(class, &[0x1c, 0x2c])); // ImplementsOp
+        assert!(contains_bytes(class, b"addProperty\0\x52"));
+        assert!(contains_bytes(class, b"geom\0\x4e"));
+        assert!(contains_bytes(class, b"Point\0\x53")); // NewMethod
+        assert!(contains_bytes(&init.actions[2], b"label\0\x52"));
+        let shadowed =
+            compile_avm1_actions("import flash.geom.Point; function read(Point){return Point.x;}")
+                .unwrap();
+        assert!(!contains_bytes(&shadowed, b"flash.geom"));
+        for invalid in [
+            "class A extends B {} class B extends A {}",
+            "class A implements Missing {}",
+            "interface A {} class B extends A {}",
+            "interface A { function body() {} }",
+            "class A { function get x(i){} }",
+            "class A { function set x():Void{} }",
+        ] {
+            project.sources[0].source = invalid.to_owned();
+            assert!(
+                avm1_project_init(&project, &PreparedSwfProjectScripts::prepare(&project)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn as2_with_loop_exits_stay_in_their_action_block_and_legacy_calls_preserve_arguments() {
+        let code =
+            compile_avm1_actions("while(test){with(obj){if(a) break; if(b) continue;}}").unwrap();
+        let start = code.windows(3).position(|w| w == [0x94, 2, 0]).unwrap() + 5;
+        let end = start + u16::from_le_bytes(code[start - 2..start].try_into().unwrap()) as usize;
+        let mut pos = start;
+        let mut branches = 0;
+        while pos < end {
+            let op = code[pos];
+            pos += 1;
+            if op < 0x80 {
+                continue;
+            }
+            let size = u16::from_le_bytes(code[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if matches!(op, 0x99 | 0x9d) {
+                let offset = i16::from_le_bytes(code[pos..pos + 2].try_into().unwrap());
+                assert!(
+                    (start..=end)
+                        .contains(&(pos + size).checked_add_signed(offset as isize).unwrap())
+                );
+                branches += 1;
+            }
+            pos += size;
+        }
+        assert!(branches >= 4);
+        assert_eq!(pos, end);
+        assert!(code[end..].iter().filter(|&&b| b == 0x99).count() >= 3);
+        assert!(compile_avm1_actions("with(obj) break;").is_err());
+        assert!(compile_avm1_actions("startDrag(clip,true,1,2);").is_err());
+        let drag = compile_avm1_actions("startDrag(target(),true,1,2,3,4); stopDrag();").unwrap();
+        assert!(drag.ends_with(&[0x27, 0x28, 0]));
+        assert_eq!(drag.windows(7).filter(|w| *w == b"target\0").count(), 1);
+        let legacy =
+            compile_avm1_actions("trace('a' add 'b', (1, 0) or not true, void click());").unwrap();
+        assert!(contains_bytes(&legacy, b"click\0\x3d"));
+        assert!(legacy.ends_with(&[0x21, 0x26, 0]));
+        let error = compile_avm1_actions("stop();\nvar missing = ;").unwrap_err();
+        assert!(error.contains("line 2:"), "{error}");
+    }
 
     #[test]
     fn avm1_assignments_share_one_rhs_and_return_the_stored_value() {

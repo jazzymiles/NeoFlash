@@ -928,6 +928,9 @@ fn t311_swf_export_profiles_and_as1_as2_gui_export_succeed() {
             "AS1/AS2 default SWF export must target SWF v8 (AVM1)"
         );
 
+        assert!(ed.status.contains("Flash Player 8, AVM1"));
+        assert!(!ed.status.contains("Visuals Only"));
+
         let visuals_out = dir.join(format!("visuals-{tag}.swf"));
         assert!(
             ed.export_swf_profile_dialog(
@@ -936,6 +939,14 @@ fn t311_swf_export_profiles_and_as1_as2_gui_export_succeed() {
                 Some(visuals_out.clone()),
             ),
             "Flash Player 10 (Visuals Only) export must succeed on {lang:?} projects"
+        );
+        assert!(ed.status.contains("Flash Player 10, AVM2, Visuals Only"));
+        assert!(
+            ed.output
+                .events()
+                .iter()
+                .any(|e| e.message.starts_with("SWF [swf_")
+                    && e.severity == crate::output_pipeline::OutputSeverity::Warning)
         );
         let vbytes = std::fs::read(&visuals_out).unwrap();
         assert_eq!(vbytes[3], 10);

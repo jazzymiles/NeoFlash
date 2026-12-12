@@ -988,16 +988,57 @@ impl Editor {
         let resolved_project = hydrated.with_resolved_script_language();
         match neoflash_export::publish_swf_to_path(&resolved_project, &swf_path, &opts) {
             Ok(report) => {
+                use crate::output_pipeline::{
+                    OutputEvent, OutputLocation, OutputSeverity, OutputSource,
+                };
+                use neoflash_export::FlaFeatureDisposition::{Approximated, Omitted};
+
+                // Report actionable differences without filling Output with one
+                // message for every repeated character or invisible guide.
+                let mut seen = std::collections::BTreeSet::new();
+                let mut warnings = 0;
+                let mut companions = 0;
+                for item in &report.items {
+                    let severity = if item.code == "swf_linked_resource" {
+                        companions += 1;
+                        OutputSeverity::Info
+                    } else if matches!(item.disposition, Approximated | Omitted)
+                        && !matches!(
+                            item.code.as_str(),
+                            "swf_hidden_layer_excluded" | "swf_guide_layer_excluded"
+                        )
+                        && seen.insert((&item.code, &item.message))
+                    {
+                        warnings += 1;
+                        OutputSeverity::Warning
+                    } else {
+                        continue;
+                    };
+                    let _ = self.push_output_unique(OutputEvent::new(
+                        severity,
+                        OutputSource::Publish,
+                        format!("SWF [{}] {} — {}", item.code, item.location, item.message),
+                    ));
+                }
+                let mut details = profile_label.to_owned();
+                if scriptless_mode {
+                    details.push_str(", Visuals Only");
+                }
+                if companions > 0 {
+                    details.push_str(&format!(", {companions} linked resources"));
+                }
+                if warnings > 0 {
+                    details.push_str(&format!(", {warnings} warnings in Output"));
+                }
                 let _ = self.message_event(
-                    crate::output_pipeline::OutputSeverity::Info,
-                    crate::output_pipeline::OutputSource::Publish,
-                    format!(
-                        "SWF exported ({}, {} compatibility items): {}",
-                        report.profile.label(),
-                        report.items.len(),
-                        swf_path.display()
-                    ),
-                    Some(crate::output_pipeline::OutputLocation::for_file(swf_path)),
+                    if warnings > 0 {
+                        OutputSeverity::Warning
+                    } else {
+                        OutputSeverity::Info
+                    },
+                    OutputSource::Publish,
+                    format!("SWF exported ({details}) — {}", swf_path.display()),
+                    Some(OutputLocation::for_file(swf_path)),
                 );
                 true
             }

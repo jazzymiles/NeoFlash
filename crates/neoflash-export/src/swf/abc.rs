@@ -218,39 +218,41 @@ pub(super) fn is_avm2_inherited_builtin_member(name: &str) -> bool {
     )
 }
 
-fn timeline_instance_names(
-    compiler: &SwfDictionaryCompiler<'_>,
-    root: &Timeline,
-) -> BTreeMap<String, BTreeSet<String>> {
+fn class_timelines<'a>(
+    compiler: &'a SwfDictionaryCompiler<'_>,
+    root: &'a Timeline,
+) -> BTreeMap<String, &'a Timeline> {
     let mut timelines = BTreeMap::from([(0, root)]);
     for symbol in &compiler.project.symbols {
         if let Some(&id) = compiler.symbol_char_ids.get(&symbol.id) {
             timelines.insert(id, &symbol.timeline);
         }
     }
-    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
-    for (id, name) in &compiler.avm2_symbol_classes {
-        if let Some(timeline) = timelines.get(id) {
-            result.entry(name.clone()).or_default().extend(
-                timeline
-                    .layers
-                    .iter()
-                    .flat_map(|layer| &layer.keyframes)
-                    .flat_map(|frame| &frame.elements)
-                    .filter(|item| !item.name.is_empty())
-                    .map(|item| item.name.clone()),
-            );
-        }
-    }
-    result
+    compiler
+        .avm2_symbol_classes
+        .iter()
+        .filter_map(|(id, name)| timelines.get(id).map(|timeline| (name.clone(), *timeline)))
+        .collect()
 }
 
 pub(super) fn build_abc_bytes(
     compiler: &SwfDictionaryCompiler<'_>,
     root: &Timeline,
 ) -> Result<Vec<u8>, ExportError> {
-    let timeline_names = timeline_instance_names(compiler, root);
+    let timelines = class_timelines(compiler, root);
     let mut ordered_classes = order_and_resolve_abc_classes(&compiler.avm2_classes);
+    let mut event_setup = HashMap::new();
+    for spec in &mut ordered_classes {
+        let name = spec_qname(spec);
+        if let Some(timeline) = timelines.get(&name)
+            && avm2_events::has_events(timeline)
+        {
+            let setup = avm2_events::install(compiler.project, spec, timeline).map_err(|err| {
+                ExportError::Options(format!("AVM2 object listeners on '{name}': {err}"))
+            })?;
+            event_setup.insert(name, setup);
+        }
+    }
     let const_table = build_abc_const_table(&ordered_classes);
     let static_field_types = collect_static_field_types(&ordered_classes);
     let known_snapshot = ordered_classes.clone();
@@ -586,10 +588,15 @@ pub(super) fn build_abc_bytes(
         // AVM2 getlex skips dynamic properties of ordinary scope objects.
         // Expose bare references to named timeline children through slots
         // that the player fills on placement. An initializer would erase them.
-        if let Some(names) = timeline_names
-            .get(&spec_qname(cls))
-            .filter(|n| !n.is_empty())
-        {
+        if let Some(timeline) = timelines.get(&spec_qname(cls)) {
+            let names: BTreeSet<_> = timeline
+                .layers
+                .iter()
+                .flat_map(|layer| &layer.keyframes)
+                .flat_map(|frame| &frame.elements)
+                .filter(|item| !item.name.is_empty())
+                .map(|item| &item.name)
+                .collect();
             let mut used = HashSet::new();
             collect_free_vars_of_function(None, &cls.ctor_params, &cls.ctor_statements, &mut used);
             for (_, params, body) in &cls.extra_methods {
@@ -735,13 +742,21 @@ pub(super) fn build_abc_bytes(
             ctor_opts,
             cls.ctor_rest_param.clone(),
         );
-        let effective_ctor_stmts = build_effective_ctor_stmts(cls);
+        let mut effective_ctor_stmts = build_effective_ctor_stmts(cls);
         let has_explicit_super = cls.has_explicit_super;
-        let post_super = has_explicit_super.then(|| Avm2PostSuperInit {
+        let mut post_super = has_explicit_super.then(|| Avm2PostSuperInit {
             frame_bindings: frame_bindings.clone(),
             add_frame_script_mn,
             field_stmts: build_instance_field_assigns(cls),
         });
+        if let Some(setup) = event_setup.remove(&spec_qname(cls)) {
+            if let Some(init) = post_super.as_mut() {
+                init.field_stmts.push(setup);
+            } else {
+                let after_fields = effective_ctor_stmts.len() - cls.ctor_statements.len();
+                effective_ctor_stmts.insert(after_fields, setup);
+            }
+        }
         compile_avm2_scoped_unit(
             &mut pool,
             &mut state,

@@ -534,6 +534,7 @@ pub(super) struct SwfSoundInfo {
     pub(super) data_start: usize,
     pub(super) data_end: usize,
     pub(super) mp3: bool,
+    pub(super) conversion: Option<sound::PcmSource>,
 }
 
 pub(super) fn swf_sound_rate_code(sample_rate: u32) -> Option<u8> {
@@ -605,7 +606,7 @@ pub(super) fn analyze_swf_wav(raw: &[u8]) -> Result<SwfSoundInfo, String> {
         data_range.ok_or_else(|| "the WAV has no data chunk".to_owned())?;
     if encoding != 1 {
         return Err(format!(
-            "WAV format code {encoding} is not integer PCM; no WAV transcoder runs in SWF publish"
+            "WAV format code {encoding} is not integer PCM. Supply integer PCM WAV or MP3."
         ));
     }
     if !matches!(channels, 1 | 2) {
@@ -613,14 +614,9 @@ pub(super) fn analyze_swf_wav(raw: &[u8]) -> Result<SwfSoundInfo, String> {
             "WAV has {channels} channels; SWF DefineSound supports only mono or stereo"
         ));
     }
-    let rate_code = swf_sound_rate_code(sample_rate).ok_or_else(|| {
-        format!(
-            "WAV sample rate {sample_rate} Hz is not one of 5512, 11025, 22050 or 44100 Hz and is not resampled by SWF publish"
-        )
-    })?;
-    if !matches!(bits_per_sample, 8 | 16) {
+    if !matches!(bits_per_sample, 8 | 16 | 24 | 32) {
         return Err(format!(
-            "WAV uses {bits_per_sample}-bit samples; SWF publish supports only 8-bit or 16-bit PCM without transcoding"
+            "WAV uses {bits_per_sample}-bit samples. Supply 8-, 16-, 24- or 32-bit integer PCM."
         ));
     }
     let expected_align = channels
@@ -645,17 +641,13 @@ pub(super) fn analyze_swf_wav(raw: &[u8]) -> Result<SwfSoundInfo, String> {
     }
     let sample_count = u32::try_from(data_len / usize::from(block_align))
         .map_err(|_| "WAV sample count exceeds the SWF UI32 field".to_owned())?;
-    Ok(SwfSoundInfo {
-        sound_format: 3,
+    sound::PcmSource::plan(
         sample_rate,
-        rate_code,
-        is_16_bit: bits_per_sample == 16,
-        stereo: channels == 2,
+        bits_per_sample,
+        channels == 2,
         sample_count,
-        data_start,
-        data_end,
-        mp3: false,
-    })
+        data_start..data_end,
+    )
 }
 
 /// Byte offsets are relative to the audio payload, excluding any ID3 tag.
@@ -797,6 +789,7 @@ fn analyze_swf_mp3(raw: &[u8], mut on_frame: impl FnMut(Mp3Frame)) -> Result<Swf
         data_start: start,
         data_end: end,
         mp3: true,
+        conversion: None,
     })
 }
 
@@ -987,13 +980,16 @@ pub(super) fn build_define_edit_text_payload(
     let max_len = (field.max_chars > 0).then_some(field.max_chars.min(65535) as u16);
     let selectable = field.selectable;
     let border = field.as2_viewport.border || field.as2_viewport.background;
-    let auto_size = !matches!(field.as2_viewport.auto_size.as_str(), "" | "none");
+    // A point label has no authored clipping box. Scripts often replace an
+    // initially empty label with a longer value or several lines of text.
+    let point_label = field.box_size.is_none() && read_only;
+    let auto_size = point_label || !matches!(field.as2_viewport.auto_size.as_str(), "" | "none");
     let var_name = field.variable.as_deref().unwrap_or("");
 
     // flags0: has_text(0x80) | word_wrap(0x40) | multiline(0x20) | password(0x10) | read_only(0x08) | has_text_color(0x04) | has_max_length(0x02) | has_font(0x01)
     let flags0: u8 = 0x80
         | (if field.word_wrap { 0x40 } else { 0 })
-        | (if field.multiline || field.text.contains('\n') {
+        | (if point_label || field.multiline || field.text.contains('\n') {
             0x20
         } else {
             0

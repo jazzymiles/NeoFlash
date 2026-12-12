@@ -485,11 +485,40 @@ fn swf_sound_layouts_are_proven_instead_of_clamped_or_guessed() {
         .can_proceed()
     );
 
+    let mut source = wav_bytes(1, 2, 8_000, 24);
+    for pair in source[44..].as_chunks_mut::<6>().0 {
+        pair.copy_from_slice(&[0, 0, 64, 0, 0, 192]);
+    }
+    let converted = project_with_sound("audio/wav", "wav", &source);
+    let export = SwfExportOptions::strict_for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    let strict = preflight_swf_export(&converted, &export);
+    assert!(
+        strict
+            .blocking_items()
+            .iter()
+            .any(|issue| issue.code == "swf_sound_pcm_conversion")
+    );
+    let mut options = export.publish;
+    options.compression = SwfCompression::UncompressedFws;
+    let (bytes, report) = publish_swf_bytes(&converted, &options).unwrap();
+    assert!(report.items.iter().any(|issue| {
+        issue.code == "swf_sound_pcm_conversion"
+            && issue.disposition == FlaCompatibilityStatus::Converted
+            && issue.message.contains("8000 Hz, 24-bit")
+            && issue.message.contains("44100 Hz, 16-bit")
+    }));
+    let tags = collect_uncompressed_swf_tags(&bytes);
+    let define = &tags.iter().find(|(code, _)| *code == 14).unwrap().1;
+    let start = &tags.iter().find(|(code, _)| *code == 15).unwrap().1;
+    assert_eq!(&start[..2], &define[..2]);
+    assert_eq!(&define[2..7], &[0x3f, 22, 0, 0, 0]);
+    assert_eq!(&define[7..], &[0, 64, 0, 192].repeat(22));
+
     for (label, invalid) in [
         ("IEEE-float", wav_bytes(3, 1, 44_100, 32)),
         ("three-channel", wav_bytes(1, 3, 44_100, 16)),
-        ("48-kHz", wav_bytes(1, 2, 48_000, 16)),
-        ("24-bit", wav_bytes(1, 2, 44_100, 24)),
+        ("zero-Hz", wav_bytes(1, 2, 0, 16)),
+        ("12-bit", wav_bytes(1, 2, 44_100, 12)),
     ] {
         let report = preflight_swf_publish(
             &project_with_sound("audio/wav", "wav", &invalid),
@@ -1669,4 +1698,330 @@ fn avm1_global_loaders_emit_native_actions_with_methods_and_levels() {
         assert_eq!(actions.windows(7).any(|s| s == b"_level\0"), level);
     }
     assert!(compile_avm1_actions("loadMovie('file', clip, mode);").is_err());
+}
+
+#[test]
+fn point_labels_grow_for_runtime_assignments_while_sized_fields_keep_their_box() {
+    fn flags(kind: ElementKind) -> (bool, bool) {
+        let plan = text::TextPlan::new(&Element {
+            name: "result".into(),
+            kind,
+            ..Element::default()
+        });
+        let bytes = build_define_edit_text_payload(1, 2, &plan);
+        let rect_bits = 5 + usize::from(bytes[2] >> 3) * 4;
+        let pos = 2 + rect_bits.div_ceil(8);
+        (bytes[pos] & 0x20 != 0, bytes[pos + 1] & 0x40 != 0)
+    }
+    assert_eq!(
+        flags(ElementKind::Text {
+            text: String::new(),
+            font_family: "Arial".into(),
+            font_size: 18.0,
+            color: [0, 0, 0, 255],
+        }),
+        (true, true)
+    );
+    assert_eq!(
+        flags(ElementKind::TextBox {
+            text: String::new(),
+            width: 64.0,
+            height: 20.0,
+            word_wrap: false,
+            multiline: false,
+            format: Default::default(),
+        }),
+        (false, false)
+    );
+}
+
+#[test]
+fn generated_movie_classes_do_not_capture_authored_linkage_names() {
+    let mut project = Project::blank();
+    project.symbols[0]
+        .timeline
+        .scripts
+        .push(neoflash_core::FrameScript {
+            frame: 0,
+            layer: None,
+            script: neoflash_core::Script {
+                language: ScriptLanguage::ActionScript3,
+                source: "stop();".into(),
+            },
+        });
+    for link in ["MainTimeline", "_NeoFlashMainTimeline_1", "ui.menu-card"] {
+        let mut sym = project.symbols[0].clone();
+        sym.id = link.replace('.', "_");
+        sym.name = link.into();
+        sym.timeline.scripts.clear();
+        sym.linkage_id = Some(link.into());
+        project.symbols.push(sym);
+    }
+    project.upgrade_format_for_features();
+    let options = SwfPublishOptions {
+        compression: SwfCompression::UncompressedFws,
+        ..Default::default()
+    };
+    let (bytes, _) = publish_swf_bytes(&project, &options).unwrap();
+    let tags = collect_uncompressed_swf_tags(&bytes);
+    let links = parse_export_assets(&tags.iter().find(|t| t.0 == 76).unwrap().1);
+    assert_eq!(links.len(), 4);
+    assert!(links.contains(&(0, "_NeoFlashMainTimeline_2".into())));
+    assert!(
+        links
+            .iter()
+            .any(|(id, name)| *id > 0 && name == "ui.menu-card")
+    );
+    project.symbols[1].class_name = Some("not-a-source-class".into());
+    assert!(!preflight_swf_publish(&project, &options).can_proceed());
+}
+
+#[test]
+fn disk_publish_rewrites_only_literal_resource_requests_and_protects_existing_files() {
+    use neoflash_core::{FrameScript, ResourceUnit, Script};
+    let mut project = Project::blank();
+    let mut child = Project::blank();
+    let action = |source: &str| FrameScript {
+        frame: 0,
+        layer: None,
+        script: Script {
+            language: ScriptLanguage::ActionScript3,
+            source: source.into(),
+        },
+    };
+    child.symbols[0]
+        .timeline
+        .scripts
+        .push(action("trace('child');"));
+    let bundle = format!(
+        "globalThis.NeoFlashBundle = {};",
+        serde_json::json!({"project":child})
+    );
+    project.resources.push(
+        ResourceUnit::from_bytes(
+            "child",
+            "ui/module.js",
+            "text/javascript",
+            bundle.as_bytes(),
+        )
+        .unwrap(),
+    );
+    project
+        .resources
+        .push(ResourceUnit::from_bytes("pic", "ui/tile.png", "image/png", &tiny_png()).unwrap());
+    project.symbols[0].timeline.scripts.push(action(
+        r#"
+        import flash.net.URLRequest;
+        trace("ui/module.js");
+        // new URLRequest("ui/tile.png")
+        var suffix = "?v";
+        var a = new URLRequest("ui/tile.png" + suffix);
+        var b = new URLRequest('ui/module.js');
+        var c = new URLRequest("ui/module.js");
+    "#,
+    ));
+    project.upgrade_format_for_features();
+    let orig = project.to_json().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("main.swf");
+    let opts = SwfPublishOptions {
+        compression: SwfCompression::UncompressedFws,
+        ..Default::default()
+    };
+    let report = publish_swf(&project, &dest, &opts).unwrap();
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(|it| it.code == "swf_linked_resource")
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    let sibling = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p != &dest)
+        .unwrap();
+    let child_bytes = std::fs::read(&sibling).unwrap();
+    let main = std::fs::read(&dest).unwrap();
+    let decoded = String::from_utf8_lossy(&main);
+    assert!(decoded.contains(sibling.file_name().unwrap().to_str().unwrap()));
+    assert!(decoded.contains("ui/module.js") && decoded.contains("ui/tile.png"));
+    assert!(String::from_utf8_lossy(&child_bytes).contains("_NF"));
+    publish_swf(&project, &dest, &opts).unwrap();
+    assert_eq!(project.to_json().unwrap(), orig);
+    assert_eq!(std::fs::read(&dest).unwrap(), main);
+    std::fs::write(&dest, b"keep movie").unwrap();
+    std::fs::write(&sibling, b"keep resource").unwrap();
+    assert!(publish_swf(&project, &dest, &opts).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep movie");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"keep resource");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn swf_single_item_layer_blend_and_filter_reach_morph_and_normal_placements() {
+    let mut project = Project::blank();
+    let root = project.root.clone();
+    let timeline = &mut project.symbol_mut(&root).unwrap().timeline;
+    timeline.frame_count = 3;
+    let layer = &mut timeline.layers[0];
+    layer.properties.blend_mode = BlendMode::Screen;
+    let blur = FilterSpec::Blur {
+        blur_x: 2.,
+        blur_y: 3.,
+        quality: 1,
+    };
+    layer.properties.filters.push(blur.clone());
+    let first = &mut layer.keyframes[0];
+    first.elements = vec![Element {
+        id: "panel".into(),
+        kind: ElementKind::Rectangle {
+            width: 120.,
+            height: 50.,
+            fill: [40, 100, 255, 255],
+            stroke: [0; 4],
+            stroke_width: 0.,
+        },
+        ..Element::default()
+    }];
+    let mut last = first.clone();
+    last.frame = 2;
+    last.elements[0].transform.x = 50.;
+    first.tween = Some(Easing::Linear);
+    first.tween_kind = TweenKind::Shape;
+    layer.keyframes.push(last);
+    project.upgrade_format_for_features();
+    let options = SwfPublishOptions {
+        compression: SwfCompression::UncompressedFws,
+        ..Default::default()
+    };
+    let (bytes, _) = publish_swf_bytes(&project, &options).unwrap();
+    let tags = collect_uncompressed_swf_tags(&bytes);
+    assert!(tags.iter().any(|(code, _)| matches!(code, 46 | 84)));
+    let placements: Vec<_> = tags.iter().filter(|(code, _)| *code == 70).collect();
+    assert_eq!(placements.len(), 3);
+    for (_, placement) in placements {
+        // One blur in little-endian 16.16 fixed point, then blend code 4 (Screen).
+        assert!(placement.ends_with(&[1, 1, 0, 0, 2, 0, 0, 0, 3, 0, 8, 4]));
+    }
+    neoflash_import::verify_swf_publication(&bytes, 0).unwrap();
+    root_keyframe_mut(&mut project).elements[0].filters =
+        vec![blur; neoflash_core::MAX_OBJECT_FILTERS];
+    assert!(
+        preflight_swf_publish(&project, &options)
+            .blocking_items()
+            .iter()
+            .any(|item| item.code == "swf_filter_count_limit")
+    );
+    let first = root_keyframe_mut(&mut project);
+    first.elements[0].filters.clear();
+    let mut second = first.elements[0].clone();
+    second.id = "overlap".into();
+    first.elements.push(second);
+    assert!(
+        preflight_swf_publish(&project, &options)
+            .blocking_items()
+            .iter()
+            .any(|item| item.code == "swf_layer_effects_unsupported")
+    );
+}
+
+#[test]
+fn animated_rigs_match_the_same_explicit_poses_at_the_document_frame_rate() {
+    // Use real connected bones and a pinned curve, isolated from the
+    // example's other layers so the output poses can be compared.
+    let mut project = Project::from_json(include_str!(
+        "../../../../examples/animation/midnight-express-4.nflash"
+    ))
+    .unwrap();
+    let fps = f64::from(project.fps);
+    let root = project.root.clone();
+    project.symbols.retain(|s| s.id == root);
+    project.resources.clear();
+    let timeline = &mut project.symbols[0].timeline;
+    timeline.layers.retain(|layer| {
+        layer
+            .keyframes
+            .iter()
+            .any(|k| !k.ik_armatures.is_empty() || !k.asset_warps.is_empty())
+    });
+    assert_eq!(timeline.layers.len(), 2);
+    timeline.scripts.clear();
+    timeline.frame_count = 6;
+    for layer in &mut timeline.layers {
+        layer.keyframes.truncate(2);
+        if let Some(k) = layer.keyframes.get_mut(1) {
+            k.frame = 5;
+        }
+    }
+    let opts = SwfPublishOptions::default();
+    let mut sampled = project.clone();
+    let source = &project.symbols[0].timeline;
+    for (layer, original) in sampled.symbols[0]
+        .timeline
+        .layers
+        .iter_mut()
+        .zip(&source.layers)
+    {
+        layer.keyframes = (0..source.frame_count)
+            .map(|frame| neoflash_core::Keyframe {
+                frame,
+                elements: neoflash_core::sample_layer_in_at_fps(source, original, frame, fps),
+                ..Default::default()
+            })
+            .collect();
+    }
+    let (baked, report) = publish_swf_bytes(&project, &opts).unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .filter(|i| i.code == "swf_rig_baked")
+            .count()
+            >= 2
+    );
+    // Explicit keys can reorder dictionary IDs and use tighter depth bands.
+    // Compare the rendered stack after decoding each movie.
+    let poses = |bytes: &[u8]| {
+        let p = import_swf_bytes(bytes).unwrap();
+        let tl = &p.symbol(&p.root).unwrap().timeline;
+        assert_eq!(tl.frame_count, 6);
+        (0..tl.frame_count)
+            .map(|frame| {
+                tl.layers
+                    .iter()
+                    .flat_map(|layer| neoflash_core::sample_layer_in_at_fps(tl, layer, frame, fps))
+                    .map(|e| {
+                        let ElementKind::Instance { symbol_id, .. } = &e.kind else {
+                            panic!("expected dictionary placement")
+                        };
+                        let shape = &p.symbol(symbol_id).unwrap().timeline;
+                        let geometry = shape
+                            .layers
+                            .iter()
+                            .flat_map(|l| neoflash_core::sample_layer_in_at_fps(shape, l, 0, fps))
+                            .map(|art| (art.kind, art.transform))
+                            .collect::<Vec<_>>();
+                        assert!(!geometry.is_empty());
+                        (geometry, e.transform, e.blend_mode, e.visible)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let actual = poses(&baked);
+    assert_eq!(actual[0].len(), 3);
+    assert_ne!(actual[0], actual[3]);
+    assert_eq!(
+        actual,
+        poses(&publish_swf_bytes(&sampled, &opts).unwrap().0)
+    );
+    let no_bake = SwfPublishOptions {
+        bake_unsupported_tweens: false,
+        ..opts
+    };
+    assert!(!preflight_swf_publish(&project, &no_bake).can_proceed());
 }

@@ -2928,12 +2928,6 @@ impl PreparedSwfProjectScripts {
                 compile_avm1_actions_mode(&expanded, is_object_script).err()
             }
             ScriptLanguage::ActionScript3 => {
-                if is_object_script {
-                    return Some(
-                        "AS3 does not allow inline object scripts on symbol/button instances"
-                            .to_owned(),
-                    );
-                }
                 let expanded = match expand_swf_includes_with_map(
                     &self.include_map,
                     language,
@@ -2943,6 +2937,29 @@ impl PreparedSwfProjectScripts {
                     Ok(s) => s,
                     Err(err) => return Some(err),
                 };
+                if is_object_script {
+                    let body = match parse_swf_statements_strict(&expanded, true) {
+                        Ok(body) => body,
+                        Err(err) => return Some(err),
+                    };
+                    if stmts_contain_super_ctor(&body) {
+                        return Some("super() is only valid in a class constructor".into());
+                    }
+                    let mut spec = AbcClassSpec {
+                        class_name: "__NeoFlashObjectListener".into(),
+                        super_pkg: "flash.display".into(),
+                        super_name: "MovieClip".into(),
+                        ..Default::default()
+                    };
+                    extract_script_imports(
+                        &expanded,
+                        &mut spec.imported_classes,
+                        &mut spec.wildcard_packages,
+                    );
+                    spec.extra_methods
+                        .push(("listener".into(), vec!["event".into()], body));
+                    return self.validate_spec(&spec).err();
+                }
                 let fallback = if external_source {
                     strip_as_extension_ci(base_path.rsplit('/').next().unwrap_or("Main"))
                 } else {

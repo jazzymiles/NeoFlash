@@ -463,7 +463,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                     ),
                 );
             }
-            if let Err(issue) = compute_swf_timeline_layout(&root.timeline) {
+            if let Err(issue) = avm2_events::check_layout(&root.timeline, options) {
                 push_swf_layout_issue(&mut report, "project.scenes".to_owned(), true, issue);
             }
             root.timeline.frame_count > 1
@@ -549,6 +549,8 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             ),
         }
     }
+    let mut converted_pcm_bytes = 0u64;
+    let mut pcm_sounds = BTreeSet::new();
     for resource_id in used_sounds.into_keys() {
         let location = format!("resource:{resource_id}");
         let Some(resource) = project.resource(&resource_id) else {
@@ -593,27 +595,51 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             continue;
         };
         match analyze_swf_sound_resource(&resource.media_type, &raw) {
-            Ok(info) => report.push(
-                "swf_sound_embedded",
-                FlaCompatibilityCategory::MediaAndSound,
-                FlaCompatibilityStatus::Exact,
-                location,
-                format!(
-                    "Sound resource '{}' is embedded with {} samples at {} Hz ({}){}.",
-                    resource.path,
-                    info.sample_count,
-                    info.sample_rate,
-                    if info.stereo { "stereo" } else { "mono" },
-                    if avm1_linked_resources.contains(&resource_id) {
-                        format!(
-                            " and exports AVM1 aliases [{}] for Sound.attachSound",
-                            swf_resource_linkage_aliases(resource).join(", ")
-                        )
+            Ok(info) => {
+                if !info.mp3 {
+                    pcm_sounds.insert(resource_id.clone());
+                }
+                let aliases = if avm1_linked_resources.contains(&resource_id) {
+                    format!(
+                        " and exports AVM1 aliases [{}] for Sound.attachSound",
+                        swf_resource_linkage_aliases(resource).join(", ")
+                    )
+                } else {
+                    String::new()
+                };
+                let layout = if info.stereo { "stereo" } else { "mono" };
+                if let Some(source) = info.conversion {
+                    converted_pcm_bytes = converted_pcm_bytes.saturating_add(info.converted_bytes());
+                    let (status, note) = if converted_pcm_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
+                        (FlaCompatibilityStatus::Blocking, " Converted PCM exceeds the 64 MiB SWF media budget. Shorten sounds or use native-rate WAV files.")
+                    } else if strict {
+                        (FlaCompatibilityStatus::Blocking, " Strict export requires native SWF PCM. Convert the source first or disable strict mode.")
                     } else {
-                        String::new()
-                    }
-                ),
-            ),
+                        (FlaCompatibilityStatus::Converted, "")
+                    };
+                    report.push(
+                        "swf_sound_pcm_conversion",
+                        FlaCompatibilityCategory::MediaAndSound,
+                        status,
+                        location,
+                        format!(
+                            "Sound '{}' requires conversion from {} Hz, {}-bit PCM to {} Hz, 16-bit PCM ({} sample frames, {layout}){aliases}.{note}",
+                            resource.path, source.rate, source.bits, info.sample_rate, info.sample_count,
+                        ),
+                    );
+                } else {
+                    report.push(
+                        "swf_sound_embedded",
+                        FlaCompatibilityCategory::MediaAndSound,
+                        FlaCompatibilityStatus::Exact,
+                        location,
+                        format!(
+                            "Sound resource '{}' is embedded with {} samples at {} Hz ({layout}){aliases}.",
+                            resource.path, info.sample_count, info.sample_rate,
+                        ),
+                    );
+                }
+            }
             Err(issue) => report.push(
                 "swf_sound_layout_unsupported",
                 FlaCompatibilityCategory::MediaAndSound,
@@ -845,12 +871,45 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
         }
     }
 
+    let avm1_classes = if !options.profile.is_avm2() && !options.scriptless_mode {
+        match avm1_project_init(project, prepared_scripts) {
+            Ok(init) => init.movie_clips,
+            Err(error) => {
+                if !report
+                    .items
+                    .iter()
+                    .any(|item| item.code == "swf_avm1_source_unsupported_syntax")
+                {
+                    report.push(
+                        "swf_avm1_class_initialization",
+                        FlaCompatibilityCategory::Scripts,
+                        FlaCompatibilityStatus::Blocking,
+                        "project.sources",
+                        format!("AVM1 class initialization failed: {error}"),
+                    );
+                }
+                BTreeSet::new()
+            }
+        }
+    } else {
+        BTreeSet::new()
+    };
+
     if let Some(doc_cls) = &project.document_class
         && !doc_cls.trim().is_empty()
     {
         let clean = doc_cls.trim();
-        has_avm2_scripts = true;
-        if !options.profile.is_avm2() {
+        let is_avm1 = avm1_classes.contains(clean);
+        has_avm2_scripts |= !is_avm1;
+        if is_avm1 {
+            report.push(
+                "swf_avm1_document_class",
+                FlaCompatibilityCategory::Scripts,
+                FlaCompatibilityStatus::Converted,
+                "project.document_class",
+                format!("AS2 MovieClip '{clean}' initializes the root before its frame scripts."),
+            );
+        } else if !options.profile.is_avm2() {
             report.push(
                 "swf_document_class_avm1_unsupported",
                 FlaCompatibilityCategory::Scripts,
@@ -861,7 +920,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                 },
                 "project.document_class",
                 format!(
-                    "AS3 document class '{clean}' cannot be bound in FlashPlayer8Avm1 SWF profile."
+                    "Document class '{clean}' requires an AS2 source extending MovieClip for Flash Player 8, or an AVM2 profile for AS3."
                 ),
             );
         } else if options.scriptless_mode {
@@ -941,7 +1000,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                 ),
             );
         }
-        if let Err(issue) = compute_swf_timeline_layout(&sym.timeline) {
+        if let Err(issue) = avm2_events::check_layout(&sym.timeline, options) {
             push_swf_layout_issue(&mut report, sym_loc.clone(), false, issue);
         }
 
@@ -962,8 +1021,17 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
             .any(|s| s.script.language == ScriptLanguage::ActionScript3);
 
         if let Some(cls) = trimmed_class {
-            has_avm2_scripts = true;
-            if !options.profile.is_avm2() {
+            let is_avm1 = avm1_classes.contains(cls) && sym.kind == SymbolKind::MovieClip;
+            has_avm2_scripts |= !is_avm1;
+            if is_avm1 {
+                report.push(
+                    "swf_avm1_symbol_class",
+                    FlaCompatibilityCategory::SymbolsAndLibrary,
+                    FlaCompatibilityStatus::Converted,
+                    sym_loc.clone(),
+                    format!("AS2 MovieClip '{cls}' is bound through Object.registerClass."),
+                );
+            } else if !options.profile.is_avm2() {
                 report.push(
                     "swf_symbol_class_in_avm1",
                     FlaCompatibilityCategory::SymbolsAndLibrary,
@@ -973,7 +1041,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         FlaCompatibilityStatus::Blocking
                     },
                     sym_loc.clone(),
-                    format!("Symbol AS3 class '{cls}' requires an AVM2 SWF profile."),
+                    format!("Symbol class '{cls}' requires an AS2 MovieClip subclass on a MovieClip symbol, or an AVM2 profile for AS3."),
                 );
             } else if !options.scriptless_mode {
                 if !is_valid_as3_qname(cls) {
@@ -1098,7 +1166,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             ),
                         );
                     }
-                } else if !is_valid_as3_qname(link) {
+                } else if !is_valid_as3_qname(link) && !is_dynamic_linkage(link) {
                     report.push(
                         "swf_avm2_invalid_linkage_class",
                         FlaCompatibilityCategory::SymbolsAndLibrary,
@@ -1204,7 +1272,11 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             FlaCompatibilityStatus::Blocking
                         },
                         fs_loc,
-                        compile_issue.map_or_else(
+                        if options.scriptless_mode {
+                            "Visuals Only omits this frame script.".to_owned()
+                        } else if (fs.script.language == ScriptLanguage::ActionScript3) != options.profile.is_avm2() {
+                            "Choose Flash Player 8 for AS1/AS2 or Flash Player 9/10 for AS3 to run this frame script.".to_owned()
+                        } else {compile_issue.map_or_else(
                             || {
                                 "AS3 frame script compiled into AVM2 addFrameScript method."
                                     .to_owned()
@@ -1212,7 +1284,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             |issue| {
                                 format!("AS3 frame script cannot be compiled losslessly: {issue}.")
                             },
-                        ),
+                        )},
                     );
                 }
                 ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
@@ -1241,14 +1313,18 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             FlaCompatibilityStatus::Blocking
                         },
                         fs_loc,
-                        compile_issue.map_or_else(
+                        if options.scriptless_mode {
+                            "Visuals Only omits this frame script.".to_owned()
+                        } else if (fs.script.language == ScriptLanguage::ActionScript3) != options.profile.is_avm2() {
+                            "Choose Flash Player 8 for AS1/AS2 or Flash Player 9/10 for AS3 to run this frame script.".to_owned()
+                        } else {compile_issue.map_or_else(
                             || "AS1/AS2 frame script compiled into AVM1 DoAction tag.".to_owned(),
                             |issue| {
                                 format!(
                                     "AS1/AS2 frame script cannot be compiled losslessly: {issue}."
                                 )
                             },
-                        ),
+                        )},
                     );
                 }
             }
@@ -1293,11 +1369,27 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                 }
                 continue;
             }
-            if layer.properties.role != LayerRole::Folder
-                && (!layer.properties.filters.is_empty()
-                    || layer.properties.blend_mode != BlendMode::Normal
-                    || layer.properties.z_depth.abs() > 1e-6
-                    || layer.properties.attach_to_camera)
+            let blend = layer.properties.blend_mode;
+            let layer_filters = layer
+                .properties
+                .filters
+                .iter()
+                .filter(|f| f.is_enabled())
+                .count();
+            let has_effects = layer_filters > 0 || !blend.is_normal();
+            // A group blend cannot be distributed to overlapping children.
+            // Alpha/Erase and folder isolation require a compositing parent.
+            let needs_group = has_effects
+                && (layer.properties.role != LayerRole::Normal
+                    || matches!(blend, BlendMode::Alpha | BlendMode::Erase)
+                    || layer.keyframes.iter().any(|key| {
+                        key.elements.len() > 1
+                            || (blend == BlendMode::Layer
+                                && key.elements.iter().any(|el| !el.blend_mode.is_normal()))
+                    }));
+            if needs_group
+                || layer.properties.z_depth.abs() > 1e-6
+                || layer.properties.attach_to_camera
             {
                 report.push(
                     "swf_layer_effects_unsupported",
@@ -1305,7 +1397,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                     FlaCompatibilityStatus::Blocking,
                     layer_loc.clone(),
                     format!(
-                        "Layer '{}' uses layer-level filters, blend mode, z-depth, or camera attachment not supported by SWF display-list tags.",
+                        "Layer '{}' requires grouped compositing, depth, or camera attachment. Convert grouped artwork to one symbol before SWF publication.",
                         layer.name
                     ),
                 );
@@ -1389,23 +1481,45 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         "Keyframe camera poses are not supported by SWF output.".to_owned(),
                     );
                 }
-                if !kf.ik_armatures.is_empty() {
-                    report.push(
-                        "swf_ik_unsupported",
-                        FlaCompatibilityCategory::AnimationAndRigging,
-                        FlaCompatibilityStatus::Blocking,
-                        kf_loc.clone(),
-                        "IK armatures are not solved by the current SWF exporter.".to_owned(),
-                    );
-                }
-                if !kf.asset_warps.is_empty() {
-                    report.push(
-                        "swf_asset_warp_unsupported",
-                        FlaCompatibilityCategory::AnimationAndRigging,
-                        FlaCompatibilityStatus::Blocking,
-                        kf_loc.clone(),
-                        "Asset warp rigs are not baked by the current SWF exporter.".to_owned(),
-                    );
+                // Normal timeline placements are sampled by the shared evaluator.
+                // Button state records still read raw keyframes and cannot carry rigs.
+                if !kf.ik_armatures.is_empty() || !kf.asset_warps.is_empty() {
+                    let failure = if !options.bake_unsupported_tweens {
+                        Some("Enable baking to publish an IK or Asset Warp pose.".to_owned())
+                    } else if sym.kind == SymbolKind::Button {
+                        Some(
+                            "Bake IK and Asset Warp in button states to ordinary artwork first."
+                                .to_owned(),
+                        )
+                    } else {
+                        kf.asset_warps.iter().find_map(|rig| {
+                            let Some(element) = kf.elements.iter().find(|e| e.id == rig.element_id)
+                            else {
+                                return Some(format!(
+                                    "Asset Warp target '{}' was not found.",
+                                    rig.element_id
+                                ));
+                            };
+                            neoflash_core::try_apply_asset_warp_to_element(element, rig)
+                                .err()
+                                .map(|e| {
+                                    format!("Cannot bake Asset Warp on '{}': {e}", rig.element_id)
+                                })
+                        })
+                    };
+                    if let Some(reason) = failure {
+                        report.push(
+                            "swf_rig_unsupported",
+                            FlaCompatibilityCategory::AnimationAndRigging,
+                            FlaCompatibilityStatus::Blocking,
+                            kf_loc.clone(),
+                            reason,
+                        );
+                    } else {
+                        report.push("swf_rig_baked",FlaCompatibilityCategory::AnimationAndRigging,
+                            FlaCompatibilityStatus::Baked,kf_loc.clone(),
+                            "Each frame uses the evaluated rig pose, including element transforms and deformed artwork.");
+                    }
                 }
                 if let Some(snd) = &kf.sound {
                     if snd.in_point.is_some_and(|t| !t.is_finite() || t < 0.0)
@@ -1445,13 +1559,25 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             for f in kf.frame..span_end {
                                 timeline_stream_occupied.insert(f);
                             }
+                            let (status, message) = if pcm_sounds.contains(&snd.resource)
+                                && sound::mixes_envelope(snd)
+                            {
+                                (
+                                    FlaCompatibilityStatus::Converted,
+                                    "The volume envelope is applied to stereo PCM samples in each SoundStreamBlock.",
+                                )
+                            } else {
+                                (
+                                    FlaCompatibilityStatus::Exact,
+                                    "Timeline Stream sound encoded as SoundStreamHead2 and per-frame SoundStreamBlock tags.",
+                                )
+                            };
                             report.push(
                                 "swf_stream_sound",
                                 FlaCompatibilityCategory::MediaAndSound,
-                                FlaCompatibilityStatus::Exact,
+                                status,
                                 kf_loc.clone(),
-                                "Timeline Stream sound encoded as SoundStreamHead2 and per-frame SoundStreamBlock tags."
-                                    .to_owned(),
+                                message,
                             );
                         }
                     }
@@ -1545,17 +1671,52 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             }
                             ScriptLanguage::ActionScript3 => {
                                 has_avm2_scripts = true;
+                                let (code, status, message) = if options.scriptless_mode {
+                                    (
+                                        "swf_avm2_object_script",
+                                        FlaCompatibilityStatus::Omitted,
+                                        "Object script omitted by Visuals Only.".to_owned(),
+                                    )
+                                } else if !options.profile.is_avm2() {
+                                    (
+                                        "swf_avm2_object_script_in_avm1",
+                                        FlaCompatibilityStatus::Blocking,
+                                        "AS3 object scripts require Flash Player 9 or 10 (AVM2)."
+                                            .to_owned(),
+                                    )
+                                } else if sym.kind != SymbolKind::MovieClip {
+                                    ("swf_avm2_object_script_invalid_owner", FlaCompatibilityStatus::Blocking, "AS3 object scripts need a live parent timeline. Convert the containing Graphic or Button to MovieClip.".to_owned())
+                                } else if let Some(err) = prepared_scripts.validate_script_source(
+                                    os.script.language,
+                                    "",
+                                    &os.script.source,
+                                    false,
+                                    true,
+                                ) {
+                                    (
+                                        "swf_avm2_object_script_invalid",
+                                        FlaCompatibilityStatus::Blocking,
+                                        format!(
+                                            "AS3 {:?} listener cannot compile: {err}",
+                                            os.event
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        "swf_avm2_object_script",
+                                        FlaCompatibilityStatus::Exact,
+                                        format!(
+                                            "AS3 {:?} compiled as a placement event listener.",
+                                            os.event
+                                        ),
+                                    )
+                                };
                                 report.push(
-                                    "swf_as3_object_script_unsupported",
+                                    code,
                                     FlaCompatibilityCategory::Scripts,
-                                    if options.scriptless_mode {
-                                        FlaCompatibilityStatus::Omitted
-                                    } else {
-                                        FlaCompatibilityStatus::Blocking
-                                    },
+                                    status,
                                     format!("{el_loc}:script"),
-                                    "AS3 does not allow inline object scripts on symbol/button instances."
-                                        .to_owned(),
+                                    message,
                                 );
                             }
                             ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2 => {
@@ -1632,8 +1793,26 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                         );
                     }
 
-                    let active_filters: Vec<&FilterSpec> =
-                        el.filters.iter().filter(|f| f.is_enabled()).collect();
+                    if layer_filters > 0
+                        && el.filters.len() + layer_filters > neoflash_core::MAX_OBJECT_FILTERS
+                    {
+                        report.push(
+                            "swf_filter_count_limit",
+                            FlaCompatibilityCategory::FiltersAndBlends,
+                            FlaCompatibilityStatus::Blocking,
+                            el_loc.clone(),
+                            format!(
+                                "Element '{}' and its layer exceed the {}-filter evaluation limit. Reduce the stack before publishing.",
+                                el.name, neoflash_core::MAX_OBJECT_FILTERS
+                            ),
+                        );
+                    }
+                    let active_filters: Vec<&FilterSpec> = el
+                        .filters
+                        .iter()
+                        .chain(&layer.properties.filters)
+                        .filter(|f| f.is_enabled())
+                        .collect();
                     if active_filters.len() > 16 {
                         report.push(
                             "swf_filter_count_limit",
@@ -1894,4 +2073,16 @@ fn avm1_calls_mouse_pointer_lock(code_no_comments: &str) -> bool {
     ]
     .iter()
     .any(|pat| compact.contains(pat))
+}
+
+// A generated ABC QName is looked up by string. A legacy linkage can contain
+// hyphens even though a class declaration in an ActionScript source file cannot.
+// Keep the original name so getDefinitionByName still resolves the symbol.
+fn is_dynamic_linkage(link: &str) -> bool {
+    let (pkg, name) = link
+        .rsplit_once('.')
+        .map_or((None, link), |(pkg, name)| (Some(pkg), name));
+    pkg.is_none_or(is_valid_as3_qname)
+        && name.contains('-')
+        && is_valid_as3_qname(&name.replace('-', "_"))
 }

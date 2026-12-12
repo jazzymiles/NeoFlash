@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogSha256": "30f88560f612fde01e92be946eaa2e610c306c91c183134c005ec2f125b2215f",
+  "catalogSha256": "cd37f78ad99e55f02f808fc6a4621a2b0d94c3640f59367e882384995a477443",
   "metadata": {
     "auditId": "neoflash-as-2026-10-27-f05cd2e",
     "auditedAt": "2026-10-26T23:21:26.344721+00:00",
@@ -40675,6 +40675,45 @@
             "evidenceKind": "test_backed_review"
           }
         ]
+      },
+      {
+        "id": "AS2-SWF-PUBLISH-20261212",
+        "title": "AS2 movie loading and SWF publication",
+        "reason": "AVM1 publication encodes global movie and level requests, button handlers and independent nested clips. External children still require their own files. Native and browser preview support for code-defined controllers remains partial.",
+        "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
+        "evidence": [
+          {
+            "path": "crates/neoflash-export/src/swf/tests.rs",
+            "sha256": "49b78fa4075388fd62cb5174530dd73c4662fe25158b9f9b5533d583aa11856b"
+          },
+          {
+            "path": "crates/neoflash-export/src/swf/video/tests.rs",
+            "sha256": "31eeceb21d35b365f2d3cfd4e6858983dbfaee76bf0eb5abff88efc7b8b0c0ef"
+          },
+          {
+            "path": "crates/neoflash-export/tests/fla_and_swf_export.rs",
+            "sha256": "7d4c0d8fcdc88678b5edb51a24b74c040e0a275df4172750c7940343c3eeab28"
+          },
+          {
+            "path": "web/tests/load-publish-and-media.test.cjs",
+            "sha256": "6d35419c09d93174f9a540164bbacdd97fe6dd16f602648d29f6a356343a7504"
+          }
+        ],
+        "reviewedEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "scopeNote": "The SWF publisher preserves MovieClip targets, button-driven navigation and independently loaded SWFs. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
+          }
+        ],
+        "previousEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "ruleId": "AS2-MOVIE-LOADING-20261212",
+            "evidenceKind": "test_backed_review"
+          }
+        ]
       }
     ],
     "normalizedReviewInputs": [
@@ -41226,6 +41265,14 @@
         "reviewIds": [
           "AS2-SWF-PUBLISH-20261212"
         ]
+      },
+      {
+        "path": "docs/progress/reviews/2026-12-12-as2-swf-children.json",
+        "sha256": "bcd5d143192caf41a9cef22eb8ca94daed4cc0153790e4ac7410758cf34c2ddf",
+        "baseCatalogSha256": "30f88560f612fde01e92be946eaa2e610c306c91c183134c005ec2f125b2215f",
+        "reviewIds": [
+          "AS2-SWF-CHILDREN-20261212"
+        ]
       }
     ],
     "statusReviews": [
@@ -41752,6 +41799,13 @@
         "date": "2026-12-12",
         "commit": "f91b2623e47644999114a1794d8716e85ab7875e",
         "path": "docs/progress/reviews/2026-12-12-as2-swf-publish.json",
+        "changes": {}
+      },
+      {
+        "id": "AS2-SWF-CHILDREN-20261212",
+        "date": "2026-12-12",
+        "commit": "2fba7842cc3918c3c8f45a4617bbc998d6bf3c7a",
+        "path": "docs/progress/reviews/2026-12-12-as2-swf-children.json",
         "changes": {}
       }
     ]
@@ -183792,22 +183846,18 @@
       ]
     },
     {
-      "id": "AS2-SWF-PUBLISH-20261212",
-      "title": "AS2 movie loading and SWF publication",
-      "reason": "AVM1 publication encodes global movie and level requests, button handlers and independent nested clips. External children still require their own files. Native and browser preview support for code-defined controllers remains partial.",
+      "id": "AS2-SWF-CHILDREN-20261212",
+      "title": "Publish compatible bundled child projects as linked movies",
+      "reason": "SWF disk publication compiles child projects referenced by literal movie loads and emits their media companions. Load and class bindings run in AVM1. Dynamic requests still require separately deployed files.",
       "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
       "evidence": [
         {
           "path": "crates/neoflash-export/src/swf/tests.rs",
-          "sha256": "49b78fa4075388fd62cb5174530dd73c4662fe25158b9f9b5533d583aa11856b"
+          "sha256": "ae3f78e2db4368c5fb19c37bb2ec853c77f71b44c58406f6ad7a8249d4c4e610"
         },
         {
-          "path": "crates/neoflash-export/src/swf/video/tests.rs",
-          "sha256": "31eeceb21d35b365f2d3cfd4e6858983dbfaee76bf0eb5abff88efc7b8b0c0ef"
-        },
-        {
-          "path": "crates/neoflash-export/tests/fla_and_swf_export.rs",
-          "sha256": "7d4c0d8fcdc88678b5edb51a24b74c040e0a275df4172750c7940343c3eeab28"
+          "path": "crates/neoflash-export/src/swf/avm1.rs",
+          "sha256": "1a7857f0a534dc1f8c99bf6f1ccb65aca2838eb198110fc53eb309b26313d6da"
         },
         {
           "path": "web/tests/load-publish-and-media.test.cjs",
@@ -183818,14 +183868,14 @@
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "scopeNote": "The SWF publisher preserves MovieClip targets, button-driven navigation and independently loaded SWFs. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
+          "scopeNote": "Loads independent child movies. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles need separate publication. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
         }
       ],
       "previousEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "ruleId": "AS2-MOVIE-LOADING-20261212",
+          "ruleId": "AS2-SWF-PUBLISH-20261212",
           "evidenceKind": "test_backed_review"
         }
       ]

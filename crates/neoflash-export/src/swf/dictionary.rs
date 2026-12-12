@@ -58,6 +58,28 @@ pub(super) fn button_scripts_variant_key(scripts: &[ObjectScript]) -> String {
     }
 }
 
+// Layer blends are group operations. Preflight permits a non-normal one
+// here only when its whole group is a single placement.
+fn placement_blend(layer: &Layer, element: &Element) -> BlendMode {
+    if element.blend_mode.is_normal() {
+        layer.properties.blend_mode
+    } else {
+        element.blend_mode
+    }
+}
+
+// Button records and native morphs bypass sample_layer_in, which already
+// appends enabled layer filters after the element filters on normal frames.
+fn unsampled_filters(layer: &Layer, element: &Element) -> Vec<FilterSpec> {
+    element
+        .filters
+        .iter()
+        .chain(&layer.properties.filters)
+        .filter(|filter| filter.is_enabled())
+        .cloned()
+        .collect()
+}
+
 pub(super) fn collect_expanded_as3_frame_scripts(
     project: &Project,
     timeline: &Timeline,
@@ -257,25 +279,12 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         res.path
                     ))
                 })?;
-                if usage.stream {
-                    self.stream_sounds.insert(
-                        res.id.clone(),
-                        PreparedSwfStreamSound {
-                            info,
-                            audio_bytes: raw[info.data_start..info.data_end].to_vec(),
-                            mp3_frames,
-                        },
-                    );
-                }
+                let audio = info.audio_bytes(&raw);
                 if usage.event {
                     let duration_44 = u64::from(info.sample_count).saturating_mul(44_100)
                         / u64::from(info.sample_rate.max(1));
                     let sid = self.alloc_char_id();
-                    let payload = build_define_sound_payload(
-                        sid,
-                        &info,
-                        &raw[info.data_start..info.data_end],
-                    );
+                    let payload = build_define_sound_payload(sid, &info, &audio);
                     self.root_tags.write_tag(14, &payload);
                     self.sound_ids.insert(res.id.clone(), sid);
                     self.sound_durations_44
@@ -287,6 +296,16 @@ impl<'a> SwfDictionaryCompiler<'a> {
                                 .map(|alias| (sid, alias)),
                         );
                     }
+                }
+                if usage.stream {
+                    self.stream_sounds.insert(
+                        res.id.clone(),
+                        PreparedSwfStreamSound {
+                            info,
+                            audio_bytes: audio.into_owned(),
+                            mp3_frames,
+                        },
+                    );
                 }
             }
         }
@@ -355,6 +374,23 @@ impl<'a> SwfDictionaryCompiler<'a> {
         if matches!(element.kind, ElementKind::Instance { .. }) {
             return self.ensure_element_character(element, fill);
         }
+        // An unnamed field with listeners must remain a native TextField.
+        let mut named_text;
+        let element = if element.name.is_empty()
+            && matches!(
+                element.kind,
+                ElementKind::Text { .. } | ElementKind::TextBox { .. }
+            )
+            && self.options.profile.is_avm2()
+            && !self.options.scriptless_mode
+            && avm2_events::scripted(element)
+        {
+            named_text = element.clone();
+            named_text.name = "__nfField".into();
+            &named_text
+        } else {
+            element
+        };
         // Character definitions are immutable throughout the movie. Reuse the same outline or
         // brush across sprites, preserving independent placement, blend, mask and transform tags.
         let Some(character_key) = element_character_key(element, fill) else {
@@ -644,8 +680,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         video::placement_matrix(el),
                         el.transform.color_transform,
                         el.transform.alpha,
-                        el.blend_mode,
-                        el.filters.clone(),
+                        placement_blend(layer, el),
+                        unsampled_filters(layer, el),
                     ));
                 }
             }
@@ -840,11 +876,27 @@ impl<'a> SwfDictionaryCompiler<'a> {
     ) -> Result<(Vec<u8>, u16), ExportError> {
         let total_frames = timeline.frame_count.max(1);
         let visual_only = single_frame.is_some();
+        let avm2_events = !visual_only
+            && self.options.profile.is_avm2()
+            && !self.options.scriptless_mode
+            && avm2_events::has_events(timeline);
+        let anonymous_names = if avm2_events {
+            avm2_events::anonymous_names(timeline)
+        } else {
+            HashMap::new()
+        };
         let layout = compute_swf_timeline_layout(timeline).map_err(|issue| {
             ExportError::Options(format!(
                 "SWF timeline layout is not representable: {issue:?}"
             ))
         })?;
+        let event_depths = if avm2_events {
+            avm2_events::EventDepths::new(timeline, &layout).map_err(|issue| {
+                ExportError::Options(format!("AVM2 listener placement depth: {issue:?}"))
+            })?
+        } else {
+            avm2_events::EventDepths::default()
+        };
         let depth_bands = layout.depth_bands;
         let mask_clip_depths = layout.mask_clip_depths;
 
@@ -871,6 +923,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     && let Some(next_kf) = layer.keyframes.get(k_idx + 1)
                     && next_kf.frame < effective_end
                     && single_frame.is_none_or(|tf| kf.frame <= tf && tf <= next_kf.frame)
+                    && (!avm2_events || !kf.elements.iter().any(avm2_events::scripted))
                     && let Some(morph) = prepare_morph_keys(kf, next_kf)
                 {
                     let morph_id = self.alloc_char_id();
@@ -903,7 +956,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 total_frames,
                 self.project.fps.clamp(1, 255),
                 &self.stream_sounds,
-            )
+            )?
         };
         // Ensure fallback DefineSound entries exist if overlapping Stream sounds fell back to StartSound.
         for &(l_idx, f_idx) in &stream_plan.fallback_event_frames {
@@ -999,7 +1052,9 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 }
 
                 let base_depth = depth_bands[l_idx].0;
-                let clip_depth = mask_clip_depths.get(&l_idx).copied();
+                let clip_depth = mask_clip_depths
+                    .get(&l_idx)
+                    .map(|&end| event_depths.clip_end(end));
 
                 // Check if frame falls inside a DefineMorphShape span
                 let active_k_idx = layer.keyframes.iter().rposition(|k| k.frame <= frame);
@@ -1024,7 +1079,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     max_placed_layer_idx =
                         Some(max_placed_layer_idx.map_or(l_idx, |prev| prev.max(l_idx)));
                     next_slots.insert(
-                        base_depth,
+                        event_depths.placement(base_depth, active_k_idx),
                         SlotPlacement {
                             element_id: start_el.id.clone(),
                             character_id: morph_id,
@@ -1036,8 +1091,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
                             clip_depth,
                             visible: start_el.visible,
                             cache_as_bitmap: start_el.cache_as_bitmap,
-                            blend_mode: start_el.blend_mode,
-                            filters: start_el.filters.clone(),
+                            blend_mode: placement_blend(layer, start_el),
+                            filters: unsampled_filters(layer, start_el),
                             clip_actions: None,
                         },
                     );
@@ -1045,8 +1100,19 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 }
 
                 // Evaluate layer at `frame`
-                let sampled_elements = neoflash_core::sample_layer_in(timeline, layer, frame);
+                let sampled_elements = neoflash_core::sample_layer_in_at_fps(
+                    timeline,
+                    layer,
+                    frame,
+                    f64::from(self.project.fps),
+                );
                 for (e_offset, el) in sampled_elements.iter().enumerate() {
+                    let scripted = avm2_events && avm2_events::scripted(el);
+                    let placement_name = if scripted && el.name.is_empty() {
+                        anonymous_names.get(&el.id).unwrap_or(&el.name)
+                    } else {
+                        &el.name
+                    };
                     let synced_cid = if let ElementKind::Instance {
                         symbol_id,
                         playback,
@@ -1107,6 +1173,18 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         };
                         (cid, video::placement_matrix(el), None)
                     };
+                    let cid = if scripted
+                        && !matches!(
+                            el.kind,
+                            ElementKind::Instance { .. }
+                                | ElementKind::Text { .. }
+                                | ElementKind::TextBox { .. }
+                                | ElementKind::Video { .. }
+                        ) {
+                        self.interactive_art(cid)
+                    } else {
+                        cid
+                    };
                     let depth = base_depth
                         .checked_add(
                             u16::try_from(e_offset)
@@ -1132,7 +1210,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     max_placed_layer_idx =
                         Some(max_placed_layer_idx.map_or(l_idx, |prev| prev.max(l_idx)));
                     next_slots.insert(
-                        depth,
+                        event_depths.placement(depth, active_k_idx),
                         SlotPlacement {
                             element_id: el.id.clone(),
                             character_id: cid,
@@ -1140,11 +1218,11 @@ impl<'a> SwfDictionaryCompiler<'a> {
                             color_transform: el.transform.color_transform,
                             alpha: el.transform.alpha,
                             ratio,
-                            name: el.name.clone(),
+                            name: placement_name.clone(),
                             clip_depth: if e_offset == 0 { clip_depth } else { None },
                             visible: el.visible,
                             cache_as_bitmap: el.cache_as_bitmap,
-                            blend_mode: el.blend_mode,
+                            blend_mode: placement_blend(layer, el),
                             filters: el.filters.clone(),
                             clip_actions,
                         },
@@ -1376,7 +1454,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
             let shareable = sym.linkage_id.is_none()
                 && sym.class_name.is_none()
                 && sym.scale9_grid().is_none()
-                && sym.timeline.scripts.is_empty();
+                && sym.timeline.scripts.is_empty()
+                && !avm2_events::has_events(&sym.timeline);
             let sprite_key = shareable.then(|| (frame_count, crate::sha256_bytes(&sprite_tags)));
             if let Some(existing) = sprite_key.and_then(|key| self.anonymous_sprites.get(&key)) {
                 self.symbol_char_ids.insert(sym.id.clone(), *existing);
@@ -1442,7 +1521,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     self.avm2_symbol_frame_scripts
                         .insert(cls_name.to_owned(), as3_scripts);
                 }
-            } else if !as3_scripts.is_empty() {
+            } else if !as3_scripts.is_empty() || avm2_events::has_events(&sym.timeline) {
                 self.avm2_anon_symbol_scripts.push((char_id, as3_scripts));
             }
         }

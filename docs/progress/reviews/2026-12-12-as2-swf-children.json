@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "baseCatalogSha256": "30f88560f612fde01e92be946eaa2e610c306c91c183134c005ec2f125b2215f",
+  "reviews": [
+    {
+      "id": "AS2-SWF-CHILDREN-20261212",
+      "date": "2026-12-12",
+      "commit": "2fba7842cc3918c3c8f45a4617bbc998d6bf3c7a",
+      "title": "Publish compatible bundled child projects as linked movies",
+      "summary": "SWF disk publication compiles child projects referenced by literal movie loads and emits their media companions. Load and class bindings run in AVM1. Dynamic requests still require separately deployed files.",
+      "tests": [
+        "crates/neoflash-export/src/swf/tests.rs",
+        "crates/neoflash-export/src/swf/avm1.rs",
+        "web/tests/load-publish-and-media.test.cjs"
+      ],
+      "entries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "partial",
+          "note": "Loads independent child movies. SWF publication supports one level of self-contained NeoFlash bundles with literal paths. Nested bundles need separate publication. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
+        }
+      ]
+    }
+  ]
+}

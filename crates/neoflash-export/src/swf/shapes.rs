@@ -997,6 +997,8 @@ pub(super) fn prepare_morph_keys<'a>(
     }
     if [start, end].iter().any(|key| {
         !key.bitmap_fills.is_empty()
+            || !key.ik_armatures.is_empty()
+            || !key.asset_warps.is_empty()
             || !key.appearances.is_empty()
             || !key.shape_hints.is_empty()
             || !key.vector_effects.is_empty()

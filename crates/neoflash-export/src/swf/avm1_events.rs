@@ -509,6 +509,7 @@ pub(super) fn find_event_handler_in_stmts(stmts: &[SwfStmt]) -> Option<&SwfStmt>
                 }
             }
             SwfStmt::While { cond, body, .. }
+            | SwfStmt::With { object: cond, body }
             | SwfStmt::ForIn {
                 object: cond, body, ..
             } => {

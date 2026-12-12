@@ -2640,7 +2640,7 @@ fn t451_stream_sound_head2_and_per_frame_wav_pcm_and_mp3_blocks_and_strict_prefl
         );
     }
 
-    // 3. Strict preflight rejection on unsupported codec (audio/ogg) and non-SWF 48000 Hz WAV
+    // 3. An unsupported codec still blocks. Convert 48 kHz PCM and preserve duration.
     let ogg_proj = make_stream_project("audio/ogg", "bad.ogg", b"OggS\x00\x02dummy".to_vec(), 3);
     assert!(
         !preflight_swf_publish(&ogg_proj, &opts).can_proceed(),
@@ -2648,14 +2648,26 @@ fn t451_stream_sound_head2_and_per_frame_wav_pcm_and_mp3_blocks_and_strict_prefl
     );
     let wav48_proj = make_stream_project(
         "audio/wav",
-        "bad48k.wav",
+        "stream48k.wav",
         make_wav_pcm_bytes(48_000, 2400),
         3,
     );
+    let (converted, report) = publish_swf_bytes(&wav48_proj, &opts).unwrap();
     assert!(
-        !preflight_swf_publish(&wav48_proj, &opts).can_proceed(),
-        "preflight must strictly reject non-SWF 48 kHz WAV stream sound"
+        report
+            .items
+            .iter()
+            .any(|item| item.code == "swf_sound_pcm_conversion")
     );
+    let tags = collect_swf_tags_raw(&converted);
+    let head = &tags.iter().find(|(code, _)| *code == 45).unwrap().1;
+    assert_eq!(head[1], 0x3e, "44.1 kHz 16-bit mono PCM");
+    let blocks: Vec<_> = tags
+        .iter()
+        .filter(|(code, _)| *code == 19)
+        .map(|(_, data)| data.len() / 2)
+        .collect();
+    assert_eq!(blocks, [1_837, 368], "50 ms at 44.1 kHz");
 }
 
 #[test]

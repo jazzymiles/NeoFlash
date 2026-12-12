@@ -40,12 +40,13 @@ pub(super) fn plan_timeline_stream_sounds(
     total_frames: u32,
     fps: u32,
     prepared: &BTreeMap<String, PreparedSwfStreamSound>,
-) -> TimelineStreamPlan {
+) -> Result<TimelineStreamPlan, ExportError> {
     let mut head_by_frame = BTreeMap::new();
     let mut block_by_frame = BTreeMap::new();
     let mut fallback_event_frames = BTreeSet::new();
     let mut occupied_frames: HashSet<u32> = HashSet::new();
     let eff_fps = u64::from(fps.max(1));
+    let mut pcm_bytes = 0u64;
 
     for (l_idx, layer) in timeline.layers.iter().enumerate() {
         if !layer.visible {
@@ -82,6 +83,7 @@ pub(super) fn plan_timeline_stream_sounds(
             }
 
             let info = &stream_res.info;
+            let mut head = *info;
             let rate = u64::from(info.sample_rate.max(1));
             let in_sample = snd
                 .in_point
@@ -160,11 +162,27 @@ pub(super) fn plan_timeline_stream_sounds(
                 let s_end = out_sample.min(total_avail_samples).max(s_start);
                 let pass_samples = s_end - s_start;
                 if pass_samples > 0 {
+                    let envelope = sound::mixes_envelope(snd).then(|| snd.envelope_points());
+                    let envelope_samples =
+                        pass_samples as u64 * if snd.loop_forever { 1 } else { repeats };
+                    if envelope.is_some() {
+                        head.stereo = true;
+                        head.is_16_bit = true;
+                    }
                     let total_virtual_samples = if snd.loop_forever {
                         span_samples
                     } else {
                         (pass_samples as u64 * repeats).min(span_samples)
-                    } as usize;
+                    };
+                    let output_stride = if envelope.is_some() { 4 } else { bps as u64 };
+                    pcm_bytes = pcm_bytes.saturating_add(total_virtual_samples * output_stride);
+                    if pcm_bytes > neoflash_core::MAX_RESOURCE_TOTAL_BYTES as u64 {
+                        return Err(ExportError::Options(format!(
+                            "PCM stream '{}' exceeds the 64 MiB SWF media budget. Shorten the span or reduce its repeats.",
+                            snd.resource
+                        )));
+                    }
+                    let total_virtual_samples = total_virtual_samples as usize;
                     for f in kf.frame..span_end {
                         let off0 = u64::from(f - kf.frame);
                         let off1 = off0 + 1;
@@ -187,6 +205,15 @@ pub(super) fn plan_timeline_stream_sounds(
                             cur += take;
                         }
                         if !pcm_chunk.is_empty() {
+                            if let Some(points) = &envelope {
+                                pcm_chunk = sound::apply_envelope(
+                                    &pcm_chunk,
+                                    info,
+                                    points,
+                                    p0,
+                                    envelope_samples,
+                                );
+                            }
                             block_by_frame.insert(f, pcm_chunk);
                             occupied_frames.insert(f);
                             produced_any = true;
@@ -196,14 +223,14 @@ pub(super) fn plan_timeline_stream_sounds(
             }
 
             if produced_any {
-                head_by_frame.insert(kf.frame, build_sound_stream_head2_payload(info, fps));
+                head_by_frame.insert(kf.frame, build_sound_stream_head2_payload(&head, fps));
             }
         }
     }
 
-    TimelineStreamPlan {
+    Ok(TimelineStreamPlan {
         head_by_frame,
         block_by_frame,
         fallback_event_frames,
-    }
+    })
 }

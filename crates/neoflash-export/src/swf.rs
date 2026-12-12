@@ -1315,6 +1315,8 @@ mod avm1;
 mod avm1_events;
 mod avm2;
 mod avm2_emit;
+mod avm2_events;
+mod companions;
 mod dictionary;
 #[cfg(test)]
 #[path = "swf/tests.rs"]
@@ -1324,6 +1326,7 @@ mod font_table;
 mod parser;
 mod preflight;
 mod shapes;
+mod sound;
 mod stream_sound;
 mod tags;
 #[cfg(test)]
@@ -1447,6 +1450,18 @@ fn compile_swf_document(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> Result<(Vec<u8>, FlaCompatibilityReport, usize), ExportError> {
+    compile_movie(project, options, strict, "")
+}
+
+// A generated timeline class in the parent application domain can shadow a
+// loaded movie's class. Qualify compiler-generated names for bundled children.
+// Author-supplied classes keep their public names.
+fn compile_movie(
+    project: &Project,
+    options: &SwfPublishOptions,
+    strict: bool,
+    generated_prefix: &str,
+) -> Result<(Vec<u8>, FlaCompatibilityReport, usize), ExportError> {
     if project.symbol(&project.root).is_none() {
         return Err(ExportError::MissingRootSymbol(project.root.clone()));
     }
@@ -1514,66 +1529,14 @@ fn compile_swf_document(
         }
     }
 
-    let included_source_paths = &prepared_scripts.included_source_paths;
-
-    // Emit ExportAssets (tag 56) & DoInitAction (tag 59) for AVM1
+    // AVM1 library exports, class initializers and root construction.
     if !options.profile.is_avm2() {
-        if !compiler.avm1_exports.is_empty() {
-            let payload = build_export_assets_payload(&compiler.avm1_exports);
-            compiler.root_tags.write_tag(56, &payload);
-        }
-        if !options.scriptless_mode {
-            for src in &project.sources {
-                if matches!(
-                    src.language,
-                    ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2
-                ) {
-                    let norm_src_lower = src
-                        .path
-                        .trim()
-                        .replace('\\', "/")
-                        .trim_start_matches('/')
-                        .to_ascii_lowercase();
-                    if included_source_paths.contains(&norm_src_lower) {
-                        continue;
-                    }
-                    let expanded = expand_swf_includes_with_map(
-                        &prepared_scripts.include_map,
-                        src.language,
-                        &src.path,
-                        &src.source,
-                    )
-                    .map_err(|err| {
-                        ExportError::Options(format!(
-                            "AVM1 source '{}' include failed: {err}",
-                            src.path
-                        ))
-                    })?;
-                    let actions = compile_avm1_actions(&expanded).map_err(|err| {
-                        ExportError::Options(format!(
-                            "AVM1 source '{}' failed to compile: {err}",
-                            src.path
-                        ))
-                    })?;
-                    if actions.len() > 1 {
-                        // Emit a dedicated empty DefineSprite so each external AVM1 source has
-                        // its own valid init target sprite ID.
-                        let init_sprite_id = compiler.alloc_char_id();
-                        let mut sw = SwfBitWriter::new();
-                        sw.u16(init_sprite_id);
-                        sw.u16(1);
-                        sw.write_tag(1, &[]); // ShowFrame
-                        sw.write_tag(0, &[]); // End
-                        compiler.root_tags.write_tag(39, &sw.buf);
-
-                        let mut w = SwfBitWriter::new();
-                        w.u16(init_sprite_id);
-                        w.bytes(&actions);
-                        compiler.root_tags.write_tag(59, &w.buf);
-                    }
-                }
-            }
-        }
+        let init = if options.scriptless_mode {
+            Avm1Init::default()
+        } else {
+            avm1_project_init(project, &prepared_scripts).map_err(ExportError::Options)?
+        };
+        init.emit(&mut compiler).map_err(ExportError::Options)?;
     }
 
     // Emit DefineSceneAndFrameLabelData (tag 86) for multi-scene movies
@@ -1625,6 +1588,14 @@ fn compile_swf_document(
             }
         }
 
+        // A linkage may reserve a class before the compiler generates its definition.
+        // Never bind a second character (or the document itself) to the same QName.
+        let mut reserved: HashSet<_> = compiler
+            .avm2_symbol_classes
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect();
+        reserved.extend(defined_qnames.iter().cloned());
         // Bind root timeline & document class without creating an orphan MainTimeline.
         let clean_doc_class = project
             .document_class
@@ -1653,14 +1624,16 @@ fn compile_swf_document(
                 });
             }
             compiler.avm2_symbol_classes.push((0, doc_cls.to_owned()));
-        } else if !root_as3_scripts.is_empty() {
-            let mut main_qname = "MainTimeline".to_owned();
-            if defined_qnames.contains(&main_qname) {
+        } else if !root_as3_scripts.is_empty() || avm2_events::has_events(&root_timeline) {
+            let mut main_qname = format!("{generated_prefix}MainTimeline");
+            if reserved.contains(&main_qname) {
                 let mut suffix = 1u32;
-                while defined_qnames.contains(&format!("_NeoFlashMainTimeline_{suffix}")) {
+                while reserved
+                    .contains(&format!("{generated_prefix}_NeoFlashMainTimeline_{suffix}"))
+                {
                     suffix += 1;
                 }
-                main_qname = format!("_NeoFlashMainTimeline_{suffix}");
+                main_qname = format!("{generated_prefix}_NeoFlashMainTimeline_{suffix}");
             }
             defined_qnames.insert(main_qname.clone());
             compiler.avm2_classes.push(AbcClassSpec {
@@ -1674,17 +1647,19 @@ fn compile_swf_document(
             compiler.avm2_symbol_classes.push((0, main_qname));
         }
 
+        reserved.extend(defined_qnames.iter().cloned());
         // Attach frame scripts for un-named symbols using non-colliding generated classes.
         let anon_scripts = std::mem::take(&mut compiler.avm2_anon_symbol_scripts);
         for (char_id, as3_scripts) in anon_scripts {
-            let mut tl_class_name = format!("Timeline_{char_id}");
-            if defined_qnames.contains(&tl_class_name) {
+            let mut tl_class_name = format!("{generated_prefix}Timeline_{char_id}");
+            if reserved.contains(&tl_class_name) {
                 let mut suffix = 1u32;
-                while defined_qnames.contains(&format!("Timeline_{char_id}_{suffix}")) {
+                while reserved.contains(&format!("{generated_prefix}Timeline_{char_id}_{suffix}")) {
                     suffix += 1;
                 }
-                tl_class_name = format!("Timeline_{char_id}_{suffix}");
+                tl_class_name = format!("{generated_prefix}Timeline_{char_id}_{suffix}");
             }
+            reserved.insert(tl_class_name.clone());
             defined_qnames.insert(tl_class_name.clone());
             compiler.avm2_classes.push(AbcClassSpec {
                 pkg: String::new(),
@@ -1825,8 +1800,10 @@ pub fn export_swf(
     options: &SwfExportOptions,
 ) -> Result<FlaCompatibilityReport, ExportError> {
     let dest = dest.as_ref();
+    let mut companions = companions::Companions::default();
+    let view = companions.prepare(project, options)?;
     let (bytes, mut report, bitmap_bytes) =
-        compile_swf_document(project, &options.publish, options.strict)?;
+        compile_swf_document(&view, &options.publish, options.strict)?;
     let editable_bytes = neoflash_import::verify_swf_publication(&bytes, bitmap_bytes)
         .map_err(|err| ExportError::RoundTripVerification(err.to_string()))?;
     if editable_bytes > neoflash_core::MAX_PROJECT_JSON_BYTES {
@@ -1834,7 +1811,7 @@ pub fn export_swf(
             FlaCompatibilityStatus::Approximated, "document",
             format!("The validated SWF movie can be published. Reopening the compiled vectors as editable JSON requires {editable_bytes} bytes, above the 128 MiB .nflash file limit. Keep the original editable project."));
     }
-    crate::atomic_write(dest, &bytes)?;
+    companions.publish(dest, &bytes, &mut report)?;
     Ok(report)
 }
 

@@ -98,7 +98,7 @@ pub(super) fn emit_avm2_load_ident(
     code: &mut SwfBitWriter,
     env: &Avm2LexicalEnv,
 ) {
-    if name == "this" || name == "_root" {
+    if name == "this" {
         code.u8(0xD0); // getlocal_0
     } else if let Some(&reg) = env.local_regs.get(name) {
         emit_avm2_getlocal(code, reg);
@@ -112,6 +112,10 @@ pub(super) fn emit_avm2_load_ident(
         code.u32_v(outer_idx);
         code.u8(0x6C); // getslot
         code.u32_v(slot_id);
+    } else if name == "_root" {
+        code.u8(0xD0); // getlocal_0
+        code.u8(0x66); // getproperty root, including in an object event receiver
+        code.u32_v(pool.add_qname("", "root"));
     } else {
         let mn = env.resolve_ident_multiname(pool, name);
         code.u8(0x60); // getlex
@@ -467,6 +471,7 @@ fn compile_avm2_expr_inner(
                 SwfUnaryOp::Pos => code.u8(0x75),    // convert_d
                 SwfUnaryOp::BitNot => code.u8(0x97), // bitnot
                 SwfUnaryOp::Typeof => code.u8(0x95), // typeof
+                SwfUnaryOp::Void => return Err("AS2 void operator in AVM2 script".into()),
                 SwfUnaryOp::Postfix { .. } => unreachable!("handled above"),
             }
         }
@@ -608,6 +613,7 @@ fn compile_avm2_expr_inner(
                 SwfBinaryOp::Is => code.u8(0xB3), // istypelate
                 SwfBinaryOp::As => code.u8(0x87), // astypelate
                 SwfBinaryOp::In => code.u8(0xB4), // in
+                SwfBinaryOp::Legacy(_) => return Err("legacy AS2 operator in AVM2 script".into()),
                 SwfBinaryOp::Assign(_) | SwfBinaryOp::And | SwfBinaryOp::Or => {
                     unreachable!("handled above")
                 }
@@ -672,6 +678,39 @@ fn compile_avm2_expr_inner(
         }
     }
     Ok(())
+}
+
+/// Native Graphics.drawPath takes Vector.<int> and Vector.<Number>.
+/// Restrict literal conversion to receivers with a known Flash display type,
+/// never a similarly named API supplied by the document.
+fn native_graphics_receiver(recv: &SwfExpr, env: &Avm2LexicalEnv) -> bool {
+    let (receiver, graphics_property) = match recv {
+        SwfExpr::Member(owner, prop) if prop == "graphics" => (owner.as_ref(), true),
+        _ => (recv, false),
+    };
+    let SwfExpr::Ident(name) = receiver else {
+        return false;
+    };
+    let Some(ty) = env.var_types.get(name) else {
+        return false;
+    };
+    let class = if let Some(class) = ty.strip_prefix("flash.display.") {
+        class
+    } else if env
+        .imports
+        .imported_classes
+        .get(ty)
+        .is_some_and(|pkg| pkg == "flash.display")
+    {
+        ty.as_str()
+    } else {
+        return false;
+    };
+    if graphics_property {
+        matches!(class, "Shape" | "MovieClip" | "Sprite")
+    } else {
+        class == "Graphics"
+    }
 }
 
 pub(super) fn compile_avm2_call(
@@ -751,7 +790,7 @@ pub(super) fn compile_avm2_call(
 
     let direct_fn = match callee {
         SwfExpr::Ident(name) => Some(name.as_str()),
-        SwfExpr::Member(recv, prop) if matches!(recv.as_ref(), SwfExpr::Ident(id) if id == "this" || id == "_root") => {
+        SwfExpr::Member(recv, prop) if matches!(recv.as_ref(), SwfExpr::Ident(id) if id == "this") => {
             Some(prop.as_str())
         }
         _ => None,
@@ -827,8 +866,22 @@ pub(super) fn compile_avm2_call(
 
     if let SwfExpr::Member(recv, method_name) = callee {
         compile_avm2_expr(pool, recv, code, state, env)?;
-        for a in args {
-            compile_avm2_expr(pool, a, code, state, env)?;
+        let draw_path = method_name == "drawPath" && native_graphics_receiver(recv, env);
+        for (index, a) in args.iter().enumerate() {
+            if draw_path && index < 2 && matches!(a, SwfExpr::ArrayLit(_)) {
+                code.u8(0x60); // getlex Vector
+                code.u32_v(pool.add_qname("__AS3__.vec", "Vector"));
+                code.u8(0x60);
+                code.u32_v(pool.add_qname("", if index == 0 { "int" } else { "Number" }));
+                code.u8(0x53); // applytype
+                code.u32_v(1);
+                code.u8(0x20); // pushnull receiver
+                compile_avm2_expr(pool, a, code, state, env)?;
+                code.u8(0x41); // Vector.<T>(array)
+                code.u32_v(1);
+            } else {
+                compile_avm2_expr(pool, a, code, state, env)?;
+            }
         }
         let mn = resolve_avm2_member_multiname(pool, env, method_name, false);
         code.u8(if discard_result { 0x4F } else { 0x46 }); // callpropvoid / callproperty
@@ -1891,6 +1944,7 @@ fn compile_avm2_stmt_inner(
                 env,
             )?;
         }
+        SwfStmt::With { .. } => return Err("AS2 with statement in AVM2 script".into()),
         SwfStmt::ClassDecl { .. } => {
             return Err(
                 "ActionScript 3 nested class declaration is not supported inside a method or script; move class definitions to external .as source files"

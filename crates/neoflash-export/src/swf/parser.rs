@@ -9,11 +9,13 @@ pub(super) enum SwfUnaryOp {
     Pos,
     BitNot,
     Typeof,
+    Void,
     Postfix { increment: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SwfBinaryOp {
+    Legacy(As2BinaryOp),
     // AVM1 assignment expressions return the stored value. Top-level stores
     // remain SwfStmt::Assign so they need no temporary result.
     Assign(SwfAssignOp),
@@ -42,6 +44,20 @@ pub(super) enum SwfBinaryOp {
     Is,
     As,
     In,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum As2BinaryOp {
+    Add,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Comma,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,9 +437,15 @@ pub(super) enum SwfStmt {
         name: String,
         full_name: String,
         super_name: Option<String>,
+        interfaces: Vec<String>,
+        is_interface: bool,
         ctor: Option<(Vec<String>, Vec<SwfStmt>)>,
         methods: Vec<(bool, String, Vec<String>, Vec<SwfStmt>)>,
         fields: Vec<(bool, String, Option<SwfExpr>)>,
+    },
+    With {
+        object: SwfExpr,
+        body: Vec<SwfStmt>,
     },
     Return(Option<SwfExpr>),
     DefaultXmlNamespace(SwfExpr),
@@ -489,7 +511,7 @@ pub(super) enum SwfToken {
 }
 
 pub(super) fn tokenize_swf_script(source: &str) -> Result<Vec<SwfToken>, String> {
-    tokenize_swf_script_with_spans(source).map(|(tokens, _)| tokens)
+    tokenize_swf_script_with_offsets(source).map(|(tokens, _)| tokens)
 }
 
 pub(super) type TokenizedSwfScript = (Vec<SwfToken>, Vec<(usize, usize)>);
@@ -500,7 +522,9 @@ pub(super) type ParsedFnParams = (
     Option<String>,
 );
 
-pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSwfScript, String> {
+pub(super) fn tokenize_swf_script_with_offsets(
+    source: &str,
+) -> Result<(Vec<SwfToken>, Vec<usize>), String> {
     if source.len() > 1_048_576 {
         return Err(
             "script exceeds the 1 MiB source size limit in bounded SWF compiler".to_owned(),
@@ -510,7 +534,6 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
     let len = bytes.len();
     let mut i = 0;
     let mut tokens = Vec::new();
-    let mut spans = Vec::new();
     let mut tok_starts: Vec<usize> = Vec::new();
 
     while i < len {
@@ -741,7 +764,12 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
         }
         debug_assert_eq!(tokens.len(), prev_len + 1);
     }
-    spans.reserve(tok_starts.len());
+    Ok((tokens, tok_starts))
+}
+
+pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSwfScript, String> {
+    let (tokens, tok_starts) = tokenize_swf_script_with_offsets(source)?;
+    let mut spans = Vec::with_capacity(tok_starts.len());
     let mut line = 1usize;
     let mut col = 1usize;
     let mut chars = source.char_indices().peekable();
@@ -1209,6 +1237,7 @@ pub(super) struct SwfParser {
     pub(super) function_depth: usize,
     pub(super) in_function_expression: bool,
     pub(super) allow_in: bool,
+    as2_imports: HashMap<String, String>,
 }
 
 impl SwfParser {
@@ -1231,6 +1260,7 @@ impl SwfParser {
             function_depth: 0,
             in_function_expression: false,
             allow_in: true,
+            as2_imports: HashMap::new(),
         }
     }
 
@@ -1245,6 +1275,7 @@ impl SwfParser {
             function_depth: 0,
             in_function_expression: false,
             allow_in: true,
+            as2_imports: HashMap::new(),
         }
     }
 
@@ -1330,6 +1361,11 @@ impl SwfParser {
                     match self.next() {
                         Some(SwfToken::Lt) => depth += 1,
                         Some(SwfToken::Gt) => depth -= 1,
+                        Some(SwfToken::Ge) if depth == 1 => {
+                            self.pos -= 1;
+                            self.tokens[self.pos] = SwfToken::Assign;
+                            break;
+                        }
                         Some(SwfToken::Shr) => depth = depth.saturating_sub(2),
                         Some(SwfToken::UShr) => depth = depth.saturating_sub(3),
                         Some(_) => {}
@@ -1412,7 +1448,16 @@ impl SwfParser {
                 Ok(())
             }
             SwfToken::Ident(ref kw) => match kw.as_str() {
-                "with" | "interface" => Err(format!(
+                "with" if !self.is_avm2 => {
+                    self.pos += 1;
+                    self.expect(&SwfToken::LParen)?;
+                    let object = self.parse_expr()?;
+                    self.expect(&SwfToken::RParen)?;
+                    let body = self.parse_block_or_single()?;
+                    out.push(SwfStmt::With { object, body });
+                    Ok(())
+                }
+                "with" => Err(format!(
                     "ActionScript '{kw}' is not supported by the bounded SWF compiler"
                 )),
                 "default"
@@ -1436,7 +1481,7 @@ impl SwfParser {
                     "ActionScript 'package' declaration is not allowed inside a statement block"
                         .to_owned(),
                 ),
-                "class" => {
+                "class" | "interface" => {
                     if self.is_avm2 || self.function_depth > 0 {
                         return Err(
                             "ActionScript 'class' declaration is not allowed inside a statement block"
@@ -1458,7 +1503,7 @@ impl SwfParser {
                     }
                     if matches!(
                         self.tokens.get(look),
-                        Some(SwfToken::Ident(target_kw)) if target_kw == "class"
+                        Some(SwfToken::Ident(target_kw)) if target_kw == "class" || target_kw == "interface"
                     ) {
                         self.pos = look;
                         let cls_stmt = self.parse_as2_class_decl()?;
@@ -1473,10 +1518,55 @@ impl SwfParser {
                 }
                 "import" => {
                     self.pos += 1;
-                    let _ = self.expect_ident()?;
+                    let mut path = self.expect_ident()?;
                     while self.eat(&SwfToken::Dot) {
-                        if !self.eat(&SwfToken::Star) {
-                            let _ = self.expect_ident()?;
+                        path.push('.');
+                        if self.eat(&SwfToken::Star) {
+                            path.push('*');
+                            break;
+                        }
+                        path.push_str(&self.expect_ident()?);
+                    }
+                    if !self.is_avm2
+                        && let Some((package, name)) = path.rsplit_once('.')
+                    {
+                        let imports: &[&str] = match (package, name) {
+                            ("flash.geom", "*") => &[
+                                "Point",
+                                "Rectangle",
+                                "Matrix",
+                                "ColorTransform",
+                                "Transform",
+                            ],
+                            ("flash.display", "*") => &["BitmapData"],
+                            ("flash.filters", "*") => &[
+                                "BitmapFilter",
+                                "BlurFilter",
+                                "GlowFilter",
+                                "DropShadowFilter",
+                                "BevelFilter",
+                                "GradientGlowFilter",
+                                "GradientBevelFilter",
+                                "ConvolutionFilter",
+                                "ColorMatrixFilter",
+                                "DisplacementMapFilter",
+                            ],
+                            ("flash.external", "*") => &["ExternalInterface"],
+                            ("flash.net", "*") => &["FileReference", "FileReferenceList"],
+                            ("flash.text", "*") => &["TextRenderer"],
+                            (_, "*") => &[], // custom classes also expose a short constructor
+                            _ => std::slice::from_ref(&name),
+                        };
+                        for &class in imports {
+                            if let Some(old) = self
+                                .as2_imports
+                                .insert(class.to_owned(), package.to_owned())
+                                && old != package
+                            {
+                                return Err(format!(
+                                    "ambiguous AS2 import '{class}' from '{old}' and '{package}'"
+                                ));
+                            }
                         }
                     }
                     self.consume_optional_semi();
@@ -1913,9 +2003,15 @@ impl SwfParser {
     }
 
     pub(super) fn parse_as2_class_decl(&mut self) -> Result<SwfStmt, String> {
-        self.expect(&SwfToken::Ident("class".to_owned()))?;
+        let is_interface = self.eat(&SwfToken::Ident("interface".to_owned()));
+        if !is_interface {
+            self.expect(&SwfToken::Ident("class".to_owned()))?;
+        }
         let mut full_name = self.expect_ident()?;
         while self.eat(&SwfToken::Dot) {
+            if full_name.bytes().filter(|b| *b == b'.').count() >= MAX_SWF_CHAIN_LEN {
+                return Err("AS2 package nesting exceeds the SWF class name limit".to_owned());
+            }
             let seg = self.expect_ident()?;
             full_name.push('.');
             full_name.push_str(&seg);
@@ -1924,29 +2020,29 @@ impl SwfParser {
             .rsplit_once('.')
             .map_or(full_name.as_str(), |(_, s)| s)
             .to_owned();
-        let super_name = if self.peek() == Some(&SwfToken::Ident("extends".to_owned())) {
-            self.pos += 1;
-            let mut sup = self.expect_ident()?;
-            while self.eat(&SwfToken::Dot) {
-                let seg = self.expect_ident()?;
-                sup.push('.');
-                sup.push_str(&seg);
-            }
-            Some(
-                sup.rsplit_once('.')
-                    .map_or(sup.as_str(), |(_, s)| s)
-                    .to_owned(),
-            )
+        let super_name =
+            if !is_interface && self.peek() == Some(&SwfToken::Ident("extends".to_owned())) {
+                self.pos += 1;
+                let mut sup = self.expect_ident()?;
+                while self.eat(&SwfToken::Dot) {
+                    let seg = self.expect_ident()?;
+                    sup.push('.');
+                    sup.push_str(&seg);
+                }
+                Some(sup)
+            } else {
+                None
+            };
+        let mut interfaces = Vec::new();
+        let keyword = if is_interface {
+            "extends"
         } else {
-            None
+            "implements"
         };
-        if self.peek() == Some(&SwfToken::Ident("implements".to_owned())) {
+        if self.peek() == Some(&SwfToken::Ident(keyword.to_owned())) {
             self.pos += 1;
             loop {
-                let _ = self.expect_ident()?;
-                while self.eat(&SwfToken::Dot) {
-                    let _ = self.expect_ident()?;
-                }
+                interfaces.push(parse_dotted_name(self)?);
                 if !self.eat(&SwfToken::Comma) {
                     break;
                 }
@@ -1976,17 +2072,13 @@ impl SwfParser {
             }
             if self.peek() == Some(&SwfToken::Ident("function".to_owned())) {
                 self.pos += 1;
-                if matches!(
-                    self.peek(),
-                    Some(SwfToken::Ident(acc)) if (acc == "get" || acc == "set")
-                        && matches!(self.tokens.get(self.pos + 1), Some(SwfToken::Ident(_)))
-                ) {
-                    return Err(
-                        "AS2 getter/setter methods are not supported by the bounded SWF compiler"
-                            .to_owned(),
-                    );
+                let mut fn_name = self.expect_ident()?;
+                if matches!(fn_name.as_str(), "get" | "set")
+                    && matches!(self.peek(), Some(SwfToken::Ident(_)))
+                {
+                    fn_name.push(' ');
+                    fn_name.push_str(&self.expect_ident()?);
                 }
-                let fn_name = self.expect_ident()?;
                 self.expect(&SwfToken::LParen)?;
                 let mut params = Vec::new();
                 if !self.eat(&SwfToken::RParen) {
@@ -1994,7 +2086,9 @@ impl SwfParser {
                         let pname = self.expect_ident()?;
                         self.skip_type_annotation()?;
                         if self.eat(&SwfToken::Assign) {
-                            let _ = self.parse_expr()?;
+                            return Err(format!(
+                                "AS2 class parameter '{pname}' cannot have a default initializer"
+                            ));
                         }
                         params.push(pname);
                         if self.eat(&SwfToken::Comma) {
@@ -2004,7 +2098,29 @@ impl SwfParser {
                         break;
                     }
                 }
-                self.skip_type_annotation()?;
+                let result = self.parse_optional_type_name()?;
+                if (fn_name.starts_with("get ")
+                    && (!params.is_empty()
+                        || result
+                            .as_deref()
+                            .is_some_and(|ty| ty.eq_ignore_ascii_case("void"))))
+                    || (fn_name.starts_with("set ")
+                        && (params.len() != 1
+                            || result
+                                .as_deref()
+                                .is_some_and(|ty| !ty.eq_ignore_ascii_case("void"))))
+                {
+                    return Err(format!("invalid AS2 accessor signature '{fn_name}'"));
+                }
+                if is_interface {
+                    if is_static || fn_name == short_name || self.peek() == Some(&SwfToken::LBrace)
+                    {
+                        return Err("AS2 interfaces contain instance method signatures only".into());
+                    }
+                    self.consume_optional_semi();
+                    methods.push((false, fn_name, params, Vec::new()));
+                    continue;
+                }
                 self.expect(&SwfToken::LBrace)?;
                 self.function_depth += 1;
                 let body_res = self.parse_stmt_list(true);
@@ -2012,6 +2128,9 @@ impl SwfParser {
                 let body = body_res?;
                 self.expect(&SwfToken::RBrace)?;
                 if !is_static && fn_name == short_name {
+                    if ctor.is_some() {
+                        return Err(format!("duplicate AS2 constructor for '{full_name}'"));
+                    }
                     ctor = Some((params, body));
                 } else {
                     methods.push((is_static, fn_name, params, body));
@@ -2020,6 +2139,9 @@ impl SwfParser {
                 self.peek(),
                 Some(SwfToken::Ident(k)) if k == "var" || k == "const"
             ) {
+                if is_interface {
+                    return Err("AS2 interfaces cannot declare fields".into());
+                }
                 self.pos += 1;
                 loop {
                     let fname = self.expect_ident()?;
@@ -2044,33 +2166,29 @@ impl SwfParser {
             }
         }
         self.expect(&SwfToken::RBrace)?;
-        let static_names: HashSet<String> = methods
+        let static_names: HashMap<_, _> = methods
             .iter()
             .filter(|(is_st, _, _, _)| *is_st)
-            .map(|(_, mname, _, _)| mname.clone())
+            .map(|(_, mname, _, _)| as2_property_name(mname).to_owned())
             .chain(
                 fields
                     .iter()
                     .filter(|(is_st, _, _)| *is_st)
                     .map(|(_, fname, _)| fname.clone()),
             )
+            .map(|n| (n, full_name.clone()))
             .collect();
         if !static_names.is_empty() {
             if let Some((ref cparams, ref mut cbody)) = ctor {
-                qualify_as2_intra_class_statics_in_fn(&short_name, &static_names, cparams, cbody);
+                qualify_as2_members_in_fn(&static_names, cparams, cbody);
             }
             for (_, _, mparams, mbody) in &mut methods {
-                qualify_as2_intra_class_statics_in_fn(&short_name, &static_names, mparams, mbody);
+                qualify_as2_members_in_fn(&static_names, mparams, mbody);
             }
             for (_, _, finit) in &mut fields {
                 if let Some(expr) = finit {
                     let empty_locals = HashSet::new();
-                    qualify_as2_intra_class_statics_in_expr(
-                        &short_name,
-                        &static_names,
-                        &empty_locals,
-                        expr,
-                    );
+                    qualify_as2_members_in_expr(&static_names, &empty_locals, expr);
                 }
             }
         }
@@ -2078,6 +2196,8 @@ impl SwfParser {
             name: short_name,
             full_name,
             super_name,
+            interfaces,
+            is_interface,
             ctor,
             methods,
             fields,
@@ -2262,11 +2382,18 @@ impl SwfParser {
     pub(super) fn parse_logical_or(&mut self) -> Result<SwfExpr, String> {
         let mut lhs = self.parse_logical_and()?;
         let mut chain_len = 0usize;
-        while self.eat(&SwfToken::Or) {
+        while let Some(op) = match self.peek() {
+            Some(SwfToken::Or) => Some(SwfBinaryOp::Or),
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "or" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Or))
+            }
+            _ => None,
+        } {
+            self.pos += 1;
             Self::check_chain_step(&mut chain_len)?;
             let rhs = self.parse_logical_and()?;
             lhs = SwfExpr::Binary {
-                op: SwfBinaryOp::Or,
+                op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
@@ -2277,11 +2404,18 @@ impl SwfParser {
     pub(super) fn parse_logical_and(&mut self) -> Result<SwfExpr, String> {
         let mut lhs = self.parse_bit_or()?;
         let mut chain_len = 0usize;
-        while self.eat(&SwfToken::And) {
+        while let Some(op) = match self.peek() {
+            Some(SwfToken::And) => Some(SwfBinaryOp::And),
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "and" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::And))
+            }
+            _ => None,
+        } {
+            self.pos += 1;
             Self::check_chain_step(&mut chain_len)?;
             let rhs = self.parse_bit_or()?;
             lhs = SwfExpr::Binary {
-                op: SwfBinaryOp::And,
+                op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
@@ -2342,6 +2476,12 @@ impl SwfParser {
             Some(SwfToken::Ne) => Some(SwfBinaryOp::Ne),
             Some(SwfToken::StrictEq) => Some(SwfBinaryOp::StrictEq),
             Some(SwfToken::StrictNe) => Some(SwfBinaryOp::StrictNe),
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "eq" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Eq))
+            }
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "ne" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Ne))
+            }
             _ => None,
         } {
             Self::check_chain_step(&mut chain_len)?;
@@ -2364,6 +2504,18 @@ impl SwfParser {
             Some(SwfToken::Le) => Some(SwfBinaryOp::Le),
             Some(SwfToken::Gt) => Some(SwfBinaryOp::Gt),
             Some(SwfToken::Ge) => Some(SwfBinaryOp::Ge),
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "lt" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Lt))
+            }
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "le" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Le))
+            }
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "gt" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Gt))
+            }
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "ge" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Ge))
+            }
             Some(SwfToken::Ident(kw)) if kw == "instanceof" => Some(SwfBinaryOp::InstanceOf),
             Some(SwfToken::Ident(kw)) if self.is_avm2 && kw == "is" => Some(SwfBinaryOp::Is),
             Some(SwfToken::Ident(kw)) if self.is_avm2 && kw == "as" => Some(SwfBinaryOp::As),
@@ -2414,6 +2566,9 @@ impl SwfParser {
         while let Some(op) = match self.peek() {
             Some(SwfToken::Plus) => Some(SwfBinaryOp::Add),
             Some(SwfToken::Minus) => Some(SwfBinaryOp::Sub),
+            Some(SwfToken::Ident(word)) if !self.is_avm2 && word == "add" => {
+                Some(SwfBinaryOp::Legacy(As2BinaryOp::Add))
+            }
             _ => None,
         } {
             Self::check_chain_step(&mut chain_len)?;
@@ -2450,7 +2605,13 @@ impl SwfParser {
     }
 
     pub(super) fn parse_unary(&mut self) -> Result<SwfExpr, String> {
-        if self.eat(&SwfToken::Not) {
+        if !self.is_avm2 && self.eat(&SwfToken::Ident("void".into())) {
+            return Ok(SwfExpr::Unary {
+                op: SwfUnaryOp::Void,
+                expr: Box::new(self.with_recursion_guard(Self::parse_unary)?),
+            });
+        }
+        if self.eat(&SwfToken::Not) || (!self.is_avm2 && self.eat(&SwfToken::Ident("not".into()))) {
             let expr = self.with_recursion_guard(Self::parse_unary)?;
             return Ok(SwfExpr::Unary {
                 op: SwfUnaryOp::Not,
@@ -2543,7 +2704,7 @@ impl SwfParser {
     }
 
     pub(super) fn parse_postfix(&mut self) -> Result<SwfExpr, String> {
-        let is_new = self.peek() == Some(&SwfToken::Ident("new".to_owned()));
+        let mut is_new = self.peek() == Some(&SwfToken::Ident("new".to_owned()));
         if is_new {
             self.pos += 1;
         }
@@ -2620,7 +2781,8 @@ impl SwfParser {
                         callee: Box::new(expr),
                         args,
                     };
-                    return Ok(expr);
+                    is_new = false;
+                    continue;
                 }
                 expr = SwfExpr::Call {
                     callee: Box::new(expr),
@@ -2865,7 +3027,16 @@ impl SwfParser {
                     if let Some(arrow) = self.try_parse_arrow_after_lparen()? {
                         return Ok(arrow);
                     }
-                    let e = self.parse_expr()?;
+                    let mut e = self.parse_expr()?;
+                    let mut chain = 0;
+                    while !self.is_avm2 && self.eat(&SwfToken::Comma) {
+                        Self::check_chain_step(&mut chain)?;
+                        e = SwfExpr::Binary {
+                            op: SwfBinaryOp::Legacy(As2BinaryOp::Comma),
+                            lhs: Box::new(e),
+                            rhs: Box::new(self.parse_expr()?),
+                        };
+                    }
                     self.expect(&SwfToken::RParen)?;
                     if swf_expr_exceeds_depth(&e, MAX_SWF_AST_DEPTH) {
                         return Err(format!(
@@ -2987,7 +3158,16 @@ pub(super) fn parse_swf_statements_strict(
 ) -> Result<Vec<SwfStmt>, String> {
     let (tokens, spans) = tokenize_swf_script_with_spans(source)?;
     let mut parser = SwfParser::with_spans(tokens, spans, is_avm2);
-    let stmts = parser.parse_stmt_list(false)?;
+    let mut stmts = parser.parse_stmt_list(false).map_err(|error| {
+        if error.starts_with("line ") {
+            return error;
+        }
+        let (line, col) = parser.span_at(parser.pos.min(parser.tokens.len().saturating_sub(1)));
+        format!("line {line}:{col}: {error}")
+    })?;
+    if !parser.as2_imports.is_empty() {
+        qualify_as2_members_in_fn(&parser.as2_imports, &[], &mut stmts);
+    }
     if parser.pos < parser.tokens.len() {
         return Err(format!(
             "unexpected trailing token {:?} in bounded SWF compiler",
@@ -2997,9 +3177,14 @@ pub(super) fn parse_swf_statements_strict(
     Ok(stmts)
 }
 
-fn qualify_as2_intra_class_statics_in_fn(
-    class_short: &str,
-    static_names: &HashSet<String>,
+pub(super) fn as2_property_name(name: &str) -> &str {
+    name.strip_prefix("get ")
+        .or_else(|| name.strip_prefix("set "))
+        .unwrap_or(name)
+}
+
+pub(super) fn qualify_as2_members_in_fn(
+    bindings: &HashMap<String, String>,
     params: &[String],
     body: &mut [SwfStmt],
 ) {
@@ -3007,59 +3192,61 @@ fn qualify_as2_intra_class_statics_in_fn(
     let mut funcs = Vec::new();
     collect_direct_decls_in_stmts(body, &mut vars, &mut funcs);
     let locals: HashSet<String> = params.iter().cloned().chain(vars).chain(funcs).collect();
-    qualify_as2_intra_class_statics_in_stmts(class_short, static_names, &locals, body);
+    qualify_as2_members_in_stmts(bindings, &locals, body);
 }
 
-fn qualify_as2_intra_class_statics_in_lvalue(
-    class_short: &str,
-    static_names: &HashSet<String>,
+fn qualify_as2_members_in_lvalue(
+    bindings: &HashMap<String, String>,
     locals: &HashSet<String>,
     target: &mut SwfLValue,
 ) {
     match target {
         SwfLValue::Ident(id) => {
-            if static_names.contains(id) && !locals.contains(id) {
+            if let Some(receiver) = bindings.get(id)
+                && !locals.contains(id)
+            {
                 let prop = id.clone();
-                *target = SwfLValue::Member(Box::new(SwfExpr::Ident(class_short.to_owned())), prop);
+                *target = SwfLValue::Member(Box::new(SwfExpr::Ident(receiver.clone())), prop);
             }
         }
         SwfLValue::Member(obj, _) => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, obj);
+            qualify_as2_members_in_expr(bindings, locals, obj);
         }
         SwfLValue::Index(obj, idx) => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, obj);
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, idx);
+            qualify_as2_members_in_expr(bindings, locals, obj);
+            qualify_as2_members_in_expr(bindings, locals, idx);
         }
         SwfLValue::XmlAttr { object, attr } => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, object);
+            qualify_as2_members_in_expr(bindings, locals, object);
             if let SwfXmlSelector::Computed(idx) = attr {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, idx);
+                qualify_as2_members_in_expr(bindings, locals, idx);
             }
         }
     }
 }
 
-fn qualify_as2_intra_class_statics_in_expr(
-    class_short: &str,
-    static_names: &HashSet<String>,
+pub(super) fn qualify_as2_members_in_expr(
+    bindings: &HashMap<String, String>,
     locals: &HashSet<String>,
     expr: &mut SwfExpr,
 ) {
     match expr {
         SwfExpr::Ident(id) => {
-            if static_names.contains(id) && !locals.contains(id) {
+            if let Some(receiver) = bindings.get(id)
+                && !locals.contains(id)
+            {
                 let prop = id.clone();
-                *expr = SwfExpr::Member(Box::new(SwfExpr::Ident(class_short.to_owned())), prop);
+                *expr = SwfExpr::Member(Box::new(SwfExpr::Ident(receiver.clone())), prop);
             }
         }
         SwfExpr::ArrayLit(elems) => {
             for e in elems {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, e);
+                qualify_as2_members_in_expr(bindings, locals, e);
             }
         }
         SwfExpr::ObjectLit(props) => {
             for (_, v) in props {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, v);
+                qualify_as2_members_in_expr(bindings, locals, v);
             }
         }
         SwfExpr::Function { params, body, .. } => {
@@ -3070,51 +3257,45 @@ fn qualify_as2_intra_class_statics_in_expr(
             merged_locals.extend(params.iter().cloned());
             merged_locals.extend(inner_vars);
             merged_locals.extend(inner_funcs);
-            qualify_as2_intra_class_statics_in_stmts(
-                class_short,
-                static_names,
-                &merged_locals,
-                body,
-            );
+            qualify_as2_members_in_stmts(bindings, &merged_locals, body);
         }
         SwfExpr::Member(obj, _) => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, obj);
+            qualify_as2_members_in_expr(bindings, locals, obj);
         }
         SwfExpr::Index(obj, idx)
         | SwfExpr::Binary {
             lhs: obj, rhs: idx, ..
         } => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, obj);
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, idx);
+            qualify_as2_members_in_expr(bindings, locals, obj);
+            qualify_as2_members_in_expr(bindings, locals, idx);
         }
         SwfExpr::Unary { expr: inner, .. } => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, inner);
+            qualify_as2_members_in_expr(bindings, locals, inner);
         }
         SwfExpr::Call { callee, args } | SwfExpr::New { callee, args } => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, callee);
+            qualify_as2_members_in_expr(bindings, locals, callee);
             for a in args {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, a);
+                qualify_as2_members_in_expr(bindings, locals, a);
             }
         }
         SwfExpr::Delete(lv) => {
-            qualify_as2_intra_class_statics_in_lvalue(class_short, static_names, locals, lv);
+            qualify_as2_members_in_lvalue(bindings, locals, lv);
         }
         SwfExpr::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, cond);
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, then_expr);
-            qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, else_expr);
+            qualify_as2_members_in_expr(bindings, locals, cond);
+            qualify_as2_members_in_expr(bindings, locals, then_expr);
+            qualify_as2_members_in_expr(bindings, locals, else_expr);
         }
         _ => {}
     }
 }
 
-fn qualify_as2_intra_class_statics_in_stmts(
-    class_short: &str,
-    static_names: &HashSet<String>,
+fn qualify_as2_members_in_stmts(
+    bindings: &HashMap<String, String>,
     locals: &HashSet<String>,
     stmts: &mut [SwfStmt],
 ) {
@@ -3124,47 +3305,32 @@ fn qualify_as2_intra_class_statics_in_stmts(
             | SwfStmt::Expr(e)
             | SwfStmt::Throw(e)
             | SwfStmt::Return(Some(e)) => {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, e);
+                qualify_as2_members_in_expr(bindings, locals, e);
             }
             SwfStmt::Assign { target, value, .. } => {
-                qualify_as2_intra_class_statics_in_lvalue(
-                    class_short,
-                    static_names,
-                    locals,
-                    target,
-                );
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, value);
+                qualify_as2_members_in_lvalue(bindings, locals, target);
+                qualify_as2_members_in_expr(bindings, locals, value);
             }
             SwfStmt::IncDec { target, .. } => {
-                qualify_as2_intra_class_statics_in_lvalue(
-                    class_short,
-                    static_names,
-                    locals,
-                    target,
-                );
+                qualify_as2_members_in_lvalue(bindings, locals, target);
             }
-            SwfStmt::Block(inner) => {
-                qualify_as2_intra_class_statics_in_stmts(class_short, static_names, locals, inner);
+            SwfStmt::Block(inner) | SwfStmt::EventHandler { body: inner, .. } => {
+                qualify_as2_members_in_stmts(bindings, locals, inner);
             }
             SwfStmt::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, cond);
-                qualify_as2_intra_class_statics_in_stmts(
-                    class_short,
-                    static_names,
-                    locals,
-                    then_branch,
-                );
+                qualify_as2_members_in_expr(bindings, locals, cond);
+                qualify_as2_members_in_stmts(bindings, locals, then_branch);
                 if let Some(eb) = else_branch {
-                    qualify_as2_intra_class_statics_in_stmts(class_short, static_names, locals, eb);
+                    qualify_as2_members_in_stmts(bindings, locals, eb);
                 }
             }
-            SwfStmt::While { cond, body, .. } => {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, cond);
-                qualify_as2_intra_class_statics_in_stmts(class_short, static_names, locals, body);
+            SwfStmt::While { cond, body, .. } | SwfStmt::With { object: cond, body } => {
+                qualify_as2_members_in_expr(bindings, locals, cond);
+                qualify_as2_members_in_stmts(bindings, locals, body);
             }
             SwfStmt::For {
                 init,
@@ -3173,55 +3339,38 @@ fn qualify_as2_intra_class_statics_in_stmts(
                 body,
             } => {
                 if let Some(i) = init {
-                    qualify_as2_intra_class_statics_in_stmts(
-                        class_short,
-                        static_names,
+                    qualify_as2_members_in_stmts(
+                        bindings,
                         locals,
                         std::slice::from_mut(i.as_mut()),
                     );
                 }
                 if let Some(c) = cond {
-                    qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, c);
+                    qualify_as2_members_in_expr(bindings, locals, c);
                 }
                 if let Some(u) = update {
-                    qualify_as2_intra_class_statics_in_stmts(
-                        class_short,
-                        static_names,
+                    qualify_as2_members_in_stmts(
+                        bindings,
                         locals,
                         std::slice::from_mut(u.as_mut()),
                     );
                 }
-                qualify_as2_intra_class_statics_in_stmts(class_short, static_names, locals, body);
+                qualify_as2_members_in_stmts(bindings, locals, body);
             }
             SwfStmt::ForIn { object, body, .. } => {
-                qualify_as2_intra_class_statics_in_expr(class_short, static_names, locals, object);
-                qualify_as2_intra_class_statics_in_stmts(class_short, static_names, locals, body);
+                qualify_as2_members_in_expr(bindings, locals, object);
+                qualify_as2_members_in_stmts(bindings, locals, body);
             }
             SwfStmt::Switch {
                 discriminant,
                 cases,
             } => {
-                qualify_as2_intra_class_statics_in_expr(
-                    class_short,
-                    static_names,
-                    locals,
-                    discriminant,
-                );
+                qualify_as2_members_in_expr(bindings, locals, discriminant);
                 for (c_opt, cbody) in cases {
                     if let Some(ce) = c_opt {
-                        qualify_as2_intra_class_statics_in_expr(
-                            class_short,
-                            static_names,
-                            locals,
-                            ce,
-                        );
+                        qualify_as2_members_in_expr(bindings, locals, ce);
                     }
-                    qualify_as2_intra_class_statics_in_stmts(
-                        class_short,
-                        static_names,
-                        locals,
-                        cbody,
-                    );
+                    qualify_as2_members_in_stmts(bindings, locals, cbody);
                 }
             }
             SwfStmt::Try {
@@ -3229,35 +3378,45 @@ fn qualify_as2_intra_class_statics_in_stmts(
                 catches,
                 finally_body,
             } => {
-                qualify_as2_intra_class_statics_in_stmts(
-                    class_short,
-                    static_names,
-                    locals,
-                    try_body,
-                );
+                qualify_as2_members_in_stmts(bindings, locals, try_body);
                 for (cname, _, cbody) in catches {
                     let mut c_locals = locals.clone();
                     if !cname.is_empty() {
                         c_locals.insert(cname.clone());
                     }
-                    qualify_as2_intra_class_statics_in_stmts(
-                        class_short,
-                        static_names,
-                        &c_locals,
-                        cbody,
-                    );
+                    qualify_as2_members_in_stmts(bindings, &c_locals, cbody);
                 }
                 if let Some(fbody) = finally_body {
-                    qualify_as2_intra_class_statics_in_stmts(
-                        class_short,
-                        static_names,
-                        locals,
-                        fbody,
-                    );
+                    qualify_as2_members_in_stmts(bindings, locals, fbody);
+                }
+            }
+            SwfStmt::ClassDecl {
+                super_name,
+                interfaces,
+                ctor,
+                methods,
+                fields,
+                ..
+            } => {
+                for base in super_name.iter_mut().chain(interfaces) {
+                    if let Some(pkg) = bindings.get(base) {
+                        *base = format!("{pkg}.{base}");
+                    }
+                }
+                if let Some((params, body)) = ctor {
+                    qualify_as2_members_in_fn(bindings, params, body);
+                }
+                for (_, _, params, body) in methods {
+                    qualify_as2_members_in_fn(bindings, params, body);
+                }
+                for (_, _, init) in fields {
+                    if let Some(expr) = init {
+                        qualify_as2_members_in_expr(bindings, locals, expr);
+                    }
                 }
             }
             SwfStmt::FunctionDecl { params, body, .. } => {
-                qualify_as2_intra_class_statics_in_fn(class_short, static_names, params, body);
+                qualify_as2_members_in_fn(bindings, params, body);
             }
             _ => {}
         }
