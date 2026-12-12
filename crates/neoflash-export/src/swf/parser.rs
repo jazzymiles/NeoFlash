@@ -9,10 +9,14 @@ pub(super) enum SwfUnaryOp {
     Pos,
     BitNot,
     Typeof,
+    Postfix { increment: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SwfBinaryOp {
+    // AVM1 assignment expressions return the stored value. Top-level stores
+    // remain SwfStmt::Assign so they need no temporary result.
+    Assign(SwfAssignOp),
     Add,
     Sub,
     Mul,
@@ -436,6 +440,7 @@ pub(super) enum SwfToken {
     Int(i32),
     Float(f64),
     Str(String),
+    RegExp(String, String),
     XmlLiteral {
         is_list: bool,
         pieces: Vec<SwfXmlRawPiece>,
@@ -575,7 +580,12 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
             tokens.push(SwfToken::Str(s));
             continue;
         }
-        if b.is_ascii_digit() {
+        // Keep property selectors such as E4X list.0 distinct from leading
+        // decimal points. A number can start here only in operand position.
+        let leading_fraction = b == b'.'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            && can_start_literal(&tokens);
+        if b.is_ascii_digit() || leading_fraction {
             let start = i;
             if b == b'0' && i + 1 < len && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
                 i += 2;
@@ -644,6 +654,12 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
                 i += 1;
             }
             tokens.push(SwfToken::Ident(source[start..i].to_owned()));
+            continue;
+        }
+        if b == b'/' && can_start_literal(&tokens) {
+            let (literal, end) = scan_regexp(source, i)?;
+            tokens.push(literal);
+            i = end;
             continue;
         }
         if b == b'<' && can_start_xml_literal(&tokens, source, i) {
@@ -753,8 +769,8 @@ pub(super) fn tokenize_swf_script_with_spans(source: &str) -> Result<TokenizedSw
     Ok((tokens, spans))
 }
 
-fn can_start_xml_literal(tokens: &[SwfToken], source: &str, pos: usize) -> bool {
-    let expr_start = match tokens.last() {
+fn can_start_literal(tokens: &[SwfToken]) -> bool {
+    match tokens.last() {
         None => true,
         Some(
             SwfToken::LParen
@@ -796,8 +812,48 @@ fn can_start_xml_literal(tokens: &[SwfToken], source: &str, pos: usize) -> bool 
             "return" | "throw" | "case" | "in" | "typeof" | "delete" | "new" | "else" | "do"
         ),
         _ => false,
-    };
-    if !expr_start {
+    }
+}
+
+fn scan_regexp(source: &str, start: usize) -> Result<(SwfToken, usize), String> {
+    let begin = start + 1;
+    let mut escaped = false;
+    let mut in_class = false;
+    for (offset, ch) in source[begin..].char_indices() {
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            break;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                let end = begin + offset;
+                let mut flags = String::new();
+                for flag in source[end + 1..].chars() {
+                    if !(flag.is_ascii_alphanumeric() || matches!(flag, '_' | '$')) {
+                        break;
+                    }
+                    if !"gimsx".contains(flag) || flags.contains(flag) {
+                        return Err(format!("invalid or duplicate AS3 RegExp flag '{flag}'"));
+                    }
+                    flags.push(flag);
+                }
+                let next = end + 1 + flags.len();
+                return Ok((SwfToken::RegExp(source[begin..end].to_owned(), flags), next));
+            }
+            _ => {}
+        }
+    }
+    Err("unterminated AS3 RegExp literal".to_owned())
+}
+
+fn can_start_xml_literal(tokens: &[SwfToken], source: &str, pos: usize) -> bool {
+    if !can_start_literal(tokens) {
         return false;
     }
     let after = &source[pos + 1..];
@@ -1256,6 +1312,11 @@ impl SwfParser {
 
     pub(super) fn parse_optional_type_name(&mut self) -> Result<Option<String>, String> {
         if !self.eat(&SwfToken::Colon) {
+            return Ok(None);
+        }
+        if self.is_avm2 && self.peek() == Some(&SwfToken::CompoundAssign(SwfAssignOp::MulAssign)) {
+            // In a type annotation ":*=" means wildcard followed by an initializer.
+            self.tokens[self.pos] = SwfToken::Assign;
             return Ok(None);
         }
         if self.eat(&SwfToken::Star) {
@@ -2084,7 +2145,7 @@ impl SwfParser {
                 increment: false,
             });
         }
-        let lhs = self.parse_expr()?;
+        let mut lhs = self.parse_expression(false)?;
         if let Some(op) = match self.peek() {
             Some(SwfToken::Assign) => Some(SwfAssignOp::Assign),
             Some(SwfToken::CompoundAssign(op)) => Some(*op),
@@ -2095,24 +2156,31 @@ impl SwfParser {
             let value = self.parse_expr()?;
             return Ok(SwfStmt::Assign { target, op, value });
         }
-        if self.eat(&SwfToken::PlusPlus) {
-            let target = expr_to_lvalue(lhs)?;
+        if let SwfExpr::Unary {
+            op: SwfUnaryOp::Postfix { increment },
+            expr,
+        } = &mut lhs
+        {
+            let target = expr_to_lvalue(std::mem::replace(expr.as_mut(), SwfExpr::Null))?;
             return Ok(SwfStmt::IncDec {
                 target,
-                increment: true,
+                increment: *increment,
             });
         }
-        if self.eat(&SwfToken::MinusMinus) {
-            let target = expr_to_lvalue(lhs)?;
-            return Ok(SwfStmt::IncDec {
-                target,
-                increment: false,
-            });
-        }
-        if matches!(
-            lhs,
-            SwfExpr::Call { .. } | SwfExpr::New { .. } | SwfExpr::Delete(_)
-        ) {
+        // AVM1 lookups can invoke getters. A standalone reference is an
+        // evaluated expression followed by Pop, even if its value is unused.
+        let reference_statement = !self.is_avm2
+            && matches!(
+                lhs,
+                SwfExpr::Ident(_) | SwfExpr::Member(..) | SwfExpr::Index(..)
+            )
+            && matches!(self.peek(), None | Some(SwfToken::Semi | SwfToken::RBrace));
+        if reference_statement
+            || matches!(
+                lhs,
+                SwfExpr::Call { .. } | SwfExpr::New { .. } | SwfExpr::Delete(_)
+            )
+        {
             Ok(SwfStmt::Expr(lhs))
         } else {
             Err(
@@ -2133,9 +2201,35 @@ impl SwfParser {
     }
 
     pub(super) fn parse_expr(&mut self) -> Result<SwfExpr, String> {
+        self.parse_expression(!self.is_avm2)
+    }
+
+    fn parse_expression(&mut self, allow_assignment: bool) -> Result<SwfExpr, String> {
         let is_outer_expr = self.expr_nesting == 0;
         self.expr_nesting += 1;
-        let res = self.with_recursion_guard(Self::parse_ternary);
+        let res = self.with_recursion_guard(|parser| {
+            let lhs = parser.parse_ternary()?;
+            if !allow_assignment {
+                return Ok(lhs);
+            }
+            let op = match parser.peek() {
+                Some(SwfToken::Assign) => SwfAssignOp::Assign,
+                Some(SwfToken::CompoundAssign(op)) => *op,
+                _ => return Ok(lhs),
+            };
+            if !matches!(
+                lhs,
+                SwfExpr::Ident(_) | SwfExpr::Member(..) | SwfExpr::Index(..)
+            ) {
+                return Err("invalid assignment target in AVM1 expression".to_owned());
+            }
+            parser.pos += 1;
+            Ok(SwfExpr::Binary {
+                op: SwfBinaryOp::Assign(op),
+                lhs: Box::new(lhs),
+                rhs: Box::new(parser.parse_expr()?),
+            })
+        });
         self.expr_nesting -= 1;
         let expr = res?;
         if is_outer_expr && swf_expr_exceeds_depth(&expr, MAX_SWF_AST_DEPTH) {
@@ -2155,7 +2249,7 @@ impl SwfParser {
             self.allow_in = saved_in;
             let then_expr = then_expr?;
             self.expect(&SwfToken::Colon)?;
-            let else_expr = self.with_recursion_guard(Self::parse_ternary)?;
+            let else_expr = self.parse_expr()?;
             return Ok(SwfExpr::Ternary {
                 cond: Box::new(cond),
                 then_expr: Box::new(then_expr),
@@ -2410,7 +2504,26 @@ impl SwfParser {
                 },
             });
         }
-        self.parse_postfix()
+        let operand = self.parse_postfix()?;
+        if matches!(self.peek(), Some(SwfToken::PlusPlus | SwfToken::MinusMinus))
+            && self.span_at(self.pos.saturating_sub(1)).0 == self.span_at(self.pos).0
+        {
+            if !matches!(
+                operand,
+                SwfExpr::Ident(_)
+                    | SwfExpr::Member(..)
+                    | SwfExpr::Index(..)
+                    | SwfExpr::XmlAttr { .. }
+            ) {
+                return Err("invalid postfix increment or decrement target".into());
+            }
+            let increment = self.next() == Some(SwfToken::PlusPlus);
+            return Ok(SwfExpr::Unary {
+                op: SwfUnaryOp::Postfix { increment },
+                expr: Box::new(operand),
+            });
+        }
+        Ok(operand)
     }
 
     fn parse_xml_selector(&mut self) -> Result<SwfXmlSelector, String> {
@@ -2655,6 +2768,15 @@ impl SwfParser {
             Some(SwfToken::Int(v)) => Ok(SwfExpr::Int(v)),
             Some(SwfToken::Float(v)) => Ok(SwfExpr::Float(v)),
             Some(SwfToken::Str(s)) => Ok(SwfExpr::Str(s)),
+            Some(SwfToken::RegExp(pattern, flags)) => {
+                if !self.is_avm2 {
+                    return Err("RegExp literals require ActionScript 3".to_owned());
+                }
+                Ok(SwfExpr::New {
+                    callee: Box::new(SwfExpr::Ident("RegExp".into())),
+                    args: vec![SwfExpr::Str(pattern), SwfExpr::Str(flags)],
+                })
+            }
             Some(SwfToken::XmlLiteral { is_list, pieces }) => {
                 if !self.is_avm2 {
                     return Err(

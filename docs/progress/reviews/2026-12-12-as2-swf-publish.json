@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "baseCatalogSha256": "ec781116a3e78bd7ea7d9a7333a2123e08e3b95a5becb023fa14b3ac6e5d42dc",
+  "reviews": [
+    {
+      "id": "AS2-SWF-PUBLISH-20261212",
+      "date": "2026-12-12",
+      "commit": "f91b2623e47644999114a1794d8716e85ab7875e",
+      "title": "AS2 movie loading and SWF publication",
+      "summary": "AVM1 publication encodes global movie and level requests, button handlers and independent nested clips. External children still require their own files. Native and browser preview support for code-defined controllers remains partial.",
+      "tests": [
+        "crates/neoflash-export/src/swf/tests.rs",
+        "crates/neoflash-export/src/swf/video/tests.rs",
+        "crates/neoflash-export/tests/fla_and_swf_export.rs",
+        "web/tests/load-publish-and-media.test.cjs"
+      ],
+      "entries": [
+        {
+          "catalogId": "as2:MovieClip.html#loadMovie()",
+          "status": "partial",
+          "note": "The SWF publisher preserves MovieClip targets, button-driven navigation and independently loaded SWFs. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
+        }
+      ]
+    }
+  ]
+}

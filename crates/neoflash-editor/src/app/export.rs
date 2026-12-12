@@ -976,10 +976,8 @@ impl Editor {
         } else {
             return false;
         };
-        // The current SWF writer cannot emit a proven editable font table. The
-        // editor therefore chooses its supported visual conversion explicitly;
-        // rich/input text that cannot be outlined faithfully still blocks in
-        // compatibility preflight instead of disappearing from the movie.
+        // Outline plain static labels. The SWF compiler preserves field bindings,
+        // input and styled text using native text records.
         let opts = neoflash_export::SwfPublishOptions {
             profile,
             scriptless_mode,

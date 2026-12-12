@@ -137,6 +137,43 @@ fn metadata_has_explicit_character_set(entry: &EmbeddedFontMetadata) -> bool {
     entry.ranges.iter().any(|enabled| *enabled) || !entry.extra_chars.is_empty()
 }
 
+/// Return the authored ranges for the same resource selected by
+/// resolve_project_font_bytes. No ranges means the whole face is allowed.
+pub(crate) fn embedded_face_repertoire(
+    project: &Project,
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<BTreeSet<u32>> {
+    let metadata = embedding_metadata(project);
+    let style = requested_style(bold, italic);
+    let mut selected = None;
+    for res in project.resources.iter().filter(|res| is_font_resource(res)) {
+        let entry = metadata.get(&res.id);
+        let name = entry
+            .map(|entry| entry.family.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| font_family_for_resource(res));
+        let res_style = entry
+            .map(|entry| entry.style.trim())
+            .filter(|style| !style.is_empty())
+            .unwrap_or("Regular");
+        let matches = name.eq_ignore_ascii_case(family.trim());
+        if matches && res_style.eq_ignore_ascii_case(style) {
+            selected = Some(res);
+            break;
+        }
+        if selected.is_none() && (matches || res.id.eq_ignore_ascii_case(family.trim())) {
+            selected = Some(res);
+        }
+    }
+    metadata
+        .get(&selected?.id)
+        .filter(|entry| metadata_has_explicit_character_set(entry))
+        .map(metadata_codepoints)
+}
+
 pub fn is_font_resource(resource: &ResourceUnit) -> bool {
     neoflash_core::is_font_resource_unit(resource)
 }

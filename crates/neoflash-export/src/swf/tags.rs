@@ -966,50 +966,34 @@ pub(super) fn build_define_font3_payload(
     w.buf
 }
 
-/// Build a `DefineEditText` (tag 37) payload for an `ElementKind::TextBox`.
-#[allow(clippy::too_many_arguments)]
+/// Native field layout and interaction, with HTML only for authored markup
+/// and formatting that cannot be represented by the single default style.
 pub(super) fn build_define_edit_text_payload(
     text_id: u16,
     font_id: u16,
-    use_outlines: bool,
-    text: &str,
-    width: f64,
-    height: f64,
-    format: &neoflash_core::TextFormat,
-    word_wrap: bool,
-    multiline: bool,
-    alpha: f64,
+    plan: &text::TextPlan,
 ) -> Vec<u8> {
+    let field = &plan.field;
+    let format = &field.format;
+    let (width, height) = plan.dimensions();
     let mut w = SwfBitWriter::new();
     w.u16(text_id);
-    let w_twips = (width.max(4.0) * 20.0).round() as i32;
-    let h_twips = (height.max(4.0) * 20.0).round() as i32;
+    let w_twips = (width * 20.0).round() as i32;
+    let h_twips = (height * 20.0).round() as i32;
     w.rect_twips([0, w_twips, 0, h_twips]);
 
-    let field_opts = format.field_options();
-    let read_only = field_opts
-        .as_ref()
-        .is_none_or(|o| o.field_type != neoflash_core::TextFieldType::Input);
-    let password = field_opts.as_ref().is_some_and(|o| o.display_as_password);
-    let max_len = field_opts
-        .as_ref()
-        .and_then(|o| (o.max_chars > 0).then_some(o.max_chars.min(65535) as u16));
-    let selectable = field_opts.as_ref().is_none_or(|o| o.selectable);
-    let border = field_opts
-        .as_ref()
-        .is_some_and(|o| o.border || o.background);
-    let auto_size = field_opts
-        .as_ref()
-        .is_some_and(|o| !o.auto_size.is_empty() && o.auto_size != "none");
-    let var_name = field_opts
-        .as_ref()
-        .and_then(|o| o.variable.as_deref())
-        .unwrap_or("");
+    let read_only = field.field_type != neoflash_core::TextFieldType::Input;
+    let password = field.display_as_password;
+    let max_len = (field.max_chars > 0).then_some(field.max_chars.min(65535) as u16);
+    let selectable = field.selectable;
+    let border = field.as2_viewport.border || field.as2_viewport.background;
+    let auto_size = !matches!(field.as2_viewport.auto_size.as_str(), "" | "none");
+    let var_name = field.variable.as_deref().unwrap_or("");
 
     // flags0: has_text(0x80) | word_wrap(0x40) | multiline(0x20) | password(0x10) | read_only(0x08) | has_text_color(0x04) | has_max_length(0x02) | has_font(0x01)
     let flags0: u8 = 0x80
-        | (if word_wrap { 0x40 } else { 0 })
-        | (if multiline || text.contains('\n') {
+        | (if field.word_wrap { 0x40 } else { 0 })
+        | (if field.multiline || field.text.contains('\n') {
             0x20
         } else {
             0
@@ -1019,23 +1003,24 @@ pub(super) fn build_define_edit_text_payload(
         | 0x04
         | (if max_len.is_some() { 0x02 } else { 0 })
         | 0x01;
-    // flags1: auto_size(0x40) | has_layout(0x20) | no_select(0x10) | border(0x08) | use_outlines(0x01)
+    // flags1: auto_size(0x40) | has_layout(0x20) | no_select(0x10) | border(0x08) | html(0x02) | use_outlines(0x01)
     let flags1: u8 = (if auto_size { 0x40 } else { 0 })
         | 0x20
         | (if !selectable { 0x10 } else { 0 })
         | (if border { 0x08 } else { 0 })
-        | (if use_outlines { 0x01 } else { 0 });
+        | (if plan.html { 0x02 } else { 0 })
+        | (if plan.device { 0 } else { 0x01 });
     w.u8(flags0);
     w.u8(flags1);
 
     w.u16(font_id);
-    let font_height_twips = (format.size.clamp(1.0, 1000.0) * 20.0).round() as u16;
-    w.u16(font_height_twips.max(20));
+    let font_height_twips = (format.size * 20.0).round() as u16;
+    w.u16(font_height_twips.max(1));
 
     let r = ((format.color >> 16) & 0xff) as u8;
     let g = ((format.color >> 8) & 0xff) as u8;
     let b = (format.color & 0xff) as u8;
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = field.alpha;
     w.rgba([r, g, b, a]);
 
     if let Some(ml) = max_len {
@@ -1064,6 +1049,6 @@ pub(super) fn build_define_edit_text_payload(
     w.i16(to_i16_twips(format.leading));
 
     w.c_string(var_name); // variable_name
-    w.c_string(text); // initial_text
+    w.c_string(&plan.initial_text()); // initial_text
     w.buf
 }

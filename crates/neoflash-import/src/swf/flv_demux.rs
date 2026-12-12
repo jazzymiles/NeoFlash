@@ -24,6 +24,9 @@ pub struct FlvIndexedContainer {
     pub height: u32,
     pub fps: f32,
     pub duration_ms: u32,
+    /// True if an audio tag was present, independently of the FLV header flags.
+    pub has_audio: bool,
+    complete: bool,
     frames: Vec<FlvIndexedFrame>,
     live: Mutex<Option<CachedFlvDecodeCursor>>,
 }
@@ -313,6 +316,7 @@ pub fn index_flv_container(bytes: &[u8]) -> Result<Option<FlvIndexedContainer>, 
 
     let mut pos = data_offset + 4; // skip PrevTagSize0
     let mut meta = FlvScriptMeta::default();
+    let mut has_audio = false;
     let mut stream_codec_id: Option<u8> = None;
     let mut frames = Vec::new();
 
@@ -338,6 +342,7 @@ pub fn index_flv_container(bytes: &[u8]) -> Result<Option<FlvIndexedContainer>, 
         let body = &bytes[body_start..body_end];
 
         match tag_type {
+            8 => has_audio = true,
             18 => parse_flv_on_metadata(body, &mut meta),
             9 if !body.is_empty() => {
                 let hdr = body[0];
@@ -468,6 +473,8 @@ pub fn index_flv_container(bytes: &[u8]) -> Result<Option<FlvIndexedContainer>, 
         height,
         fps,
         duration_ms,
+        has_audio,
+        complete: pos == bytes.len(),
         frames,
         live: Mutex::new(Some(CachedFlvDecodeCursor {
             last_idx: 0,
@@ -478,6 +485,17 @@ pub fn index_flv_container(bytes: &[u8]) -> Result<Option<FlvIndexedContainer>, 
 }
 
 impl FlvIndexedContainer {
+    /// Borrow the codec packet for lossless remuxing from the same buffer used
+    /// to build this index. The FLV frame header and VP6 crop byte are excluded.
+    /// Decoders may preview a truncated tail, but publishers need all packets.
+    pub fn encoded_frame<'a>(&self, bytes: &'a [u8], index: usize) -> Option<&'a [u8]> {
+        if !self.complete {
+            return None;
+        }
+        let frame = self.frames.get(index)?;
+        bytes.get(frame.payload_offset..frame.payload_offset.checked_add(frame.payload_len)?)
+    }
+
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }

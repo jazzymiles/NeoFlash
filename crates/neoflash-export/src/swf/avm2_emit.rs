@@ -439,6 +439,27 @@ fn compile_avm2_expr_inner(
             }
         }
         SwfExpr::Unary { op, expr } => {
+            if let SwfUnaryOp::Postfix { increment } = op {
+                let target = expr_to_lvalue(expr.as_ref().clone())?;
+                let previous = env.alloc_temp_reg();
+                compile_avm2_store_lvalue_with_rhs(
+                    pool,
+                    &target,
+                    code,
+                    state,
+                    env,
+                    true,
+                    |_, c, _, _| {
+                        c.u8(0x75); // convert_d before saving the previous numeric value
+                        c.u8(0x2a); // dup
+                        emit_avm2_setlocal(c, previous);
+                        c.u8(if *increment { 0x91 } else { 0x93 });
+                        Ok(())
+                    },
+                )?;
+                emit_avm2_getlocal(code, previous);
+                return Ok(());
+            }
             compile_avm2_expr(pool, expr, code, state, env)?;
             match op {
                 SwfUnaryOp::Not => code.u8(0x96),    // not
@@ -446,6 +467,7 @@ fn compile_avm2_expr_inner(
                 SwfUnaryOp::Pos => code.u8(0x75),    // convert_d
                 SwfUnaryOp::BitNot => code.u8(0x97), // bitnot
                 SwfUnaryOp::Typeof => code.u8(0x95), // typeof
+                SwfUnaryOp::Postfix { .. } => unreachable!("handled above"),
             }
         }
         SwfExpr::Delete(target) => match target.as_ref() {
@@ -511,6 +533,11 @@ fn compile_avm2_expr_inner(
             patch_avm2_s24(code, end_patch, end_pos)?;
         }
         SwfExpr::Binary { op, lhs, rhs } => {
+            if matches!(op, SwfBinaryOp::Assign(_)) {
+                return Err(
+                    "assignment expressions are not supported in the AVM2 emitter".to_owned(),
+                );
+            }
             if matches!(op, SwfBinaryOp::And | SwfBinaryOp::Or) {
                 compile_avm2_expr(pool, lhs, code, state, env)?;
                 code.u8(0x82); // coerce_a
@@ -581,7 +608,9 @@ fn compile_avm2_expr_inner(
                 SwfBinaryOp::Is => code.u8(0xB3), // istypelate
                 SwfBinaryOp::As => code.u8(0x87), // astypelate
                 SwfBinaryOp::In => code.u8(0xB4), // in
-                SwfBinaryOp::And | SwfBinaryOp::Or => unreachable!("handled above"),
+                SwfBinaryOp::Assign(_) | SwfBinaryOp::And | SwfBinaryOp::Or => {
+                    unreachable!("handled above")
+                }
             }
         }
         SwfExpr::Call { callee, args } => {
@@ -880,7 +909,11 @@ where
                         .then(|| env.imports.member_types.get(name).cloned())
                         .flatten()
                 });
-                let prop_mn = pool.add_qname("", name);
+                let prop_mn = if env.imports.private_methods.contains(name) {
+                    env.resolve_ident_multiname(pool, name)
+                } else {
+                    pool.add_qname("", name)
+                };
                 code.u8(0x5E); // findproperty
                 code.u32_v(prop_mn);
                 if read_previous {

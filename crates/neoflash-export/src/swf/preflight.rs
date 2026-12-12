@@ -348,7 +348,8 @@ pub(super) fn preflight_swf_publish_inner(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> FlaCompatibilityReport {
-    preflight_swf_publish_inner_with_prepared(project, options, strict, None)
+    let video_plan = embedded_video::VideoPlan::prepare(project);
+    preflight_swf_publish_inner_with_prepared(project, options, strict, None, &video_plan)
 }
 
 #[must_use]
@@ -357,6 +358,7 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     options: &SwfPublishOptions,
     strict: bool,
     prepared_opt: Option<&PreparedSwfProjectScripts>,
+    video_plan: &embedded_video::VideoPlan,
 ) -> FlaCompatibilityReport {
     let equivalent_fla_profile = match options.profile {
         SwfPublishProfile::FlashPlayer8Avm1 => FlaTargetProfile::LegacyFlash8,
@@ -922,9 +924,10 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
     }
 
     // 3. Inspect symbols, timelines, elements, tweens, and scripts
-    let mut font_probe = SwfOutlineFonts::default();
+    let font_issues = check_project_font3_support(project, options);
     for sym in &project.symbols {
         let sym_loc = format!("symbol:{}", sym.name);
+        video::preflight_component(project, sym, options, &mut report, &sym_loc);
         if sym.timeline.frame_count > u32::from(u16::MAX) {
             report.push(
                 "swf_timeline_frame_limit",
@@ -1320,7 +1323,25 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             .to_owned(),
                     );
                 }
-                if bake_video && kf.video.is_some() {
+                if let Some(span) = &kf.video
+                    && let Some(issue) = video_plan.errors.get(&span.resource)
+                {
+                    report.push(
+                        "swf_invalid_video_stream",
+                        FlaCompatibilityCategory::MediaAndSound,
+                        FlaCompatibilityStatus::Blocking,
+                        kf_loc.clone(),
+                        format!("Cannot embed video '{}'. {issue}", span.resource),
+                    );
+                } else if bake_video && kf.video.is_some() && video_plan.handles(layer) {
+                    report.push(
+                        "swf_video_stream",
+                        FlaCompatibilityCategory::MediaAndSound,
+                        FlaCompatibilityStatus::Exact,
+                        kf_loc.clone(),
+                        "Embedded video uses the original compressed frames and timeline-controlled playback.".to_owned(),
+                    );
+                } else if bake_video && kf.video.is_some() {
                     report.push("swf_video_bitmap_frames",FlaCompatibilityCategory::MediaAndSound,FlaCompatibilityStatus::Baked,kf_loc.clone(),
                         "Embedded video is converted to timed bitmap frames. Its unmuted soundtrack uses StartSound at the start of the span; seeking the SWF timeline cannot reposition this sound.".to_owned());
                 } else if kf.video.is_some() {
@@ -1552,104 +1573,62 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                                     );
                                     continue;
                                 }
-                                if !options.scriptless_mode && is_button_host {
-                                    if os.event != ObjectEvent::Click {
-                                        report.push(
-                                            "swf_button_event_unsupported",
-                                            FlaCompatibilityCategory::Scripts,
-                                            FlaCompatibilityStatus::Blocking,
-                                            format!("{el_loc}:script"),
-                                            format!(
-                                                "Button instance '{}' does not support {:?} object events; only Click / 'on(...)' button handlers are valid in DefineButton2.",
-                                                el.name, os.event
-                                            ),
-                                        );
-                                        continue;
-                                    }
-                                    if !options.profile.is_avm2()
-                                        && let Err(issue) =
-                                            validate_button_script_syntax(project, os)
-                                    {
-                                        report.push(
-                                            "swf_button_event_unsupported",
-                                            FlaCompatibilityCategory::Scripts,
-                                            FlaCompatibilityStatus::Blocking,
-                                            format!("{el_loc}:script"),
-                                            issue,
-                                        );
-                                        continue;
-                                    }
-                                }
-                                let compile_issue = prepared_scripts.validate_script_source(
-                                    os.script.language,
-                                    "",
-                                    &os.script.source,
-                                    false,
-                                    true,
-                                );
-                                report.push(
-                                    if !options.profile.is_avm2() && compile_issue.is_none() {
-                                        "swf_avm1_object_script"
-                                    } else if !options.profile.is_avm2() {
-                                        "swf_avm1_object_script_unsupported_syntax"
-                                    } else {
-                                        "swf_avm1_object_script_in_avm2"
-                                    },
-                                    FlaCompatibilityCategory::Scripts,
-                                    if options.scriptless_mode {
-                                        FlaCompatibilityStatus::Omitted
-                                    } else if !options.profile.is_avm2()
-                                        && compile_issue.is_none()
-                                    {
-                                        FlaCompatibilityStatus::Exact
-                                    } else {
-                                        FlaCompatibilityStatus::Blocking
-                                    },
-                                    format!("{el_loc}:script"),
-                                    compile_issue.map_or_else(
-                                        || {
-                                            "Object script compiled into AVM1 CLIPACTIONS / BUTTONCONDACTION."
+                                // Compile the placement as a unit below. A second generic
+                                // script pass would flatten handlers and duplicate failures.
+                                if options.scriptless_mode || options.profile.is_avm2() {
+                                    report.push(
+                                        "swf_avm1_object_script_in_avm2",
+                                        FlaCompatibilityCategory::Scripts,
+                                        if options.scriptless_mode {
+                                            FlaCompatibilityStatus::Omitted
+                                        } else {
+                                            FlaCompatibilityStatus::Blocking
+                                        },
+                                        format!("{el_loc}:script"),
+                                        if options.scriptless_mode {
+                                            "Object script omitted by Visuals Only.".to_owned()
+                                        } else {
+                                            "AS1/AS2 object scripts require Flash Player 8 (AVM1)."
                                                 .to_owned()
                                         },
-                                        |issue| {
-                                            format!(
-                                                "AS1/AS2 object script cannot be compiled losslessly: {issue}."
-                                            )
-                                        },
-                                    ),
-                                );
+                                    );
+                                }
                             }
                         }
                     }
                     if !options.profile.is_avm2()
                         && !options.scriptless_mode
-                        && is_button_host
-                        && let Err(issue) = encode_button2_cond_actions(project, &el.scripts)
+                        && valid_object_script_host
+                        && el.scripts.iter().any(|os| {
+                            matches!(
+                                os.script.language,
+                                ScriptLanguage::ActionScript1 | ScriptLanguage::ActionScript2
+                            )
+                        })
                     {
-                        report.push(
-                            "swf_avm1_button_action_capacity",
-                            FlaCompatibilityCategory::Scripts,
-                            FlaCompatibilityStatus::Blocking,
-                            format!("{el_loc}:script"),
-                            format!(
-                                "Button actions exceed an SWF limit or invalid event: {issue}."
+                        let outcome = if is_button_host {
+                            compile_button_actions(project, &el.scripts)
+                                .map(|_| "Button handlers compiled to BUTTONCONDACTION.")
+                                .map_err(ButtonActionError::diagnostic)
+                        } else {
+                            encode_clip_actions(project, &el.scripts)
+                                .map(|_| "MovieClip handlers compiled to CLIPACTIONS.")
+                                .map_err(|issue| ("swf_avm1_clip_action_invalid", issue))
+                        };
+                        let (code, status, message) = match outcome {
+                            Ok(message) => (
+                                "swf_avm1_object_script",
+                                FlaCompatibilityStatus::Exact,
+                                message.to_owned(),
                             ),
-                        );
-                    }
-                    if !options.profile.is_avm2()
-                        && !options.scriptless_mode
-                        && !is_button_host
-                        && !el.scripts.is_empty()
-                        && let Err(issue) = encode_clip_actions(project, &el.scripts)
-                    {
+                            Err((code, issue)) => (code, FlaCompatibilityStatus::Blocking, issue),
+                        };
                         report.push(
-                            "swf_avm1_clip_action_invalid",
+                            code,
                             FlaCompatibilityCategory::Scripts,
-                            FlaCompatibilityStatus::Blocking,
+                            status,
                             format!("{el_loc}:script"),
-                            format!(
-                                "MovieClip clip actions use an invalid event or exceed SWF limits: {issue}."
-                            ),
+                            message,
                         );
                     }
 
@@ -1701,17 +1680,16 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                     }
 
                     match &el.kind {
-                        ElementKind::Video { .. } if !bake_video => {
-                            report.push(
-                                "swf_video_unsupported",
-                                FlaCompatibilityCategory::MediaAndSound,
-                                FlaCompatibilityStatus::Blocking,
-                                el_loc,
-                                format!(
-                                    "Video element '{}' has no bundled FLV/H.264 stream and cannot be published to SWF.",
-                                    el.name
-                                ),
-                            );
+                        ElementKind::Video { width, height } if kf.video.is_none() => {
+                            if let Err(message) = video::dimensions(*width, *height) {
+                                report.push(
+                                    "swf_video_dimensions",
+                                    FlaCompatibilityCategory::MediaAndSound,
+                                    FlaCompatibilityStatus::Blocking,
+                                    el_loc,
+                                    message,
+                                );
+                            }
                         }
                         ElementKind::Instance { symbol_id, .. }
                             if project.symbol(symbol_id).is_none() =>
@@ -1792,61 +1770,14 @@ pub(super) fn preflight_swf_publish_inner_with_prepared(
                             }
                         }
                         ElementKind::TextBox { .. } | ElementKind::Text { .. } => {
-                            if !options.outline_text {
-                                if let Err(issue) =
-                                    check_element_font3_support(project, el, &mut font_probe)
-                                {
-                                    report.push(
-                                        "swf_text_requires_outlines",
-                                        FlaCompatibilityCategory::TextAndFonts,
-                                        FlaCompatibilityStatus::Blocking,
-                                        el_loc,
-                                        format!(
-                                            "Text cannot be embedded as DefineFont3: {issue}. Enable outline_text for supplementary-plane or unmapped glyphs."
-                                        ),
-                                    );
-                                } else if let ElementKind::TextBox { format, .. } = &el.kind
-                                    && let Some(fopts) = format.field_options()
-                                    && (fopts.html || !fopts.format_runs.is_empty())
-                                {
-                                    report.push(
-                                        "swf_textfield_rich_text_approximated",
-                                        FlaCompatibilityCategory::TextAndFonts,
-                                        FlaCompatibilityStatus::Approximated,
-                                        el_loc,
-                                        "DefineEditText embeds DefineFont3 vector glyph outlines and field metrics; HTML or per-run rich-text formatting is flattened."
-                                            .to_owned(),
-                                    );
-                                } else {
-                                    report.push(
-                                        "swf_font3_embedded",
-                                        FlaCompatibilityCategory::TextAndFonts,
-                                        FlaCompatibilityStatus::Exact,
-                                        el_loc,
-                                        "Text published with embedded DefineFont3 vector glyph outlines, CodeTable, and FontAdvanceTable."
-                                            .to_owned(),
-                                    );
-                                }
-                            } else if let Some(issue) = swf_text_outline_issue(el) {
-                                report.push(
-                                    "swf_text_outline_unsupported",
-                                    FlaCompatibilityCategory::TextAndFonts,
-                                    FlaCompatibilityStatus::Blocking,
-                                    el_loc,
-                                    format!(
-                                        "Text cannot be converted faithfully to static glyph outlines: {issue}. Simplify the field or keep it out of this SWF publish."
-                                    ),
-                                );
-                            } else {
-                                report.push(
-                                    "swf_text_outlined",
-                                    FlaCompatibilityCategory::TextAndFonts,
-                                    FlaCompatibilityStatus::Outlined,
-                                    el_loc,
-                                    "Text is intentionally converted to static vector glyph contours; editing, selection, binding and input behavior are not retained."
-                                        .to_owned(),
-                                );
-                            }
+                            text::preflight(
+                                el,
+                                options,
+                                strict,
+                                &font_issues,
+                                &mut report,
+                                &el_loc,
+                            );
                         }
                         _ => {}
                     }

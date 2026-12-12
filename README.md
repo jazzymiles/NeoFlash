@@ -94,6 +94,10 @@ open dist/NeoFlash.app
 
 Ordinary `./scripts/package-macos.sh` builds only the ad-hoc-signed `arm64` `dist/NeoFlash.app` (use `./scripts/verify-macos-intel.sh` for standalone `x86_64` macOS 12.0+ staging; `./scripts/package-macos.sh release --beta-release` is reserved for full release archives).
 
+## Flash movies
+
+Use **File ▸ Export ▸ Export Flash Movie (.swf)…** for a standalone SWF. Choose Flash Player 8 for AS1/AS2 or Flash Player 9/10 for AS3. The compiled movie keeps supported buttons, fields, timeline sound and video. Deploy external movies and media at the relative paths used by your scripts. **Visuals Only** omits scripts. See the [publishing limits](docs/COMPATIBILITY.md#swf-publishing).
+
 ## Examples
 
 | Category | Projects |

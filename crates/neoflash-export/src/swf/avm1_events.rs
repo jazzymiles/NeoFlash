@@ -13,8 +13,9 @@ pub(super) fn button_cond_masks(events: &[String]) -> Result<Vec<(u8, u8)>, Stri
                 .and_then(|s| s.strip_suffix('"'))
                 .ok_or_else(|| format!("Invalid button keyPress handler 'on({ev})'"))?;
             let kc = parse_clip_event_key_code(quoted)
+                .filter(|key| matches!(*key, 1..=6 | 8 | 13..=19 | 32..=126))
                 .ok_or_else(|| format!("Unsupported button keyPress key '{quoted}'"))?;
-            let b1 = (kc & 0x7F) << 1;
+            let b1 = kc << 1;
             if !key_b1s.contains(&b1) {
                 key_b1s.push(b1);
             }
@@ -46,47 +47,36 @@ pub(super) fn button_cond_masks(events: &[String]) -> Result<Vec<(u8, u8)>, Stri
     Ok(masks)
 }
 
-pub(super) fn validate_button_script_syntax(
-    project: &Project,
-    os: &ObjectScript,
-) -> Result<(), String> {
-    if os.event != ObjectEvent::Click {
-        return Err(format!(
-            "Button instance does not support {:?} object events; only Click / 'on(...)' button handlers are valid in DefineButton2",
-            os.event
-        ));
-    }
-    let expanded = expand_swf_includes(project, os.script.language, "", &os.script.source)?;
-    let stmts = parse_swf_statements_strict(&expanded, false)?;
-    for stmt in &stmts {
-        if let SwfStmt::EventHandler {
-            is_clip_event,
-            events,
-            ..
-        } = stmt
-        {
-            if *is_clip_event {
-                return Err(
-                    "Button instances only support 'on(...)' mouse handlers, not 'onClipEvent(...)'"
-                        .to_owned(),
-                );
-            }
-            let _ = button_cond_masks(events)?;
-        } else if find_event_handler_in_stmts(std::slice::from_ref(stmt)).is_some() {
-            return Err(
-                "Nested 'on(...)' / 'onClipEvent(...)' handlers are not supported inside statements"
-                    .to_owned(),
-            );
-        }
-    }
-    Ok(())
+/// Keep the reason typed so preflight cannot misreport an invalid event
+/// as an overflow, or accept a script whose event wrapper was flattened.
+pub(super) enum ButtonActionError {
+    Syntax(String),
+    Event(String),
+    Capacity(String),
 }
 
-/// Encode `BUTTONCONDACTION` records for a `DefineButton2` (tag 34).
-pub(super) fn encode_button2_cond_actions(
+impl ButtonActionError {
+    pub(super) fn diagnostic(self) -> (&'static str, String) {
+        match self {
+            Self::Syntax(reason) => ("swf_avm1_object_script_unsupported_syntax", reason),
+            Self::Event(reason) => ("swf_button_event_unsupported", reason),
+            Self::Capacity(reason) => ("swf_avm1_button_action_capacity", reason),
+        }
+    }
+}
+
+impl From<String> for ButtonActionError {
+    fn from(reason: String) -> Self {
+        Self::Syntax(reason)
+    }
+}
+
+/// Encode BUTTONCONDACTION records in source order. The imported event
+/// metadata is a default only for code outside explicit on(...) blocks.
+pub(super) fn compile_button_actions(
     project: &Project,
     scripts: &[ObjectScript],
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ButtonActionError> {
     let mut valid: Vec<(u8, u8, Vec<u8>)> = Vec::new();
     for os in scripts {
         if !matches!(
@@ -95,47 +85,49 @@ pub(super) fn encode_button2_cond_actions(
         ) {
             continue;
         }
-        if os.event != ObjectEvent::Click {
-            return Err(format!(
-                "Button instance does not support {:?} object events; only Click / 'on(...)' handlers are valid in DefineButton2",
-                os.event
-            ));
-        }
         let expanded = expand_swf_includes(project, os.script.language, "", &os.script.source)?;
         let stmts = parse_swf_statements_strict(&expanded, false)?;
-        let mut top_stmts: Vec<SwfStmt> = Vec::new();
-        for stmt in stmts {
-            if let SwfStmt::EventHandler {
+        let mut rest = stmts.as_slice();
+        while let Some(first) = rest.first() {
+            let (masks, body) = if let SwfStmt::EventHandler {
                 is_clip_event,
                 events,
                 body,
-            } = stmt
+            } = first
             {
-                if is_clip_event {
-                    return Err(
-                        "Button instances only support 'on(...)' mouse/key handlers, not 'onClipEvent(...)'"
-                            .to_owned(),
-                    );
+                if *is_clip_event {
+                    return Err(ButtonActionError::Event(
+                        "Button instances require on(...) mouse or key handlers. Use a MovieClip for onClipEvent(...).".into()
+                    ));
                 }
-                let masks = button_cond_masks(&events)?;
-                let mut h_bytes = Vec::new();
-                avm1_compile_stmt_list(&mut h_bytes, &body, false, &HashMap::new())?;
-                h_bytes.push(0x00);
-                if h_bytes.len() > 1 {
-                    for (b0, b1) in masks {
-                        valid.push((b0, b1, h_bytes.clone()));
-                    }
-                }
+                rest = &rest[1..];
+                (
+                    button_cond_masks(events).map_err(ButtonActionError::Event)?,
+                    body.as_slice(),
+                )
             } else {
-                top_stmts.push(stmt);
-            }
-        }
-        if !top_stmts.is_empty() {
-            let mut t_bytes = Vec::new();
-            avm1_compile_stmt_list(&mut t_bytes, &top_stmts, false, &HashMap::new())?;
-            t_bytes.push(0x00);
-            if t_bytes.len() > 1 {
-                valid.push((0x08, 0x00, t_bytes));
+                if os.event != ObjectEvent::Click {
+                    return Err(ButtonActionError::Event(format!(
+                        "Button instance does not support {:?} for unwrapped code. Choose Click or wrap the code in on(...).",
+                        os.event
+                    )));
+                }
+                let count = rest
+                    .iter()
+                    .take_while(|stmt| !matches!(stmt, SwfStmt::EventHandler { .. }))
+                    .count();
+                let (body, remaining) = rest.split_at(count);
+                rest = remaining;
+                (vec![(0x08, 0)], body)
+            };
+            reject_nested_handlers(body)?;
+            let mut actions = Vec::new();
+            avm1_compile_stmt_list(&mut actions, body, false, &HashMap::new())?;
+            if !actions.is_empty() {
+                actions.push(0);
+                for (b0, b1) in masks {
+                    valid.push((b0, b1, actions.clone()));
+                }
             }
         }
     }
@@ -150,11 +142,11 @@ pub(super) fn encode_button2_cond_actions(
                 .checked_add(4)
                 .and_then(|len| u16::try_from(len).ok())
                 .ok_or_else(|| {
-                    format!(
+                    ButtonActionError::Capacity(format!(
                         "AVM1 button conditional action encodes {} bytes; non-final BUTTONCONDACTION records support at most {} action bytes",
                         actions.len(),
                         usize::from(u16::MAX) - 4
-                    )
+                    ))
                 })?
         };
         out.extend_from_slice(&cond_size.to_le_bytes());
@@ -165,7 +157,22 @@ pub(super) fn encode_button2_cond_actions(
     Ok(out)
 }
 
-/// Encode `CLIPACTIONS` for a `PlaceObject2` (tag 26) or `PlaceObject3` (tag 70) in SWF 6+.
+pub(super) fn encode_button2_cond_actions(
+    project: &Project,
+    scripts: &[ObjectScript],
+) -> Result<Vec<u8>, String> {
+    compile_button_actions(project, scripts).map_err(|error| error.diagnostic().1)
+}
+
+fn reject_nested_handlers(body: &[SwfStmt]) -> Result<(), String> {
+    if find_event_handler_in_stmts(body).is_some() {
+        return Err(
+            "Object event handlers must be top-level on(...) or onClipEvent(...) blocks.".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn split_clip_event_header_items(inner: &str) -> Option<Vec<&str>> {
     let mut items = Vec::new();
     let mut start = 0usize;
@@ -348,7 +355,7 @@ pub(super) fn encode_clip_actions(
         }
         let expanded = expand_swf_includes(project, os.script.language, "", &os.script.source)?;
         if let Some((flag, key)) = parse_clip_event_header_override(&os.script.source) {
-            let actions = compile_avm1_actions_mode(&expanded, true)?;
+            let actions = compile_avm1_actions(&expanded)?;
             if actions.len() > 1 {
                 all_flags |= flag;
                 records.push((flag, key, actions));
@@ -364,6 +371,7 @@ pub(super) fn encode_clip_actions(
                 body,
             } = stmt
             {
+                reject_nested_handlers(&body)?;
                 let (flag, key) = clip_event_handler_flags(is_clip_event, &events)?;
                 let mut h_bytes = Vec::new();
                 avm1_compile_stmt_list(&mut h_bytes, &body, false, &HashMap::new())?;
@@ -377,6 +385,7 @@ pub(super) fn encode_clip_actions(
             }
         }
         if !top_stmts.is_empty() {
+            reject_nested_handlers(&top_stmts)?;
             let mut t_bytes = Vec::new();
             avm1_compile_stmt_list(&mut t_bytes, &top_stmts, false, &HashMap::new())?;
             t_bytes.push(0x00);
@@ -400,7 +409,10 @@ pub(super) fn encode_clip_actions(
     for (flag, key, actions) in records {
         w.u32(flag);
         let record_size = actions.len() + usize::from(key.is_some());
-        w.u32(record_size as u32);
+        w.u32(
+            u32::try_from(record_size)
+                .map_err(|_| "CLIPACTIONRECORD exceeds the UI32 payload limit")?,
+        );
         if let Some(k) = key {
             w.u8(k);
         }

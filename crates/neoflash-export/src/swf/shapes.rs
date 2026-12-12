@@ -544,6 +544,23 @@ pub(super) fn write_shape_edges_records(
     num_line_bits: usize,
     morph_peers: Option<&[SwfEdge]>,
 ) {
+    write_edges(w, edges, num_fill_bits, num_line_bits, morph_peers, false);
+}
+
+/// SWF 10, Fonts and Text: glyph SHAPE records select FillStyle0 = 1.
+/// Ordinary shape contours here select FillStyle1.
+pub(super) fn write_glyph_edges_records(w: &mut SwfBitWriter, edges: &[SwfEdge]) {
+    write_edges(w, edges, 1, 0, None, true);
+}
+
+fn write_edges(
+    w: &mut SwfBitWriter,
+    edges: &[SwfEdge],
+    num_fill_bits: usize,
+    num_line_bits: usize,
+    morph_peers: Option<&[SwfEdge]>,
+    glyph: bool,
+) {
     w.align();
     w.ub(4, num_fill_bits as u32);
     w.ub(4, num_line_bits as u32);
@@ -564,8 +581,8 @@ pub(super) fn write_shape_edges_records(
             w.bit(false); // StyleChangeRecord
             w.bit(false); // state_new_styles = 0
             w.bit(need_ls);
-            w.bit(need_f1);
-            w.bit(false); // state_fill_style0 = 0
+            w.bit(need_f1 && !glyph); // state_fill_style1
+            w.bit(need_f1 && glyph); // state_fill_style0
             w.bit(need_move);
 
             if need_move {

@@ -53,14 +53,6 @@ pub(crate) fn bakeable(project: &Project, layer: &Layer) -> bool {
         })
 }
 
-pub(crate) fn has_layers(project: &Project) -> bool {
-    project
-        .symbols
-        .iter()
-        .flat_map(|s| &s.timeline.layers)
-        .any(|l| bakeable(project, l))
-}
-
 pub(crate) fn used_resources(project: &Project) -> BTreeSet<&str> {
     project
         .symbols
@@ -505,7 +497,22 @@ pub(crate) fn prepare(
     project: &mut Project,
     xfl_report: Option<&mut crate::FlaCompatibilityReport>,
 ) -> Result<usize, ExportError> {
-    if !has_layers(project) {
+    prepare_except(project, xfl_report, |_| false)
+}
+
+/// Retain spans the output format can encode directly, including their source
+/// resources. Only the remaining spans consume the bitmap conversion budget.
+pub(crate) fn prepare_except(
+    project: &mut Project,
+    xfl_report: Option<&mut crate::FlaCompatibilityReport>,
+    keep: impl Fn(&Layer) -> bool,
+) -> Result<usize, ExportError> {
+    if !project
+        .symbols
+        .iter()
+        .flat_map(|s| &s.timeline.layers)
+        .any(|l| !keep(l) && bakeable(project, l))
+    {
         return Ok(0);
     }
     let input = project.clone();
@@ -528,7 +535,17 @@ pub(crate) fn prepare(
     {
         prefix.push('_');
     }
-    let media = used_resources(&input);
+    let mut media = used_resources(&input);
+    for layer in input
+        .symbols
+        .iter()
+        .flat_map(|s| &s.timeline.layers)
+        .filter(|l| keep(l))
+    {
+        for span in layer.keyframes.iter().filter_map(|k| k.video.as_ref()) {
+            media.remove(span.resource.as_str());
+        }
+    }
     let bytes = input
         .resources
         .iter()
@@ -554,7 +571,7 @@ pub(crate) fn prepare(
             .iter()
             .zip(&mut derived.timeline.layers)
         {
-            if !bakeable(&input, source) {
+            if keep(source) || !bakeable(&input, source) {
                 continue;
             }
             let (art, sound) = footage.layer(source, original.timeline.frame_count, total)?;

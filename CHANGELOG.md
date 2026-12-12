@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- SWF export keeps button events, independent nested MovieClips, formatted and editable fields, and compatible compressed FLV video. AS2 movies can attach an external stream to a Video instance. Standard FLVPlayback shells have single-stream playback and progress support.
+- SWF scripts support more AS1/AS2 expressions, global movie loading, AS3 regular expressions, property accessors and references to named timeline instances. Invalid button handlers produce one diagnostic at the affected placement.
+
 - HTML5 playback and Test Movie avoid full-screen copies for invisible vector artwork and opaque masks covering the canvas. Large clipped animations also spend less time uploading bitmaps and blurring transparent margins on high-resolution displays.
 
 - NF 3.1 gives Spray, Ink Bottle, Bind, Razor and Asset Warp distinct silhouettes. Document and New File now have separate icons, as do even spacing and applying a fixed gap. Cursor details stay visible over light and dark artwork.

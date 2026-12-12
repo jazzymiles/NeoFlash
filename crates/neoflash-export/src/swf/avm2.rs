@@ -782,6 +782,47 @@ fn parse_as3_param_list(parser: &mut SwfParser) -> Result<(Vec<String>, AbcMetho
     ))
 }
 
+// Keep accessor keys distinct through inheritance and interface validation.
+// Only the property name goes into the ABC multiname. A regular method named
+// "get" or "set" is followed immediately by its parameter list.
+pub(super) fn abc_method_trait(key: &str) -> (&str, u8) {
+    if let Some(name) = key.strip_prefix("get ") {
+        (name, 0x02) // Trait_Getter
+    } else if let Some(name) = key.strip_prefix("set ") {
+        (name, 0x03) // Trait_Setter
+    } else {
+        (key, 0x01) // Trait_Method
+    }
+}
+
+fn parse_as3_method_signature(
+    parser: &mut SwfParser,
+) -> Result<(String, Vec<String>, AbcMethodMeta), String> {
+    let mut name = parser.expect_ident()?;
+    if matches!(name.as_str(), "get" | "set") && matches!(parser.peek(), Some(SwfToken::Ident(_))) {
+        name.push(' ');
+        name.push_str(&parser.expect_ident()?);
+    }
+    let (params, meta) = parse_as3_param_list(parser)?;
+    match abc_method_trait(&name).1 {
+        0x02 if meta.max_arity != Some(0) || meta.return_type.as_deref() == Some("void") => {
+            return Err(format!(
+                "AS3 '{name}' must take no arguments and return a value"
+            ));
+        }
+        0x03 if meta.min_arity != 1
+            || meta.max_arity != Some(1)
+            || meta.return_type.as_deref().is_some_and(|ty| ty != "void") =>
+        {
+            return Err(format!(
+                "AS3 '{name}' must take one required argument and return void"
+            ));
+        }
+        _ => {}
+    }
+    Ok((name, params, meta))
+}
+
 pub(super) fn parse_as3_source_to_spec_strict(
     source: &str,
     fallback_qname: &str,
@@ -932,8 +973,7 @@ pub(super) fn parse_as3_source_to_spec_strict(
                     "ActionScript 3 interface '{iface_name}' may only declare method signatures"
                 ));
             }
-            let fn_name = parser.expect_ident()?;
-            let (params, parsed_meta) = parse_as3_param_list(&mut parser)?;
+            let (fn_name, params, parsed_meta) = parse_as3_method_signature(&mut parser)?;
             if parser.peek() == Some(&SwfToken::LBrace) {
                 return Err(format!(
                     "ActionScript 3 interface method '{iface_name}.{fn_name}' cannot have an implementation body"
@@ -1048,8 +1088,7 @@ pub(super) fn parse_as3_source_to_spec_strict(
         }
         if parser.peek() == Some(&SwfToken::Ident("function".to_owned())) {
             parser.pos += 1;
-            let fn_name = parser.expect_ident()?;
-            let (params, mut parsed_meta) = parse_as3_param_list(&mut parser)?;
+            let (fn_name, params, mut parsed_meta) = parse_as3_method_signature(&mut parser)?;
             parsed_meta.is_private = is_private;
             parsed_meta.is_override = is_override;
             parser.expect(&SwfToken::LBrace)?;
@@ -2947,7 +2986,7 @@ fn validate_avm2_spec_against_graph(
         .method_meta
         .iter()
         .filter(|(_, m)| m.is_private)
-        .map(|(n, _)| n.clone())
+        .map(|(n, _)| abc_method_trait(n).0.to_owned())
         .collect();
     let private_ns_name = if spec.pkg.is_empty() {
         spec.class_name.clone()
@@ -3381,4 +3420,58 @@ pub(super) fn compute_avm2_method_metrics(
         max_local.saturating_add(1).max(1),
         max_scope.max(1) as u32,
     )
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    #[test]
+    fn regexp_tokenization_preserves_escapes_classes_division_and_diagnostics() {
+        assert_eq!(
+            tokenize_swf_script(r"/a\/b[\d/]+/ig").unwrap(),
+            [SwfToken::RegExp(r"a\/b[\d/]+".into(), "ig".into())]
+        );
+        let body =
+            r"var token:*= /x/i; var half:Number = 8/2; half /= 2; half *= .5; return half++;";
+        assert!(parse_swf_statements_strict(body, true).is_ok());
+        assert!(parse_swf_statements_strict("var token = /abc/;", false).is_err());
+        for bad in [
+            "var r=/a/z;",
+            "var r=/a/gg;",
+            "var r=/[a/;",
+            "var r=/a\nb/;",
+            "return 7++;",
+        ] {
+            assert!(parse_swf_statements_strict(bad, true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn as3_accessor_arity_and_results_are_checked_before_emission() {
+        let parse = |method| {
+            parse_as3_source_to_spec_strict(
+                &format!("package app {{ public interface Item {{ function {method}; }} }}"),
+                "app.Item",
+                true,
+            )
+        };
+        for valid in [
+            "get value():int",
+            "set value(n:int):void",
+            "get(n:int):int",
+            "set():void",
+        ] {
+            assert!(parse(valid).is_ok(), "{valid}");
+        }
+        for bad in [
+            "get value(n:int):int",
+            "get value():void",
+            "set value():void",
+            "set value(n:int=0):void",
+            "set value(n:int):int",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 }

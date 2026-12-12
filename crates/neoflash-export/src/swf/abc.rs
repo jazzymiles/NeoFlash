@@ -218,8 +218,39 @@ pub(super) fn is_avm2_inherited_builtin_member(name: &str) -> bool {
     )
 }
 
-pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, ExportError> {
-    let mut ordered_classes = order_and_resolve_abc_classes(classes);
+fn timeline_instance_names(
+    compiler: &SwfDictionaryCompiler<'_>,
+    root: &Timeline,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut timelines = BTreeMap::from([(0, root)]);
+    for symbol in &compiler.project.symbols {
+        if let Some(&id) = compiler.symbol_char_ids.get(&symbol.id) {
+            timelines.insert(id, &symbol.timeline);
+        }
+    }
+    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
+    for (id, name) in &compiler.avm2_symbol_classes {
+        if let Some(timeline) = timelines.get(id) {
+            result.entry(name.clone()).or_default().extend(
+                timeline
+                    .layers
+                    .iter()
+                    .flat_map(|layer| &layer.keyframes)
+                    .flat_map(|frame| &frame.elements)
+                    .filter(|item| !item.name.is_empty())
+                    .map(|item| item.name.clone()),
+            );
+        }
+    }
+    result
+}
+
+pub(super) fn build_abc_bytes(
+    compiler: &SwfDictionaryCompiler<'_>,
+    root: &Timeline,
+) -> Result<Vec<u8>, ExportError> {
+    let timeline_names = timeline_instance_names(compiler, root);
+    let mut ordered_classes = order_and_resolve_abc_classes(&compiler.avm2_classes);
     let const_table = build_abc_const_table(&ordered_classes);
     let static_field_types = collect_static_field_types(&ordered_classes);
     let known_snapshot = ordered_classes.clone();
@@ -244,9 +275,9 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
         cinit_method: u32,
         iinit_method: u32,
         instance_slots: Vec<(u32, u32)>,
-        trait_methods: Vec<(u32, u32, bool)>,
+        trait_methods: Vec<(u32, u32, u8)>,
         static_slots: Vec<(u32, u32)>,
-        static_methods: Vec<(u32, u32)>,
+        static_methods: Vec<(u32, u32, u8)>,
     }
 
     let mut state = Avm2CompilerState::default();
@@ -281,7 +312,8 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             };
             let mut trait_methods = Vec::with_capacity(cls.interface_methods.len());
             for (m_name, m_params, m_meta) in &cls.interface_methods {
-                let fn_mn = pool.add_ns_qname(0x08, &iface_ns_name, m_name);
+                let (property, kind) = abc_method_trait(m_name);
+                let fn_mn = pool.add_ns_qname(0x08, &iface_ns_name, property);
                 let param_name_indices: Vec<u32> =
                     m_params.iter().map(|p| pool.add_string(p)).collect();
                 let m_opts: Vec<(u32, u8)> = m_meta
@@ -297,7 +329,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                     m_opts,
                     m_meta.rest_param.clone(),
                 );
-                trait_methods.push((fn_mn, m_idx, false));
+                trait_methods.push((fn_mn, m_idx, kind));
             }
             compiled_classes.push(CompiledClass {
                 is_interface: true,
@@ -328,7 +360,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             .method_meta
             .iter()
             .filter(|(_, m)| m.is_private)
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| abc_method_trait(n).0.to_owned())
             .collect();
         let private_ns_name = if cls.pkg.is_empty() {
             cls.class_name.clone()
@@ -408,7 +440,8 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
 
         let mut static_methods = Vec::with_capacity(cls.static_methods.len());
         for (sm_name, sm_params, sm_stmts) in &cls.static_methods {
-            let fn_mn = pool.add_qname("", sm_name);
+            let (property, kind) = abc_method_trait(sm_name);
+            let fn_mn = pool.add_qname("", property);
             let param_name_indices: Vec<u32> =
                 sm_params.iter().map(|p| pool.add_string(p)).collect();
             let sm_meta = cls
@@ -448,7 +481,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                     cls.class_name, sm_name
                 ))
             })?;
-            static_methods.push((fn_mn, sm_idx));
+            static_methods.push((fn_mn, sm_idx, kind));
         }
 
         // 2. Instance slots & methods (frame scripts + extra methods)
@@ -462,9 +495,17 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             .instance_fields
             .iter()
             .map(|(n, _, _)| n.clone())
-            .chain(cls.extra_methods.iter().map(|(n, _, _)| n.clone()))
+            .chain(
+                cls.extra_methods
+                    .iter()
+                    .map(|(n, _, _)| abc_method_trait(n).0.to_owned()),
+            )
             .chain(cls.static_fields.iter().map(|(n, _, _)| n.clone()))
-            .chain(cls.static_methods.iter().map(|(n, _, _)| n.clone()))
+            .chain(
+                cls.static_methods
+                    .iter()
+                    .map(|(n, _, _)| abc_method_trait(n).0.to_owned()),
+            )
             .chain(
                 cls.frame_scripts
                     .iter()
@@ -481,7 +522,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 }
                 for (n, _, _) in &anc.extra_methods {
                     if !anc.method_meta.get(n).is_some_and(|m| m.is_private) {
-                        reserved_instance_names.insert(n.clone());
+                        reserved_instance_names.insert(abc_method_trait(n).0.to_owned());
                         ancestor_method_names.insert(n.clone());
                     }
                 }
@@ -540,6 +581,31 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
                 }
             }
             parsed_frame_scripts.push((*frame_idx, script_src.as_str(), stmts));
+        }
+
+        // AVM2 getlex skips dynamic properties of ordinary scope objects.
+        // Expose bare references to named timeline children through slots
+        // that the player fills on placement. An initializer would erase them.
+        if let Some(names) = timeline_names
+            .get(&spec_qname(cls))
+            .filter(|n| !n.is_empty())
+        {
+            let mut used = HashSet::new();
+            collect_free_vars_of_function(None, &cls.ctor_params, &cls.ctor_statements, &mut used);
+            for (_, params, body) in &cls.extra_methods {
+                collect_free_vars_of_function(None, params, body, &mut used);
+            }
+            for (_, _, body) in &parsed_frame_scripts {
+                collect_free_vars_of_function(None, &[], body, &mut used);
+            }
+            for name in names {
+                if used.contains(name)
+                    && !is_avm2_inherited_builtin_member(name)
+                    && reserved_instance_names.insert(name.clone())
+                {
+                    hoisted_frame_slots.push((name.clone(), None));
+                }
+            }
         }
 
         let mut instance_slots: Vec<(u32, u32)> = cls
@@ -601,16 +667,17 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             })?;
 
             let is_override = ancestor_method_names.contains(&fn_name);
-            trait_methods.push((fn_mn, m_idx, is_override));
+            trait_methods.push((fn_mn, m_idx, if is_override { 0x21 } else { 0x01 }));
             frame_bindings.push((frame_idx, fn_mn));
         }
 
         for (m_name, m_params, m_stmts) in &cls.extra_methods {
             let meta = cls.method_meta.get(m_name).cloned().unwrap_or_default();
+            let (property, kind) = abc_method_trait(m_name);
             let fn_mn = if meta.is_private {
-                pool.add_ns_qname(0x05, &class_imports.private_ns_name, m_name)
+                pool.add_ns_qname(0x05, &class_imports.private_ns_name, property)
             } else {
-                pool.add_qname("", m_name)
+                pool.add_qname("", property)
             };
             let param_name_indices: Vec<u32> =
                 m_params.iter().map(|p| pool.add_string(p)).collect();
@@ -649,7 +716,7 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             })?;
             let is_override =
                 !meta.is_private && (meta.is_override || ancestor_method_names.contains(m_name));
-            trait_methods.push((fn_mn, m_idx, is_override));
+            trait_methods.push((fn_mn, m_idx, kind | if is_override { 0x20 } else { 0 }));
         }
 
         // 3. iinit (constructor)
@@ -910,9 +977,9 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             w.u32_v(type_mn);
             w.u32_v(0); // vindex = 0
         }
-        for &(m_mn, m_idx, is_override) in &cls.trait_methods {
+        for &(m_mn, m_idx, kind) in &cls.trait_methods {
             w.u32_v(m_mn);
-            w.u8(if is_override { 0x21 } else { 0x01 }); // TRAIT_Override (0x20) | Trait_Method (0x01)
+            w.u8(kind); // Trait_Method, Trait_Getter or Trait_Setter, with optional Override
             w.u32_v(0); // disp_id = 0
             w.u32_v(m_idx);
         }
@@ -929,9 +996,9 @@ pub(super) fn build_abc_bytes(classes: &[AbcClassSpec]) -> Result<Vec<u8>, Expor
             w.u32_v(type_mn);
             w.u32_v(0); // vindex = 0
         }
-        for &(m_mn, m_idx) in &cls.static_methods {
+        for &(m_mn, m_idx, kind) in &cls.static_methods {
             w.u32_v(m_mn);
-            w.u8(0x01); // Trait_Method
+            w.u8(kind);
             w.u32_v(0); // disp_id = 0
             w.u32_v(m_idx);
         }

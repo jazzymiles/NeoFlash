@@ -2516,11 +2516,21 @@ fn t293_as2_swf_matrix_masks_sounds_buttons_gradients_includes_and_fail_closed()
     );
 
     // Fail-closed negative checks for AVM1 SWF:
-    // 1. ObjectEvent::Load on Button instance must block.
+    // Legacy containers supply Load as the default even for complete on(...)
+    // handlers. Their explicit release action must compile identically to Click.
     let mut bad_btn_event = proj.clone();
     bad_btn_event.symbol_mut(&root_id).unwrap().timeline.layers[2].keyframes[0].elements[0]
         .scripts[0]
         .event = ObjectEvent::Load;
+    assert_eq!(
+        publish_swf_bytes(&bad_btn_event, &avm1_opts).unwrap().0,
+        publish_swf_bytes(&proj, &avm1_opts).unwrap().0,
+    );
+    // 1. An actual, unwrapped Load action on a Button must still block.
+    bad_btn_event.symbol_mut(&root_id).unwrap().timeline.layers[2].keyframes[0].elements[0]
+        .scripts[0]
+        .script
+        .source = "trace('bad');".into();
     assert!(!preflight_swf_publish(&bad_btn_event, &avm1_opts).can_proceed());
     assert!(publish_swf_bytes(&bad_btn_event, &avm1_opts).is_err());
 

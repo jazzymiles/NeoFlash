@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogSha256": "ec781116a3e78bd7ea7d9a7333a2123e08e3b95a5becb023fa14b3ac6e5d42dc",
+  "catalogSha256": "30f88560f612fde01e92be946eaa2e610c306c91c183134c005ec2f125b2215f",
   "metadata": {
     "auditId": "neoflash-as-2026-10-27-f05cd2e",
     "auditedAt": "2026-10-26T23:21:26.344721+00:00",
@@ -40628,6 +40628,53 @@
             "evidenceKind": "test_backed_review"
           }
         ]
+      },
+      {
+        "id": "AS2-MOVIE-LOADING-20261212",
+        "title": "AS2 loaded movies, pointer callbacks and sound ownership",
+        "reason": "Tests exercise nested publication cleanup, transparent hit areas, untargeted Sound.stop(), and legacy string inequality. Imported SWFs with code-defined controllers can load without running their complete navigation logic.",
+        "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
+        "evidence": [
+          {
+            "path": "web/tests/load-publish-and-media.test.cjs",
+            "sha256": "a218da64c14bea70d88102314a9d2f9296e32c304c43fdb40d349d0aea154354"
+          },
+          {
+            "path": "web/tests/swf-loader.test.cjs",
+            "sha256": "41a8e7fb58afb1d88935a04b34684853154f4e98004b7ac7b393e6feb07e7671"
+          },
+          {
+            "path": "crates/neoflash-web/src/swf_loader/tests.rs",
+            "sha256": "b61a089883f4fc6c9016a75bb314ba9785bda02cedc899aeb8b45c307164696b"
+          },
+          {
+            "path": "web/tests/as2-timeline.test.cjs",
+            "sha256": "dea6cec829fbdd9b6572b041926bfa7c54c04a7871bf2bfba7449e0276c86de1"
+          },
+          {
+            "path": "web/tests/display-hit.test.cjs",
+            "sha256": "96afb4a3206d8b64eb3d7737717513ac0781627a423e6cab9fbe4341d1118cc5"
+          },
+          {
+            "path": "crates/neoflash-script/tests/legacy-import.mjs",
+            "sha256": "694ef7b570739641f73fa58f369bea2034017ee99d9fcd776db1d87c317f843c"
+          }
+        ],
+        "reviewedEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "partial",
+            "scopeNote": "Loads supported SWFs and published projects. Some AVM1 class initializers and prototype methods still need a converted publication for child layout and navigation."
+          }
+        ],
+        "previousEntries": [
+          {
+            "catalogId": "as2:MovieClip.html#loadMovie()",
+            "status": "implemented_subset",
+            "ruleId": "AS2-WAVE6-GENUINE-CONFORMANCE-20261102",
+            "evidenceKind": "test_backed_review"
+          }
+        ]
       }
     ],
     "normalizedReviewInputs": [
@@ -41171,6 +41218,14 @@
         "reviewIds": [
           "AS2-MOVIE-LOADING-20261212"
         ]
+      },
+      {
+        "path": "docs/progress/reviews/2026-12-12-as2-swf-publish.json",
+        "sha256": "84d8f47b3549c775d534e212a94c191b38b59ba723806e6cb118880967c4db64",
+        "baseCatalogSha256": "ec781116a3e78bd7ea7d9a7333a2123e08e3b95a5becb023fa14b3ac6e5d42dc",
+        "reviewIds": [
+          "AS2-SWF-PUBLISH-20261212"
+        ]
       }
     ],
     "statusReviews": [
@@ -41691,6 +41746,13 @@
         "changes": {
           "partial": 1
         }
+      },
+      {
+        "id": "AS2-SWF-PUBLISH-20261212",
+        "date": "2026-12-12",
+        "commit": "f91b2623e47644999114a1794d8716e85ab7875e",
+        "path": "docs/progress/reviews/2026-12-12-as2-swf-publish.json",
+        "changes": {}
       }
     ]
   },
@@ -183730,48 +183792,40 @@
       ]
     },
     {
-      "id": "AS2-MOVIE-LOADING-20261212",
-      "title": "AS2 loaded movies, pointer callbacks and sound ownership",
-      "reason": "Tests exercise nested publication cleanup, transparent hit areas, untargeted Sound.stop(), and legacy string inequality. Imported SWFs with code-defined controllers can load without running their complete navigation logic.",
+      "id": "AS2-SWF-PUBLISH-20261212",
+      "title": "AS2 movie loading and SWF publication",
+      "reason": "AVM1 publication encodes global movie and level requests, button handlers and independent nested clips. External children still require their own files. Native and browser preview support for code-defined controllers remains partial.",
       "limitations": "Partial entries name their missing behavior; working entries are covered by the listed tests. Not an original Flash differential result.",
       "evidence": [
         {
+          "path": "crates/neoflash-export/src/swf/tests.rs",
+          "sha256": "49b78fa4075388fd62cb5174530dd73c4662fe25158b9f9b5533d583aa11856b"
+        },
+        {
+          "path": "crates/neoflash-export/src/swf/video/tests.rs",
+          "sha256": "31eeceb21d35b365f2d3cfd4e6858983dbfaee76bf0eb5abff88efc7b8b0c0ef"
+        },
+        {
+          "path": "crates/neoflash-export/tests/fla_and_swf_export.rs",
+          "sha256": "7d4c0d8fcdc88678b5edb51a24b74c040e0a275df4172750c7940343c3eeab28"
+        },
+        {
           "path": "web/tests/load-publish-and-media.test.cjs",
-          "sha256": "a218da64c14bea70d88102314a9d2f9296e32c304c43fdb40d349d0aea154354"
-        },
-        {
-          "path": "web/tests/swf-loader.test.cjs",
-          "sha256": "41a8e7fb58afb1d88935a04b34684853154f4e98004b7ac7b393e6feb07e7671"
-        },
-        {
-          "path": "crates/neoflash-web/src/swf_loader/tests.rs",
-          "sha256": "b61a089883f4fc6c9016a75bb314ba9785bda02cedc899aeb8b45c307164696b"
-        },
-        {
-          "path": "web/tests/as2-timeline.test.cjs",
-          "sha256": "dea6cec829fbdd9b6572b041926bfa7c54c04a7871bf2bfba7449e0276c86de1"
-        },
-        {
-          "path": "web/tests/display-hit.test.cjs",
-          "sha256": "96afb4a3206d8b64eb3d7737717513ac0781627a423e6cab9fbe4341d1118cc5"
-        },
-        {
-          "path": "crates/neoflash-script/tests/legacy-import.mjs",
-          "sha256": "694ef7b570739641f73fa58f369bea2034017ee99d9fcd776db1d87c317f843c"
+          "sha256": "6d35419c09d93174f9a540164bbacdd97fe6dd16f602648d29f6a356343a7504"
         }
       ],
       "reviewedEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
           "status": "partial",
-          "scopeNote": "Loads supported SWFs and published projects. Some AVM1 class initializers and prototype methods still need a converted publication for child layout and navigation."
+          "scopeNote": "The SWF publisher preserves MovieClip targets, button-driven navigation and independently loaded SWFs. Some AVM1 class initializers and prototype methods still need a converted publication in HTML5 preview."
         }
       ],
       "previousEntries": [
         {
           "catalogId": "as2:MovieClip.html#loadMovie()",
-          "status": "implemented_subset",
-          "ruleId": "AS2-WAVE6-GENUINE-CONFORMANCE-20261102",
+          "status": "partial",
+          "ruleId": "AS2-MOVIE-LOADING-20261212",
           "evidenceKind": "test_backed_review"
         }
       ]

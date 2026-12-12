@@ -14,8 +14,7 @@ pub(super) struct SwfDictionaryCompiler<'a> {
     pub(super) sound_ids: BTreeMap<String, u16>,
     pub(super) sound_durations_44: BTreeMap<String, u64>,
     pub(super) stream_sounds: BTreeMap<String, PreparedSwfStreamSound>,
-    pub(super) font_ids: BTreeMap<(String, bool, bool), u16>,
-    pub(super) font_tables: BTreeMap<(String, bool, bool), SwfFont3Table>,
+    pub(super) font_tables: BTreeMap<text::Face, SwfFont3Table>,
     pub(super) font_usage: ProjectFont3Usage,
     pub(super) outline_fonts: SwfOutlineFonts,
     pub(super) shape_characters: HashMap<[u8; 32], u16>,
@@ -26,6 +25,8 @@ pub(super) struct SwfDictionaryCompiler<'a> {
     pub(super) graphic_frame_ids: BTreeMap<(String, u32), u16>,
     pub(super) graphic_compile_stack: BTreeSet<(String, u32)>,
     pub(super) avm1_exports: Vec<(u16, String)>,
+    pub(super) embedded_video: HashMap<String, embedded_video::VideoCharacter>,
+    pub(super) video_players: HashMap<String, video::Component>,
     pub(super) avm2_symbol_classes: Vec<(u16, String)>,
     pub(super) avm2_symbol_kinds: BTreeMap<String, SymbolKind>,
     pub(super) avm2_symbol_frame_scripts: BTreeMap<String, Vec<(u32, String)>>,
@@ -133,6 +134,24 @@ fn layer_syncs_symbol_at_frame(
     }
 }
 
+pub(super) fn samples_movie_clip(
+    layer: &Layer,
+    key: Option<usize>,
+    element: &Element,
+    playback: InstancePlayback,
+) -> bool {
+    // A tween can synchronize the artwork of a Graphic without taking
+    // ownership of an independent MovieClip's playhead, events or scripts.
+    (playback != InstancePlayback::Independent
+        && layer_syncs_symbol_at_frame(layer, key, &element.id))
+        || matches!(
+            playback,
+            InstancePlayback::SingleFrame(_)
+                | InstancePlayback::PlayOnce
+                | InstancePlayback::PlayOnceFrom(_)
+        )
+}
+
 impl<'a> SwfDictionaryCompiler<'a> {
     pub(super) fn new(project: &'a Project, options: &'a SwfPublishOptions) -> Self {
         Self {
@@ -147,9 +166,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
             sound_ids: BTreeMap::new(),
             sound_durations_44: BTreeMap::new(),
             stream_sounds: BTreeMap::new(),
-            font_ids: BTreeMap::new(),
             font_tables: BTreeMap::new(),
-            font_usage: collect_project_font3_usage(project),
+            font_usage: collect_project_font3_usage(project, options),
             outline_fonts: SwfOutlineFonts::default(),
             shape_characters: HashMap::new(),
             anonymous_sprites: HashMap::new(),
@@ -159,6 +177,8 @@ impl<'a> SwfDictionaryCompiler<'a> {
             graphic_frame_ids: BTreeMap::new(),
             graphic_compile_stack: BTreeSet::new(),
             avm1_exports: Vec::new(),
+            embedded_video: HashMap::new(),
+            video_players: HashMap::new(),
             avm2_symbol_classes: Vec::new(),
             avm2_symbol_kinds: BTreeMap::new(),
             avm2_symbol_frame_scripts: BTreeMap::new(),
@@ -273,62 +293,58 @@ impl<'a> SwfDictionaryCompiler<'a> {
         Ok(())
     }
 
-    pub(super) fn ensure_font_table(
-        &mut self,
-        name: &str,
-        bold: bool,
-        italic: bool,
-    ) -> Result<SwfFont3Table, ExportError> {
-        let key = (name.to_owned(), bold, italic);
-        if let Some(tbl) = self.font_tables.get(&key) {
-            return Ok(tbl.clone());
+    fn ensure_font_table(&mut self, key: text::Face) -> Result<(), ExportError> {
+        if self.font_tables.contains_key(&key) {
+            return Ok(());
         }
         let fid = self.alloc_char_id();
-        let used_codes = self
-            .font_usage
-            .required_chars
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| BTreeSet::from([0x0020]));
-        let req_chars: Vec<char> = used_codes
-            .iter()
-            .filter_map(|&c| char::from_u32(u32::from(c)))
-            .collect();
-        let is_dynamic = self.font_usage.dynamic_faces.contains(&key);
-        if let Ok(sfnt) = resolve_swf_font3_sfnt_bytes(
-            self.project,
-            name,
-            bold,
-            italic,
-            &req_chars,
-            &mut self.outline_fonts,
-        ) && let Ok((table, payload)) = build_define_font3_with_glyphs_payload(
-            fid,
-            name,
-            bold,
-            italic,
-            &sfnt,
-            &used_codes,
-            is_dynamic,
-        ) {
-            self.root_tags.write_tag(75, &payload);
-            self.font_ids.insert(key.clone(), fid);
-            self.font_tables.insert(key, table.clone());
-            return Ok(table);
-        }
-        let payload = build_define_font3_payload(fid, name, bold, italic);
-        self.root_tags.write_tag(75, &payload);
-        let stub = SwfFont3Table {
-            font_id: fid,
-            code_to_glyph: BTreeMap::new(),
-            advances_20480: Vec::new(),
-            ascent_20480: 16384,
-            descent_20480: 4096,
-            leading_20480: 0,
+        let (name, bold, italic) = (&key.0, key.1, key.2);
+        let (table, payload) = if let Some(chars) = self.font_usage.required_chars.get(&key) {
+            let req_chars = chars.iter().copied().collect::<Vec<_>>();
+            let sfnt = resolve_swf_font3_sfnt_bytes(
+                self.project,
+                name,
+                bold,
+                italic,
+                &req_chars,
+                &mut self.outline_fonts,
+            )
+            .map_err(ExportError::Options)?;
+            // The resolver has verified that each character fits the BMP CodeTable.
+            let codes = chars.iter().map(|&ch| ch as u16).collect();
+            let repertoire = self.font_usage.dynamic_faces.contains(&key).then(|| {
+                if sfnt.from_project {
+                    crate::fonts::embedded_face_repertoire(self.project, name, bold, italic)
+                        .unwrap_or_default()
+                } else {
+                    // A substituted system face has no project-supplied ranges.
+                    (0x20..=0x7e).collect()
+                }
+            });
+            build_define_font3_with_glyphs_payload(
+                fid,
+                name,
+                bold,
+                italic,
+                &sfnt.bytes,
+                &codes,
+                repertoire,
+            )
+            .map_err(ExportError::Options)?
+        } else {
+            // Device-only faces have no glyph table by design. Never silently
+            // substitute one after an embedded-font compilation failure.
+            (
+                SwfFont3Table {
+                    font_id: fid,
+                    ..Default::default()
+                },
+                build_define_font3_payload(fid, name, bold, italic),
+            )
         };
-        self.font_ids.insert(key.clone(), fid);
-        self.font_tables.insert(key, stub.clone());
-        Ok(stub)
+        self.root_tags.write_tag(75, &payload);
+        self.font_tables.insert(key, table);
+        Ok(())
     }
 
     pub(super) fn ensure_timeline_element_character(
@@ -405,6 +421,13 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 }
                 Ok(self.symbol_char_ids.get(symbol_id).copied())
             }
+            ElementKind::Video { width, height } => {
+                let (width, height) =
+                    video::dimensions(*width, *height).map_err(ExportError::Options)?;
+                let id = self.alloc_char_id();
+                video::define_viewport(&mut self.root_tags, id, width, height);
+                Ok(Some(id))
+            }
             ElementKind::Bitmap {
                 resource_id,
                 width,
@@ -432,96 +455,24 @@ impl<'a> SwfDictionaryCompiler<'a> {
                 self.bitmap_quad_ids.insert(quad_key, sid);
                 Ok(Some(sid))
             }
-            ElementKind::TextBox {
-                text,
-                width,
-                height,
-                format,
-                word_wrap,
-                multiline,
-            } if !self.options.outline_text => {
-                let table = self.ensure_font_table(&format.font, format.bold, format.italic)?;
-                let tid = self.alloc_char_id();
-                let is_dynamic =
-                    !element.name.trim().is_empty() || format.field_options().is_some();
-                if !is_dynamic && table.has_glyphs() && !word_wrap {
-                    let r = ((format.color >> 16) & 0xff) as u8;
-                    let g = ((format.color >> 8) & 0xff) as u8;
-                    let b = (format.color & 0xff) as u8;
-                    let payload = build_define_text2_payload(
-                        tid,
-                        &table,
-                        text,
-                        *width,
-                        *height,
-                        format.size,
-                        [r, g, b, 255],
-                        format.align,
-                        format.leading,
-                    );
-                    self.root_tags.write_tag(33, &payload);
-                } else {
-                    let payload = build_define_edit_text_payload(
-                        tid,
-                        table.font_id,
-                        table.has_glyphs(),
-                        text,
-                        *width,
-                        *height,
-                        format,
-                        *word_wrap,
-                        *multiline,
-                        1.0,
-                    );
-                    self.root_tags.write_tag(37, &payload);
+            ElementKind::TextBox { .. } | ElementKind::Text { .. }
+                if !text::outline(element, self.options) =>
+            {
+                let plan = text::TextPlan::new(element);
+                for face in plan.faces() {
+                    self.ensure_font_table(face)?;
                 }
-                Ok(Some(tid))
-            }
-            ElementKind::Text {
-                text,
-                font_family,
-                font_size,
-                color,
-            } if !self.options.outline_text => {
-                let table = self.ensure_font_table(font_family, false, false)?;
                 let tid = self.alloc_char_id();
-                let w = ((text.chars().count().max(1) as f64) * (*font_size) * 0.65).max(40.0);
-                let h = ((*font_size) * 1.4).max(20.0);
-                if table.has_glyphs() {
-                    let payload = build_define_text2_payload(
-                        tid,
-                        &table,
-                        text,
-                        w,
-                        h,
-                        *font_size,
-                        *color,
-                        TextAlign::Left,
-                        0.0,
-                    );
-                    self.root_tags.write_tag(33, &payload);
-                } else {
-                    let fmt = neoflash_core::TextFormat {
-                        font: font_family.clone(),
-                        size: *font_size,
-                        color: (u32::from(color[0]) << 16)
-                            | (u32::from(color[1]) << 8)
-                            | u32::from(color[2]),
-                        ..Default::default()
-                    };
-                    let payload = build_define_edit_text_payload(
-                        tid,
-                        table.font_id,
-                        false,
-                        text,
-                        w,
-                        h,
-                        &fmt,
-                        false,
-                        text.contains('\n'),
-                        f64::from(color[3]) / 255.0,
-                    );
+                let table = &self.font_tables[&plan.base];
+                if plan.editable {
+                    let payload = build_define_edit_text_payload(tid, table.font_id, &plan);
                     self.root_tags.write_tag(37, &payload);
+                } else {
+                    let payload = build_define_text2_payload(tid, table, &plan)?;
+                    self.root_tags.write_tag(33, &payload);
+                }
+                if let Some(settings) = plan.csm_settings(tid) {
+                    self.root_tags.write_tag(74, &settings);
                 }
                 Ok(Some(tid))
             }
@@ -690,7 +641,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         state_bit,
                         cid,
                         depth,
-                        transform_matrix(el.transform),
+                        video::placement_matrix(el),
                         el.transform.color_transform,
                         el.transform.alpha,
                         el.blend_mode,
@@ -928,7 +879,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     morph_spans.insert((l_idx, k_idx), (morph_id, kf.frame, next_kf.frame, easing));
                     continue;
                 }
-                if !visual_only {
+                if !visual_only && kf.video.is_none() {
                     for el in &kf.elements {
                         if let ElementKind::Instance { symbol_id, .. } = &el.kind
                             && self.project.symbol(symbol_id).is_some_and(|s| {
@@ -1106,13 +1057,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         let synced_layer = layer_syncs_symbol_at_frame(layer, active_k_idx, &el.id);
                         let sync_instance = eff_kind == SymbolKind::Graphic
                             || (eff_kind == SymbolKind::MovieClip
-                                && (synced_layer
-                                    || matches!(
-                                        playback,
-                                        InstancePlayback::SingleFrame(_)
-                                            | InstancePlayback::PlayOnce
-                                            | InstancePlayback::PlayOnceFrom(_)
-                                    )));
+                                && samples_movie_clip(layer, active_k_idx, el, *playback));
                         if sync_instance {
                             let count = child_sym.timeline.frame_count.max(1);
                             let age = if synced_layer {
@@ -1132,14 +1077,35 @@ impl<'a> SwfDictionaryCompiler<'a> {
                     } else {
                         None
                     };
-                    let Some(cid) = (match synced_cid {
-                        Some(res) => res,
-                        None => self.ensure_timeline_element_character(
+                    let (cid, matrix, ratio) = if let Some(key) =
+                        active_k_idx.map(|k| &layer.keyframes[k])
+                        && let Some(span) = &key.video
+                        && matches!(el.kind, ElementKind::Video { .. })
+                    {
+                        let stream = self.embedded_video.get(&span.resource).ok_or_else(|| {
+                            ExportError::Options(format!(
+                                "No compiled video stream for '{}'",
+                                span.resource
+                            ))
+                        })?;
+                        let (ratio, matrix) = stream.placement(
                             el,
-                            active_k_idx.and_then(|k| layer.keyframes[k].bitmap_fill(&el.id)),
-                        )?,
-                    }) else {
-                        continue;
+                            span,
+                            frame.saturating_sub(key.frame),
+                            self.project.fps,
+                        );
+                        (stream.id, matrix, Some(ratio))
+                    } else {
+                        let Some(cid) = (match synced_cid {
+                            Some(res) => res,
+                            None => self.ensure_timeline_element_character(
+                                el,
+                                active_k_idx.and_then(|k| layer.keyframes[k].bitmap_fill(&el.id)),
+                            )?,
+                        }) else {
+                            continue;
+                        };
+                        (cid, video::placement_matrix(el), None)
                     };
                     let depth = base_depth
                         .checked_add(
@@ -1154,7 +1120,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         && !self.options.scriptless_mode
                         && !is_button_inst
                     {
-                        encode_clip_actions(self.project, &el.scripts).map_err(|error| {
+                        self.placement_actions(el).map_err(|error| {
                             ExportError::Options(format!(
                                 "MovieClip instance '{}' cannot encode its AVM1 actions: {error}",
                                 el.name
@@ -1170,10 +1136,10 @@ impl<'a> SwfDictionaryCompiler<'a> {
                         SlotPlacement {
                             element_id: el.id.clone(),
                             character_id: cid,
-                            matrix: transform_matrix(el.transform),
+                            matrix,
                             color_transform: el.transform.color_transform,
                             alpha: el.transform.alpha,
-                            ratio: None,
+                            ratio,
                             name: el.name.clone(),
                             clip_depth: if e_offset == 0 { clip_depth } else { None },
                             visible: el.visible,
@@ -1396,6 +1362,7 @@ impl<'a> SwfDictionaryCompiler<'a> {
             return Ok(());
         }
 
+        self.register_video_player(&sym);
         let char_id = if sym.kind == SymbolKind::Button {
             let initial_scripts = self.initial_button_scripts_for_symbol(&sym);
             let bid = self.compile_button_symbol(&sym, &initial_scripts)?;

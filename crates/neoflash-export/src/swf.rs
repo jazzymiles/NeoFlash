@@ -96,10 +96,11 @@ impl SwfOutlineFonts {
         let mut faces: Vec<_> = db.faces().collect();
         faces.sort_by_key(|face| {
             (
-                !face
-                    .families
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(family)),
+                !face.post_script_name.eq_ignore_ascii_case(family)
+                    && !face
+                        .families
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(family)),
                 (face.style != fontdb::Style::Normal) != italic,
                 face.weight.0.abs_diff(weight.0),
                 face.index,
@@ -269,7 +270,7 @@ pub struct SwfPublishOptions {
     pub bake_unsupported_tweens: bool,
     /// Expand variable-width strokes into closed filled contours.
     pub expand_variable_width_strokes: bool,
-    /// Convert text boxes into outlined vector glyph paths instead of `DefineEditText`.
+    /// Outline plain static text. Keep interactive fields and rich formatting as native SWF text.
     pub outline_text: bool,
     /// Allow publishing visual-only SWF movies by omitting incompatible or JS/TS scripts instead of blocking.
     pub scriptless_mode: bool,
@@ -721,38 +722,6 @@ pub(super) fn swf_resource_linkage_aliases(resource: &neoflash_core::ResourceUni
         insert(stem);
     }
     aliases.into_iter().collect()
-}
-
-pub(super) fn swf_text_outline_issue(element: &Element) -> Option<String> {
-    let ElementKind::TextBox { format, .. } = &element.kind else {
-        return None;
-    };
-    if format.underline || format.bullet {
-        return Some(
-            "underline/bullet decoration is not emitted by the current glyph-outline converter"
-                .to_owned(),
-        );
-    }
-    let options = format.field_options()?;
-    if options.html || !options.format_runs.is_empty() {
-        return Some(
-            "HTML or per-run rich text cannot be represented faithfully by the current uniform glyph-outline converter"
-                .to_owned(),
-        );
-    }
-    if options.border
-        || options.background
-        || options.highlight
-        || options.strikethrough
-        || options.superscript
-        || options.subscript
-    {
-        return Some(
-            "TextField decoration/background styling is not emitted by the current glyph-outline converter"
-                .to_owned(),
-        );
-    }
-    None
 }
 
 pub(super) fn strip_as_extension_ci(name: &str) -> &str {
@@ -1350,6 +1319,7 @@ mod dictionary;
 #[cfg(test)]
 #[path = "swf/tests.rs"]
 mod dictionary_capacity_tests;
+mod embedded_video;
 mod font_table;
 mod parser;
 mod preflight;
@@ -1359,6 +1329,8 @@ mod tags;
 #[cfg(test)]
 #[path = "swf/tests_t414.rs"]
 mod tests_t414;
+mod text;
+mod video;
 
 pub(crate) use avm1::compile_avm1_actions;
 /// Preflight the layers that will appear in the published SWF.
@@ -1383,13 +1355,66 @@ fn preflight_swf_with_strict(
     options: &SwfPublishOptions,
     strict: bool,
 ) -> FlaCompatibilityReport {
+    let published = publication_view(project);
+    preflight::preflight_swf_publish_inner(&published, options, strict)
+}
+
+/// Resolve the library defaults once, before both validation and code generation.
+/// An imported library Graphic can have a scripted timeline and be placed as a
+/// MovieClip. Use a sprite for that timeline, while keeping synchronized graphic
+/// placements as frame snapshots (including implicit Graphic placements).
+fn publication_view(project: &Project) -> std::borrow::Cow<'_, Project> {
+    let mut published = std::borrow::Cow::Borrowed(project);
     if project.uses_format_15() {
-        let mut published = project.clone();
-        published.apply_publish_layer_visibility();
-        preflight::preflight_swf_publish_inner(&published, options, strict)
-    } else {
-        preflight::preflight_swf_publish_inner(project, options, strict)
+        published.to_mut().apply_publish_layer_visibility();
     }
+    let candidates: HashSet<_> = project
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Graphic && !s.timeline.scripts.is_empty())
+        .map(|s| s.id.as_str())
+        .collect();
+    if candidates.is_empty() {
+        return published;
+    }
+    let mut live = HashSet::new();
+    for sym in &published.symbols {
+        for layer in &sym.timeline.layers {
+            for (idx, key) in layer.keyframes.iter().enumerate() {
+                for el in &key.elements {
+                    if el.instance_behavior == Some(SymbolKind::MovieClip)
+                        && let ElementKind::Instance {
+                            symbol_id,
+                            playback,
+                        } = &el.kind
+                        && candidates.contains(symbol_id.as_str())
+                        && !dictionary::samples_movie_clip(layer, Some(idx), el, *playback)
+                    {
+                        live.insert(symbol_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    if !live.is_empty() {
+        for sym in &mut published.to_mut().symbols {
+            if live.contains(&sym.id) {
+                sym.kind = SymbolKind::MovieClip;
+            }
+            for layer in &mut sym.timeline.layers {
+                for key in &mut layer.keyframes {
+                    for el in &mut key.elements {
+                        if let ElementKind::Instance { symbol_id, .. } = &el.kind
+                            && live.contains(symbol_id)
+                        {
+                            el.instance_behavior.get_or_insert(SymbolKind::Graphic);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    published
 }
 pub(crate) use tags::SwfBitWriter;
 use {
@@ -1426,21 +1451,17 @@ fn compile_swf_document(
         return Err(ExportError::MissingRootSymbol(project.root.clone()));
     }
 
-    let published_visibility_cow: std::borrow::Cow<'_, Project> = if project.uses_format_15() {
-        let mut published = project.clone();
-        published.apply_publish_layer_visibility();
-        std::borrow::Cow::Owned(published)
-    } else {
-        std::borrow::Cow::Borrowed(project)
-    };
+    let published_visibility_cow = publication_view(project);
     let mut project_cow = crate::strip_skipped_foreign_scripts(published_visibility_cow.as_ref());
     let prepared_scripts = PreparedSwfProjectScripts::prepare(project_cow.as_ref());
+    let video_plan = embedded_video::VideoPlan::prepare(project_cow.as_ref());
 
     let mut report = preflight::preflight_swf_publish_inner_with_prepared(
         published_visibility_cow.as_ref(),
         options,
         strict,
         Some(&prepared_scripts),
+        &video_plan,
     );
     if let Some(first) = report
         .items
@@ -1458,8 +1479,10 @@ fn compile_swf_document(
         });
     }
 
-    if crate::video_frames::has_layers(&project_cow) {
-        crate::video_frames::prepare(project_cow.to_mut(), None)?;
+    if video_plan.has_fallback(&project_cow) {
+        crate::video_frames::prepare_except(project_cow.to_mut(), None, |layer| {
+            video_plan.handles(layer)
+        })?;
     }
     let project = project_cow.as_ref();
 
@@ -1478,6 +1501,7 @@ fn compile_swf_document(
 
     let mut compiler = SwfDictionaryCompiler::new(project, options);
     compiler.ensure_media_resources()?;
+    video_plan.emit(&mut compiler);
 
     // Compile all non-scene library symbols in bottom-up topological order
     let mut visited = BTreeSet::new();
@@ -1704,7 +1728,7 @@ fn compile_swf_document(
         }
 
         if !compiler.avm2_classes.is_empty() {
-            let abc_bytes = build_abc_bytes(&compiler.avm2_classes)?;
+            let abc_bytes = build_abc_bytes(&compiler, &root_timeline)?;
             let do_abc_payload = build_do_abc2_payload("frame1", &abc_bytes);
             compiler.root_tags.write_tag(82, &do_abc_payload);
         }

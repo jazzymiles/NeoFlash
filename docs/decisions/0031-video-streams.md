@@ -18,6 +18,12 @@ Publication ownership guards asynchronous metadata, native playback/seek/ended e
 
 RTMP/RTMFP, camera capture, publishing, DRM, Flash FLV codecs, cue points and historical buffer/mixing/seek precision remain separate work. Native playback, timeline synchronization and codec conformance are not inferred from the placeholder or the first file workflow.
 
+## SWF publication
+
+An unbound Video is a zero-frame `DefineVideoStream` viewport for a runtime NetStream. A compatible embedded FLV uses one dictionary character per resource and the original codec packets. Store the complete packet sequence so inter-frame dependencies survive trims and seeks. Use the timeline placement's Ratio to select a packet by source timestamp. The shared FLV index exposes encoded packets only for complete inputs. Keep the existing frame conversion path for other supported media, including active soundtracks.
+
+The tag layout follows [Adobe SWF 19, chapter 14](https://open-flash.github.io/mirrors/swf-spec-19.pdf#page=219). The independent playback reference is [Ruffle's video display object](https://github.com/ruffle-rs/ruffle/blob/f0edb3d7d05958cc689cbb1102d719ceb2729cee/core/src/display_object/video.rs). The AS2 component adapter compiles to AVM1 and leaves authored scripts and external paths in the movie.
+
 ## Verification
 
 The first shared delivery pass and one ordinary browser workflow passed. Actual MP4 pixels, pause retention, seek, natural completion, Close retention, HTTP playback and fresh playback after Restart were observed in the Codex in-app browser. The small 8,709-byte clip does not prove playback before a large HTTP download completes, precise keyframe behavior, audio quality or other engines. Native insertion/Properties remains compile/model checked with live UI pending. See [the verification record](../VERIFICATION.md#file-video-and-local-stream-workflow).

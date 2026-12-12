@@ -617,7 +617,7 @@ fn system_outline_fallback_requires_glyph_coverage_and_reuses_the_installed_face
 }
 
 #[test]
-fn text_outline_preflight_converts_named_fields_but_blocks_unpreserved_rich_visuals() {
+fn text_outline_preflight_preserves_named_fields_and_html() {
     let mut project = Project::blank();
     root_keyframe_mut(&mut project).elements.push(Element {
         id: "editable-text".to_owned(),
@@ -642,7 +642,7 @@ fn text_outline_preflight_converts_named_fields_but_blocks_unpreserved_rich_visu
         report
             .items
             .iter()
-            .any(|item| item.code == "swf_text_outlined")
+            .any(|item| item.code == "swf_text_field")
     );
 
     let element = &mut root_keyframe_mut(&mut project).elements[0];
@@ -655,9 +655,254 @@ fn text_outline_preflight_converts_named_fields_but_blocks_unpreserved_rich_visu
     };
     format.set_field_options(Some(field_options));
     let rich_report = preflight_swf_publish(&project, &outlined);
-    assert!(rich_report.items.iter().any(|item| {
-        item.code == "swf_text_outline_unsupported" && item.message.contains("HTML")
+    assert!(rich_report.can_proceed(), "{:#?}", rich_report.items);
+    assert!(
+        rich_report
+            .items
+            .iter()
+            .any(|item| item.code == "swf_text_html")
+    );
+}
+
+#[test]
+fn text_fields_preserve_input_and_embedded_rich_runs_in_all_swf_profiles() {
+    use neoflash_core::{
+        AuthoredTextFieldOptions, TextFieldState, TextFieldType, TextFormat, TextFormatRun,
+    };
+    let mut project = Project::blank();
+    let mut rich = TextFormat {
+        font: "Arial".into(),
+        size: 12.0,
+        color: 0x123456,
+        bold: true,
+        align: TextAlign::Center,
+        ..Default::default()
+    };
+    let other = TextFormat {
+        font: "Times New Roman".into(),
+        size: 19.0,
+        color: 0xbada55,
+        letter_spacing: 0.75,
+        italic: true,
+        underline: true,
+        align: TextAlign::Center,
+        url: "https://example.org/help".into(),
+        target: "_blank".into(),
+        ..Default::default()
+    };
+    rich.set_field_options(Some(AuthoredTextFieldOptions {
+        html: true,
+        embed_fonts: true,
+        selectable: false,
+        anti_alias_type: "advanced".into(),
+        format_runs: vec![
+            TextFormatRun {
+                start: 0,
+                end: 5,
+                format: rich.clone(),
+            },
+            TextFormatRun {
+                start: 5,
+                end: 7,
+                format: other,
+            },
+        ],
+        ..Default::default()
     }));
+    let mut input = TextFormat::default();
+    input.set_field_options(Some(AuthoredTextFieldOptions {
+        field_type: TextFieldType::Input,
+        variable: Some("enteredName".into()),
+        max_chars: 20,
+        display_as_password: true,
+        border: true,
+        background: true,
+        ..Default::default()
+    }));
+    let box_element = |name: &str, text: &str, format: TextFormat, multiline: bool| Element {
+        id: format!("field-{name}"),
+        name: name.into(),
+        kind: ElementKind::TextBox {
+            text: text.into(),
+            width: if name.is_empty() { 3840.0 } else { 280.0 },
+            height: 70.0,
+            format,
+            word_wrap: multiline,
+            multiline,
+        },
+        ..Default::default()
+    };
+    root_keyframe_mut(&mut project).elements = vec![
+        box_element("status", "А<&>\nΩ!", rich, true),
+        box_element("entry", "abc", input, false),
+        box_element(
+            "",
+            "static",
+            TextFormat {
+                align: TextAlign::Right,
+                ..Default::default()
+            },
+            false,
+        ),
+    ];
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+    for profile in [
+        SwfPublishProfile::FlashPlayer8Avm1,
+        SwfPublishProfile::FlashPlayer9Avm2,
+        SwfPublishProfile::FlashPlayer10Avm2,
+    ] {
+        for outline_text in [false, true] {
+            let options = SwfPublishOptions {
+                profile,
+                outline_text,
+                compression: SwfCompression::UncompressedFws,
+                ..Default::default()
+            };
+            let (bytes, report) = publish_swf_bytes(&project, &options).unwrap();
+            assert!(report.can_proceed());
+            let tags = collect_uncompressed_swf_tags(&bytes);
+            assert_eq!(tags.iter().filter(|(code, _)| *code == 37).count(), 2);
+            assert_eq!(tags.iter().any(|(code, _)| *code == 33), !outline_text);
+            assert!(tags.iter().any(|(code, _)| *code == 74));
+            let original_html = tags
+                .iter()
+                .find(|(code, bytes)| {
+                    *code == 37 && String::from_utf8_lossy(bytes).contains("<font")
+                })
+                .unwrap();
+            assert!(String::from_utf8_lossy(&original_html.1).contains("А&lt;&amp;&gt;"));
+            for (name, flags) in [("Arial", 1), ("Times New Roman", 2)] {
+                assert!(
+                    tags.iter().any(|(code, bytes)| *code == 75
+                        && bytes[2] & 0x83 == 0x80 | flags
+                        && &bytes[5..5 + bytes[4] as usize] == name.as_bytes()),
+                    "missing embedded {name}"
+                );
+            }
+            let reopened = import_swf_bytes(&bytes).unwrap();
+            reopened.validate().unwrap();
+            let field = |name: &str| {
+                reopened
+                    .symbol(&reopened.root)
+                    .unwrap()
+                    .timeline
+                    .layers
+                    .iter()
+                    .flat_map(|l| &l.keyframes)
+                    .flat_map(|k| &k.elements)
+                    .find(|el| el.name == name)
+                    .and_then(|el| TextFieldState::from_kind(&el.kind))
+                    .unwrap_or_else(|| panic!("missing {name} field"))
+            };
+            let status = field("status");
+            assert!(status.html && status.embed_fonts && status.multiline && status.word_wrap);
+            assert!(!status.selectable);
+            assert_eq!(status.text, "А<&>\nΩ!");
+            let first = status.format_at_utf16_offset(0);
+            let last = status.format_at_utf16_offset(5);
+            assert_eq!(first.font, "Arial");
+            assert!(first.bold && !first.italic);
+            assert_eq!(first.color, 0x123456);
+            assert_eq!(last.font, "Times New Roman");
+            assert_eq!(last.color, 0xbada55);
+            assert!(!last.bold && last.italic && last.underline);
+            assert_eq!(last.size, 19.0);
+            assert_eq!(last.letter_spacing, 0.75);
+            assert_eq!(last.url, "https://example.org/help");
+            assert_eq!(last.target_str(), "_blank");
+            let entry = field("entry");
+            assert_eq!(entry.field_type, TextFieldType::Input);
+            assert!(entry.display_as_password && entry.selectable && entry.as2_viewport.border);
+            assert!(!entry.html && !entry.embed_fonts);
+            assert_eq!(entry.variable.as_deref(), Some("enteredName"));
+            assert_eq!(entry.max_chars, 20);
+        }
+    }
+}
+
+#[test]
+fn text_font3_uses_project_character_ranges_for_future_input_and_preserves_initial_text() {
+    use neoflash_core::{AuthoredTextFieldOptions, ResourceUnit, TextFieldType, TextFormat};
+    let mut project = Project::blank();
+    let mut format = TextFormat {
+        font: "InputFace".into(),
+        ..Default::default()
+    };
+    format.set_field_options(Some(AuthoredTextFieldOptions {
+        field_type: TextFieldType::Input,
+        embed_fonts: true,
+        ..Default::default()
+    }));
+    root_keyframe_mut(&mut project).elements.push(Element {
+        id: "field".into(),
+        name: "entry".into(),
+        kind: ElementKind::TextBox {
+            text: "A".into(),
+            width: 120.0,
+            height: 34.0,
+            format,
+            word_wrap: false,
+            multiline: false,
+        },
+        ..Default::default()
+    });
+    project.resources.push(
+        ResourceUnit::from_bytes(
+            "inputfont",
+            "fonts/InputFace.ttf",
+            "font/ttf",
+            crate::fonts::fallback_font("Inter", false),
+        )
+        .unwrap(),
+    );
+    project.upgrade_format_for_features();
+    for explicit in [false, true] {
+        let mut source = project.clone();
+        if explicit {
+            let metadata = serde_json::json!([{
+                "id": "inputfont", "family": "InputFace", "style": "Regular",
+                "ranges": [false, false, true], "extra_chars": "Ω",
+            }]);
+            source.resources.push(
+                ResourceUnit::from_bytes(
+                    "meta",
+                    "fonts/embedding.json",
+                    "application/json",
+                    &serde_json::to_vec(&metadata).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        let (bytes, _) = publish_swf_bytes(
+            &source,
+            &SwfPublishOptions {
+                compression: SwfCompression::UncompressedFws,
+                outline_text: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tags = collect_uncompressed_swf_tags(&bytes);
+        let payload = &tags.iter().find(|tag| tag.0 == 75).unwrap().1;
+        let count_pos = 5 + payload[4] as usize;
+        let count =
+            u16::from_le_bytes(payload[count_pos..count_pos + 2].try_into().unwrap()) as usize;
+        let offsets = &payload[count_pos + 2..];
+        let codes_pos =
+            u32::from_le_bytes(offsets[count * 4..count * 4 + 4].try_into().unwrap()) as usize;
+        let codes = offsets[codes_pos..codes_pos + count * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<BTreeSet<_>>();
+        for required in ['A', '5', 'Ω'] {
+            assert!(codes.contains(&(required as u16)), "missing {required}");
+        }
+        assert_eq!(codes.contains(&('z' as u16)), !explicit);
+    }
 }
 
 #[test]
@@ -1194,4 +1439,234 @@ fn avm1_and_avm2_logical_operators_short_circuit_rhs_evaluation() {
         "logical || preserves operand value without convert_b"
     );
     assert!(!or_code.contains(&0xA9), "logical || is not eager bitor");
+}
+
+fn avm1_instance_project(kind: SymbolKind) -> Project {
+    let mut project = Project::blank();
+    project.symbols[0].timeline.frame_count = 1;
+    let mut child = project.symbols[0].clone();
+    child.id = "child".into();
+    child.name = "Child".into();
+    child.kind = kind;
+    child.timeline.layers[0].id = "art".into();
+    child.timeline.layers[0].keyframes[0]
+        .elements
+        .push(Element {
+            id: "hit".into(),
+            kind: ElementKind::Rectangle {
+                width: 120.0,
+                height: 50.0,
+                fill: [53, 170, 80, 255],
+                stroke: [0; 4],
+                stroke_width: 0.0,
+            },
+            ..Element::default()
+        });
+    project.symbols.push(child);
+    root_keyframe_mut(&mut project).elements.push(Element {
+        id: "placement".into(),
+        name: "placed".into(),
+        kind: ElementKind::Instance {
+            symbol_id: "child".into(),
+            playback: InstancePlayback::Independent,
+        },
+        ..Element::default()
+    });
+    project
+}
+
+fn avm1_script(source: &str) -> neoflash_core::Script {
+    neoflash_core::Script {
+        language: ScriptLanguage::ActionScript2,
+        source: source.into(),
+    }
+}
+
+#[test]
+fn explicit_button_events_override_import_default_without_promoting_bare_code() {
+    let mut project = avm1_instance_project(SymbolKind::Button);
+    project.symbols[1].timeline.frame_count = 4;
+    let opts = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    root_keyframe_mut(&mut project).elements[0]
+        .scripts
+        .push(ObjectScript {
+            event: ObjectEvent::Load,
+            script: avm1_script(
+                r#"/* object actions */ on(rollOver, dragOver){trace("over");}
+            on(release){trace("up");} on(keyPress "<Enter>"){trace("enter");}"#,
+            ),
+        });
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+    let (bytes, report) = publish_swf_bytes(&project, &opts).unwrap();
+    assert!(report.can_proceed());
+    let mut player = SwfBytecodePlayer::from_bytes(&bytes).unwrap();
+    player.step_frame();
+    assert!(player.trace_output().is_empty());
+    player.trigger_pointer_roll_over();
+    player.trigger_pointer_drag_over();
+    player.trigger_pointer_click();
+    player.trigger_key_press(13);
+    assert_eq!(player.trace_output(), ["over", "over", "up", "enter"]);
+
+    for invalid in [
+        "on(release) { play(); } stop();",
+        "onClipEvent(load){play();}",
+        "if (ok) {on(press){stop();}}",
+        r#"on(keyPress "é"){stop();}"#,
+    ] {
+        root_keyframe_mut(&mut project).elements[0].scripts[0].script = avm1_script(invalid);
+        let report = preflight_swf_publish(&project, &opts);
+        assert_eq!(report.blocking_count(), 1, "{invalid}: {:?}", report.items);
+        assert!(publish_swf_bytes(&project, &opts).is_err());
+    }
+}
+
+#[test]
+fn graphic_with_movie_clip_behavior_executes_only_on_live_placements() {
+    let mut project = avm1_instance_project(SymbolKind::Graphic);
+    let opts = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    project.symbols[1]
+        .timeline
+        .scripts
+        .push(neoflash_core::FrameScript {
+            frame: 0,
+            layer: None,
+            script: avm1_script("trace(this._name); stop();"),
+        });
+    assert!(preflight_swf_publish(&project, &opts).has_blocking());
+    project.symbols[1].timeline.frame_count = 4;
+    project.symbols[0].timeline.frame_count = 2;
+    let key = root_keyframe_mut(&mut project);
+    let mut live = key.elements[0].clone();
+    live.id = "second".into();
+    live.name = "live".into();
+    live.instance_behavior = Some(SymbolKind::MovieClip);
+    key.elements.push(live);
+    let mut end = key.clone();
+    end.frame = 1;
+    end.elements[1].transform.x = 48.;
+    key.tween = Some(Easing::Linear);
+    key.sync_symbols = true;
+    project.symbols[0].timeline.layers[0].keyframes.push(end);
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+    let original = project.clone();
+    assert!(preflight_swf_publish(&project, &opts).can_proceed());
+    let (bytes, _) = publish_swf_bytes(&project, &opts).unwrap();
+    assert_eq!(original, project);
+    let mut player = SwfBytecodePlayer::from_bytes(&bytes).unwrap();
+    player.step_frame();
+    assert_eq!(player.trace_output(), ["live"]);
+    let list = player.display_list();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].total_frames, 1);
+    assert_eq!(list[1].total_frames, 4);
+    player.step_frame();
+    assert_eq!(player.trace_output(), ["live"]);
+}
+
+#[test]
+fn silent_screen_video_preserves_packets_and_uses_timed_placement_ratios() {
+    // Two independent 2x2 ScreenVideo frames, each one compressed BGR block.
+    // 10 fps video on a 20 fps timeline needs a held frame, not extra bitmaps.
+    let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+    let mut expected = Vec::new();
+    for (timestamp, color) in [(0, [0, 0, 255]), (100, [255, 0, 0])] {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&color.repeat(4)).unwrap();
+        let data = encoder.finish().unwrap();
+        let mut packet = vec![0, 2, 0, 2];
+        packet.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&data);
+        let len = (1 + packet.len()) as u32;
+        flv.push(9);
+        flv.extend_from_slice(&len.to_be_bytes()[1..]);
+        flv.extend_from_slice(&[0, 0, timestamp, 0, 0, 0, 0, 0x13]);
+        flv.extend_from_slice(&packet);
+        flv.extend_from_slice(&(11 + len).to_be_bytes());
+        expected.push(packet);
+    }
+    let mut project = Project::blank();
+    project.fps = 20;
+    project.resources.push(
+        neoflash_core::ResourceUnit::from_bytes("clip", "video.flv", "video/x-flv", &flv).unwrap(),
+    );
+    project.symbols[0].timeline.frame_count = 4;
+    let key = root_keyframe_mut(&mut project);
+    key.elements.push(Element {
+        id: "viewport".into(),
+        kind: ElementKind::Video {
+            width: 100.,
+            height: 50.,
+        },
+        ..Default::default()
+    });
+    key.video = Some(neoflash_core::TimelineVideoSpan::embedded("clip"));
+    project.upgrade_format_for_features();
+    project.validate().unwrap();
+    let mut opts = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    opts.compression = SwfCompression::UncompressedFws;
+    let (movie, report) = publish_swf_bytes(&project, &opts).unwrap();
+    assert!(report.items.iter().any(|i| i.code == "swf_video_stream"));
+    let tags = collect_uncompressed_swf_tags(&movie);
+    let streams: Vec<_> = tags.iter().filter(|(tag, _)| *tag == 60).collect();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(&streams[0].1[2..], &[2, 0, 2, 0, 2, 0, 1, 3]);
+    let mut frames = Vec::new();
+    let mut positions = Vec::new();
+    let mut frame = 0;
+    for (tag, body) in &tags {
+        match tag {
+            1 => frame += 1,
+            61 => {
+                assert_eq!(&body[..2], &streams[0].1[..2]);
+                assert_eq!(
+                    u16::from_le_bytes([body[2], body[3]]) as usize,
+                    frames.len()
+                );
+                frames.push(body[4..].to_vec());
+            }
+            26 => {
+                assert_ne!(body[0] & 0x10, 0);
+                positions.push((
+                    frame,
+                    u16::from_le_bytes(body[body.len() - 2..].try_into().unwrap()),
+                ));
+            }
+            21 | 36 => panic!("video was rasterized"),
+            _ => (),
+        }
+    }
+    assert_eq!(frames, expected);
+    assert_eq!(positions, [(0, 0), (2, 1)]);
+    neoflash_import::verify_swf_publication(&movie, 0).unwrap();
+    // A playable first frame does not authorize exporting an incomplete stream.
+    flv.truncate(flv.len() - 6);
+    project.resources[0] =
+        neoflash_core::ResourceUnit::from_bytes("clip", "video.flv", "video/x-flv", &flv).unwrap();
+    let report = preflight_swf_publish(&project, &opts);
+    assert!(
+        report
+            .blocking_items()
+            .iter()
+            .any(|i| i.code == "swf_invalid_video_stream")
+    );
+}
+
+#[test]
+fn avm1_global_loaders_emit_native_actions_with_methods_and_levels() {
+    for (source, flags, level) in [
+        ("loadMovie('child.swf', clip, 'POST');", 0x42, false),
+        ("loadMovieNum('child.swf', i + 1);", 0x40, true),
+        ("loadVariables('form', this, 'GET');", 0xc1, false),
+        ("loadVariablesNum('form', 1, 'POST');", 0xc2, true),
+        ("unloadMovie(clip);", 0x40, false),
+        ("unloadMovieNum(1);", 0x40, true),
+    ] {
+        let actions = compile_avm1_actions(source).unwrap();
+        assert!(actions.ends_with(&[0x9a, 1, 0, flags, 0]), "{source}");
+        assert_eq!(actions.windows(7).any(|s| s == b"_level\0"), level);
+    }
+    assert!(compile_avm1_actions("loadMovie('file', clip, mode);").is_err());
 }

@@ -107,6 +107,7 @@ struct AbcInstanceSummary {
     interfaces: Vec<u32>,
     iinit: u32,
     traits: Vec<AbcTraitSummary>,
+    static_traits: Vec<AbcTraitSummary>,
     cinit: u32,
 }
 
@@ -341,12 +342,13 @@ fn parse_abc_summary(abc: &[u8]) -> ParsedAbcSummary {
             interfaces,
             iinit,
             traits,
+            static_traits: Vec::new(),
             cinit: 0,
         });
     }
     for inst in &mut instances {
         inst.cinit = read_u30(abc, &mut pos);
-        let _ = read_traits(abc, &mut pos);
+        inst.static_traits = read_traits(abc, &mut pos);
     }
 
     let script_cnt = read_u30(abc, &mut pos);
@@ -623,6 +625,58 @@ fn extract_shape_gradients_from_tag(tag_code: u16, payload: &[u8]) -> Vec<Extrac
     }
 
     out
+}
+
+#[test]
+fn as3_accessors_and_regexp_examples_emit_native_abc_traits_and_literals() {
+    let accessors = Project::from_json(include_str!(
+        "../../../examples/as3/interfaces-accessors.nflash"
+    ))
+    .unwrap();
+    let collections = Project::from_json(include_str!(
+        "../../../examples/as3/02-oop-xml-collections.nflash"
+    ))
+    .unwrap();
+    for profile in [
+        SwfPublishProfile::FlashPlayer9Avm2,
+        SwfPublishProfile::FlashPlayer10Avm2,
+    ] {
+        let mut options = SwfPublishOptions::for_profile(profile);
+        options.compression = SwfCompression::UncompressedFws;
+        let emit = |project| {
+            let (movie, _) = publish_swf_bytes(project, &options).unwrap();
+            parse_abc_summary(&extract_do_abc2_bytes(&movie))
+        };
+        let abc = emit(&accessors);
+        let class = |name| {
+            abc.instances
+                .iter()
+                .find(|c| abc.mn_short_name(c.name_mn) == name)
+                .unwrap()
+        };
+        let kinds = |traits: &[AbcTraitSummary], name: &str| {
+            let mut list: Vec<u8> = traits
+                .iter()
+                .filter(|t| abc.mn_short_name(t.name_mn) == name)
+                .map(|t| t.kind_byte)
+                .collect();
+            list.sort_unstable();
+            list
+        };
+        assert_eq!(kinds(&class("IReadable").traits, "value"), [2]);
+        assert_eq!(kinds(&class("ICounter").traits, "value"), [3]);
+        assert_eq!(kinds(&class("Counter").traits, "value"), [2, 3]);
+        assert_eq!(kinds(&class("Counter").static_traits, "created"), [2, 3]);
+        assert_eq!(kinds(&class("BoundedCounter").traits, "label"), [0x22]);
+        assert_eq!(kinds(&class("BoundedCounter").traits, "value"), [0x23]);
+        // Bare display references need slots so getlex finds the placed fields.
+        assert_eq!(kinds(&class("Main").traits, "status"), [0]);
+        assert_eq!(kinds(&class("Main").traits, "measurements"), [0]);
+        assert!(kinds(&class("Main").traits, "eyebrow").is_empty());
+        let regex = emit(&collections);
+        assert!(regex.strings.iter().any(|s| s == "^NEO[A-Z]+$"));
+        assert!(regex.strings.iter().any(|s| s == "RegExp"));
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use super::*;
 use ab_glyph::{Font, FontRef, OutlineCurve, PxScale};
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Default)]
 pub(super) struct SwfFont3Table {
     pub(super) font_id: u16,
     pub(super) code_to_glyph: BTreeMap<u16, usize>,
@@ -13,21 +13,17 @@ pub(super) struct SwfFont3Table {
     pub(super) leading_20480: i16,
 }
 
-impl SwfFont3Table {
-    pub(super) fn has_glyphs(&self) -> bool {
-        !self.code_to_glyph.is_empty()
-    }
-}
-
+#[derive(Default)]
 pub(super) struct ProjectFont3Usage {
-    pub(super) required_chars: BTreeMap<(String, bool, bool), BTreeSet<u16>>,
-    pub(super) dynamic_faces: BTreeSet<(String, bool, bool)>,
+    pub(super) required_chars: BTreeMap<text::Face, BTreeSet<char>>,
+    pub(super) dynamic_faces: BTreeSet<text::Face>,
 }
 
-pub(super) fn collect_project_font3_usage(project: &Project) -> ProjectFont3Usage {
-    let mut required_chars: BTreeMap<(String, bool, bool), BTreeSet<u16>> = BTreeMap::new();
-    let mut dynamic_faces: BTreeSet<(String, bool, bool)> = BTreeSet::new();
-
+pub(super) fn collect_project_font3_usage(
+    project: &Project,
+    options: &SwfPublishOptions,
+) -> ProjectFont3Usage {
+    let mut usage = ProjectFont3Usage::default();
     for sym in &project.symbols {
         for layer in &sym.timeline.layers {
             if !layer.visible
@@ -35,51 +31,73 @@ pub(super) fn collect_project_font3_usage(project: &Project) -> ProjectFont3Usag
             {
                 continue;
             }
-            for kf in &layer.keyframes {
-                for el in &kf.elements {
-                    match &el.kind {
-                        ElementKind::Text {
-                            text, font_family, ..
-                        } => {
-                            let key = (font_family.clone(), false, false);
-                            let set = required_chars.entry(key).or_default();
-                            set.insert(0x0020);
-                            for ch in text.chars() {
-                                if !matches!(ch, '\r' | '\n')
-                                    && let Ok(code) = u16::try_from(u32::from(ch))
-                                {
-                                    set.insert(code);
-                                }
-                            }
-                        }
-                        ElementKind::TextBox { text, format, .. } => {
-                            let key = (format.font.clone(), format.bold, format.italic);
-                            let is_dynamic =
-                                !el.name.trim().is_empty() || format.field_options().is_some();
-                            if is_dynamic {
-                                dynamic_faces.insert(key.clone());
-                            }
-                            let set = required_chars.entry(key).or_default();
-                            set.insert(0x0020);
-                            for ch in text.chars() {
-                                if !matches!(ch, '\r' | '\n')
-                                    && let Ok(code) = u16::try_from(u32::from(ch))
-                                {
-                                    set.insert(code);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+            for el in layer.keyframes.iter().flat_map(|kf| &kf.elements) {
+                if !matches!(
+                    el.kind,
+                    ElementKind::Text { .. } | ElementKind::TextBox { .. }
+                ) || text::outline(el, options)
+                {
+                    continue;
                 }
+                let plan = text::TextPlan::new(el);
+                // Diagnose non-BMP static text on the offending element,
+                // without poisoning the font of every other label using it.
+                if plan.device || plan.field.text.chars().any(|ch| ch.len_utf16() == 2) {
+                    continue;
+                }
+                usage
+                    .required_chars
+                    .entry(plan.base.clone())
+                    .or_default()
+                    .insert(' ');
+                if plan.field.embed_fonts {
+                    usage.dynamic_faces.insert(plan.base.clone());
+                }
+                plan.spans(|format, span| {
+                    let key = (format.font.clone(), format.bold, format.italic);
+                    if plan.field.embed_fonts {
+                        usage.dynamic_faces.insert(key.clone());
+                    }
+                    let chars = usage.required_chars.entry(key).or_default();
+                    chars.insert(' ');
+                    chars.extend(span.chars().filter(|ch| !matches!(ch, '\r' | '\n')));
+                });
             }
         }
     }
+    usage
+}
 
-    ProjectFont3Usage {
-        required_chars,
-        dynamic_faces,
-    }
+pub(super) enum Font3Issue {
+    Unavailable(String),
+    SystemSubset,
+}
+
+/// Validate the same per-face union the dictionary will actually embed.
+/// A per-field probe can resolve two incompatible fonts for the same face.
+pub(super) fn check_project_font3_support(
+    project: &Project,
+    options: &SwfPublishOptions,
+) -> BTreeMap<text::Face, Font3Issue> {
+    let mut probe = SwfOutlineFonts::default();
+    let usage = collect_project_font3_usage(project, options);
+    usage
+        .required_chars
+        .into_iter()
+        .filter_map(|(face, chars)| {
+            let chars = chars.into_iter().collect::<Vec<_>>();
+            let issue = match resolve_swf_font3_sfnt_bytes(
+                project, &face.0, face.1, face.2, &chars, &mut probe,
+            ) {
+                Err(message) => Font3Issue::Unavailable(message),
+                Ok(source) if !source.from_project && usage.dynamic_faces.contains(&face) => {
+                    Font3Issue::SystemSubset
+                }
+                Ok(_) => return None,
+            };
+            Some((face, issue))
+        })
+        .collect()
 }
 
 fn is_unmappable_swf_separator_or_control(ch: char) -> bool {
@@ -125,6 +143,11 @@ fn sfnt_slice_covers_chars(raw: &[u8], family: &str, chars: &[char]) -> bool {
     })
 }
 
+pub(super) struct FontSource {
+    pub bytes: Vec<u8>,
+    pub from_project: bool,
+}
+
 pub(super) fn resolve_swf_font3_sfnt_bytes(
     project: &Project,
     family: &str,
@@ -132,7 +155,7 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
     italic: bool,
     chars: &[char],
     outline_fonts: &mut SwfOutlineFonts,
-) -> Result<Vec<u8>, String> {
+) -> Result<FontSource, String> {
     if let Some(bad_sep) = chars
         .iter()
         .copied()
@@ -169,7 +192,10 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
                 if let Some(sfnt) = neoflash_core::extract_ttc_face_to_sfnt(&raw, idx)
                     && sfnt_slice_covers_chars(&sfnt, family, chars)
                 {
-                    return Ok(sfnt);
+                    return Ok(FontSource {
+                        bytes: sfnt,
+                        from_project: true,
+                    });
                 }
             }
         } else {
@@ -177,7 +203,10 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
                 .map(std::borrow::Cow::into_owned)
                 .unwrap_or(raw);
             if sfnt_slice_covers_chars(&decoded, family, chars) {
-                return Ok(decoded);
+                return Ok(FontSource {
+                    bytes: decoded,
+                    from_project: true,
+                });
             }
         }
     }
@@ -189,7 +218,10 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
             && *i == italic
             && sfnt_slice_covers_chars(bytes, family, chars)
         {
-            return Ok(bytes.clone());
+            return Ok(FontSource {
+                bytes: bytes.clone(),
+                from_project: false,
+            });
         }
     }
 
@@ -204,13 +236,17 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
     } else {
         fontdb::Weight::NORMAL
     };
+    let matches_face = |face: &fontdb::FaceInfo| {
+        face.post_script_name.eq_ignore_ascii_case(family)
+            || face
+                .families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(family))
+    };
     let mut faces: Vec<_> = db.faces().collect();
     faces.sort_by_key(|face| {
         (
-            !face
-                .families
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(family)),
+            !matches_face(face),
             (face.style != fontdb::Style::Normal) != italic,
             face.weight.0.abs_diff(weight.0),
             face.index,
@@ -219,10 +255,7 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
     });
     for face in faces {
         let face_idx = face.index;
-        let exact_family = face
-            .families
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(family));
+        let exact_family = matches_face(face);
         let post_script = face.post_script_name.clone();
         if let Some(Some(sfnt)) = db.with_face_data(face.id, |bytes, _| {
             let candidate = if face_idx > 0 || bytes.starts_with(b"ttcf") {
@@ -249,61 +282,25 @@ pub(super) fn resolve_swf_font3_sfnt_bytes(
             outline_fonts
                 .recent
                 .push((family.to_owned(), bold, italic, sfnt.clone()));
-            return Ok(sfnt);
+            return Ok(FontSource {
+                bytes: sfnt,
+                from_project: false,
+            });
         }
     }
 
     // 4. Deterministic bundled SFNT fallback (Inter / RobotoMono) if it covers all required glyphs.
     let bundled = crate::fonts::fallback_font(family, bold);
     if sfnt_slice_covers_chars(bundled, family, chars) {
-        return Ok(bundled.to_vec());
+        return Ok(FontSource {
+            bytes: bundled.to_vec(),
+            from_project: false,
+        });
     }
 
     Err(format!(
         "no embedded or system SFNT vector font covers all glyphs in '{family}'"
     ))
-}
-
-pub(super) fn check_element_font3_support(
-    project: &Project,
-    element: &Element,
-    outline_fonts: &mut SwfOutlineFonts,
-) -> Result<(), String> {
-    match &element.kind {
-        ElementKind::Text {
-            text, font_family, ..
-        } => {
-            let chars: Vec<char> = text
-                .chars()
-                .filter(|&c| !matches!(c, '\r' | '\n'))
-                .collect();
-            let _ = resolve_swf_font3_sfnt_bytes(
-                project,
-                font_family,
-                false,
-                false,
-                &chars,
-                outline_fonts,
-            )?;
-            Ok(())
-        }
-        ElementKind::TextBox { text, format, .. } => {
-            let chars: Vec<char> = text
-                .chars()
-                .filter(|&c| !matches!(c, '\r' | '\n'))
-                .collect();
-            let _ = resolve_swf_font3_sfnt_bytes(
-                project,
-                &format.font,
-                format.bold,
-                format.italic,
-                &chars,
-                outline_fonts,
-            )?;
-            Ok(())
-        }
-        _ => Ok(()),
-    }
 }
 
 fn subdivide_cubic_to_quads(
@@ -442,7 +439,7 @@ fn encode_glyph_shape_20480(font: &FontRef<'_>, ch: char, em_scale: f64) -> (Vec
     }
     let bounds = compute_edges_bounds(&edges);
     let mut gw = SwfBitWriter::new();
-    write_shape_edges_records(&mut gw, &edges, 1, 0, None);
+    write_glyph_edges_records(&mut gw, &edges);
     (gw.buf, bounds)
 }
 
@@ -453,7 +450,7 @@ pub(super) fn build_define_font3_with_glyphs_payload(
     italic: bool,
     sfnt_bytes: &[u8],
     base_chars: &BTreeSet<u16>,
-    include_ascii_if_present: bool,
+    repertoire: Option<BTreeSet<u32>>,
 ) -> Result<(SwfFont3Table, Vec<u8>), String> {
     let font = FontRef::try_from_slice(sfnt_bytes)
         .map_err(|e| format!("failed to parse SFNT font '{name}': {e}"))?;
@@ -462,18 +459,35 @@ pub(super) fn build_define_font3_with_glyphs_payload(
 
     let mut codes_set = base_chars.clone();
     codes_set.insert(0x0020);
-    if include_ascii_if_present {
-        for code in 0x0021u16..=0x007Eu16 {
-            if let Some(ch) = char::from_u32(u32::from(code)) {
-                let gid = font.glyph_id(ch);
-                if gid.0 != 0 && font.outline(gid).is_some_and(|o| !o.curves.is_empty()) {
-                    codes_set.insert(code);
-                }
+    if let Some(repertoire) = repertoire {
+        // Empty metadata ranges mean "all" for a project font. SWF's
+        // DefineFont3 code table is limited to BMP scalar values.
+        let mut add = |ch: char| {
+            let Ok(code) = u16::try_from(ch as u32) else {
+                return;
+            };
+            if ch.is_control() || codes_set.contains(&code) {
+                return;
+            }
+            let gid = font.glyph_id(ch);
+            if gid.0 != 0
+                && (ch.is_whitespace() || font.outline(gid).is_some_and(|o| !o.curves.is_empty()))
+            {
+                codes_set.insert(code);
+            }
+        };
+        if repertoire.is_empty() {
+            for (_, ch) in font.codepoint_ids() {
+                add(ch);
+            }
+        } else {
+            for ch in repertoire.into_iter().filter_map(char::from_u32) {
+                add(ch);
             }
         }
     }
 
-    let sorted_codes: Vec<u16> = codes_set.into_iter().take(usize::from(u16::MAX)).collect();
+    let sorted_codes: Vec<u16> = codes_set.into_iter().collect();
     let num_glyphs = sorted_codes.len();
 
     let mut glyph_shapes: Vec<Vec<u8>> = Vec::with_capacity(num_glyphs);
@@ -556,32 +570,30 @@ pub(super) fn build_define_font3_with_glyphs_payload(
     Ok((table, w.buf))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_define_text2_payload(
     text_id: u16,
     table: &SwfFont3Table,
-    text: &str,
-    width: f64,
-    height: f64,
-    font_size: f64,
-    color: Color,
-    align: TextAlign,
-    leading_px: f64,
-) -> Vec<u8> {
-    let size_px = font_size.clamp(1.0, 1000.0);
-    let height_twips = (size_px * 20.0).round().clamp(20.0, 65535.0) as u16;
+    plan: &text::TextPlan,
+) -> Result<Vec<u8>, ExportError> {
+    let (width, height) = plan.dimensions();
+    let format = &plan.field.format;
+    let [_, r, g, b] = format.color.to_be_bytes();
+    let color = [r, g, b, plan.field.alpha];
+    let size_px = format.size;
+    let height_twips = (size_px * 20.0).round().max(1.0) as u16;
     let ascent_twips = (f64::from(table.ascent_20480) * size_px / 1024.0).round() as i32;
     let descent_twips = (f64::from(table.descent_20480) * size_px / 1024.0).round() as i32;
     let font_lead_twips = (f64::from(table.leading_20480) * size_px / 1024.0).round() as i32;
-    let extra_lead_twips = (leading_px * 20.0).round() as i32;
-    let line_step_twips = (ascent_twips + descent_twips + font_lead_twips + extra_lead_twips)
-        .max(i32::from(height_twips));
+    let extra_lead_twips = (format.leading * 20.0).round() as i32;
+    let line_step_twips =
+        (ascent_twips + descent_twips + font_lead_twips + extra_lead_twips).max(1);
 
-    let space_glyph = table.code_to_glyph.get(&0x0020).copied().unwrap_or(0);
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let raw_lines = plan.field.text.split('\n');
+    let line_count = raw_lines.clone().count() as i32;
+    let left = ((format.left_margin + format.block_indent + format.indent) * 20.0).round() as i32;
+    let right = (format.right_margin * 20.0).round() as i32;
 
-    type PositionedTextLine = (i16, i16, Vec<(u32, i32)>);
+    type PositionedTextLine = (i32, i32, Vec<(u32, i32)>);
     let mut line_runs: Vec<PositionedTextLine> = Vec::new();
     let mut max_line_adv_twips = 0i32;
     let mut all_advances: Vec<i32> = Vec::new();
@@ -589,20 +601,21 @@ pub(super) fn build_define_text2_payload(
 
     let req_w_twips = (width.max(4.0) * 20.0).round() as i32;
 
-    for (line_idx, line) in raw_lines.iter().enumerate() {
+    for (line_idx, line) in raw_lines.enumerate() {
         let mut entries: Vec<(u32, i32)> = Vec::with_capacity(line.chars().count());
         let mut line_adv = 0i32;
         for ch in line.chars() {
-            let code = u16::try_from(u32::from(ch)).unwrap_or(0x0020);
-            let g_idx = table
-                .code_to_glyph
-                .get(&code)
-                .copied()
-                .unwrap_or(space_glyph);
-            let adv_20480 = table.advances_20480.get(g_idx).copied().unwrap_or(10240);
-            let adv_twips = (f64::from(adv_20480) * size_px / 1024.0)
-                .round()
-                .clamp(-32767.0, 32767.0) as i32;
+            let g_idx = u16::try_from(ch as u32)
+                .ok()
+                .and_then(|code| table.code_to_glyph.get(&code).copied())
+                .ok_or_else(|| {
+                    ExportError::Options(format!(
+                        "SWF font '{}' lacks glyph U+{:04X} for static text",
+                        format.font, ch as u32
+                    ))
+                })?;
+            let adv_20480 = table.advances_20480[g_idx];
+            let adv_twips = (f64::from(adv_20480) * size_px / 1024.0).round() as i32;
             max_glyph_idx = max_glyph_idx.max(g_idx as u32);
             all_advances.push(adv_twips);
             line_adv = line_adv.saturating_add(adv_twips);
@@ -612,23 +625,56 @@ pub(super) fn build_define_text2_payload(
         if entries.is_empty() {
             continue;
         }
-        let x_off_i32 = match align {
-            TextAlign::Left => 0,
-            TextAlign::Center => ((req_w_twips - line_adv) / 2).max(0),
-            TextAlign::Right => (req_w_twips - line_adv).max(0),
-        };
-        let y_off_i32 = ascent_twips.max(20) + (line_idx as i32) * line_step_twips;
-        let x_off = x_off_i32.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        let y_off = y_off_i32.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        line_runs.push((x_off, y_off, entries));
+        let remaining = (req_w_twips - left - right).saturating_sub(line_adv).max(0);
+        let x = left
+            + match format.align {
+                TextAlign::Left => 0,
+                TextAlign::Center => remaining / 2,
+                TextAlign::Right => remaining,
+            };
+        let y = ascent_twips
+            .max(20)
+            .saturating_add((line_idx as i32).saturating_mul(line_step_twips));
+        line_runs.push((x, y, entries));
     }
 
+    // TEXTRECORD offsets are signed 16-bit twips. A short right-aligned
+    // label on a 4K stage can exceed that range. Move the common part into
+    // the text matrix rather than clipping the line to 1638 pixels.
+    let origin = |coordinate: fn(&PositionedTextLine) -> i32| {
+        let mut offsets = line_runs.iter().map(coordinate);
+        let first = offsets.next().unwrap_or(0);
+        let (min, max) = offsets.fold((first, first), |(lo, hi), pos| (lo.min(pos), hi.max(pos)));
+        if i16::try_from(min).is_ok() && i16::try_from(max).is_ok() {
+            0
+        } else {
+            max - (max - min) / 2
+        }
+    };
+    let tx = origin(|line| line.0);
+    let ty = origin(|line| line.1);
+    let offset = |value| {
+        i16::try_from(value).map_err(|_| {
+            ExportError::Options(
+                "Static text line positions span more than 65535 twips. Enable outline_text or split the text field.".into(),
+            )
+        })
+    };
+
     let box_w_twips = req_w_twips.max(max_line_adv_twips).max(80);
-    let computed_h_twips = (raw_lines.len().max(1) as i32) * line_step_twips + descent_twips.max(0);
+    let computed_h_twips = (line_count - 1)
+        .saturating_mul(line_step_twips)
+        .saturating_add(ascent_twips + descent_twips);
     let box_h_twips = ((height.max(4.0) * 20.0).round() as i32)
         .max(computed_h_twips)
         .max(80);
 
+    if needed_sb_bits(&[box_w_twips, box_h_twips]) > 31 {
+        return Err(ExportError::Options(
+            "Static text bounds exceed the SWF RECT range. Split the text into smaller fields."
+                .into(),
+        ));
+    }
     let glyph_bits = needed_ub_bits(max_glyph_idx).max(1);
     let advance_bits = if all_advances.is_empty() {
         1
@@ -639,7 +685,14 @@ pub(super) fn build_define_text2_payload(
     let mut w = SwfBitWriter::new();
     w.u16(text_id);
     w.rect_twips([0, box_w_twips, 0, box_h_twips]);
-    w.matrix_px([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    w.matrix_px([
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        f64::from(tx) / 20.0,
+        f64::from(ty) / 20.0,
+    ]);
     w.u8(glyph_bits as u8);
     w.u8(advance_bits as u8);
 
@@ -663,8 +716,8 @@ pub(super) fn build_define_text2_payload(
                 w.rgba(color);
             }
             if include_pos {
-                w.i16(x_off);
-                w.i16(y_off);
+                w.i16(offset(x_off - tx)?);
+                w.i16(offset(y_off - ty)?);
             }
             if include_style {
                 w.u16(height_twips);
@@ -679,5 +732,5 @@ pub(super) fn build_define_text2_payload(
     }
 
     w.u8(0); // EndOfRecordsFlag
-    w.buf
+    Ok(w.buf)
 }

@@ -459,10 +459,16 @@ fn avm1_expr_is_pure(expr: &SwfExpr) -> bool {
         | SwfExpr::Str(_)
         | SwfExpr::Ident(_)
         | SwfExpr::Function { .. } => true,
+        SwfExpr::Unary {
+            op: SwfUnaryOp::Postfix { .. },
+            ..
+        } => false,
         SwfExpr::Unary { expr, .. } => avm1_expr_is_pure(expr),
         SwfExpr::Binary { op, lhs, rhs } => {
-            !matches!(op, SwfBinaryOp::In | SwfBinaryOp::Is | SwfBinaryOp::As)
-                && avm1_expr_is_pure(lhs)
+            !matches!(
+                op,
+                SwfBinaryOp::Assign(_) | SwfBinaryOp::In | SwfBinaryOp::Is | SwfBinaryOp::As
+            ) && avm1_expr_is_pure(lhs)
                 && avm1_expr_is_pure(rhs)
         }
         SwfExpr::Ternary {
@@ -645,6 +651,15 @@ fn avm1_compile_expr_bounded(
             return Err("ActionScript 3 E4X syntax is not supported in AVM1 SWF".to_owned());
         }
         SwfExpr::Unary { op, expr } => match op {
+            SwfUnaryOp::Postfix { increment } => {
+                let target = expr_to_lvalue(expr.as_ref().clone())?;
+                avm1_store_lvalue_with_rhs(out, &target, reg_map, true, |buf| {
+                    buf.extend([0x4a, 0x87, 1, 0, 0]); // ToNumber, save previous value
+                    buf.push(if *increment { 0x50 } else { 0x51 });
+                    Ok(())
+                })?;
+                avm1_push_register(out, 0);
+            }
             SwfUnaryOp::Not => {
                 compile_child(out, expr)?;
                 out.push(0x12); // ActionNot
@@ -712,6 +727,12 @@ fn avm1_compile_expr_bounded(
             out.extend_from_slice(&else_bytes);
         }
         SwfExpr::Binary { op, lhs, rhs } => {
+            if let SwfBinaryOp::Assign(store) = op {
+                let target = expr_to_lvalue(lhs.as_ref().clone())?;
+                return avm1_compile_assignment(
+                    out, &target, *store, rhs, reg_map, next_depth, true,
+                );
+            }
             if matches!(op, SwfBinaryOp::And | SwfBinaryOp::Or) {
                 compile_child(out, lhs)?;
                 out.push(0x4c); // ActionPushDuplicate
@@ -784,7 +805,8 @@ fn avm1_compile_expr_bounded(
                     out.push(0x67); // ActionGreater
                     out.push(0x12); // ActionNot
                 }
-                SwfBinaryOp::And
+                SwfBinaryOp::Assign(_)
+                | SwfBinaryOp::And
                 | SwfBinaryOp::Or
                 | SwfBinaryOp::In
                 | SwfBinaryOp::Is
@@ -903,7 +925,48 @@ fn avm1_compile_call_bounded(
     };
 
     if let Some(short_fn) = direct_fn {
+        // These legacy globals are compiler intrinsics, not methods on
+        // _global. Their operands are consumed in source order. A register
+        // parameter with the same name was resolved above.
+        let intrinsic = match short_fn {
+            "eval" => Some((0x1c, 1)), // ActionGetVariable also resolves paths.
+            "random" => Some((0x30, 1)),
+            "getTimer" => Some((0x34, 0)),
+            "int" => Some((0x18, 1)),
+            "length" => Some((0x14, 1)),
+            "substring" => Some((0x15, 3)),
+            "ord" => Some((0x32, 1)),
+            "chr" => Some((0x33, 1)),
+            "mbLength" => Some((0x31, 1)),
+            "mbSubstring" => Some((0x35, 3)),
+            "mbOrd" => Some((0x36, 1)),
+            "mbChr" => Some((0x37, 1)),
+            "targetPath" => Some((0x45, 1)),
+            _ => None,
+        };
+        if let Some((opcode, arity)) = intrinsic {
+            if args.len() != arity {
+                return Err(format!(
+                    "AVM1 {short_fn} expects {arity} arguments, received {}",
+                    args.len()
+                ));
+            }
+            for arg in args {
+                compile_child(out, arg)?;
+            }
+            out.push(opcode);
+            if discard_result {
+                out.push(0x17);
+            }
+            return Ok(());
+        }
         match short_fn {
+            "set" if args.len() == 2 && discard_result => {
+                compile_child(out, &args[0])?;
+                compile_child(out, &args[1])?;
+                out.push(0x1d); // ActionSetVariable
+                return Ok(());
+            }
             "stop" if args.is_empty() && discard_result => {
                 out.push(0x07); // ActionStop
                 return Ok(());
@@ -1061,6 +1124,45 @@ fn avm1_compile_call_bounded(
                 out.push(0x00);
                 return Ok(());
             }
+            "loadMovie" | "loadMovieNum" | "unloadMovie" | "unloadMovieNum" | "loadVariables"
+            | "loadVariablesNum" => {
+                let unload = short_fn.starts_with("unload");
+                let target = usize::from(!unload);
+                if (unload && args.len() != 1) || (!unload && !(2..=3).contains(&args.len())) {
+                    return Err(format!("Invalid argument count for {short_fn}."));
+                }
+                // AVM1 ActionGetURL2 encodes the request method in the low
+                // two bits and the target and variables flags in bits 6 and 7.
+                let method = match args.get(2) {
+                    None => 0,
+                    Some(SwfExpr::Str(m)) if m.is_empty() => 0,
+                    Some(SwfExpr::Str(m)) if m.eq_ignore_ascii_case("GET") => 1,
+                    Some(SwfExpr::Str(m)) if m.eq_ignore_ascii_case("POST") => 2,
+                    _ => return Err(format!("{short_fn} requires a literal GET or POST method.")),
+                };
+                if unload {
+                    avm1_push_string(out, "")?;
+                } else {
+                    compile_child(out, &args[0])?;
+                }
+                if short_fn.ends_with("Num") {
+                    avm1_push_string(out, "_level")?;
+                    compile_child(out, &args[target])?;
+                    out.push(0x21); // ActionStringAdd
+                } else {
+                    compile_child(out, &args[target])?;
+                }
+                let flags = if short_fn.starts_with("loadVariables") {
+                    0xc0
+                } else {
+                    0x40
+                };
+                out.extend_from_slice(&[0x9a, 1, 0, flags | method]);
+                if !discard_result {
+                    out.extend_from_slice(&[0x96, 1, 0, 3]); // undefined
+                }
+                return Ok(());
+            }
             "getURL" if discard_result && !args.is_empty() => {
                 let send_method = match args.get(2) {
                     Some(SwfExpr::Str(m)) if m.eq_ignore_ascii_case("GET") => 1u8,
@@ -1137,6 +1239,45 @@ fn avm1_compile_call_bounded(
     out.push(0x52); // ActionCallMethod
     if discard_result {
         out.push(0x17); // ActionPop
+    }
+    Ok(())
+}
+
+fn avm1_compile_assignment(
+    out: &mut Vec<u8>,
+    target: &SwfLValue,
+    op: SwfAssignOp,
+    value: &SwfExpr,
+    reg_map: &HashMap<String, u8>,
+    depth: usize,
+    keep_result: bool,
+) -> Result<(), String> {
+    avm1_store_lvalue_with_rhs(out, target, reg_map, op != SwfAssignOp::Assign, |buf| {
+        avm1_compile_expr_bounded(buf, value, reg_map, depth)?;
+        match op {
+            SwfAssignOp::Assign => {}
+            SwfAssignOp::AddAssign => buf.push(0x47),
+            SwfAssignOp::SubAssign => buf.push(0x0b),
+            SwfAssignOp::MulAssign => buf.push(0x0c),
+            SwfAssignOp::DivAssign => buf.push(0x0d),
+            SwfAssignOp::ModAssign => buf.push(0x3f),
+            SwfAssignOp::BitAndAssign => buf.push(0x60),
+            SwfAssignOp::BitOrAssign => buf.push(0x61),
+            SwfAssignOp::BitXorAssign => buf.push(0x62),
+            SwfAssignOp::ShlAssign => buf.push(0x63),
+            SwfAssignOp::ShrAssign => buf.push(0x64),
+            SwfAssignOp::UShrAssign => buf.push(0x65),
+        }
+        if keep_result {
+            // SetMember/SetVariable consume their operands. Save the actual
+            // value once, after all nested assignments have completed. A
+            // second lookup could call a getter or return a different value.
+            buf.extend([0x87, 1, 0, 0]); // ActionStoreRegister 0, no pop
+        }
+        Ok(())
+    })?;
+    if keep_result {
+        avm1_push_register(out, 0);
     }
     Ok(())
 }
@@ -1414,28 +1555,7 @@ fn avm1_compile_stmt_with_flow(
             }
         }
         SwfStmt::Assign { target, op, value } => {
-            avm1_store_lvalue_with_rhs(out, target, reg_map, *op != SwfAssignOp::Assign, |buf| {
-                if *op == SwfAssignOp::Assign {
-                    avm1_compile_expr(buf, value, reg_map)
-                } else {
-                    avm1_compile_expr(buf, value, reg_map)?;
-                    buf.push(match op {
-                        SwfAssignOp::AddAssign => 0x47,
-                        SwfAssignOp::SubAssign => 0x0b,
-                        SwfAssignOp::MulAssign => 0x0c,
-                        SwfAssignOp::DivAssign => 0x0d,
-                        SwfAssignOp::ModAssign => 0x3f,
-                        SwfAssignOp::BitAndAssign => 0x60,
-                        SwfAssignOp::BitOrAssign => 0x61,
-                        SwfAssignOp::BitXorAssign => 0x62,
-                        SwfAssignOp::ShlAssign => 0x63,
-                        SwfAssignOp::ShrAssign => 0x64,
-                        SwfAssignOp::UShrAssign => 0x65,
-                        SwfAssignOp::Assign => unreachable!(),
-                    });
-                    Ok(())
-                }
-            })?;
+            avm1_compile_assignment(out, target, *op, value, reg_map, 0, false)?;
         }
         SwfStmt::IncDec { target, increment } => {
             avm1_store_lvalue_with_rhs(out, target, reg_map, true, |buf| {
@@ -2136,4 +2256,86 @@ pub(super) fn compile_avm1_actions_mode(
 /// Compile an AS1/AS2 script source into AVM1 action bytecode (terminated by `0x00`).
 pub(crate) fn compile_avm1_actions(source: &str) -> Result<Vec<u8>, String> {
     compile_avm1_actions_mode(source, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avm1_assignments_share_one_rhs_and_return_the_stored_value() {
+        let actual = compile_avm1_actions("outer = obj[key()] = build();").unwrap();
+        let mut expected = Vec::new();
+        avm1_push_string(&mut expected, "outer").unwrap();
+        avm1_push_string(&mut expected, "obj").unwrap();
+        expected.push(0x1c);
+        for name in ["key", "build"] {
+            avm1_push_int(&mut expected, 0);
+            avm1_push_string(&mut expected, name).unwrap();
+            expected.push(0x3d); // each called once, key before RHS
+        }
+        expected.extend([0x87, 1, 0, 0, 0x4f]); // preserve RHS, SetMember
+        avm1_push_register(&mut expected, 0);
+        expected.extend([0x1d, 0]); // SetVariable, End
+        assert_eq!(actual, expected);
+
+        let callbacks =
+            compile_avm1_actions("this.onRollOut = this.onReleaseOutside = function(){ stop(); };")
+                .unwrap();
+        assert_eq!(callbacks.iter().filter(|&&b| b == 0x8e).count(), 1);
+        assert!(callbacks.ends_with(&[0x87, 1, 0, 0, 0x4f, 0x96, 2, 0, 4, 0, 0x4f, 0]));
+        assert!(compile_avm1_actions("x = make() = 3;").is_err());
+        assert!(compile_avm1_actions("x = y = ;").is_err());
+        assert!(compile_avm1_actions(&format!("{}0;", "x = ".repeat(512))).is_err());
+        assert!(parse_swf_statements_strict("x = y = 1;", true).is_err());
+
+        let mut previous = Vec::new();
+        avm1_push_string(&mut previous, "x").unwrap();
+        previous.extend([0x4c, 0x1c, 0x4a, 0x87, 1, 0, 0, 0x50, 0x1d]);
+        avm1_push_register(&mut previous, 0);
+        previous.extend([0x26, 0]);
+        assert_eq!(compile_avm1_actions("trace(x++);").unwrap(), previous);
+    }
+
+    #[test]
+    fn avm1_fractional_literals_reference_statements_and_legacy_calls() {
+        let handler = "onClipEvent(load){ a = .01; b = .5e-2; }";
+        assert_eq!(
+            compile_avm1_actions_mode(handler, true).unwrap(),
+            compile_avm1_actions("a = 0.01; b = 0.005;").unwrap()
+        );
+        assert!(compile_avm1_actions(handler).is_err());
+        assert!(compile_avm1_actions("x = .1e+;").is_err());
+        assert!(compile_avm1_actions("x = .;").is_err());
+        assert_eq!(
+            tokenize_swf_script("list.0").unwrap(),
+            [
+                SwfToken::Ident("list".into()),
+                SwfToken::Dot,
+                SwfToken::Int(0)
+            ]
+        );
+        assert!(compile_avm1_actions("first second;").is_err());
+        assert!(compile_avm1_actions("eval('path', 1);").is_err());
+        assert_eq!(
+            compile_avm1_actions("property").unwrap(),
+            compile_avm1_actions("eval('property');").unwrap()
+        );
+        assert_eq!(
+            compile_avm1_actions("trace(eval('target.name'));").unwrap(),
+            {
+                let mut expected = Vec::new();
+                avm1_push_string(&mut expected, "target.name").unwrap();
+                expected.extend([0x1c, 0x26, 0]);
+                expected
+            }
+        );
+        let mut expected = Vec::new();
+        avm1_push_int(&mut expected, 10);
+        expected.extend([0x30, 0x26, 0x34, 0x17, 0]);
+        assert_eq!(
+            compile_avm1_actions("trace(random(10)); getTimer();").unwrap(),
+            expected
+        );
+    }
 }
