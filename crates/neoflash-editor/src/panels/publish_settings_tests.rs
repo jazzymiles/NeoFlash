@@ -1047,6 +1047,173 @@ fn publish_profiles_and_all_registered_targets() {
 }
 
 #[test]
+fn t544_runtime_files_are_drafted_portable_and_match_the_output_tree() {
+    use neoflash_core::{FrameScript, Script, ScriptLanguage};
+    use neoflash_export::{SwfPublishOptions, SwfPublishProfile, publish_swf_bytes};
+
+    let mut d = Driver::new(ThemeMode::Light);
+    let output = std::env::temp_dir().join(neoflash_core::new_id("swf-runtime-files"));
+    let movie = output.join("reader.swf");
+    d.editor.workspace.publish.html5_enabled = false;
+    d.editor.workspace.publish.swf_enabled = true;
+    d.editor.workspace.publish.swf_file = Some(movie.to_string_lossy().into_owned());
+    d.editor.workspace.publish.swf_movie.generate_size_report = true;
+    let language = ScriptLanguage::ActionScript2;
+    d.editor.project.script_language = Some(language);
+    d.editor.project.symbols[0].timeline.scripts.push(FrameScript {
+        frame: 0,
+        layer: None,
+        script: Script {
+            language,
+            source: r#"stop(); var h:MovieClip = this.createEmptyMovieClip("holder", 1); var n:String = "first"; h.loadMovie("chapters/" + n + ".swf");"#.into(),
+        },
+    });
+    let paths = ["chapters/first.swf", "chapters/second.swf"];
+    for (i, path) in paths.iter().enumerate() {
+        let mut chapter = Project::blank();
+        chapter.script_language = Some(language);
+        chapter.width = 300 + i as u32;
+        chapter.upgrade_format_for_features();
+        let opts = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+        let (bytes, _) = publish_swf_bytes(&chapter, &opts).unwrap();
+        d.editor.project.resources.push(
+            ResourceUnit::from_bytes(
+                format!("chapter-{i}"),
+                *path,
+                "application/x-shockwave-flash",
+                &bytes,
+            )
+            .unwrap(),
+        );
+    }
+    d.editor.project.upgrade_format_for_features();
+    d.editor.project.validate().unwrap();
+    let before = d.editor.project.clone();
+    d.open();
+    d.click("Runtime files");
+    d.click(paths[0]);
+    d.click("Cancel");
+    assert_eq!(d.editor.project, before);
+    assert!(!d.editor.history.can_undo());
+
+    d.open();
+    d.click("Runtime files");
+    d.click(paths[1]);
+    d.click("Filter files");
+    d.step(vec![Event::Paste("FIRST".into())]);
+    d.settle();
+    d.click(paths[0]);
+    d.click("Output tree");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while painted_text(&d.output)
+        .iter()
+        .any(|text| text.contains("Checking linked files"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "output tree did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        d.settle();
+    }
+    let tree = painted_text(&d.output);
+    for name in [
+        "reader.swf",
+        "reader.swf.size.txt",
+        "chapters",
+        "first.swf",
+        "second.swf",
+    ] {
+        assert!(
+            tree.iter().any(|text| text == name),
+            "{name} was missing from {tree:?}"
+        );
+    }
+    assert!(!tree.iter().any(|text| text == "notice.txt"));
+    assert_eq!(d.editor.project, before, "preview must not commit choices");
+    assert!(!output.exists(), "preview may not create output files");
+    d.click("chapters");
+    assert!(
+        !painted_text(&d.output)
+            .iter()
+            .any(|text| text == "first.swf")
+    );
+    d.click("Publish");
+    assert!(d.editor.publish_settings.is_none(), "{}", d.editor.status);
+    assert!(movie.is_file() && output.join("reader.swf.size.txt").is_file());
+    assert!(!output.join("notice.txt").exists());
+    for path in paths {
+        let resource = before.resources.iter().find(|r| r.path == path).unwrap();
+        assert_eq!(
+            std::fs::read(output.join(path)).unwrap(),
+            resource.decoded_slice().unwrap()
+        );
+    }
+    assert_eq!(d.editor.project.publish_settings().swf_runtime_files, paths);
+    assert_eq!(d.editor.undo_menu_label(), "Undo Publish settings");
+    d.editor.undo();
+    assert_eq!(d.editor.project, before);
+    d.editor.redo();
+    let reloaded = Project::from_json(&d.editor.project.to_json().unwrap()).unwrap();
+    let reopened = PublishSettingsDraft::new_for_project(PublishPrefs::default(), &reloaded);
+    assert_eq!(reopened.swf_files.selected, paths);
+    let unrelated = PublishSettingsDraft::new_for_project(
+        d.editor.workspace.publish.clone(),
+        &Project::blank(),
+    );
+    assert!(unrelated.swf_files.selected.is_empty());
+
+    d.open();
+    d.click("Runtime files");
+    assert_eq!(
+        d.node(paths[1]).toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    d.click("Clear selection");
+    d.click("OK");
+    assert_eq!(d.editor.project, before);
+    let _ = std::fs::remove_dir_all(output);
+}
+
+#[test]
+fn t544_failed_publish_rolls_back_and_missing_resources_can_be_removed() {
+    let mut d = Driver::new(ThemeMode::Dark);
+    d.editor.workspace.publish.html5_enabled = false;
+    d.editor.workspace.publish.swf_enabled = true;
+    d.editor.workspace.publish.swf_file = Some("invalid.extension".into());
+    let mut settings = d.editor.project.publish_settings();
+    settings.swf_runtime_files = vec!["removed.swf".to_owned()];
+    d.editor.project.set_publish_settings(&settings);
+    let original = d.editor.project.clone();
+    d.open();
+    // Highlighting the page alone does not include SWF in a multi-format publish.
+    let settings = &mut d.editor.publish_settings.as_mut().unwrap().settings;
+    settings.swf_enabled = false;
+    settings.html5_enabled = true;
+    d.settle();
+    assert!(
+        painted_text(&d.output)
+            .iter()
+            .any(|text| text.contains("Check Flash Movie (SWF)"))
+    );
+    let settings = &mut d.editor.publish_settings.as_mut().unwrap().settings;
+    settings.swf_enabled = true;
+    settings.html5_enabled = false;
+    d.click("Runtime files");
+    d.click("Remove unavailable files");
+    d.click("notice.txt");
+    d.click("Publish");
+    assert!(d.editor.publish_settings.is_some());
+    assert_eq!(d.editor.project, original);
+    assert!(!d.editor.history.can_undo());
+    d.click("OK");
+    assert_eq!(
+        d.editor.project.publish_settings().swf_runtime_files,
+        ["notice.txt"]
+    );
+}
+
+#[test]
 fn swf_target_publishes_from_dialog_and_menu_and_protects_open_sources() {
     use neoflash_core::ScriptLanguage;
     let mut d = Driver::new(ThemeMode::Light);

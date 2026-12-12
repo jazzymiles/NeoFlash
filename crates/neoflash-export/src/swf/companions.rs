@@ -5,11 +5,17 @@ use super::*;
 use neoflash_core::{MAX_BUNDLE_RESOURCE_TOTAL_BYTES, MAX_BUNDLE_RESOURCES, ResourceUnit};
 use std::borrow::Cow;
 use std::fs;
+use std::sync::Arc;
+mod delivery;
+mod raw;
 
 #[derive(Default)]
 pub(super) struct Companions {
     check_only: bool,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Arc<[u8]>>,
+    named: BTreeMap<String, BTreeSet<Vec<String>>>,
+    inspected: BTreeMap<Vec<String>, Arc<[(String, String)]>>,
+    opaque: BTreeSet<(String, String)>,
     // A logical path belongs to its containing library. Sibling movies may
     // both include "data.xml" without sharing its contents.
     urls: BTreeMap<Vec<String>, String>,
@@ -47,6 +53,56 @@ fn external_kind(r: &ResourceUnit) -> Option<&'static str> {
     }
 }
 
+// Runtime paths are supplied by the author or by a precompiled movie. Do
+// not let either publish arbitrary files such as HTML, scripts or dotfiles.
+fn portable_resource(resource: &ResourceUnit) -> bool {
+    let path = &resource.path;
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    let Some(kind) = external_kind(resource) else {
+        return false;
+    };
+    kind != "bundle"
+        && (kind == ext || matches!((kind, ext.as_str()), ("jpg", "jpeg") | ("txt", "dat")))
+        && !path.split('/').any(|p| p.starts_with('.'))
+        && crate::validate_package_relative_path(path).is_ok()
+        && resource
+            .decoded_bundle_slice()
+            .is_ok_and(|data| !data.is_empty())
+}
+
+/// Relative library paths eligible for manual deployment with a published SWF.
+pub fn swf_runtime_file_choices(project: &Project) -> Vec<String> {
+    let mut paths: Vec<_> = project
+        .resources
+        .iter()
+        .filter(|r| portable_resource(r))
+        .map(|r| r.path.clone())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Plan the exact companion tree. The main movie and optional size report
+/// depend on the caller's destination name and are not included here.
+pub fn preview_swf_runtime_files(
+    project: &Project,
+    options: &SwfPublishOptions,
+) -> Result<Vec<String>, ExportError> {
+    let mut plan = Companions::default();
+    let published = publication_view(project, options.movie.export_hidden_layers);
+    plan.prepare(
+        &published,
+        &SwfExportOptions {
+            publish: options.clone(),
+            strict: false,
+        },
+    )?;
+    Ok(plan.files.into_keys().collect())
+}
+
 fn bundle_json(bytes: &[u8]) -> Option<&[u8]> {
     Some(
         bytes
@@ -67,6 +123,7 @@ struct Library<'a> {
     resources: HashMap<&'a str, (&'a ResourceUnit, &'static str)>,
 }
 
+#[derive(Clone, Copy)]
 struct Link<'a> {
     library: &'a Library<'a>,
     resource: &'a ResourceUnit,
@@ -167,68 +224,127 @@ struct Request<'a> {
     suffix: String,
 }
 
-// The compiler lexer distinguishes literal arguments (including string +
-// string) from comments, quoted examples and dynamic expressions.
-fn find_literals<'a>(
-    source: &str,
-    library: &'a Library<'a>,
-    mut dynamic: impl FnMut(&str),
-) -> Vec<Request<'a>> {
+// The same lexer handles authored scripts and statically recovered
+// bytecode. Only complete string expressions may authorize a resource.
+struct LoaderCall {
+    method: String,
+    url: String,
+    range: std::ops::Range<usize>,
+}
+
+fn literal_argument(tokens: &[SwfToken], mut at: usize) -> Option<(String, usize)> {
+    let mut value = String::new();
+    let mut depth = 0usize;
+    loop {
+        while let Some(SwfToken::LParen) = tokens.get(at) {
+            depth += 1;
+            at += 1;
+        }
+        let SwfToken::Str(part) = tokens.get(at)? else {
+            return None;
+        };
+        value.push_str(part);
+        at += 1;
+        while depth > 0 && matches!(tokens.get(at), Some(SwfToken::RParen)) {
+            depth -= 1;
+            at += 1;
+        }
+        match tokens.get(at)? {
+            SwfToken::RParen | SwfToken::Comma if depth == 0 => return Some((value, at)),
+            SwfToken::Plus => at += 1,
+            _ => return None,
+        }
+    }
+}
+
+fn loader_calls(source: &str, raw: bool, mut dynamic: impl FnMut(&str)) -> Vec<LoaderCall> {
     let mut found = Vec::new();
-    if !source.contains("loadMovie")
-        && !source.contains("loadClip")
-        && ((library.parent.is_none() && library.resources.is_empty())
-            || !source.contains(['\'', '"']))
+    if !source.contains("load")
+        && !source.contains("play")
+        && !source.contains("URLRequest")
+        && !(raw && source.contains("getURL"))
     {
         return found;
     }
     let Ok((tokens, offsets)) = tokenize_swf_script_with_offsets(source) else {
+        if raw {
+            dynamic("unreadable bytecode")
+        }
         return found;
     };
     for (i, win) in tokens.windows(3).enumerate() {
         let [SwfToken::Ident(method), SwfToken::LParen, arg] = win else {
             continue;
         };
+        if matches!(arg, SwfToken::RParen)
+            || (i > 0 && matches!(&tokens[i-1], SwfToken::Ident(id) if id == "function"))
+        {
+            continue;
+        }
         let movie = matches!(method.as_str(), "loadMovie" | "loadMovieNum" | "loadClip");
         if !movie
             && !matches!(
                 method.as_str(),
                 "load" | "loadVariables" | "loadVariablesNum" | "loadSound" | "play" | "URLRequest"
             )
+            && !(raw && method == "getURL")
         {
             continue;
         }
-        let SwfToken::Str(first) = arg else {
+        let Some((url, end)) = literal_argument(&tokens, i + 2) else {
             if movie
-                && !matches!(arg, SwfToken::RParen)
-                && !(i > 0 && matches!(&tokens[i-1], SwfToken::Ident(id) if id == "function"))
+                || (raw
+                    && matches!(
+                        method.as_str(),
+                        "loadVariables" | "loadVariablesNum" | "loadSound" | "URLRequest"
+                    ))
             {
                 dynamic(method);
             }
             continue;
         };
-        let mut value = first.clone();
-        let mut end = i + 3;
-        while let [SwfToken::Plus, SwfToken::Str(part), ..] = &tokens[end..] {
-            value.push_str(part);
-            end += 2;
-        }
-        if !matches!(tokens.get(end), Some(SwfToken::RParen | SwfToken::Comma)) {
-            if movie {
-                dynamic(method);
-            }
+        // Legacy GetURL (0x83) also loads level movies, but ordinary
+        // navigation should not cause unrelated pages to be deployed.
+        if method == "getURL"
+            && !url
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".swf"))
+        {
             continue;
         }
-        let (path, suffix) = value.split_at(value.find(['?', '#']).unwrap_or(value.len()));
-        if let Some(link) = library.resolve(method, path) {
-            found.push(Request {
-                range: offsets[i + 2]..offsets[end],
-                link,
-                suffix: suffix.to_owned(),
-            });
-        }
+        found.push(LoaderCall {
+            method: if method == "getURL" {
+                "loadMovie".into()
+            } else {
+                method.clone()
+            },
+            url,
+            range: offsets[i + 2]..offsets[end],
+        });
     }
     found
+}
+
+fn find_literals<'a>(
+    source: &str,
+    library: &'a Library<'a>,
+    dynamic: impl FnMut(&str),
+) -> Vec<Request<'a>> {
+    loader_calls(source, false, dynamic)
+        .into_iter()
+        .filter_map(|call| {
+            let (path, suffix) = call
+                .url
+                .split_at(call.url.find(['?', '#']).unwrap_or(call.url.len()));
+            let link = library.resolve(&call.method, path)?;
+            Some(Request {
+                range: call.range,
+                link,
+                suffix: suffix.to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn recover_child(bytes: &[u8], path: &str) -> Result<Project, ExportError> {
@@ -289,6 +405,15 @@ pub(super) fn check(
 
 impl Companions {
     fn report_dynamic_loaders(&self, report: &mut FlaCompatibilityReport) {
+        for (location, message) in &self.opaque {
+            report.push(
+                "swf_unresolved_dependency",
+                FlaCompatibilityCategory::MediaAndSound,
+                FlaCompatibilityStatus::Omitted,
+                location,
+                message,
+            );
+        }
         for (location, method) in &self.dynamic_loaders {
             report.push(
                 "swf_dynamic_movie_url",
@@ -296,7 +421,7 @@ impl Companions {
                 FlaCompatibilityStatus::Omitted,
                 location,
                 format!(
-                    "{method} resolves its URL at runtime. Automatic packaging was skipped for this request. Deploy the requested movies separately or use literal paths to bundled resources."
+                    "{method} resolves its URL at runtime. Only explicitly selected runtime files and static dependencies are packaged. Check Publish Settings → SWF for missing paths."
                 ),
             );
         }
@@ -308,6 +433,10 @@ impl Companions {
         options: &SwfExportOptions,
     ) -> Result<Cow<'a, Project>, ExportError> {
         self.prepare_inner(project, options, &Library::new(project, None))
+            .and_then(|view| {
+                crate::validate_package_path_set(self.files.keys().map(String::as_str))?;
+                Ok(view)
+            })
             .map_err(|error| {
                 if self.active.is_empty() {
                     return error;
@@ -330,6 +459,21 @@ impl Companions {
     ) -> Result<Cow<'a, Project>, ExportError> {
         if options.publish.scriptless_mode {
             return Ok(Cow::Borrowed(project));
+        }
+        for name in project.publish_settings().swf_runtime_files {
+            let Some(&(resource, kind)) = library.resources.get(name.as_str()) else {
+                return Err(ExportError::Options(format!(
+                    "The selected SWF runtime file '{name}' is missing from this project. Restore it or remove it from Publish Settings."
+                )));
+            };
+            self.deploy_named(
+                Link {
+                    library,
+                    resource,
+                    kind,
+                },
+                &name,
+            )?;
         }
         // Select the same code as the bytecode compiler. A skipped foreign
         // script must never cause otherwise unused resources to be deployed.
@@ -448,6 +592,10 @@ impl Companions {
     }
 
     fn visit(&mut self, link: Link, options: &SwfExportOptions) -> Result<String, ExportError> {
+        if link.kind == "swf" {
+            self.deploy_named(link, &link.resource.path)?;
+            return Ok(link.resource.path.clone());
+        }
         let key = link.library.key(&link.resource.path);
         if let Some(filename) = self.urls.get(&key) {
             return Ok(filename.clone());
@@ -464,7 +612,7 @@ impl Companions {
                 key.join(" → ")
             )));
         }
-        if self.active.len() + self.urls.len() >= MAX_BUNDLE_RESOURCES {
+        if self.active.len() + self.urls.len() + self.named.len() >= MAX_BUNDLE_RESOURCES {
             return Err(ExportError::Options(format!(
                 "SWF publication exceeds {MAX_BUNDLE_RESOURCES} linked resources."
             )));
@@ -552,15 +700,7 @@ impl Companions {
             _ => (link.kind, bytes.to_vec()),
         };
         let filename = format!("nf-{}.{}", crate::sha256_hex(&output), ext);
-        if !self.files.contains_key(&filename) {
-            self.output_bytes = self.output_bytes.saturating_add(output.len());
-            if self.output_bytes > MAX_BUNDLE_RESOURCE_TOTAL_BYTES {
-                return Err(ExportError::Options(
-                    "SWF linked files exceed the 512 MiB project resource budget.".into(),
-                ));
-            }
-            self.files.insert(filename.clone(), output);
-        }
+        self.insert_file(&filename, output.into())?;
         Ok(filename)
     }
 
@@ -572,59 +712,21 @@ impl Companions {
         sizes: Option<&str>,
     ) -> Result<(), ExportError> {
         self.report_dynamic_loaders(report);
-        if self.files.is_empty() && sizes.is_none() {
-            return Ok(crate::atomic_write(dest, bytes)?);
+        delivery::write(dest, bytes, sizes, &self.files)?;
+        for (name, sources) in self.named {
+            let src = sources
+                .into_iter()
+                .map(|key| key.join(" → "))
+                .collect::<Vec<_>>()
+                .join(", ");
+            report.push(
+                "swf_linked_resource",
+                FlaCompatibilityCategory::MediaAndSound,
+                FlaCompatibilityStatus::Exact,
+                format!("resource:{src}"),
+                format!("Deploy '{name}' beside the SWF for requests to '{src}'."),
+            );
         }
-        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-        let mut staged = Vec::new();
-        let mut guards = Vec::new();
-        if let Some(text) = sizes {
-            let path = size_report::destination(dest)?;
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && self.files.keys().any(|key| key.eq_ignore_ascii_case(name))
-            {
-                return Err(ExportError::Options(
-                    "SWF size report collides with a companion file.".into(),
-                ));
-            }
-            let tmp = crate::reserve_temp_file(&path, text.as_bytes())?;
-            guards.push(crate::TemporaryPathGuard::new(tmp.clone()));
-            staged.push((tmp, path));
-        }
-        for (name, data) in self.files {
-            let path = parent.join(&name);
-            if dest
-                .file_name()
-                .and_then(|v| v.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(&name))
-            {
-                return Err(ExportError::Options(
-                    "SWF destination collides with one of its companion files.".into(),
-                ));
-            }
-            match fs::symlink_metadata(&path) {
-                Ok(m)
-                    if m.is_file() && m.len() == data.len() as u64 && fs::read(&path)? == data =>
-                {
-                    continue;
-                }
-                Ok(_) => {
-                    return Err(ExportError::Options(format!(
-                        "Refusing to overwrite an unrelated file at '{}'.",
-                        path.display()
-                    )));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            let tmp = crate::reserve_temp_file(&path, &data)?;
-            guards.push(crate::TemporaryPathGuard::new(tmp.clone()));
-            staged.push((tmp, path));
-        }
-        let tmp = crate::reserve_temp_file(dest, bytes)?;
-        guards.push(crate::TemporaryPathGuard::new(tmp.clone()));
-        staged.push((tmp, dest.to_owned()));
-        crate::commit_staged_files_atomically(&staged)?;
         for (key, name) in self.urls {
             let src = key.join(" → ");
             report.push(

@@ -315,12 +315,15 @@ pub(crate) fn render(
     html.push_str(&html_escape(ALGORITHM_NOTICES));
     html.push_str("</template>\n");
     // Classic inline scripts run immediately, so insert after the DOM in original defer order.
+    let mut json_range = 0..0;
     for name in scripts {
         if name == "bundle.js" {
             // Escape '<' only in JSON (including comments and mixed-case script terminators).
             // JSON.parse preserves authored keys such as "__proto__" as ordinary data.
             html.push_str("<script id=\"neoflash-project\" type=\"application/json\">");
+            let start = html.len();
             push_json(&mut html, bundle);
+            json_range = start..html.len();
             html.push_str("</script>\n<script>globalThis.NeoFlashBundle=JSON.parse(document.getElementById('neoflash-project').textContent);document.getElementById('neoflash-project').remove();</script>\n");
             if !local.is_empty() {
                 html.push_str(
@@ -355,7 +358,10 @@ pub(crate) fn render(
         }
     }
     html.push_str("</body>\n</html>\n");
-    Ok(html.into_bytes())
+    let total = html.len();
+    let mut bytes = html.into_bytes();
+    package_assembler::stamp_package_bytes(&mut bytes[json_range], total)?;
+    Ok(bytes)
 }
 
 fn push_json(out: &mut String, s: &str) {

@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct PublishSettingsDraft {
     pub(crate) settings: PublishPrefs,
     pub(crate) selected_target: PublishTarget,
+    swf_files: swf::RuntimeFiles,
     /// Keep the URL while trying another level. Only Shared serializes it.
     runtime_url: String,
     error: Option<String>,
@@ -62,6 +63,7 @@ impl PublishSettingsDraft {
         Self {
             settings,
             selected_target,
+            swf_files: Default::default(),
             runtime_url,
             error: None,
             custom_profiles: Vec::new(),
@@ -77,7 +79,9 @@ impl PublishSettingsDraft {
         project: &neoflash_core::Project,
     ) -> Self {
         let mut draft = Self::new(settings);
-        sync_publish_profile_with_render_mode(&mut draft.settings, project.html_render_mode());
+        let document = project.publish_settings();
+        sync_publish_profile_with_render_mode(&mut draft.settings, document.render_mode);
+        draft.swf_files.selected = document.swf_runtime_files;
         let has_stored_profiles = project.resources.iter().any(|r| {
             r.path
                 .eq_ignore_ascii_case(neoflash_export::PUBLISH_PROFILES_RESOURCE_PATH)
@@ -95,6 +99,25 @@ impl PublishSettingsDraft {
         }
         let _ = draft.simulate_network(project);
         draft
+    }
+
+    /// Document choices must be identical for output preview, temporary publication
+    /// and the one undoable commit. They never become defaults for another document.
+    fn document_settings(
+        &self,
+        project: &neoflash_core::Project,
+    ) -> Option<neoflash_core::PublishSettings> {
+        let mut settings = project.publish_settings();
+        if settings.render_mode == self.settings.render_mode
+            && settings.swf_runtime_files == self.swf_files.selected
+        {
+            return None;
+        }
+        settings.render_mode = self.settings.render_mode;
+        settings
+            .swf_runtime_files
+            .clone_from(&self.swf_files.selected);
+        Some(settings)
     }
 
     pub(crate) fn active_profile_label(&self) -> String {
@@ -329,7 +352,14 @@ impl PublishSettingsDraft {
             "video" => PublishTarget::VideoMp4,
             "images" => PublishTarget::ImageSequence,
             "svg" => PublishTarget::SvgAnimation,
-            "swf" => PublishTarget::Swf,
+            "swf" | "swf-files" | "swf-tree" => {
+                self.swf_files.page = match slug.trim() {
+                    "swf-files" => swf::Page::Files,
+                    "swf-tree" => swf::Page::Tree,
+                    _ => swf::Page::Settings,
+                };
+                PublishTarget::Swf
+            }
             _ => self.selected_target,
         };
     }
@@ -594,9 +624,8 @@ impl Editor {
             &draft.custom_profiles,
             draft.active_custom_profile_id.as_deref(),
         );
-        let render_mode = draft.settings.render_mode;
-        let render_changed = self.project.html_render_mode() != render_mode;
-        if !profiles_changed && !render_changed {
+        let document = draft.document_settings(&self.project);
+        if !profiles_changed && document.is_none() {
             draft.profiles_dirty = false;
             return;
         }
@@ -611,8 +640,8 @@ impl Editor {
                     active_id.as_deref(),
                 );
             }
-            if render_changed {
-                editor.project.set_html_render_mode(render_mode);
+            if let Some(settings) = document {
+                editor.project.set_publish_settings(&settings);
             }
         });
         draft.profiles_dirty = false;
@@ -781,6 +810,11 @@ impl Editor {
                         self.project.height
                     )
                 }
+            }
+            PublishTarget::Swf
+                if !draft.settings.swf_enabled && draft.settings.has_any_enabled_target() =>
+            {
+                "Check Flash Movie (SWF) in the sidebar to include it in Publish.".into()
             }
             PublishTarget::Swf => format!(
                 "SWF {} · {}×{} · {} fps",
@@ -1357,7 +1391,7 @@ impl Editor {
                             image_sequence_target_page(ui, &self.project, &mut draft);
                         }
                         PublishTarget::SvgAnimation | PublishTarget::Swf => {
-                            movie_file_target_page(ui, &self.project, &mut draft);
+                            movie_file_target_page(ui, self, &mut draft);
                         }
                     }
                     if let Some(error) = &draft.error {
@@ -1435,10 +1469,9 @@ impl Editor {
                         &draft.custom_profiles,
                         draft.active_custom_profile_id.as_deref(),
                     );
-                    let render_changed =
-                        self.project.html_render_mode() != draft.settings.render_mode;
+                    let document = draft.document_settings(&self.project);
                     let saved_project_snapshot =
-                        (profiles_changed || render_changed).then(|| self.project.clone());
+                        (profiles_changed || document.is_some()).then(|| self.project.clone());
                     if profiles_changed {
                         let _ = store_profiles_in_project(
                             &mut self.project,
@@ -1446,9 +1479,8 @@ impl Editor {
                             draft.active_custom_profile_id.as_deref(),
                         );
                     }
-                    if render_changed {
-                        self.project
-                            .set_html_render_mode(draft.settings.render_mode);
+                    if let Some(settings) = document {
+                        self.project.set_publish_settings(&settings);
                     }
 
                     let mut ok = true;
@@ -2171,11 +2203,8 @@ fn image_sequence_target_page(
 }
 
 /// Both movie formats use the same file destination row and information line.
-fn movie_file_target_page(
-    ui: &mut Ui,
-    project: &neoflash_core::Project,
-    draft: &mut PublishSettingsDraft,
-) {
+fn movie_file_target_page(ui: &mut Ui, editor: &Editor, draft: &mut PublishSettingsDraft) {
+    let project = &editor.project;
     page_title(ui, draft.selected_target, draft);
     let (path, ext, label, title, name, hint) = match draft.selected_target {
         PublishTarget::Swf => (
@@ -2246,7 +2275,7 @@ fn movie_file_target_page(
     }
     form_hint(ui, &hint);
     if draft.selected_target == PublishTarget::Swf {
-        swf::settings_page(ui, project, draft);
+        swf::settings_page(ui, editor, draft);
     }
 }
 

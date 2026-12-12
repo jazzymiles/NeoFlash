@@ -2866,3 +2866,131 @@ test('Preview SWF conversion stays on the loopback mount, preserves original byt
     await assert.rejects(load('image.swf'), /Only SWF movies/);
   } finally { net.dispose(); }
 });
+test('SWF parameters and movie levels are local to the load, including the first AVM1 frame', async () => {
+  const { runtimeWasm } = await import('../../crates/neoflash-script/tests/rust-runtime-host.mjs');
+  const { createRuntimeHost } = await import('../../crates/neoflash-script/tests/host-integration.mjs');
+  const clip = (color, actions = []) => wrapSwf('FWS', 8, 120, 80, 24, 1, [
+    makeSolidRectShapeTag(1, 50, 50, color),
+    makePlaceObject2({ depth: 1, charId: 1, name: 'box' }),
+    makeSwfTag(12, Buffer.concat([
+      avm1PushStr('language'), Buffer.from([0x1c, 0x26]), // trace(language)
+      ...actions, Buffer.from([0x07, 0]),
+    ])),
+    makeSwfTag(1, Buffer.alloc(0)),
+  ]);
+  const getURL = Buffer.from('blue.swf?language=two\0_level2\0');
+  const files = {
+    'red.swf': clip(0xff0000),
+    'blue.swf': clip(0x0000ff, [
+      avm1PushStr('sibling'), avm1PushStr('_level1'), Buffer.from([0x1c, 0x1d]),
+    ]),
+    'start.swf': clip(0x123456, [Buffer.from([0x83, getURL.length, 0]), getURL]),
+  };
+  const project = {
+    format_version: 3, name: 'Levels', width: 120, height: 80, fps: 24,
+    background: [255, 255, 255, 255], root: 'root',
+    resources: Object.entries(files).map(([path, bytes], i) => ({
+      id: 'm' + i, path, media_type: 'application/x-shockwave-flash', data_base64: bytes.toString('base64'),
+    })),
+    symbols: [{ id: 'root', name: 'Root', kind: 'movie_clip', timeline: {
+      frame_count: 3, layers: [{ id: 'l0', name: 'L0', visible: true, locked: false,
+        keyframes: [{ frame: 0, elements: [], label: '', tween: null }] }], scripts: [],
+    }}],
+  };
+  const player = new runtimeWasm.WebPlayer(JSON.stringify(project));
+  const tasks = [], schedule = fn => tasks.push(fn);
+  const { host, traceCalls } = createRuntimeHost(root, player, [], {
+    project, bundle: { project }, net: { schedule }, loader: { schedule },
+  });
+  async function flush() {
+    for (let i = 0; i < 80; i++) {
+      if (tasks.length) tasks.shift()();
+      await Promise.resolve();
+    }
+    assert.equal(tasks.length, 0);
+  }
+  try {
+    const stage = host.proxyFor([]), api = host.legacy(), display = host.display();
+    const a = stage.createEmptyMovieClip('a', 1), b = stage.createEmptyMovieClip('b', 2);
+    a.keep = 'existing';
+    a.loadMovie('red.swf?language=%D1%8F+%26+%2B&keep=bad&play=bad&_x=99&__proto__=x&constructor=x#ignored');
+    b.loadMovie('blue.swf?language=en');
+    await flush();
+    assert.deepEqual(traceCalls.map(x => x[0]), ['я & +', 'en']);
+    assert.equal(a.keep, 'existing');
+    assert.equal(a._x, 0);
+    assert.equal(typeof a.play, 'function');
+    assert.equal(b.language, 'en');
+    a.loadMovie('red.swf');
+    await flush();
+    assert.equal(a.language, undefined);
+    b.unloadMovie();
+    assert.equal(b.language, undefined);
+    const Loader = host.program().type('flash.display.Loader');
+    const URLRequest = host.program().type('flash.net.URLRequest');
+    const loader = new Loader();
+    stage.addChild(loader);
+    loader.load(new URLRequest('red.swf?language=fr&city=New+York&__proto__=x'), {parameters: {language:'ru'}});
+    await flush();
+    assert.deepEqual({...loader.contentLoaderInfo.parameters}, {language:'ru',city:'New York'});
+    assert.equal(loader.content.language, 'ru');
+    loader.load(new URLRequest('red.swf?language=de'));
+    await flush();
+    assert.deepEqual({...loader.contentLoaderInfo.parameters}, {language:'de'});
+    const ByteArray = host.program().type('flash.utils.ByteArray');
+    const bytes = new ByteArray();
+    for (const byte of files['red.swf']) bytes.writeByte(byte);
+    loader.loadBytes(bytes);
+    await flush();
+    assert.deepEqual({...loader.contentLoaderInfo.parameters}, {});
+    loader.unloadAndStop();
+    api.loadMovieNum('blue.swf?language=two', 2);
+    api.loadMovie('red.swf?language=one', '_level1');
+    await flush();
+    const one = api.level(1), two = api.levelRef(2).get();
+    assert.equal(api.level(0), stage);
+    assert.equal(one.language, 'one');
+    assert.equal(two.language, 'two');
+    assert.equal(two.sibling, one);
+    assert.equal(one._root, one);
+    assert.equal(one._parent, null);
+    assert.equal(display.resolveTarget('_level2.box'), two.box);
+    assert.equal(display.targetPath(two.box), '_level2.box');
+    assert.equal(display.targetPath(one), '_level1');
+    assert.equal(display.stageContainer.getChildAt(2), two);
+    assert.equal(display.stageContainer.getChildAt(1), one);
+    const topColor = () => display.snapshot().draws.at(-1).kind.fill;
+    assert.deepEqual(topColor(), [0,0,255,255]);
+    assert.equal(display.pick(15, 15), two.box);
+    two._visible = false;
+    assert.deepEqual(topColor(), [255,0,0,255]);
+    assert.equal(display.pick(15, 15), one.box);
+    two._visible = true;
+    api.loadMovieNum('red.swf?language=new', 2);
+    await flush();
+    assert.equal(api.level(2).language, 'new');
+    assert.equal(api.level(1).language, 'one');
+    host.advancePlayerFrame();
+    assert.equal(stage.currentFrame, 2);
+    api.unloadMovieNum(2);
+    api.unloadMovieNum(2);
+    assert.equal(api.level(2), undefined);
+    assert.equal(display.alive(two), false);
+    assert.equal(display.stageContainer.numChildren(), 2);
+    api.unloadMovie('_level1');
+    assert.equal(api.levelRef(1).has(), false);
+    api.loadMovieNum('start.swf?language=parent', 1);
+    await flush();
+    assert.equal(api.level(2).sibling, api.level(1), 'AVM1 ActionGetURL resolves loaded levels');
+    api.loadMovieNum('red.swf', 3);
+    host.resetProject();
+    await flush();
+    assert.equal(api.level(1), undefined);
+    assert.equal(api.level(2), undefined);
+    assert.equal(api.level(3), undefined);
+    assert.equal(display.stageContainer.numChildren(), 1);
+  } finally {
+    host.disposeFamily();
+    player.free();
+  }
+});

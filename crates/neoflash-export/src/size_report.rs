@@ -54,9 +54,9 @@ impl LoadSummary {
     pub fn summary_line(&self) -> String {
         let weight = if self.total_package_bytes > 0 {
             format!(
-                "Project weight: {} (total HTML5 package: {}, WASM: {}, JS runtime: {})",
-                format_bytes(self.bundle_payload_bytes),
-                human_unit(self.total_package_bytes),
+                "HTML5 package: {} (project payload: {}, WASM: {}, JS runtime: {})",
+                format_bytes(self.total_package_bytes),
+                human_unit(self.bundle_payload_bytes),
                 human_unit(self.wasm_bytes),
                 human_unit(self.runtime_js_bytes),
             )
@@ -466,7 +466,7 @@ pub(crate) fn size_report_from(
     if wasm_bytes > 0 {
         let _ = writeln!(
             out,
-            "HTML5 Package:   {} total (Project {} + WASM {} + JS Runtime {})",
+            "Estimated components: {} (Project {} + WASM {} + JS Runtime {})",
             format_bytes(total_package_bytes),
             format_bytes(bundle_payload_bytes),
             format_bytes(wasm_bytes),

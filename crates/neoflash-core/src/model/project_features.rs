@@ -976,13 +976,13 @@ impl Project {
         );
     }
 
-    /// Document-level HTML5 publish settings (`render_mode`, `breakpoints`, `T-307`).
+    /// Document-level HTML5, SWF and native publish settings.
     pub fn publish_settings(&self) -> PublishSettings {
         self.read_json_resource(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
             .unwrap_or_default()
     }
 
-    /// Persist document-level HTML5 publish settings (`T-307`).
+    /// Persist document-level publish settings.
     /// Removes the internal resource when settings equal [`PublishSettings::default`] so default
     /// Canvas documents remain byte-for-byte compatible.
     pub fn set_publish_settings(&mut self, settings: &PublishSettings) {
@@ -1388,13 +1388,16 @@ pub struct PublishBreakpoint {
     pub align: Option<String>,
 }
 
-/// Portable document-level HTML5 & native target publish settings (`T-307`, `T-455`).
+/// Portable document-level HTML5, SWF and native publish settings (`T-307`, `T-455`, `T-544`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishSettings {
     #[serde(default, skip_serializing_if = "HtmlRenderMode::is_default")]
     pub render_mode: HtmlRenderMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoints: Vec<PublishBreakpoint>,
+    /// Project resources explicitly included beside the SWF for URLs built at run time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swf_runtime_files: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub xcode_swift_target: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1405,6 +1408,7 @@ impl PublishSettings {
     pub fn is_default(&self) -> bool {
         self.render_mode.is_default()
             && self.breakpoints.is_empty()
+            && self.swf_runtime_files.is_empty()
             && !self.xcode_swift_target
             && !self.large_bundle
     }
@@ -1639,6 +1643,29 @@ pub fn reserve_synthetic_id(occupied: &mut std::collections::HashSet<Id>, prefer
         }
     }
     unreachable!("bounded document identity space always leaves a free synthetic ID")
+}
+
+#[test]
+fn swf_runtime_files_round_trip_without_changing_other_publish_settings() {
+    let mut project = Project::blank();
+    let before = project.to_json().unwrap();
+    let mut settings = project.publish_settings();
+    assert!(settings.swf_runtime_files.is_empty());
+    settings.swf_runtime_files.push("chapters/first.swf".into());
+    project.set_publish_settings(&settings);
+    assert!(!project.publish_settings().is_default());
+    project.set_html_render_mode(HtmlRenderMode::Dom);
+    let mut loaded = Project::from_json(&project.to_json().unwrap()).unwrap();
+    assert_eq!(
+        loaded.publish_settings().swf_runtime_files,
+        settings.swf_runtime_files
+    );
+    let mut cleared = loaded.publish_settings();
+    cleared.swf_runtime_files.clear();
+    loaded.set_publish_settings(&cleared);
+    assert_eq!(loaded.html_render_mode(), HtmlRenderMode::Dom);
+    loaded.set_html_render_mode(HtmlRenderMode::Canvas);
+    assert_eq!(loaded.to_json().unwrap(), before);
 }
 
 #[cfg(test)]

@@ -2685,7 +2685,8 @@
       }
       let invokeAsfunction=()=>{};
       if(textHost&&global.NeoFlashAS2Text)as2TextHost=global.NeoFlashAS2Text.create({broadcaster:global.NeoFlashBroadcaster,wasm,player,text:textHost,getNet:()=>netHost,onAsfunction:(ref,spec)=>{const tf=proxyForRef(JSON.parse(ref));invokeAsfunction(tf?._parent||proxyFor([]),spec);afterTimerEvent();},targetForRef:key=>proxyForRef(JSON.parse(key)),afterCallback:afterTimerEvent,project:typeof project==='undefined'?null:project,document:activeDoc});
-      display=global.NeoFlashDisplay.create({player,geometry:geometryHost,getGeom3D:()=>geometry3dHost,proxyFor,proxyForRef,onObserveUnload:observeTimelineEvents,onMutation:deliverDisplayEvents,onDiscardProvisional:(receiver,ref)=>{if(ref?.key){attachedClasses.delete(ref.key);constructedNodes.delete(ref.key);superConstructedNodes.delete(ref.key);offstageLinkedTargets.delete(ref.key);boundTextVariables.delete(ref.key);proxies.delete(ref.key);}constructedNames.delete(receiver);},onSuperConstruct:handleSuperConstruct,isRetiring:target=>retiringTargets.has(target),isRetiringReference:key=>pendingRetirementRefs.has(key)||retiringTargets.has(proxies.get(key)?.proxy),onTabChange:(target,type)=>{if(eventHub&&global.NeoFlashEvents)eventHub.dispatch(target,new global.NeoFlashEvents.Event(type,true,false));},onTextLink:(target,text)=>{if(eventHub&&global.NeoFlashEvents&&display.alive(target)){eventHub.dispatch(target,new global.NeoFlashEvents.TextEvent('link',true,false,text));afterTimerEvent();}},project:typeof project==='undefined'?undefined:project,prepareLinked,getBitmap:()=>bitmapHost,getText:()=>textHost,getAS2Text:()=>as2TextHost,getLoader:()=>loaderHost,getVideo:()=>videoHost,getFilters:()=>filterHost,getNet:()=>netHost,getNetSys:()=>as3NetSysHost,getAudio:()=>audioHost,getFte3D:()=>fte3dHost,as2,getLegacyCaller:()=>activeLegacyCaller,onRedrawRegionsChange:next=>{if(!next?.redraw_regions)clearRedrawRegions();else{prevRedrawSignatures.clear();lastRedrawFrame=-1;}if(!inDispatch&&typeof context!=='undefined'&&typeof render==='function')render();},
+      const levelIds=new WeakMap();
+      display=global.NeoFlashDisplay.create({player,getLevel:n=>legacyGlobals?.level?.(n),levelId:clip=>levelIds.get(clip),geometry:geometryHost,getGeom3D:()=>geometry3dHost,proxyFor,proxyForRef,onObserveUnload:observeTimelineEvents,onMutation:deliverDisplayEvents,onDiscardProvisional:(receiver,ref)=>{if(ref?.key){attachedClasses.delete(ref.key);constructedNodes.delete(ref.key);superConstructedNodes.delete(ref.key);offstageLinkedTargets.delete(ref.key);boundTextVariables.delete(ref.key);proxies.delete(ref.key);}constructedNames.delete(receiver);},onSuperConstruct:handleSuperConstruct,isRetiring:target=>retiringTargets.has(target),isRetiringReference:key=>pendingRetirementRefs.has(key)||retiringTargets.has(proxies.get(key)?.proxy),onTabChange:(target,type)=>{if(eventHub&&global.NeoFlashEvents)eventHub.dispatch(target,new global.NeoFlashEvents.Event(type,true,false));},onTextLink:(target,text)=>{if(eventHub&&global.NeoFlashEvents&&display.alive(target)){eventHub.dispatch(target,new global.NeoFlashEvents.TextEvent('link',true,false,text));afterTimerEvent();}},project:typeof project==='undefined'?undefined:project,prepareLinked,getBitmap:()=>bitmapHost,getText:()=>textHost,getAS2Text:()=>as2TextHost,getLoader:()=>loaderHost,getVideo:()=>videoHost,getFilters:()=>filterHost,getNet:()=>netHost,getNetSys:()=>as3NetSysHost,getAudio:()=>audioHost,getFte3D:()=>fte3dHost,as2,getLegacyCaller:()=>activeLegacyCaller,onRedrawRegionsChange:next=>{if(!next?.redraw_regions)clearRedrawRegions();else{prevRedrawSignatures.clear();lastRedrawFrame=-1;}if(!inDispatch&&typeof context!=='undefined'&&typeof render==='function')render();},
         isFilteredEditingTarget,
         hasPointerObserver:(target,types)=>{
           const listeners=eventHub?.methods(target);
@@ -2827,7 +2828,7 @@
             parent=cur;
             const part=parts[i];
             if(part==='_root')cur=references.has(cur)?as2RootFor(cur):proxyFor([]);
-            else if(part==='_level0')cur=proxyFor([]);
+            else if(/^_level[0-9]+$/i.test(part))cur=movieLevel(Number(part.slice(6)));
             else if(part==='_global')cur=legacyGlobals?._global;
             else cur=as2ObjectHost?as2ObjectHost.get(cur,part):cur[part];
           }
@@ -2838,25 +2839,66 @@
         if(!found)return;
         Reflect.apply(found.fn,found.receiver,comma<0?[]:[arg]);
       };
+      // Levels are siblings of the publication, not dynamic depths in its
+      // timeline. Stage ordering drives both the painter and pointer routing.
+      const levels=new Map();
+      function movieLevel(n,create=false){
+        if(!Number.isSafeInteger(n)||n<0)throw new RangeError('AS2 movie level requires a non-negative integer.');
+        if(n===0)return proxyFor([]);
+        const existing=levels.get(n);
+        if(existing&&display.alive(existing)&&display.parentSpace(existing)===stageHost.stage)return existing;
+        levels.delete(n);
+        if(!create)return undefined;
+        const stage=display.stageContainer;
+        const clip=new display.builtins['flash.display.MovieClip']();
+        clip.name='_level'+n;
+        clip._lockroot=true;
+        let index=stage.numChildren();
+        for(const [id,other] of levels){
+          if(!display.alive(other)||display.parentSpace(other)!==stageHost.stage){levels.delete(id);continue;}
+          if(id>n)index=Math.min(index,stage.getChildIndex(other));
+        }
+        levels.set(n,clip);
+        levelIds.set(clip,n);
+        try{stage.addChildAt(clip,index);}catch(error){levels.delete(n);throw error;}
+        return clip;
+      }
+      function removeLevel(clip){
+        const id=levelIds.get(clip);
+        if(id&&levels.get(id)===clip){
+          levels.delete(id);
+          levelIds.delete(clip);
+          if(display.alive(clip)&&display.parentSpace(clip)===stageHost.stage)display.stageContainer.removeChild(clip);
+          // The host owns the empty level shell. Release its graph slot
+          // only if an unload listener did not reattach it elsewhere.
+          if(display.alive(clip))display.builtins['flash.display.MovieClip'].__nfDiscardProvisional(clip);
+          return true;
+        }
+      }
       const resolveLegacyMovieTarget=(caller,target)=>{
         const ctx=legacyContext(caller);
-        let receiver;
-        if(typeof target==='string'){
-          const m=/^_level(\d+)$/i.exec(target);
-          if(m){if(Number(m[1])!==0)throw new RangeError('HTML5 loadMovie/unloadMovie supports level 0 only; multi-SWF levels are unavailable.');receiver=proxyFor([]);}
-          else receiver=display.resolveTarget(target,ctx.base,ctx.legacyCase);
-        }else receiver=target;
+        const receiver=typeof target==='string'?display.resolveTarget(target,ctx.base,ctx.legacyCase):target;
         if(!references.has(receiver)||!display.alive(receiver)||display.descriptor(receiver).owner!=='movie_clip')throw new TypeError('AS2 movie target must resolve to a live MovieClip.');
         return receiver;
       };
+      function legacyMovie(caller,url,target,method){
+        const m=typeof target==='string'&&/^_level([0-9]+)$/i.exec(target);
+        const level=m?Number(m[1]):target;
+        const byLevel=m||typeof level==='number';
+        const prev=byLevel?movieLevel(level):resolveLegacyMovieTarget(caller,target);
+        if(!url)return prev?as2.method(prev,'unloadMovie')():undefined;
+        const clip=prev||movieLevel(level,true);
+        try{return as2.method(clip,'loadMovie')(url,method);}
+        catch(error){if(!prev)removeLevel(clip);throw error;}
+      }
       const legacyPrint=(caller,targetOrLevel,boundingBox='bmovie',byLevel=false)=>{
         const mode=boundingBox===undefined?'bmovie':boundingBox;
         if(!['bmovie','bmax','bframe'].includes(mode))throw new TypeError('AS2 print boundingBox requires "bmovie", "bmax" or "bframe".');
         let receiver;
         if(byLevel){
           if(!Number.isInteger(targetOrLevel)||targetOrLevel<0)throw new RangeError('AS2 printNum requires a non-negative integer level.');
-          if(targetOrLevel!==0)throw new RangeError('HTML5 printNum supports level 0 only; multi-SWF levels are unavailable.');
-          receiver=proxyFor([]);
+          receiver=movieLevel(targetOrLevel);
+          if(!receiver)throw new RangeError('AS2 printNum requires a loaded movie level.');
         }else receiver=resolveLegacyMovieTarget(caller,targetOrLevel);
         if(!as2PrintHost)throw new Error('AS2 printing requires the PrintJob service.');
         const job=new as2PrintHost.PrintJob();
@@ -2872,8 +2914,8 @@
           isActive:()=>Boolean(typeof semanticLayer!=='undefined'&&semanticLayer?.container),
           updateProperties:()=>updateAs2Accessibility(),
         }),
-        level:n=>n===0?proxyFor([]):undefined,
-        levelRef:n=>({has:()=>n===0,delete:()=>false,get:()=>n===0?proxyFor([]):undefined,set:()=>{throw new TypeError('AS2 _level references are read-only.');}}),
+        level:n=>movieLevel(n),
+        levelRef:n=>({has:()=>Boolean(movieLevel(n)),delete:()=>false,get:()=>movieLevel(n),set:()=>{throw new TypeError('AS2 _level references are read-only.');}}),
         resolveTarget:(value,relative,legacyCase=false)=>display.resolveTarget(value,relative??proxyFor([]),legacyCase),
         runInitClip:(key,root,fn)=>{if(executedInitClips.has(key))return;executedInitClips.add(key);fn(root);},
         callFrame(target,spec){
@@ -2942,10 +2984,16 @@
         asfunction(func,param){if(typeof func!=='string'||!func)throw new TypeError('AS2 asfunction requires a function path String.');return param===undefined?`asfunction:${func}`:`asfunction:${func},${String(param)}`;},
         fscommand(command,parameters=''){externalHost?.fscommand(command,parameters);},
         MMExecute(command){if(typeof command!=='string')throw new TypeError('AS2 MMExecute requires a JSFL command String.');return externalHost?externalHost.mmExecute(command):'';},
-        loadMovie(url,target,method){return as2.method(resolveLegacyMovieTarget(this,target),'loadMovie')(url,method);},
-        unloadMovie(target){return as2.method(resolveLegacyMovieTarget(this,target),'unloadMovie')();},
-        loadMovieNum(url,level,method){if(!Number.isInteger(level)||level<0)throw new RangeError('AS2 loadMovieNum requires a non-negative integer level.');if(level!==0)throw new RangeError('HTML5 loadMovieNum supports level 0 only; multi-SWF levels are unavailable.');return as2.method(proxyFor([]),'loadMovie')(url,method);},
-        unloadMovieNum(level){if(!Number.isInteger(level)||level<0)throw new RangeError('AS2 unloadMovieNum requires a non-negative integer level.');if(level!==0)throw new RangeError('HTML5 unloadMovieNum supports level 0 only; multi-SWF levels are unavailable.');return as2.method(proxyFor([]),'unloadMovie')();},
+        loadMovie(url,target,method){return legacyMovie(this,url,target,method);},
+        unloadMovie(target){return legacyMovie(this,'',target);},
+        loadMovieNum(url,level,method){
+          if(!Number.isSafeInteger(level)||level<0)throw new RangeError('AS2 loadMovieNum requires a non-negative integer level.');
+          return legacyMovie(this,url,level,method);
+        },
+        unloadMovieNum(level){
+          if(!Number.isSafeInteger(level)||level<0)throw new RangeError('AS2 unloadMovieNum requires a non-negative integer level.');
+          return legacyMovie(this,'',level);
+        },
         print(target,boundingBox){legacyPrint(this,target,boundingBox,false);},
         printAsBitmap(target,boundingBox){legacyPrint(this,target,boundingBox,false);},
         printNum(level,boundingBox){legacyPrint(this,level,boundingBox,true);},
@@ -3051,7 +3099,7 @@
       }
       if(global.NeoFlashAS2Network&&netHost){
         as2NetworkHost=global.NeoFlashAS2Network.create({wasm,getNet:()=>netHost,resolveTarget:(target,source,legacyCase=false)=>{const receiver=display.resolveTarget(target,references.has(source)&&display.alive(source)?source:proxyFor([]),legacyCase);if(display.descriptor(receiver).owner!=='movie_clip')throw new TypeError('AS2 loadVariables target must be a live MovieClip.');return receiver;},fieldsOf:legacyNavigationVariables,alive:value=>display.alive(value),notifyData:target=>display.notifyData?.(target),afterCallback:afterTimerEvent});
-        legacyGlobals=Object.freeze({...legacyGlobals,loadVariables:function(url,target,method){const ctx=legacyContext(this);return as2NetworkHost.load(ctx.raw,url,target,method,ctx.legacyCase);},loadVariablesNum:function(url,level,method){if(level!==0)throw new RangeError('HTML5 loadVariablesNum supports level 0 only; additional SWF levels are unavailable.');const ctx=legacyContext(this);return as2NetworkHost.load(ctx.raw,url,proxyFor([]),method,ctx.legacyCase);}});
+        legacyGlobals=Object.freeze({...legacyGlobals,loadVariables:function(url,target,method){const ctx=legacyContext(this);return as2NetworkHost.load(ctx.raw,url,target,method,ctx.legacyCase);},loadVariablesNum:function(url,level,method){const receiver=movieLevel(level);if(!receiver)throw new RangeError('AS2 loadVariablesNum requires a loaded movie level.');const ctx=legacyContext(this);return as2NetworkHost.load(ctx.raw,url,receiver,method,ctx.legacyCase);}});
       }
       if(global.NeoFlashAS2Files&&netHost&&binaryHost&&broadcasterHost)as2FilesHost=global.NeoFlashAS2Files.create({wasm,net:netHost,binary:binaryHost,AsBroadcaster:broadcasterHost.AsBroadcaster,afterEvent:afterTimerEvent,onError:netFailure});
       if(global.NeoFlashAS2Locale&&netHost)as2LocaleHost=global.NeoFlashAS2Locale.create(wasm,{URLLoader:netHost.URLLoader,URLRequest:netHost.URLRequest,language:()=>as2PlatformHost.System.capabilities.language,afterEvent:afterTimerEvent,fields:{isText:value=>references.has(value)&&display.alive(value)&&display.descriptor(value).owner==='text'&&!as2TextHost.as2Ref(references.get(value).key,'html').get(),alive:value=>display.alive(value),write:(value,next)=>{if(as2TextHost.as2Ref(references.get(value).key,'html').get())throw new Error('Locale automatic replacement currently requires plain text.');textHost.update(references.get(value).key,{text:next});as2ObjectHost?.textChanged(value);}}});
@@ -3388,18 +3436,16 @@
           const method=(Number(flags)&3)===1?'GET':((Number(flags)&3)===2?'POST':undefined);
           // GetURL2's LoadTarget and LoadVariables bits address a display
           // object. Even a failed load must never navigate the browser.
-          if((Number(flags)&0xc0)!==0){
+          if((Number(flags)&0xc0)!==0||(typeof target==='string'&&/^_level[0-9]+$/i.test(target))){
             if(/^fscommand:/i.test(schemeProbe))return;
             try{
               const root=swfEnv?.root;
               const caller=references.has(owner)&&display.alive(owner)?owner:root;
               if(!references.has(caller)||!display.alive(caller))return;
               // Use the display graph's own _lockroot and relative-path rules.
-              const receiver=resolveLegacyMovieTarget(caller,target);
               if(Number(flags)&0x80){
-                if(stripped)legacyGlobals.loadVariables.call(caller,stripped,receiver,method);
-              }else if(stripped)as2.method(receiver,'loadMovie')(stripped,method);
-              else as2.method(receiver,'unloadMovie')();
+                if(stripped)legacyGlobals.loadVariables.call(caller,stripped,resolveLegacyMovieTarget(caller,target),method);
+              }else legacyMovie(caller,stripped,target,method);
             }catch(error){global.console?.warn?.('AVM1 GetURL2: '+describeThrown(error));}
             return;
           }
@@ -3529,11 +3575,14 @@
         const releaseCleanEntry=clean=>{
           if(!clean||clean.swfEnv.retired)return;
           clean.swfEnv.retired=true;
+          if(clean.flashVars&&display.alive(clean.root)){
+            for(const name of clean.flashVars)delete clean.root[name];
+          }
           clean.swfEnv.avm1?.releaseInput?.();
           // Bound callbacks outlive the frame script that created the stream.
           // Retire only media created by this movie, before removing its resources.
           const owned=media=>swfMediaOwners.get(media)===clean.swfEnv;
-          videoHost?.releaseLegacyMedia?.(owned);
+          videoHost?.releaseLegacyMedia?.(owned,clean.resourceIds);
           audioHost?.releaseLegacyMedia?.(owned);
           netHost?.unregisterResources?.(clean.resourcePaths);
           audioHost?.unregisterResources?.(clean.resourceIds);
@@ -3570,6 +3619,7 @@
           mountedByPrefix.clear();
           mountedByTargetKey.clear();
           mountedTargetUrl.clear();
+          levels.clear();
         };
         const cleanupPublishedResources=record=>{
           const clean=record?.publishedCleanup;if(!clean)return;
@@ -3598,6 +3648,7 @@
         };
         loaderHost=global.NeoFlashLoader.create({
           player,events:global.NeoFlashEvents,net:netHost,binary:binaryHost,project:typeof project==='undefined'?null:project,
+          movieLevel,removeLevel,
           rootParameters:typeof instanceParameters!=='undefined'?instanceParameters:null,
           rootUrl:typeof instanceRootUrl!=='undefined'?instanceRootUrl:null,
           legacyVariables:legacyNavigationVariables,display,proxyForRef,referenceOf:target=>references.get(target),
@@ -3801,6 +3852,7 @@
             const scriptKeys=[];
             const swfEnv=Object.create(null);
             swfEnv.loaderRecord=record;
+            swfEnv.level=n=>movieLevel(n);
             swfEnv.prefix=mountedPrefix;
             swfEnv.resourcePrefix=mountResourcePrefix;
             const targetAppDomain=record?.info?record.info.applicationDomain:null;
@@ -3854,7 +3906,21 @@
             record.publishedCleanup=cleanEntry;
             const initReceiver=mut.content_ref?proxyForRef(mut.content_ref):proxyFor([]);
             cleanEntry.root=initReceiver;
+            // AVM1 reads variables from the mounted clip before its first
+            // DoAction. Never assign native traits or existing host fields.
+            if(record.as2||childBundle.scripts?.some(unit=>unit.language==='action_script2'||unit.location?.startsWith('avm1'))){
+              cleanEntry.flashVars=[];
+              for(const [name,value] of Object.entries(record.parameters||{})){
+                if(/^(__|_level[0-9]+$)/i.test(name)||name in initReceiver||display.as2Ref?.(initReceiver,name))continue;
+                try{
+                  initReceiver[name]=value==null?'':String(value);
+                  cleanEntry.flashVars.push(name);
+                }catch(_){}
+              }
+            }
             swfEnv.root=initReceiver;
+            swfEnv.mouseVisibility=visible=>legacyHost?.setVisible?.(visible,swfEnv);
+            swfEnv.ownsInputTarget=target=>references.has(target)&&display.alive(target)&&resolveMountedSwfEnvHook(null,target)===swfEnv;
             const childLegacyGlobals=(mountResourcePrefix&&netHost?.scoped&&legacyGlobals)?Object.freeze({...legacyGlobals,LoadVars:netHost.scoped(mountResourcePrefix).LoadVars}):legacyGlobals;
             cleanEntry.legacyGlobals=childLegacyGlobals;
             for(const unit of childBundle.scripts||[]){
@@ -3883,7 +3949,10 @@
             if(Array.isArray(childBundle.warnings)&&childBundle.warnings.length){
               const prevSuppress=global.__neoflashSuppressConsoleRelay;
               global.__neoflashSuppressConsoleRelay=true;
-              try{for(const warning of childBundle.warnings)console.warn?.('NeoFlash:',warning);}
+              try{for(const warning of childBundle.warnings){
+                const asset=String(warning).startsWith('SWF DefineVideoStream')&&normUrl?normUrl+': ':'';
+                console.warn?.('NeoFlash:',asset+warning);
+              }}
               finally{global.__neoflashSuppressConsoleRelay=prevSuppress;}
             }
             return {
@@ -3944,7 +4013,7 @@
         capture:(target,plan)=>{const bitmap=new bitmapHost.BitmapData(plan.width,plan.height,false,0xffffff);try{bitmap.draw(target,new geometryHost.Matrix(1,0,0,1,-plan.x,-plan.y));return player.bitmap_encode_png(JSON.stringify(bitmapHost.refOf(bitmap)),0,0,plan.width,plan.height,false);}finally{bitmap.dispose();}},onError:netFailure});legacyGlobals=Object.freeze({...legacyGlobals,PrintJob:as2PrintHost.PrintJob});}
       if(global.NeoFlashAS2Capture){as2CaptureHost=global.NeoFlashAS2Capture.create(wasm,{referenceOf:target=>references.get(target),display,getAudio:()=>audioHost,afterEvent:afterTimerEvent,onError:netFailure,onSystemStatus:notifySystemStatus});legacyGlobals=Object.freeze({...legacyGlobals,Camera:as2CaptureHost.Camera,Microphone:as2CaptureHost.Microphone});}
       if(global.NeoFlashVideo&&netHost&&global.NeoFlashEvents&&typeof player.object_video_info==='function'){
-        videoHost=global.NeoFlashVideo.create({getCapture:()=>as2CaptureHost,getAs3Camera:()=>as3MediaEventsHost?.cameraVideoAdapter,getRemoting:()=>as2ConnectionsHost?.remoting,player,wasm,events:global.NeoFlashEvents,net:netHost,getSoundTransform:()=>audioHost?.SoundTransform,getFrameRate:()=>runtimeFrameRate,resourcePath:id=>(typeof project==='undefined'?null:project.resources?.find(resource=>resource.id===id)?.path)||null,referenceOf:target=>references.get(target),proxyForRef,onCuePoint:(cuePayload,targetProxy)=>{const resolvedProxies=targetProxy?[targetProxy]:[];if(!resolvedProxies.length&&cuePayload?.layerId&&typeof project!=='undefined'&&Array.isArray(project?.symbols)){for(const sym of project.symbols){const lyr=sym?.timeline?.layers?.find(l=>l.id===cuePayload.layerId);if(!lyr)continue;for(const kf of lyr.keyframes||[]){for(const el of kf.elements||[]){if(el?.kind?.type==='video'&&el.id){try{const vp=proxyFor([el.id]);if(vp&&display?.alive?.(vp))resolvedProxies.push(vp);}catch(_){}}}}}}if(!resolvedProxies.length&&display?.nodes){for(const n of display.nodes()){if(n.owner==='video'&&n.object_ref){try{resolvedProxies.push(proxyForRef(n.object_ref));}catch(_){}}}}if(!resolvedProxies.length)resolvedProxies.push(proxyFor([]));for(const primary of resolvedProxies){const targets=[primary,primary?._parent,proxyFor([])].filter(Boolean);const seen=new Set();for(const tgt of targets){if(seen.has(tgt))continue;seen.add(tgt);const cb=tgt?.client?.onCuePoint||tgt?.onCuePoint;if(typeof cb==='function'){try{Reflect.apply(cb,tgt?.client?.onCuePoint?tgt.client:tgt,[cuePayload]);}catch(err){netFailure(err);}break;}}if(eventHub&&global.NeoFlashEvents&&primary){const ev=new global.NeoFlashEvents.Event('cuePoint',false,false);ev.info=cuePayload;eventHub.dispatch(primary,ev);}}},onError:netFailure,onSystemStatus:notifySystemStatus,afterEvent:afterTimerEvent,onFrame:()=>{if(typeof context!=='undefined')render();},onState:updateAudioStatus});
+        videoHost=global.NeoFlashVideo.create({getCapture:()=>as2CaptureHost,getAs3Camera:()=>as3MediaEventsHost?.cameraVideoAdapter,getRemoting:()=>as2ConnectionsHost?.remoting,player,wasm,events:global.NeoFlashEvents,net:netHost,getSoundTransform:()=>audioHost?.SoundTransform,getFrameRate:()=>runtimeFrameRate,mountedVideoUrl:target=>resolveMountedBundleHook(null,target)?.sourceUrl,resourcePath:id=>(typeof project==='undefined'?null:project.resources?.find(resource=>resource.id===id)?.path)||null,referenceOf:target=>references.get(target),proxyForRef,onCuePoint:(cuePayload,targetProxy)=>{const resolvedProxies=targetProxy?[targetProxy]:[];if(!resolvedProxies.length&&cuePayload?.layerId&&typeof project!=='undefined'&&Array.isArray(project?.symbols)){for(const sym of project.symbols){const lyr=sym?.timeline?.layers?.find(l=>l.id===cuePayload.layerId);if(!lyr)continue;for(const kf of lyr.keyframes||[]){for(const el of kf.elements||[]){if(el?.kind?.type==='video'&&el.id){try{const vp=proxyFor([el.id]);if(vp&&display?.alive?.(vp))resolvedProxies.push(vp);}catch(_){}}}}}}if(!resolvedProxies.length&&display?.nodes){for(const n of display.nodes()){if(n.owner==='video'&&n.object_ref){try{resolvedProxies.push(proxyForRef(n.object_ref));}catch(_){}}}}if(!resolvedProxies.length)resolvedProxies.push(proxyFor([]));for(const primary of resolvedProxies){const targets=[primary,primary?._parent,proxyFor([])].filter(Boolean);const seen=new Set();for(const tgt of targets){if(seen.has(tgt))continue;seen.add(tgt);const cb=tgt?.client?.onCuePoint||tgt?.onCuePoint;if(typeof cb==='function'){try{Reflect.apply(cb,tgt?.client?.onCuePoint?tgt.client:tgt,[cuePayload]);}catch(err){netFailure(err);}break;}}if(eventHub&&global.NeoFlashEvents&&primary){const ev=new global.NeoFlashEvents.Event('cuePoint',false,false);ev.info=cuePayload;eventHub.dispatch(primary,ev);}}},onError:netFailure,onSystemStatus:notifySystemStatus,afterEvent:afterTimerEvent,onFrame:()=>{if(typeof context!=='undefined')render();},onState:updateAudioStatus});
         const LegacyVideo=function(){throw new TypeError('AS2 Video must be an authored Video placement; new Video() is not available.');};
         Object.defineProperties(LegacyVideo,{__nfIs:{value:videoHost.Video.__nfIs},[Symbol.hasInstance]:{value:videoHost.Video.__nfIs}});
         legacyGlobals=Object.freeze({...legacyGlobals,Video:LegacyVideo,NetConnection:videoHost.LegacyNetConnection,NetStream:videoHost.LegacyNetStream});
@@ -5910,18 +5979,22 @@
     const fmtBytes = b => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(2)} MB`;
     if (bundle.load_summary) {
       const s = bundle.load_summary;
-      const weightText = s.total_package_bytes > 0
-        ? `Weight: ${fmtBytes(s.bundle_payload_bytes)} (package ${fmtBytes(s.total_package_bytes)})`
-        : `Weight: ${fmtBytes(s.bundle_payload_bytes)}`;
+      const hasTotal = s.total_package_bytes > 0;
+      const weightText = hasTotal
+        ? `Total ${fmtBytes(s.total_package_bytes)}`
+        : `Payload ${fmtBytes(s.bundle_payload_bytes)}`;
+      const weightDetail = hasTotal
+        ? `${weightText} (${s.total_package_bytes} bytes) · Payload ${fmtBytes(s.bundle_payload_bytes)}`
+        : weightText;
       const resParts = [];
       if (s.audio_count) resParts.push(`Audio ${s.audio_count} (${fmtBytes(s.audio_bytes)})`);
       if (s.bitmap_count) resParts.push(`Bitmap ${s.bitmap_count} (${fmtBytes(s.bitmap_bytes)})`);
       if (s.data_count) resParts.push(`Data ${s.data_count} (${fmtBytes(s.data_bytes)})`);
       const resText = s.resources_count ? `${s.resources_count} res [${resParts.join(', ')}]` : '0 res';
       const scriptsTotal = (s.source_files_count || 0) + (s.handler_scripts_count || 0);
-      const summaryText = `${weightText} · Loads: ${s.scenes_count} scene(s) (${s.frames_count}f), ${s.symbols_count} sym (${fmtBytes(s.symbols_bytes)}), ${resText}, ${(s.fonts || []).length} font(s), ${scriptsTotal} script(s) (${fmtBytes(s.scripts_compiled_bytes)})`;
+      const summaryText = `${weightDetail} · Loads: ${s.scenes_count} scene(s) (${s.frames_count}f), ${s.symbols_count} sym (${fmtBytes(s.symbols_bytes)}), ${resText}, ${(s.fonts || []).length} font(s), ${scriptsTotal} script(s) (${fmtBytes(s.scripts_compiled_bytes)})`;
       if (loadInfoElement && chromeConfig.show_load_summary !== false && !isCleanChrome) {
-        loadInfoElement.textContent = summaryText;
+        loadInfoElement.textContent = weightText;
         loadInfoElement.title = summaryText;
       }
       if (!isCleanChrome) {
@@ -5930,7 +6003,8 @@
       }
     }
     if (bundle.size_report && sizeReportElement && reportToggle && chromeConfig.show_load_summary !== false && !isCleanChrome) {
-      sizeReportElement.textContent = bundle.size_report;
+      const total = bundle.load_summary?.total_package_bytes;
+      sizeReportElement.textContent = (total > 0 ? `Total ${fmtBytes(total)} (${total} bytes)\n\n` : '') + bundle.size_report;
       reportToggle.hidden = false;
       addOwnedListener(reportToggle, 'click', () => {
         const open = sizeReportElement.style.display !== 'block';

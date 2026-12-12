@@ -339,19 +339,30 @@
       if(!name||!Array.isArray(options.project?.symbols))return null;
       return options.project.symbols.find(sym=>sym.kind==='movie_clip'&&(sym.linkage_id===name||(raw.startsWith('symbol:')&&(sym.id===name||sym.name===name))))||null;
     }
-    function applyContext(record,context,isLoadBytes=false){
-      if(!record.isRoot)record.applicationDomain=null;
-      if(context===undefined||context===null)return;
-      if(typeof context!=='object')throw new TypeError('LoaderContext must be an object or null.');
-      if(isLoadBytes&&context.securityDomain!==undefined&&context.securityDomain!==null){
+    function movieParameters(url,overrides){
+      // Only the original request supplies FlashVars. An index.html -> bundle.js
+      // redirect is an implementation detail of the package transport.
+      const raw=String(url||'').split('#',1)[0],q=raw.indexOf('?');
+      const params={};
+      const put=(name,value)=>{
+        if(!name||name==='__proto__'||name==='constructor'||name==='prototype')return;
+        params[name]=value;
+      };
+      if(q>=0)for(const [name,value] of new URLSearchParams(raw.slice(q+1)))put(name,value);
+      if(overrides&&typeof overrides==='object')for(const [name,value] of Object.entries(overrides))put(name,value);
+      return params;
+    }
+    function applyContext(record,context,url=null){
+      if(context!=null&&typeof context!=='object')throw new TypeError('LoaderContext must be an object or null.');
+      if(url===null&&context?.securityDomain!=null){
         const SecErr=net?.SecurityError||Error;
         const err=new SecErr('SecurityError: Error #2142: Security sandbox violation: Loader.loadBytes cannot use LoaderContext.securityDomain.');
         err.name='SecurityError';
         err.errorID=2142;
         throw err;
       }
-      if(context.applicationDomain)record.applicationDomain=context.applicationDomain;
-      if(context.parameters&&typeof context.parameters==='object')record.parameters={...context.parameters};
+      record.applicationDomain=context?.applicationDomain||null;
+      record.parameters=movieParameters(url,context?.parameters);
     }
     function detachExistingPublished(record){
       if(!record.publishedMounted||typeof options.unloadPublishedBundle!=='function')return;
@@ -604,8 +615,8 @@
       return net.withResourcePrefix?net.withResourcePrefix(op.sourcePrefix||'',start):start();
     }
     function load(record,request,context=null){
-      applyContext(record,context);
       if(!net.URLRequest.__nfIs(request))throw new TypeError('Loader.load requires a URLRequest.');
+      applyContext(record,context,request.url);
       if(record.as2&&/^symbol:/i.test(String(request.url||''))){
         const sym=findProjectSymbol(request.url);
         if(!sym?.linkage_id){const op=begin(record,request.url);schedule(()=>{if(current(op))failLoad(op,`Embedded symbol "${request.url}" was not found.`);});return;}
@@ -629,7 +640,7 @@
       catch(error){throw retireCallbackFailure(op,error);}
     }
     function loadBytes(record,value,context=null){
-      applyContext(record,context,true);
+      applyContext(record,context);
       const bytes=binary.toBytes(value);if(bytes.length>16*1024*1024 && (bytes.length>64*1024*1024 || contentType(bytes)!=='application/x-shockwave-flash'))throw new RangeError('Loader.loadBytes exceeds the 16 MiB encoded image limit or 64 MiB SWF limit.');
       if(byteLoads.size>=32||queuedBytes+bytes.length>64*1024*1024)throw new RangeError('Pending Loader.loadBytes snapshots exceed 32 loads or 64 MiB.');
       const op=begin(record,'');op.bytes=bytes;queuedBytes+=bytes.length;byteLoads.add(op);
@@ -645,11 +656,19 @@
       }else{
         packet=JSON.parse(player.loader_replace(key(record.ref),'null',record.as2));
       }
-      record.content=null;record.pixel=null;record.width=record.height=record.bytesLoaded=record.bytesTotal=0;record.contentType=null;record.rawBytes=new Uint8Array(0);
+      record.parameters={};record.content=null;record.pixel=null;record.width=record.height=record.bytesLoaded=record.bytesTotal=0;record.contentType=null;record.rawBytes=new Uint8Array(0);
       const op=begin(record,'');
       try{guarded(()=>options.onMutation?.(packet?.events||[]));if(!record.as2&&hadContent&&current(op))notify(op,new events.Event('unload'));}
       catch(error){throw callbackFailures.has(error)?error.cause:error;}
-      finally{if(current(op))record.operation=null;}
+      finally{
+        if(current(op)){
+          record.operation=null;
+          if(record.as2&&options.removeLevel?.(record.target)){
+            targets.delete(key(record.ref));
+            records.delete(record);
+          }
+        }
+      }
     }
     function methods(target){return {
       load:(request,context=null)=>load(state(target),request,context),loadBytes:(bytes,context=null)=>loadBytes(state(target),bytes,context),
@@ -661,7 +680,11 @@
     function get(target,name){const record=state(target);if(name==='content')return record.content;if(name==='contentLoaderInfo')return record.info;if(name==='uncaughtErrorEvents')return record.info.uncaughtErrorEvents;return undefined;}
     function targetRecord(receiver,target,createRecord){
       const owner=legacyState(receiver);
-      if(target===0&&typeof options.getRoot==='function')target=options.getRoot();
+      const level=typeof target==='string'?/^_level([0-9]+)$/i.exec(target):null;
+      if(options.movieLevel&&(level||typeof target==='number')){
+        target=options.movieLevel(level?Number(level[1]):target,createRecord);
+        if(!target&&!createRecord)return null;
+      }else if(target===0&&typeof options.getRoot==='function')target=options.getRoot();
       else if(typeof target==='string')target=/^_level0$/i.test(target)&&typeof options.getRoot==='function'?options.getRoot():display.resolveTarget(target,options.getRoot?.());
       const ref=referenceOf(target);
       if(!ref||!display.alive(target)||display.descriptor(target).owner!=='movie_clip')throw new TypeError('MovieClipLoader requires a live MovieClip target.');

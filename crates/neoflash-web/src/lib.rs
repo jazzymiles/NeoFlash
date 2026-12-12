@@ -248,6 +248,8 @@ pub struct WebPlayer {
     authored_nfpub_resources: Vec<(usize, neoflash_core::ResourceUnit)>,
     avi_streams: std::collections::HashMap<u32, (Vec<u8>, neoflash_core::AviIndexedContainer)>,
     next_avi_stream: u32,
+    swf_video_streams: std::collections::HashMap<u32, swf_loader::video_stream::Stream>,
+    next_swf_video_stream: u32,
 }
 
 fn path(value: &str) -> Result<Vec<String>, JsValue> {
@@ -481,6 +483,8 @@ impl WebPlayer {
             authored_nfpub_resources,
             avi_streams: std::collections::HashMap::new(),
             next_avi_stream: 1,
+            swf_video_streams: std::collections::HashMap::new(),
+            next_swf_video_stream: 1,
         })
     }
 
@@ -616,6 +620,7 @@ impl WebPlayer {
             .truncate(self.authored_resource_count);
         self.project.format_version = self.authored_format_version;
         self.avi_streams.clear();
+        self.swf_video_streams.clear();
         self.player.reset(&self.project);
         if let Some(error) = self.player.bitmap_error() {
             return Err(display_error(error));

@@ -284,15 +284,69 @@ pub(crate) fn convert(
     convert_for_target(container, location, report, None)
 }
 
-/// Decode a freshly compiled movie with the same geometry, resource and project validation as
-/// File/Open. The author's compressed movie and its expanded editable JSON have separate limits.
-/// The caller supplies the decoded byte count of the bitmaps it actually compiled.
-pub fn verify_swf_publication(
-    bytes: &[u8],
-    compiled_bitmap_bytes: usize,
-) -> Result<usize, ImportError> {
+/// Static input for the publisher. No actions are run, URLs resolved or files opened.
+#[derive(Default)]
+pub struct SwfScriptInspection {
+    pub scripts: Vec<String>,
+    pub imported_movies: Vec<String>,
+    /// Some bytecode could not be recovered. The caller must not claim complete coverage.
+    pub partial: bool,
+}
+
+/// Reuse the bounded reader and script recovery for frames, classes, button
+/// and clip handlers without creating a temporary input file.
+pub fn inspect_swf_scripts(bytes: &[u8]) -> Result<SwfScriptInspection, ImportError> {
     let container = read_container_from_bytes(bytes.to_vec())?;
-    let mut report = ImportReport {
+    let mut report = publication_report(&container);
+    let mut out = SwfScriptInspection::default();
+    let project = convert(&container, "linked SWF", &mut report)
+        .ok_or_else(|| ImportError::Blocked("Could not recover linked SWF actions.".into()))?;
+    out.partial = report.diagnostics.iter().any(|d| {
+        d.severity == crate::Severity::Error
+            || d.code.starts_with("swf_avm")
+            || d.code.starts_with("swf_truncated")
+    });
+    let mut scripts = std::collections::BTreeSet::new();
+    for unit in project.sources {
+        scripts.insert(unit.source);
+    }
+    for symbol in project.symbols {
+        for frame in symbol.timeline.scripts {
+            scripts.insert(frame.script.source);
+        }
+        for layer in symbol.timeline.layers {
+            for key in layer.keyframes {
+                for item in key.elements {
+                    for action in item.scripts {
+                        scripts.insert(action.script.source);
+                    }
+                }
+            }
+        }
+    }
+    out.scripts = scripts.into_iter().collect();
+    if let Some(body) = container.body.as_deref()
+        && let Some((_, size)) = parse_rect(body)
+        && let Some(tags) = body.get(size + 4..)
+    {
+        for (code, payload) in
+            neoflash_core::swf_video::parse_tag_slice(tags).map_err(ImportError::Container)?
+        {
+            if matches!(code, 57 | 71) {
+                let mut reader = bits::SwfSlice::new(payload);
+                if let Some((url, _)) = reader.c_string(container.swf_version) {
+                    out.imported_movies.push(url);
+                } else {
+                    out.partial = true;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn publication_report(container: &SwfContainer) -> ImportReport {
+    ImportReport {
         source: "compiled SWF".into(),
         format: crate::ImportFormat::Swf,
         version: Some(container.swf_version.to_string()),
@@ -302,7 +356,18 @@ pub fn verify_swf_publication(
         binary_fla: None,
         swf: None,
         swc: None,
-    };
+    }
+}
+
+/// Decode a freshly compiled movie with the same geometry, resource and project validation as
+/// File/Open. The author's compressed movie and its expanded editable JSON have separate limits.
+/// The caller supplies the decoded byte count of the bitmaps it actually compiled.
+pub fn verify_swf_publication(
+    bytes: &[u8],
+    compiled_bitmap_bytes: usize,
+) -> Result<usize, ImportError> {
+    let container = read_container_from_bytes(bytes.to_vec())?;
+    let mut report = publication_report(&container);
     let project = convert_for_target(
         &container,
         "compiled SWF",

@@ -1365,6 +1365,7 @@ mod avm2;
 mod avm2_emit;
 mod avm2_events;
 mod companions;
+pub use companions::{preview_swf_runtime_files, swf_runtime_file_choices};
 mod dictionary;
 #[cfg(test)]
 #[path = "swf/tests.rs"]

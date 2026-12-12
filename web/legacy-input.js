@@ -103,15 +103,22 @@
       return false;
     }
     function unbind() { for (const cleanup of subscriptions.splice(0)) cleanup(); }
-    function setVisible(next) {
+    // A loaded movie releases only its own hide request. The application
+    // and other mounts may still have the cursor hidden independently.
+    const cursorOwners = new Set();
+    function setVisible(next, owner = Mouse) {
       active();
       if (typeof options.onVisibility !== 'function') throw new Error('Mouse.hide/show require the host cursor-visibility hook.');
       const previous = visible ? 1 : 0;
-      if (next !== visible) { options.onVisibility(next); visible = next; }
+      if (next) cursorOwners.delete(owner);
+      else cursorOwners.add(owner);
+      const effective = cursorOwners.size === 0;
+      if (effective !== visible) { options.onVisibility(effective); visible = effective; }
       return previous;
     }
     function clear() {
       generation++;
+      cursorOwners.clear();
       keyListeners.clear(); mouseListeners.clear(); stageListeners.clear();
       pressed.clear(); code = 0; ascii = 0; lastMovementX = 0; lastMovementY = 0; keyUsed = false;
     }
@@ -186,7 +193,7 @@
     ownerDoc?.addEventListener?.('visibilitychange', onVisibilityChange);
     keyTarget?.addEventListener?.('keydown', observeKey, true);
     keyTarget?.addEventListener?.('keyup', observeKey, true);
-    return Object.freeze({ Key, Mouse, Stage, reset, dispose, hasKeyListeners: () => keyListeners.size > 0 || keyUsed, hasRightMouseListeners, broadcastStage:(name,args=[])=>{active();broadcast(stageListeners,name,args);} });
+    return Object.freeze({ Key, Mouse, Stage, reset, dispose, setVisible, hasKeyListeners: () => keyListeners.size > 0 || keyUsed, hasRightMouseListeners, broadcastStage:(name,args=[])=>{active();broadcast(stageListeners,name,args);} });
   }
   const api = Object.freeze({ create });
   global.NeoFlashLegacyInput = api;

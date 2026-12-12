@@ -665,7 +665,15 @@
       }
       repaint();changed();
     }
+    function closeSwfVideo(r){
+      const stream=r.swfVideo;
+      if(!stream)return;
+      r.swfVideo=null;
+      if(stream.timer!=null)clearTimeout(stream.timer);
+      if(stream.handle)player.swf_video_close_stream(stream.handle);
+    }
     function stopMedia(r,retain,keepQueue=false){
+      closeSwfVideo(r);
       unpublishRecord(r,true);
       unsubscribeRecord(r);
       const errors=[];let frozen=null;
@@ -1844,6 +1852,53 @@
       return {mode:'embedded',url_or_path:timelinePath(command.resource),mime_type:'video/mp4'};
     }
     function retireTimeline(channel,retain=true){const ctl=timelineControllers.get(channel);if(!ctl)return;timelineControllers.delete(channel);const b=bindings.get(ctl.targetKey);if(b?.stream===ctl.record){b.frozen=retain?freeze(ctl.record):null;b.stream=null;b.revision=++serial;}stopMedia(ctl.record,retain);streamRecords.delete(ctl.record);collectFrames();}
+    function swfVideoFailure(r,error){
+      const stream=r.swfVideo;
+      const title=stream?.asset||r.sourceSpec.url_or_path;
+      const id=stream?.id==null?r.resourceId:'DefineVideoStream '+stream.id+' (codec '+stream.codec+')';
+      const message="SWF '"+title+"', "+id+": "+String(error?.message||error)+". Publish this SWF as a local asset for offline transcoding.";
+      closeSwfVideo(r);
+      r.swfFailed=true;r.playing=false;r.wanted=false;
+      const diagnostic={code:'swf-video-decode',mode:'embedded',resource:r.resourceId,url:title,message};
+      diagnosticsList.push(diagnostic);
+      if(options.onDiagnostic)options.onDiagnostic(diagnostic);
+      else global.console?.warn?.('NeoFlash:',message);
+    }
+    function openSwfVideo(r,target){
+      r.url=r.sourceSpec.url_or_path;
+      const stream=r.swfVideo={asset:options.mountedVideoUrl?.(target)||r.url,goal:null,timer:null};
+      try{
+        Object.assign(stream,JSON.parse(native('swf_video_open_stream',r.resourceId)));
+        r.width=stream.width;r.height=stream.height;r.metadata=true;
+      }catch(error){swfVideoFailure(r,error);}
+    }
+    function seekSwfVideo(r,time){
+      const stream=r.swfVideo;
+      if(!stream||stream.goal===time)return;
+      stream.goal=time;
+      if(stream.timer!=null)return;
+      // Do not block input while replaying a long run of interframes. Keep one
+      // outstanding turn and follow the most recent seek, even while paused.
+      function advance(){
+        if(disposed||r.generation!==generation||stream!==r.swfVideo)return;
+        stream.timer=null;
+        try{
+          const rgba=native('swf_video_frame_rgba',stream.handle,stream.goal);
+          if(!rgba.length){
+            stream.timer=setTimeout(advance,0);
+            return;
+          }
+          if(!r.appendFrame)r.appendFrame=frame(stream.width,stream.height);
+          const surface=r.appendFrame,ctx=surface.canvas.getContext('2d');
+          if(!ctx?.putImageData)throw new Error('Legacy video requires a 2D Canvas surface');
+          const image=ctx.createImageData(stream.width,stream.height);
+          image.data.set(rgba);ctx.putImageData(image,0,0);
+          r.time=stream.goal/1000;surface.id=++serial;r.serial=surface.id;
+        }catch(error){swfVideoFailure(r,error);return;}
+        repaint();
+      }
+      advance();
+    }
     function timelineRecord(command,target,targetKey,existingCtl=null){
       const replacingCount=existingCtl&&streamRecords.has(existingCtl.record)?1:0;
       if(streamRecords.size-replacingCount>=64)throw new RangeError('Video is limited to 64 NetStream instances per publication session.');
@@ -1852,7 +1907,8 @@
       const record={receiver:null,generation,connection,peerID:'timeline',sequence:0,legacy:false,timelineOwned:true,resourceId:command.resource,deploymentMode:sourceSpec.mode,sourceSpec,timelineMuted:Boolean(command.muted),timelineLoop:Boolean(command.loop_video),client:null,media:null,objectURL:null,listeners:[],frameCallback:null,frozen:null,serial:++serial,metadata:false,wanted:false,playing:false,started:false,pauseRequested:false,pendingSeek:null,width:0,height:0,duration:0,time:0,lastTime:null,volume:1,soundTransform:defaultTransformWire(1),queue:[],frameTimes:[],cuePoints:[],firedCues:null,containerFps:null,encodedBytes:0,totalBytes:0,isEmbeddedBytes:false,probeAbort:null,streamAbort:null,observedBytes:0,observedSrttMs:0,byteSamples:[],maxBytesPerSec:0,dataByteCount:0,dataSamples:[],isLiveStream:false,aggregateMessages:false};
       streamRecords.add(record);
       try{
-        load(record,sourceSpec.url_or_path,sourceSpec);
+        if(sourceSpec.mode==='embedded'&&sourceSpec.mime_type==='video/x-neoflash-swf')openSwfVideo(record,target);
+        else load(record,sourceSpec.url_or_path,sourceSpec);
       }catch(err){
         try{stopMedia(record,false);}catch(_){}
         record.receivePolicy?.free?.();
@@ -1885,6 +1941,12 @@
           if(!ctl||ctl.resource!==command.resource||ctl.targetKey!==targetKey||(nextSpec&&ctl.sourceKey&&ctl.sourceKey!==nextSpec)){ctl=timelineRecord(command,target,targetKey,ctl);}
           ctl.layerId=command.layer_id||ctl.layerId||null;
           const r=ctl.record;r.timelineEventMode=command.op==='start_event';r.timelineMuted=Boolean(command.muted);r.timelineLoop=Boolean(command.loop_video);if(r.media)r.media.loop=Boolean(command.loop_video);audio(r);
+          if(r.swfFailed)continue;
+          if(r.swfVideo){
+            r.wanted=r.playing=Boolean(command.playing);
+            seekSwfVideo(r,command.target_time_ms??0);
+            continue;
+          }
           timelineSeek(r,command.op==='start_event'?command.start_offset_ms:command.target_time_ms,command.loop_video,command.op==='start_event'||!command.playing);
           if(command.op==='start_event'||command.playing){r.wanted=true;playNative(r);}else pause(r);
         }else if(command.op==='stop_channel')retireTimeline(command.channel,true);
@@ -1940,8 +2002,12 @@
         dispose(){if(retired)return;retired=true;record.controllerObserver=null;if(record.generation!==generation||disposed)return;stopMedia(record,false);const b=bindings.get(referenceOf(target)?.key);if(b?.stream===record){b.stream=null;b.frozen=null;b.revision=++serial;}record.receivePolicy?.free();record.receivePolicy=null;streamRecords.delete(record);connectionRecords.delete(connections.get(connection));collectFrames();},
       });
     }
-    function releaseLegacyMedia(owned){
+    function releaseLegacyMedia(owned,resourceIds=[]){
       if(disposed)return;
+      const ids=new Set(resourceIds);
+      for(const [channel,ctl] of timelineControllers){
+        if(ids.has(ctl.resource))retireTimeline(channel,false);
+      }
       for(const record of streamRecords){
         if(record.legacy&&owned(record.receiver))disposeStream(record.receiver);
       }

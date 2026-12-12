@@ -1009,26 +1009,43 @@ impl Editor {
         self.export_swf_configured(dest, &self.effective_publish_preferences())
     }
 
+    pub(crate) fn swf_publish_options(
+        project: &Project,
+        settings: &crate::workspace::PublishPrefs,
+    ) -> neoflash_export::SwfPublishOptions {
+        neoflash_export::SwfPublishOptions {
+            profile: settings
+                .swf_profile
+                .unwrap_or_else(|| Self::swf_profile(project)),
+            scriptless_mode: settings.swf_scriptless,
+            movie: settings.swf_movie.clone(),
+            compression: if settings.swf_compress {
+                neoflash_export::SwfCompression::DeflateCws
+            } else {
+                neoflash_export::SwfCompression::UncompressedFws
+            },
+            outline_text: settings.swf_outline_text,
+            ..neoflash_export::SwfPublishOptions::default()
+        }
+    }
+
     fn export_swf_configured(
         &mut self,
         dest: Option<PathBuf>,
         settings: &crate::workspace::PublishPrefs,
     ) -> bool {
-        let profile = settings
-            .swf_profile
-            .unwrap_or_else(|| Self::swf_profile(&self.project));
-        let scriptless_mode = settings.swf_scriptless;
+        let opts = Self::swf_publish_options(&self.project, settings);
         if !self.has_document() {
             return false;
         }
         self.finish_edits();
         let default_name = Self::swf_file_name(&self.project);
-        let profile_label = match profile {
+        let profile_label = match opts.profile {
             neoflash_export::SwfPublishProfile::FlashPlayer8Avm1 => "Flash Player 8, AVM1",
             neoflash_export::SwfPublishProfile::FlashPlayer9Avm2 => "Flash Player 9, AVM2",
             neoflash_export::SwfPublishProfile::FlashPlayer10Avm2 => "Flash Player 10, AVM2",
         };
-        let title = if scriptless_mode {
+        let title = if opts.scriptless_mode {
             format!("Export SWF ({profile_label}, Visuals Only)")
         } else {
             format!("Export Flash Movie ({profile_label})")
@@ -1049,18 +1066,6 @@ impl Editor {
             self.message("Choose another SWF destination. This file is open as a source document.");
             return false;
         }
-        let opts = neoflash_export::SwfPublishOptions {
-            profile,
-            scriptless_mode,
-            movie: settings.swf_movie.clone(),
-            compression: if settings.swf_compress {
-                neoflash_export::SwfCompression::DeflateCws
-            } else {
-                neoflash_export::SwfCompression::UncompressedFws
-            },
-            outline_text: settings.swf_outline_text,
-            ..neoflash_export::SwfPublishOptions::default()
-        };
         let hydrated = self.project_with_hydrated_includes();
         let resolved_project = hydrated.with_resolved_script_language();
         match neoflash_export::publish_swf_to_path(&resolved_project, &swf_path, &opts) {
@@ -1102,7 +1107,7 @@ impl Editor {
                     ));
                 }
                 let mut details = profile_label.to_owned();
-                if scriptless_mode {
+                if opts.scriptless_mode {
                     details.push_str(", Visuals Only");
                 }
                 if companions > 0 {

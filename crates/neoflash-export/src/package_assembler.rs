@@ -1133,6 +1133,9 @@ pub(crate) fn assemble_with_config_inner(
     let effective_config = config.or(synthesized_dom_cfg.as_ref());
     let non_default_config = effective_config.filter(|c| **c != HtmlPublishConfig::default());
     let local_files = &prepared.local_files;
+    // Reserve a full-width JSON integer. After assembling the shell, support
+    // files and manifest we can fill it once, without changing the file size.
+    load_summary.total_package_bytes = usize::MAX;
     let bundle = Bundle {
         swf_video_proxies: &prepared.swf_video_proxies,
         local_files: if single_file {
@@ -1313,8 +1316,6 @@ pub(crate) fn assemble_with_config_inner(
             );
         }
         let html = standalone::render(&shell, &scripts, &files, &serialized_bundle, local_files)?;
-        load_summary.total_package_bytes = html.len();
-        size_report.push_str(&format!("\nSingle HTML file: {} bytes\n", html.len()));
         files = vec![("index.html".into(), html)];
     } else if include_html {
         let html = if let Some(template) = wrapper {
@@ -1351,6 +1352,25 @@ pub(crate) fn assemble_with_config_inner(
         files.push(("bundle.js".into(), bundle_js().into_bytes()));
     }
     validate_package_file_names(&files)?;
+    let total = if single_file {
+        files[0].1.len()
+    } else {
+        let total = files.iter().map(|(_, data)| data.len()).sum::<usize>()
+            + package_marker(&files, &project.name, "project")?.len();
+        let (_, bundle) = files
+            .iter_mut()
+            .find(|(name, _)| name == "bundle.js")
+            .ok_or_else(|| ExportError::MissingRuntime("bundle.js".into()))?;
+        stamp_package_bytes(bundle, total)?;
+        total
+    };
+    load_summary.total_package_bytes = total;
+    let label = if single_file {
+        "Single HTML file"
+    } else {
+        "HTML5 folder"
+    };
+    size_report.insert_str(0, &format!("{label}: {total} bytes\n"));
 
     let embedded = if compute_embedded_parts {
         let project_json_str = project_json.as_deref().unwrap_or_default();
@@ -1438,6 +1458,26 @@ pub(crate) fn assemble_with_config_inner(
         size_report,
         warnings,
     })
+}
+
+/// The key is emitted by serde after all project fields. Quotes within
+/// authored strings are escaped, so no script or resource is rewritten.
+pub(super) fn stamp_package_bytes(bytes: &mut [u8], total: usize) -> Result<(), ExportError> {
+    let invalid = || ExportError::Options("Missing package size field in generated bundle.".into());
+    let json = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let (_, tail) = json
+        .rsplit_once(r#""total_package_bytes":"#)
+        .ok_or_else(invalid)?;
+    let digits = tail.trim_start();
+    let placeholder = usize::MAX.to_string();
+    if !digits.starts_with(&placeholder) {
+        return Err(invalid());
+    }
+    let start = json.len() - digits.len();
+    let width = placeholder.len();
+    // Leading whitespace is valid JSON. Leading zeroes would not be.
+    bytes[start..start + width].copy_from_slice(format!("{total:>width$}").as_bytes());
+    Ok(())
 }
 
 fn delivery_tradeoffs(level: &SizeLevel, omitted: &[&str], single_file: bool) -> Vec<String> {
@@ -2078,11 +2118,11 @@ pub(crate) fn html_document_with_config(
     .semantic-target:hover, .semantic-target:disabled {{ background: transparent; }}
     .semantic-target:focus-visible {{ outline: 3px solid #d4e9ff; outline-offset: 3px; box-shadow: 0 0 0 6px #183d71; }}
     .pan-mode, .pan-mode canvas {{ cursor: grab; }}
-    .preview-info {{ display: flex; flex-wrap: wrap; gap: 4px 12px; min-width: 0; flex: 1; }}
+    .preview-info {{ display: flex; flex-wrap: wrap; gap: 4px 12px; min-width: min(9em, 100%); flex: 1; }}
     #name {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
     #audio-status {{ color: #c6d8ef; }}
     #status {{ font-variant-numeric: tabular-nums; color: #a5acb7; white-space: nowrap; }}
-    #load-info {{ font-variant-numeric: tabular-nums; color: #9db4d0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+    #load-info {{ font-variant-numeric: tabular-nums; color: #9db4d0; white-space: nowrap; }}
     #trace {{ flex-basis: 100%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; min-height: 1.35em; color: #c6d8ef; }}
     #size-report {{ position: fixed; inset: 24px 24px 72px 24px; max-height: calc(100vh - 96px); overflow: auto; margin: 0; z-index: 2; padding: 20px 24px; border: 1px solid #555a64; border-radius: 6px; background: #1d1f24f2; color: #d8dee9; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; display: none; box-shadow: 0 16px 48px #0009; }}
     #error {{ position: fixed; inset: 24px; max-height: 60vh; overflow: auto; margin: auto; z-index: 2; padding: 24px; border: 1px solid #f19393; background: #351d22; color: #ffe0e0; white-space: pre-wrap; display: none; }}

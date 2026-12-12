@@ -572,12 +572,17 @@ pub(super) fn build_event_sound_layers(
     out
 }
 
-fn apply_screen_video_packet(raw: &[u8], def: &SwfVideoStreamDef, canvas_rgba: &mut [u8]) -> bool {
-    let (w, h) = (usize::from(def.width), usize::from(def.height));
+pub(super) fn apply_screen_video_packet(
+    raw: &[u8],
+    width: u16,
+    height: u16,
+    canvas_rgba: &mut [u8],
+) -> bool {
+    let (w, h) = (usize::from(width), usize::from(height));
     let pkt = if raw.len() >= 5
         && (raw[0] & 0x0F) == 3
-        && (u16::from_be_bytes([raw[1], raw[2]]) & 0x0FFF) == def.width
-        && (u16::from_be_bytes([raw[3], raw[4]]) & 0x0FFF) == def.height
+        && (u16::from_be_bytes([raw[1], raw[2]]) & 0x0FFF) == width
+        && (u16::from_be_bytes([raw[3], raw[4]]) & 0x0FFF) == height
     {
         &raw[1..]
     } else {
@@ -665,12 +670,7 @@ fn decode_video_layer(
     }
     let mut image_budget = ctx.resources.iter().filter(|r| r.is_image()).count();
     let screen = def.codec_id == 3;
-    if !screen {
-        if image_budget + def.frames.len() > 220 || ctx.resources.len() + def.frames.len() > 960 {
-            return None;
-        }
-        *budget = budget.checked_sub(frame_bytes.checked_mul(def.frames.len())?)?;
-    }
+    *budget = budget.checked_sub(frame_bytes.checked_mul(def.frames.len())?)?;
     let mut canvas_rgba = if screen {
         vec![0u8; frame_bytes]
     } else {
@@ -692,7 +692,7 @@ fn decode_video_layer(
         }
         let frame;
         let rgba: &[u8] = if screen {
-            if !apply_screen_video_packet(raw, def, &mut canvas_rgba) {
+            if !apply_screen_video_packet(raw, def.width, def.height, &mut canvas_rgba) {
                 continue;
             }
             &canvas_rgba
@@ -773,6 +773,7 @@ pub(super) fn finalize_video_streams(
             continue;
         }
         if ctx.resources.len() >= 960 {
+            ctx.warn(format!("SWF DefineVideoStream {stream_id}: resource limit reached. Publish the SWF with fewer embedded assets."));
             continue;
         }
         let res_id = format!("swf-{}-vid-{stream_id}", ctx.mount_seq);
@@ -794,7 +795,26 @@ pub(super) fn finalize_video_streams(
             )
             .ok()
         });
-        let video = if let Some(unit) = proxy {
+        let image_count = ctx.resources.iter().filter(|r| r.is_image()).count();
+        let pixels = usize::from(def.width) * usize::from(def.height);
+        let on_demand = matches!(def.codec_id, 2..=5)
+            && (pixels.saturating_mul(4).saturating_mul(def.frames.len()) > raster_budget
+                || image_count + def.frames.len() > 220
+                || ctx.resources.len() + 1 + def.frames.len() > 960);
+        let mut failure = None;
+        let timed = proxy.or_else(|| {
+            if !on_demand {
+                return None;
+            }
+            match super::video_stream::packet_resource(&def, &res_id, &path) {
+                Ok(unit) => Some(unit),
+                Err(message) => {
+                    failure = Some(message);
+                    None
+                }
+            }
+        });
+        let video = if let Some(unit) = timed {
             ctx.resources.push(unit);
             ctx.timed_videos.insert(stream_id);
             Some(neoflash_core::TimelineVideoSpan {
@@ -841,12 +861,14 @@ pub(super) fn finalize_video_streams(
 
         let layers = if is_timed {
             vec![viewport_layer]
-        } else if let Some(sv_layer) = decode_video_layer(ctx, &def, &mut raster_budget) {
+        } else if !on_demand
+            && let Some(sv_layer) = decode_video_layer(ctx, &def, &mut raster_budget)
+        {
             vec![sv_layer, viewport_layer]
         } else {
             ctx.warn(format!(
-                "SWF DefineVideoStream {stream_id} could not decode legacy FLV video codec {} within the runtime budget. Publish this SWF as a local asset for offline transcoding. Retaining viewport placeholder.",
-                def.codec_id
+                "SWF DefineVideoStream {stream_id} could not decode legacy FLV video codec {} ({}×{}, {} packets): {}. Publish this SWF as a local asset for offline transcoding. Retaining viewport placeholder.",
+                def.codec_id, def.width, def.height, def.frames.len(), failure.as_deref().unwrap_or("unsupported codec or malformed packet")
             ));
             vec![viewport_layer]
         };

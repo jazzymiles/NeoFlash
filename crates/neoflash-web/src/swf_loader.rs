@@ -16,6 +16,7 @@ mod tags_extra;
 #[cfg(test)]
 mod tests;
 mod timeline;
+pub(crate) mod video_stream;
 mod vm;
 
 use self::media::{SwfSoundAsset, decode_define_sound_tag, finalize_video_streams};

@@ -62,6 +62,12 @@ function documentSwf() {
     ...write(proto, 'onKeyUp', fn('', write(self, 'rightUp', call(key, 'isDown', member(key, 'RIGHT'))))),
     ...write(proto, 'detachKey', fn('', [...call(key, 'removeListener', self), 0x3e])),
     ...write(proto, 'onMouseDown', fn('', inc('mouseEvents'))),
+    ...write(proto, 'onMouseWheel', fn('', [
+      ...write(self, 'wheelDelta', get('delta')),
+      ...write(self, 'wheelClip', get('target')),
+    ], ['delta', 'target'])),
+    ...write(proto, 'hideCursor', fn('', [...call(get('Mouse'), 'hide'), 0x3e])),
+    ...write(proto, 'showCursor', fn('', [...call(get('Mouse'), 'show'), 0x3e])),
     ...write(proto, 'onResize', fn('', write(self, 'resized', member(get('Stage'), 'width')))),
   ];
   const construct = [
@@ -75,6 +81,7 @@ function documentSwf() {
     ...call(get('Mouse'), 'addListener', self), 0x17,
     ...call(get('Stage'), 'addListener', self), 0x17,
     ...write(self, 'listeners', member(key, '_listeners')),
+    ...write(self, 'savedHide', member(get('Mouse'), 'hide')),
     ...write(self, 'result', [...int(0), ...self, ...str('label'), 0x52]),
     ...write(self, 'overridden', [...int(0), ...str('loadMovie'), 0x3d]),
     ...write(self, 'badCast', [...iface, ...int(42), 0x2b]),
@@ -111,8 +118,12 @@ test('AVM1 child binds its FP8 document class once and keeps virtual prototypes 
     } }],
   };
   const player = new runtimeWasm.WebPlayer(JSON.stringify(project));
+  const canvas = {
+    style: {}, addEventListener() {}, removeEventListener() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 240 }),
+  };
   const { host } = createRuntimeHost(resolve(__dirname, '../..'), player, [], {
-    project, bundle: { project }, functions: new Map(),
+    project, bundle: { project }, functions: new Map(), canvas,
   });
   const Loader = host.program().type('flash.display.Loader');
   const ByteArray = host.program().type('flash.utils.ByteArray');
@@ -204,10 +215,32 @@ test('AVM1 child binds its FP8 document class once and keeps virtual prototypes 
   arrow();
   assert.equal(child.presses, 1);
   assert.equal(sibling.presses, 1);
+  const inner = child.createEmptyMovieClip('inside', 5);
+  stage.handlePointer('wheel', { clientX: 10, clientY: 10, deltaY: 120 }, inner);
+  assert.equal(child.wheelClip, inner);
+  assert.equal(child.wheelDelta, -1);
+  assert.equal(sibling.wheelClip, undefined);
+  stage.handlePointer('wheel', { clientX: 10, clientY: 10, deltaY: -120 }, sibling);
+  assert.equal(sibling.wheelClip, sibling);
+  assert.equal(sibling.wheelDelta, 1);
+  assert.equal(child.wheelClip, inner);
+  assert.equal(child.hideCursor(), 1);
+  assert.equal(sibling.hideCursor(), 0);
+  assert.equal(child.showCursor(), 0);
+  assert.equal(canvas.style.cursor, 'none', 'sibling hide request is still in effect');
+  const lateHide = sibling.savedHide;
   loaders.pop().unloadAndStop();
+  assert.notEqual(canvas.style.cursor, 'none');
+  lateHide();
+  assert.notEqual(canvas.style.cursor, 'none', 'retired code cannot hide the cursor');
   assert.equal(host.legacy().Key._listeners.length, listenersBefore, 'unload removes only that SWF’s listeners');
   arrow();
   assert.equal(child.presses, 1);
   assert.equal(parentListener.count, 3, 'child removal neither duplicates nor removes a parent listener');
   host.legacy().Key.removeListener(parentListener);
+  child.hideCursor();
+  assert.equal(canvas.style.cursor, 'none');
+  host.resetProject();
+  loaders.length = 0; // Restart already retired all loaders.
+  assert.notEqual(canvas.style.cursor, 'none', 'Restart restores visibility');
 });

@@ -101,7 +101,7 @@
   const unsupportedText=new Set(['htmlText','styleSheet']);
   const textValue=value=>value.replace(/\r\n?|\n/g,'\r');
 
-  function create({player,geometry,getGeom3D=()=>null,proxyFor,proxyForRef,referenceOf,getStage=()=>null,getStageHost=()=>null,measureText,pathBounds,onMutation=()=>{},onDiscardProvisional=null,onRedrawRegionsChange=null,getLegacyCaller=null,isLegacyCase=null,onObserveUnload=()=>{},onSuperConstruct=null,isRetiring=()=>false,isRetiringReference=()=>false,onTabChange=()=>{},onTextLink=null,isFilteredEditingTarget=()=>false,hasPointerObserver=()=>false,project,prepareLinked=()=>{},getBitmap=()=>null,getText=()=>null,getLoader=()=>null,getVideo=()=>null,getFilters=()=>null,getNet=()=>null,getNetSys=()=>null,getAudio=()=>null,getAS2Text=()=>null,getFte3D=()=>null,shapeContains=null,clipsContain=null,as2=null,beforeFilters=()=>{},beforeRaster=()=>{}}) {
+  function create({player,geometry,getLevel=null,levelId=null,getGeom3D=()=>null,proxyFor,proxyForRef,referenceOf,getStage=()=>null,getStageHost=()=>null,measureText,pathBounds,onMutation=()=>{},onDiscardProvisional=null,onRedrawRegionsChange=null,getLegacyCaller=null,isLegacyCase=null,onObserveUnload=()=>{},onSuperConstruct=null,isRetiring=()=>false,isRetiringReference=()=>false,onTabChange=()=>{},onTextLink=null,isFilteredEditingTarget=()=>false,hasPointerObserver=()=>false,project,prepareLinked=()=>{},getBitmap=()=>null,getText=()=>null,getLoader=()=>null,getVideo=()=>null,getFilters=()=>null,getNet=()=>null,getNetSys=()=>null,getAudio=()=>null,getAS2Text=()=>null,getFte3D=()=>null,shapeContains=null,clipsContain=null,as2=null,beforeFilters=()=>{},beforeRaster=()=>{}}) {
     if(!geometry)throw new Error('The Rust geometry family is missing. Re-export this project.');
     const {Point,Rectangle,Matrix,ColorTransform}=geometry;
     const legacy = new Map();
@@ -1498,10 +1498,25 @@
         else {const ordinary=referenceOf(clip)?.as2TimelineRef?.(key);if(ordinary)ordinary.set(value);else clip[key]=value;}
       }
     }
-    function targetPath(target) {ownerInfo(target);return player.as2_target_path(referenceOf(target).key,false);}
+    function targetPath(target) {
+      ownerInfo(target);
+      const path=player.as2_target_path(referenceOf(target).key,false);
+      if(!levelId)return path;
+      const list=nodes();
+      let top=descriptor(target,list);
+      while(top.parent_ref)top=parentNode(top,list);
+      const level=levelId(nodeProxy(top));
+      return level?path.replace(/^_level0/,'_level'+level):path;
+    }
     function resolveTarget(value,relative=proxyFor([]),legacyCase=false) {
       if(typeof value!=='string'){ownerInfo(value);return value;}
       ownerInfo(relative);
+      const level=getLevel&&/^_level([0-9]+)(?:[./](.*))?$/i.exec(value);
+      if(level){
+        relative=getLevel(Number(level[1]));
+        if(!relative||!level[2])return relative;
+        value=level[2];
+      }
       const ref=JSON.parse(
         legacyCase&&typeof player.as2_resolve_target_case==='function'
           ? player.as2_resolve_target_case(referenceOf(relative).key,value,true)

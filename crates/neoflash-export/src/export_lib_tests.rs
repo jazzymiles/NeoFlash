@@ -1086,6 +1086,25 @@ fn size_report_breaks_down_scenes_frames_symbols_fonts_resources_and_scripts() {
     .expect("single-pass export + report");
     assert_eq!(outcome.load_summary.resources_count, 2);
     let bundle_js = fs::read_to_string(out.join("bundle.js")).unwrap();
+    let folder_bytes: usize = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len() as usize)
+        .sum();
+    let data: serde_json::Value = serde_json::from_str(
+        bundle_js
+            .trim()
+            .strip_prefix("globalThis.NeoFlashBundle = ")
+            .unwrap()
+            .trim_end_matches(';'),
+    )
+    .unwrap();
+    assert_eq!(outcome.load_summary.total_package_bytes, folder_bytes);
+    assert_eq!(data["load_summary"]["total_package_bytes"], folder_bytes);
+    assert!(
+        outcome
+            .size_report
+            .starts_with(&format!("HTML5 folder: {folder_bytes} bytes"))
+    );
     assert!(!bundle_js.contains("fla-original-0"));
     assert!(!bundle_js.contains("x-neoflash-fla-source"));
     fs::remove_dir_all(dir).unwrap();
@@ -3208,6 +3227,12 @@ fn single_file_is_movable_escaped_and_measured_on_disk() {
     );
     assert_eq!(project, original);
     assert_eq!(result.load_summary.total_package_bytes, page.len());
+    assert_eq!(bundle["load_summary"]["total_package_bytes"], page.len());
+    assert!(
+        result
+            .size_report
+            .starts_with(&format!("Single HTML file: {} bytes", page.len()))
+    );
     let size =
         estimate_publish_options_cancellable_with_config(&project, &rt, &options, &cfg, || false)
             .unwrap()

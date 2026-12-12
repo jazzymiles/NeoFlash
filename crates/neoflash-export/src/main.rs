@@ -996,7 +996,13 @@ where
                     .criteo_max_zip_kib
                     .map(|kib| kib as usize * 1024)
                     .unwrap_or(neoflash_export::DEFAULT_CRITEO_MAX_ZIP_BYTES);
-                neoflash_export::export_criteo_banner_zip(&project, &archive, budget)?;
+                let report = neoflash_export::export_criteo_banner_zip(&project, &archive, budget)?;
+                if size_report {
+                    println!(
+                        "Criteo ZIP: {} bytes (HTML: {} bytes)",
+                        report.zip_bytes, report.html_bytes
+                    );
+                }
                 archive
             }
             PublishDeliveryRoute::NativeBanner => {
@@ -1004,7 +1010,11 @@ where
                 if let Some(max_gz) = banner_max_gzip {
                     opts.max_gzip_bytes = Some(max_gz);
                 }
-                neoflash_export::export_native_banner_html(&project, &output, &opts)?.html_path
+                let report = neoflash_export::export_native_banner_html(&project, &output, &opts)?;
+                if size_report {
+                    println!("Banner HTML: {} bytes", report.raw_bytes);
+                }
+                report.html_path
             }
             PublishDeliveryRoute::DesktopApp => {
                 let mut cfg = HtmlPublishConfig::clean_publish_default();

@@ -277,3 +277,317 @@ fn only_complete_local_loader_arguments_resolve() {
     assert_eq!(hits[0].suffix, "?foo=1#start");
     assert_eq!(dynamic, ["loadMovie"]);
 }
+
+const SWF_MIME: &str = "application/x-shockwave-flash";
+
+fn compiled(source: &str) -> Vec<u8> {
+    let opts = SwfPublishOptions::for_profile(SwfPublishProfile::FlashPlayer8Avm1);
+    publish_swf_bytes(&movie(source), &opts).unwrap().0
+}
+
+fn raw_chain() -> Project {
+    let mut root = movie("loadMovieNum('chapters/start.swf', 1);");
+    for (path, code) in [
+        (
+            "chapters/start.swf",
+            "trace('first'); loadMovie('./sub/next.swf?v=1', slot);",
+        ),
+        (
+            "chapters/sub/next.swf",
+            "trace('second'); slot.loadMovie('../last.swf');",
+        ),
+        ("chapters/last.swf", "trace('third');"),
+        ("sub/next.swf", "trace('wrong root');"),
+    ] {
+        resource(&mut root, path, SWF_MIME, &compiled(code));
+    }
+    root
+}
+
+fn select_runtime_files(project: &mut Project, paths: &[&str]) {
+    let mut settings = project.publish_settings();
+    settings.swf_runtime_files = paths.iter().map(|name| name.to_string()).collect();
+    project.set_publish_settings(&settings);
+}
+
+#[test]
+fn raw_movies_keep_bytes_and_original_and_host_relative_bases() {
+    let root = raw_chain();
+    let options = options();
+    let preview = preview_swf_runtime_files(&root, &options).unwrap();
+    assert_eq!(
+        preview,
+        [
+            "chapters/last.swf",
+            "chapters/start.swf",
+            "chapters/sub/next.swf",
+            "last.swf",
+            "sub/next.swf",
+        ]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("show.swf");
+    let report = publish_swf(&root, &dest, &options).unwrap();
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .filter(|i| i.code == "swf_linked_resource")
+            .count(),
+        preview.len()
+    );
+    for (file, i) in [
+        ("chapters/start.swf", 0),
+        ("chapters/sub/next.swf", 1),
+        ("sub/next.swf", 1),
+        ("last.swf", 2),
+        ("chapters/last.swf", 2),
+    ] {
+        assert_eq!(
+            fs::read(dir.path().join(file)).unwrap(),
+            root.resources[i].decoded_bundle_slice().unwrap()
+        );
+    }
+    publish_swf(&root, &dest, &options).unwrap();
+}
+
+#[test]
+fn computed_chapters_persist_and_only_deploy_explicit_files_and_dependencies() {
+    let mut root = raw_chain();
+    root.symbols[0].timeline.scripts[0].script.source =
+        "var chapter = 'start'; loadMovieNum('chapters/' + chapter + '.swf',1);".into();
+    let options = options();
+    assert!(
+        preview_swf_runtime_files(&root, &options)
+            .unwrap()
+            .is_empty()
+    );
+    resource(
+        &mut root,
+        "chapters/other.swf",
+        SWF_MIME,
+        &compiled("trace('other');"),
+    );
+    resource(
+        &mut root,
+        "secret.swf",
+        SWF_MIME,
+        &compiled("trace('unrelated');"),
+    );
+    select_runtime_files(&mut root, &["chapters/start.swf", "chapters/other.swf"]);
+    let root = Project::from_json(&root.to_json().unwrap()).unwrap();
+    assert_eq!(swf_runtime_file_choices(&root).len(), 6);
+    let preview = preview_swf_runtime_files(&root, &options).unwrap();
+    assert_eq!(preview.len(), 6);
+    let dir = tempfile::tempdir().unwrap();
+    let report = publish_swf(&root, dir.path().join("show.swf"), &options).unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.code == "swf_dynamic_movie_url")
+    );
+    for file in preview {
+        assert!(dir.path().join(file).is_file());
+    }
+    assert!(dir.path().join("chapters/other.swf").is_file());
+    assert!(!dir.path().join("secret.swf").exists());
+}
+
+#[test]
+fn raw_cycles_ambiguous_aliases_and_missing_selections_fail_before_writing() {
+    let mut cycle = movie("loadMovieNum('a.swf',1);");
+    resource(
+        &mut cycle,
+        "a.swf",
+        SWF_MIME,
+        &compiled("loadMovieNum('b.swf',1);"),
+    );
+    resource(
+        &mut cycle,
+        "b.swf",
+        SWF_MIME,
+        &compiled("loadMovieNum('./a.swf?v=3',1);"),
+    );
+    let mut overlap = raw_chain();
+    select_runtime_files(&mut overlap, &["sub/next.swf"]);
+    let mut missing = raw_chain();
+    select_runtime_files(&mut missing, &["missing.swf"]);
+    let mut traversal = raw_chain();
+    select_runtime_files(&mut traversal, &["../unsafe.swf"]);
+    for project in [cycle, overlap, missing, traversal] {
+        let options = options();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("new/export/show.swf");
+        assert!(preview_swf_runtime_files(&project, &options).is_err());
+        assert!(!preflight_swf_publish(&project, &options).can_proceed());
+        assert!(publish_swf_bytes(&project, &options).is_err());
+        assert!(publish_swf(&project, &dest, &options).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn raw_conflicts_preserve_existing_tree_and_unrelated_files() {
+    let root = raw_chain();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("show.swf");
+    let conflict = dir.path().join("sub/next.swf");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(&dest, b"preserve").unwrap();
+    fs::write(&conflict, b"unrelated").unwrap();
+    let mut opts = options();
+    opts.movie.generate_size_report = true;
+    assert!(publish_swf(&root, &dest, &opts).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"preserve");
+    assert_eq!(fs::read(&conflict).unwrap(), b"unrelated");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    let clean = tempfile::tempdir().unwrap();
+    for name in ["LAST.SWF", "chapters", "sub"] {
+        assert!(publish_swf(&root, clean.path().join(name), &opts).is_err());
+        assert_eq!(fs::read_dir(clean.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_delivery_never_crosses_output_symlinks() {
+    let root = raw_chain();
+    let external = tempfile::tempdir().unwrap();
+    for name in ["sub", "chapters", "last.swf", "show.swf"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(external.path(), dir.path().join(name)).unwrap();
+        assert!(publish_swf(&root, dir.path().join("show.swf"), &options()).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(external.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn opaque_and_dynamic_raw_requests_warn_without_guessing_assets() {
+    let mut root = movie("loadMovieNum('opaque.swf',1); loadMovieNum('dynamic.swf',2);");
+    resource(&mut root, "opaque.swf", SWF_MIME, b"damaged");
+    resource(
+        &mut root,
+        "dynamic.swf",
+        SWF_MIME,
+        &compiled("var x = 'asset'; loadMovieNum(x + '.swf',3);"),
+    );
+    resource(
+        &mut root,
+        "asset.swf",
+        SWF_MIME,
+        &compiled("trace('unselected');"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = publish_swf(&root, dir.path().join("show.swf"), &options()).unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.code == "swf_dynamic_movie_url" && i.location.contains("dynamic.swf"))
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.code == "swf_unresolved_dependency" && i.location.contains("opaque.swf"))
+    );
+    assert!(!dir.path().join("asset.swf").exists());
+    assert_eq!(fs::read(dir.path().join("opaque.swf")).unwrap(), b"damaged");
+}
+
+#[test]
+fn independent_chapters_share_only_identical_aliases_and_ignore_unreferenced_movies() {
+    let mut root = movie("loadMovieNum('a/start.swf', 1); loadMovieNum('b/start.swf', 2);");
+    let start = compiled("loadMovieNum('common.swf', 3);");
+    let common = compiled("trace('shared');");
+    for folder in ["a", "b", "unused"] {
+        resource(&mut root, &format!("{folder}/start.swf"), SWF_MIME, &start);
+        resource(
+            &mut root,
+            &format!("{folder}/common.swf"),
+            SWF_MIME,
+            &common,
+        );
+    }
+    let opts = options();
+    assert_eq!(
+        preview_swf_runtime_files(&root, &opts).unwrap(),
+        [
+            "a/common.swf",
+            "a/start.swf",
+            "b/common.swf",
+            "b/start.swf",
+            "common.swf"
+        ]
+    );
+    root.resources[3].data_base64 =
+        neoflash_core::ResourcePayload::from_bytes(compiled("trace('different');"));
+    let issue = preview_swf_runtime_files(&root, &opts)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        issue.contains("a/common.swf") && issue.contains("b/common.swf"),
+        "{issue}"
+    );
+}
+
+#[test]
+fn compiled_as3_url_request_extracts_local_dependencies_without_grepping_trace() {
+    let mut chapter = movie(
+        "import flash.net.URLRequest; var req = new URLRequest('pics/test%20file.png?a=one'); trace('secret.swf');",
+    );
+    chapter.symbols[0].timeline.scripts[0].script.language = ScriptLanguage::ActionScript3;
+    let (binary, _) = publish_swf_bytes(&chapter, &SwfPublishOptions::default()).unwrap();
+    let mut root = movie("loadMovieNum('module.swf', 1);");
+    resource(&mut root, "module.swf", SWF_MIME, &binary);
+    resource(&mut root, "pics/test file.png", "image/png", b"fixture");
+    resource(
+        &mut root,
+        "secret.swf",
+        SWF_MIME,
+        &compiled("trace('unrelated');"),
+    );
+    assert_eq!(
+        preview_swf_runtime_files(&root, &options()).unwrap(),
+        ["module.swf", "pics/test file.png"]
+    );
+}
+
+#[test]
+fn avm1_empty_url_unload_does_not_report_a_missing_dependency() {
+    let mut root = movie("loadMovieNum('first.swf', 1);");
+    resource(
+        &mut root,
+        "first.swf",
+        SWF_MIME,
+        &compiled("unloadMovie(slot); unloadMovieNum(2);"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = publish_swf(&root, dir.path().join("show.swf"), &options()).unwrap();
+    assert!(
+        !report
+            .items
+            .iter()
+            .any(|i| i.code == "swf_dynamic_movie_url" || i.code == "swf_unresolved_dependency"),
+        "{:?}",
+        report.items
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_staging_removes_only_new_companion_directories() {
+    let root = raw_chain();
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("chapters")).unwrap();
+    // Valid final name, but no room for a sibling temporary filename.
+    let dest = dir.path().join(format!("{}.swf", "x".repeat(247)));
+    assert!(publish_swf(&root, &dest, &options()).is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(dir.path().join("chapters")).unwrap().count(),
+        0
+    );
+}

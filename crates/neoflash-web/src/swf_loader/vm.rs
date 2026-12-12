@@ -106,7 +106,7 @@ pub(super) const SWF_ISOLATED_MATH_JS: &str = "\
 // Keep that association and AS2 addProperty descriptors inside the mount. The
 // native display proxy must never take on a script-controlled JS prototype.
 // Input bridges similarly keep legacy singletons and parent listener lists
-// private. They forward only locally defined handlers and scalar input data.
+// private. Wheel callbacks can see a display target only in their own mount.
 pub(super) const AVM1_RUNTIME_INIT_JS: &str = "\
 const __avm1 = (() => {\n\
   if (!__nfSwfEnv) return null;\n\
@@ -465,8 +465,11 @@ const __avm1 = (() => {\n\
               if (clip && !__nfDisplay.alive(listener)) { remove(listener); return; }\n\
               const fn = vm.getProp(listener, name);\n\
               if (!vm.definedFns.has(fn)) return;\n\
-              return delta => {\n\
-                if (!__nfSwfEnv.retired) __nfSwfApply(fn, listener, name === 'onMouseWheel' ? [Number(delta)] : []);\n\
+              return (delta, target) => {\n\
+                if (__nfSwfEnv.retired) return;\n\
+                const wheel = name === 'onMouseWheel';\n\
+                if (wheel && !__nfSwfEnv.ownsInputTarget?.(target)) return;\n\
+                __nfSwfApply(fn, listener, wheel ? [Number(delta), target] : []);\n\
               };\n\
             }});\n\
           }\n\
@@ -479,6 +482,9 @@ const __avm1 = (() => {\n\
       const key = globals.Key = Object.create(null), mouse = globals.Mouse = Object.create(null);\n\
       connect(key, __nfLegacy.Key, ['onKeyDown','onKeyUp']);\n\
       connect(mouse, __nfLegacy.Mouse, ['onMouseDown','onMouseUp','onMouseMove','onMouseWheel','onRightMouseDown','onRightMouseUp']);\n\
+      mouse.hide = __nfSwfFn(() => __nfSwfEnv.retired ? undefined : __nfSwfEnv.mouseVisibility?.(false));\n\
+      mouse.show = __nfSwfFn(() => __nfSwfEnv.retired ? undefined : __nfSwfEnv.mouseVisibility?.(true));\n\
+      vm.inputCleanup.push(() => __nfSwfEnv.mouseVisibility?.(true));\n\
       connect(globals.Stage, __nfLegacy.Stage, ['onResize']);\n\
       if (__nfLegacy.Key) {\n\
         for (const k of Object.keys(__nfLegacy.Key)) {\n\
@@ -622,7 +628,7 @@ const __readVar = k => {\n\
   }\n\
   if (k === 'this') return __curThis;\n\
   if (k === '_root') return __avm1Root(__curTarget !== __baseTarget ? __curTarget : __curThis);\n\
-  if (k === '_level0') return _root;\n\
+  if (/^_level[0-9]+$/i.test(k)) return __nfSwfEnv?.level?.(Number(k.slice(6))) ?? (k === '_level0' ? _root : undefined);\n\
   if (k === '_parent') return (__curTarget && __nfSwfGet(__curTarget, '_parent')) ?? (__curThis && __nfSwfGet(__curThis, '_parent')) ?? _parent;\n\
   if (k === '_global') return __global;\n\
   if (k === 'Math') return Object.hasOwn(__global, 'Math') ? __global.Math : __nfSwfEnv?.mathObj;\n\

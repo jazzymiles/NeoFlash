@@ -2033,8 +2033,9 @@ async function verifyAs2FoundationSurface(root, cargo, directory) {
     assert.match(navigations[1].url, /^https:\/\/app\.example\.test\/form\?.*navToken=fromAS2/);
     assert.deepEqual(fsCommands, [['notifyHost', 'payload-42']]);
     assert.equal(sv.mmResult, '');
-    assert.throws(() => b3Root.tryLoadMovieNum(1), /multi-SWF levels/);
-    assert.throws(() => b3Root.tryUnloadMovieNum(1), /multi-SWF levels/);
+    b3Root.tryLoadMovieNum(1);
+    b3Root.tryUnloadMovieNum(1);
+    assert.throws(() => b3Root.tryLoadMovieNum(-1), /non-negative integer/);
     assert.throws(() => b3Root.tryLoadMovieNum(0), /publication root/);
     assert.throws(() => b3Root.tryUnloadMovieNum(0), /publication root/);
     await until(() => sv.loadSlot._width > 0, 'loadMovie populates child MovieClip dimensions');
