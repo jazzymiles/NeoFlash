@@ -45,6 +45,49 @@ function maskPixels(clips,ids,points,bitmaps=null){
   return points.map(([x,y])=>maskContext.getImageData(x,y,1,1).data[3]);
 }
 const alphaNear=(actual,expected)=>check(actual.length===expected.length&&actual.every((v,i)=>Math.abs(v-expected[i])<=2),`alpha ${actual}; expected ${expected}`);
+test('Opaque masks covering the device canvas paint directly and retain pixel coverage',()=>{
+  const renderer=new NeoFlashPaths.ClipRenderer();
+  const full=component([...square(0,0,100).slice(0,-1),line(0,0),close()],{matrix:[-1,0,0,1,90,-10]});
+  const table=NeoFlashPaths.clipTable([{id:'full',components:[full]}]);
+  const item={kind:path(square(5,5,50)),clip_ids:['full']};
+  maskContext.save();
+  try{
+    maskContext.clearRect(0,0,160,120);
+    maskContext.setTransform(2,0,0,2,0,0);
+    maskContext.imageSmoothingEnabled=false;
+    const paint=c=>{c.fillStyle='rgba(20,40,60,0.5)';c.fillRect(5,5,50,50);};
+    renderer.draw(maskContext,item,table,maskCache,paint);
+    check(renderer.surfaces.length===0,'no full-canvas scratch copies');
+    check(!maskContext.imageSmoothingEnabled,'sampling settings restored');
+    const pixels=()=>maskContext.getImageData(0,0,160,120).data;
+    const direct=pixels();
+    check(direct[4*(20*160+20)+3]>120,'transformed leaf painted');
+    maskContext.clearRect(0,0,80,60);
+    const bounds=renderer.draw(maskContext,item,table,maskCache,paint,{readBounds:true});
+    check(bounds.left===5&&bounds.top===5&&bounds.right===55&&bounds.bottom===55,'semantic coverage');
+    const isolated=pixels();
+    check(direct.every((v,i)=>v===isolated[i]),'direct and isolated pixels agree');
+  }finally{maskContext.restore();renderer.clear();}
+});
+test('Empty paths skip scratch work while partial and nonrectangular masks keep their edges',()=>{
+  const renderer=new NeoFlashPaths.ClipRenderer();
+  const leaf={clip_ids:['mask'],kind:path(square(0,0,160))};
+  const draw=(component,options={},item=leaf)=>{
+    maskContext.clearRect(0,0,160,120);
+    const table=NeoFlashPaths.clipTable([{id:'mask',components:[component],...options}]);
+    renderer.draw(maskContext,item,table,maskCache,c=>{c.fillStyle='white';c.fillRect(0,0,160,120);});
+    return [10,90,150].map(x=>maskContext.getImageData(x,30,1,1).data[3]);
+  };
+  const full=component(square(0,0,200));
+  alphaNear(draw(full,{}, {...leaf,kind:{...leaf.kind,fill:[1,2,3,0]}}),[0,0,0]);
+  check(!renderer.surfaces.length,'transparent vector does no scratch work');
+  alphaNear(draw({...full,alpha:0.5}),[128,128,128]);
+  alphaNear(draw(full,{invert:true}),[0,0,0]);
+  alphaNear(draw(component(square(0,0,100))),[255,255,0]);
+  alphaNear(draw(component([move(0,0),line(130,0),line(200,200),line(0,200),close()])),[255,255,0]);
+  alphaNear(draw(component([...square(0,0,200),...square(70,0,50)],{fill_rule:'evenodd'})),[255,0,255]);
+  renderer.clear();
+});
 test('Soft mask preserves a gradient while geometry remains opaque',()=>{
   const c=component(square(0,0,100)),gradient={kind:'linear',matrix:[100/1638.4,0,0,1,50,0],focal_point_ratio:0,stops:[{ratio:0,color:[0,0,0,0]},{ratio:255,color:[0,0,0,255]}]};
   alphaNear(maskPixels([{id:'g',components:[c],alpha_components:[{...c,alpha:1,fill_gradient:gradient}]}],['g'],[[0,40],[50,40],[99,40]]),[1,129,254]);
@@ -54,7 +97,8 @@ test('Soft mask preserves a gradient while geometry remains opaque',()=>{
 test('Mixed bitmap and vector masks preserve alpha with affine transforms',()=>{
   const bitmap=document.createElement('canvas');bitmap.width=3;bitmap.height=1;const b=bitmap.getContext('2d'),bytes=new Uint8ClampedArray([0,0,0,0,0,0,0,128,0,0,0,255]);b.putImageData(new ImageData(bytes,3,1),0,0);
   const c=component(square(0,0,3),{matrix:[20,0,0,20,10,10],alpha:1,fill_bitmap:{pixel_ref:{id:'test'},matrix:[1,0,0,1,0,0],repeat:false,smoothing:false}}),v=component(square(10,50,20),{alpha:0.25});
-  const cache={paint:(_paint,draw)=>draw({canvas:bitmap,width:3,height:1,bytes})};
+  const corners=[0,2,0,2].map(i=>bytes.slice(i*4,i*4+4));
+  const cache={paint:(_paint,draw)=>draw({canvas:bitmap,width:3,height:1,corners})};
   alphaNear(maskPixels([{id:'mixed',components:[],alpha_components:[c,v]}],['mixed'],[[20,20],[40,20],[60,20],[20,60],[90,20]],cache),[0,128,255,64,0]);
 });
 test('Nested source masks intersect before source components are united',()=>{

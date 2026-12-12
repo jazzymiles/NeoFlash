@@ -571,6 +571,38 @@
       return clipGroups(ids,table).every(clip=>containsGroup(clip,new Set()));
     }finally{if(hasPath2D)context.restore();}
   }
+  // Only a single, solid, axis-aligned contour can take this shortcut. Check
+  // actual edges, not the control hull: a cutout or bow tie can have the same box.
+  function coversCanvas(group,base,viewport) {
+    if(group.invert||group.components.length!==1)return false;
+    const c=group.components[0];
+    if(c.clip_ids?.length||c.luminance||c.fill_gradient||c.fill_bitmap||c.resource_bitmap||
+       (c.alpha!==undefined&&c.alpha!==1))return false;
+    const p=c.commands;
+    if((p.length!==5&&p.length!==6)||p[0].op!=='move_to'||p.at(-1).op!=='close')return false;
+    for(let i=1;i<p.length-1;i++)if(p[i].op!=='line_to')return false;
+    const [first,second,third,fourth,last]=p;
+    if(p.length===6&&(last.x!==first.x||last.y!==first.y))return false;
+    const rectangle=(first.x===second.x&&second.y===third.y&&third.x===fourth.x&&fourth.y===first.y)||
+                    (first.y===second.y&&second.x===third.x&&third.y===fourth.y&&fourth.x===first.x);
+    if(!rectangle)return false;
+    const m=multiply(base,c.matrix);
+    if(m[1]!==0||m[2]!==0)return false;
+    const bounds=box([point(m,first.x,first.y),point(m,third.x,third.y)]);
+    return bounds&&bounds.left<=0&&bounds.top<=0&&bounds.right>=viewport.right&&bounds.bottom>=viewport.bottom;
+  }
+  // A conservative allocation bound only. Curves, holes and mask alpha are
+  // still evaluated on the original paths when painting the source.
+  function clippedArea(area,groups,base) {
+    for(const group of groups){
+      if(group.invert)continue;
+      let extent=null;
+      for(const c of group.components)extent=union(extent,controlBounds(c.commands,multiply(base,c.matrix),0));
+      area=intersect(area,extent);
+      if(!area)return null;
+    }
+    return area;
+  }
   // Each clip is a UNION of independently filled components. Combining their
   // commands into one Path2D changes overlap/winding semantics. Nested clips are
   // intersections. Source masks are composed recursively before their component
@@ -582,6 +614,9 @@
       this.createCanvas=createCanvas||(()=>typeof OffscreenCanvas==='function'?new OffscreenCanvas(1,1):global.document.createElement('canvas'));
     }
     beginFrame(){this.readPixels=0;}
+    sourceBounds(area,ids,table){
+      return clippedArea(area,clipGroups(ids,table),[1,0,0,1,0,0]);
+    }
     clear(){for(const surface of this.surfaces){surface.width=1;surface.height=1;}this.surfaces=[];this.readPixels=0;}
     surface(index,width,height){
       const retained=()=>this.surfaces.reduce((sum,s,i)=>sum+(i===index?0:s.width*s.height),width*height);
@@ -635,12 +670,30 @@
     }
     draw(context,item,table,cache,draw,{bounds=null,readBounds=false,bitmaps=null}={}) {
       const groups=clipGroups(item.clip_ids,table);if(!groups.length){draw(context);return undefined;}if(groups.some(g=>!g.components.length&&!g.invert))return null;
+      // An invisible path has no paint bounds. Treating that as "unknown"
+      // would allocate and composite the entire viewport for each such path.
+      const kind=item.kind;
+      if(!bounds&&(kind?.type==='path'||kind?.type==='gradient_path')&&!item.mesh_fill&&
+         !paintVisible(kind,'fill')&&(!(kind.stroke_width>0||kind.stroke_hairline)||!paintVisible(kind,'stroke')))return null;
       const base=matrixOf(context),det=base[0]*base[3]-base[1]*base[2];if(!Number.isFinite(det)||det===0)return null;
       const viewport={left:0,top:0,right:context.canvas.width,bottom:context.canvas.height};
       let area=bounds?intersect(box(corners(bounds).map(p=>point(base,...p))),viewport):viewport;
-      // Control hulls are used only to bound scratch allocation. Actual clipping
-      // and semantic coverage below still use filled curves and their holes.
-      for(const group of groups){if(group.invert)continue;let extent=null;for(const c of group.components)extent=union(extent,controlBounds(c.commands,multiply(base,c.matrix),0));area=intersect(area,extent);if(!area)return null;}
+      if(!area)return null;
+      // Preserve source isolation for blends and exact pixel readback for
+      // accessibility. A fully covering mask cannot affect a source-over leaf.
+      if(!readBounds&&kind&&context.globalCompositeOperation==='source-over'&&context.globalAlpha===1&&
+         groups.every(group=>coversCanvas(group,base,viewport))){
+        context.save();
+        try{
+          // Match the sampling defaults of the isolated content surface.
+          context.imageSmoothingEnabled=true;
+          if('imageSmoothingQuality' in context)context.imageSmoothingQuality='low';
+          draw(context);
+        }finally{context.restore();}
+        return undefined;
+      }
+      area=clippedArea(area,groups,base);
+      if(!area)return null;
       const left=Math.max(0,Math.floor(area.left)-1),top=Math.max(0,Math.floor(area.top)-1),right=Math.min(context.canvas.width,Math.ceil(area.right)+1),bottom=Math.min(context.canvas.height,Math.ceil(area.bottom)+1),width=right-left,height=bottom-top;
       if(!(width>0&&height>0))return null;
       if(width*height>this.maxSurfacePixels)throw new RangeError('Clipping surface exceeds 16777216 pixels; reduce publication dimensions or clipped coverage.');

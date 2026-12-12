@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- HTML5 playback and Test Movie avoid full-screen copies for invisible vector artwork and opaque masks covering the canvas. Large clipped animations also spend less time uploading bitmaps and blurring transparent margins on high-resolution displays.
+
 - NF 3.1 gives Spray, Ink Bottle, Bind, Razor and Asset Warp distinct silhouettes. Document and New File now have separate icons, as do even spacing and applying a fixed gap. Cursor details stay visible over light and dark artwork.
 - Code and diagnostics are easier to read in all four themes. Keyboard focus follows the named control, long Output messages scroll smoothly, and Timeline labels and the first time badge stay legible. With seconds visible, frame numbers and the playhead badge have room above the first layer in every density.
 - Small windows keep scene controls clear of fitted artwork and collapse crowded nested panels. The Library recognises resource-only projects. Preferences preserve later Timeline choices and apply Autosave on Save.

@@ -322,6 +322,33 @@ test('Filter Renderer caches translation-invariant and oversized subtrees, skips
   paintLabels();
   assert.equal(filterCalls,afterLabels);
   assert.ok(renderer.stats().pixels <= 8 * 1024 * 1024);
+
+  // Only a mask inside the source can trim transparent blur margins. A
+  // deferred owner mask must still receive the blur of pixels outside it.
+  const {ClipRenderer,clipTable}=require('../path.js');
+  const clipper=new ClipRenderer();
+  const commands=[{op:'move_to',x:0,y:0},{op:'line_to',x:20,y:0},
+    {op:'line_to',x:20,y:6},{op:'line_to',x:0,y:6},{op:'close'}];
+  const mask={id:'window',components:[{commands,matrix:[1,0,0,1,0,30]}]};
+  const renderWindow=(clip,group={})=>{
+    const table=clipTable([clip]);
+    let surface;
+    renderer.draw(dest,{
+      clips:[clip],filter_groups:[{id:'strip',parent_id:null,filters:blur,clip_ids:[],...group}],
+      draws:[{kind,filter_id:'strip',clip_ids:[clip.id],transform:[1,0,0,1,0,0]}],
+    },{
+      bounds:()=>({left:0,top:0,right:20,bottom:400}),
+      clipBounds:(area,ids)=>clipper.sourceBounds(area,ids,table),
+      paint(){},composite(_dest,_canvas,bounds){surface=bounds;},
+    });
+    return surface;
+  };
+  assert.deepEqual(renderWindow(mask),{left:-8,top:21,right:28,bottom:45});
+  const full={left:-8,top:-8,right:28,bottom:408};
+  assert.deepEqual(renderWindow({...mask,invert:true}),full);
+  assert.deepEqual(renderWindow(mask,{clip_ids:[mask.id]}),full);
+  assert.deepEqual(renderWindow(mask,{opaque_background:[0,0,0,255]}),full);
+  assert.deepEqual(renderWindow(mask,{filters:[{type:'color_matrix'}]}),full);
 });
 
 test('path bounds follow transform and geometry changes without sharing caller mutations', () => {

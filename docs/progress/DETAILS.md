@@ -524,7 +524,7 @@ Publishing websites, apps, games and animation; JS/TS and the browser runtime.
 `web-html5-export` · **Closed**
 
 - Working: Publish HTML5 with embedded media or a separate assets folder
-- Working: Canvas playback with incremental scene updates and frame pacing through 60 fps
+- Working: Canvas playback with incremental updates, efficient full-canvas masks and frame pacing through 60 fps
 - Working: Embedded WASM runtime
 - Working: No Flash Player or CDN required
 - Working: Source-mapped executable project code with original runtime errors and Restart recovery

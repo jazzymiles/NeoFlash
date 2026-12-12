@@ -863,17 +863,35 @@
       const surface=reusable||canvas(kind.width,kind.height),context=surface.getContext('2d');
       if(!context)throw new Error('Bitmap rendering requires Canvas 2D.');
       if(surface.width!==kind.width)surface.width=kind.width;if(surface.height!==kind.height)surface.height=kind.height;
-      const data=context.createImageData(kind.width,kind.height);data.data.set(bytes);context.putImageData(data,0,0);
+      // wasm-bindgen returns owned RGBA bytes. A clamped view lets Canvas
+      // consume them without allocating a second full-size pixel buffer.
+      let data;
+      if(typeof global.ImageData==='function'&&bytes instanceof Uint8Array){
+        data=new global.ImageData(new Uint8ClampedArray(bytes.buffer,bytes.byteOffset,bytes.byteLength),kind.width,kind.height);
+      }else{
+        data=context.createImageData(kind.width,kind.height);
+        data.data.set(bytes);
+      }
+      context.putImageData(data,0,0);
       let alphaBounds=null;
       const hitBits=new Uint8Array(Math.ceil(pixelCount/8));
       const offsets=[0,kind.width-1,pixelCount-kind.width,pixelCount-1];
       const corners=offsets.map(index=>bytes.slice(index*4,index*4+4));
-      for(let y=0;y<kind.height;y++)for(let x=0;x<kind.width;x++){
-        const index=y*kind.width+x;
-        if(!bytes[index*4+3])continue;
-        hitBits[index>>>3]|=1<<(index&7);
-        if(!alphaBounds)alphaBounds={left:x,top:y,right:x+1,bottom:y+1};
-        else {alphaBounds.left=Math.min(alphaBounds.left,x);alphaBounds.top=Math.min(alphaBounds.top,y);alphaBounds.right=Math.max(alphaBounds.right,x+1);alphaBounds.bottom=Math.max(alphaBounds.bottom,y+1);}
+      for(let y=0;y<kind.height;y++){
+        let left=kind.width,right=0;
+        for(let x=0,index=y*kind.width;x<kind.width;x++,index++){
+          if(!bytes[index*4+3])continue;
+          hitBits[index>>>3]|=1<<(index&7);
+          if(x<left)left=x;
+          right=x+1;
+        }
+        if(!right)continue;
+        if(!alphaBounds)alphaBounds={left,top:y,right,bottom:y+1};
+        else{
+          alphaBounds.left=Math.min(alphaBounds.left,left);
+          alphaBounds.right=Math.max(alphaBounds.right,right);
+          alphaBounds.bottom=y+1;
+        }
       }
       const record={canvas:surface,hitBits,corners,width:kind.width,height:kind.height,revision:effectiveRev,alphaBounds,pixelKey,colorKey,cost,retained:cost<=maxCacheBytes&&maxCacheEntries>0};
       if(record.retained){uploads.set(id,record);cacheBytes+=cost;}return record;

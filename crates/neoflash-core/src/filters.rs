@@ -1548,35 +1548,7 @@ pub fn filter_rgba_resolved(
                 if q == 0 || rx + ry == 0 {
                     continue;
                 }
-                let values = result
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| {
-                        let a = p[3] as u16;
-                        [p[0] as u16 * a, p[1] as u16 * a, p[2] as u16 * a, a * 255]
-                    })
-                    .collect();
-                let blurred = blur(values, width as usize, height as usize, 4, rx, ry, q);
-                for (dst, src) in result
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(blurred.as_chunks::<4>().0.iter())
-                {
-                    let a = src[3] as f64;
-                    for c in 0..3 {
-                        dst[c] = if a > 0. {
-                            byte(src[c] as f64 * 255. / a)
-                        } else {
-                            0
-                        };
-                    }
-                    dst[3] = byte(a / 255.);
-                    if dst[3] == 0 {
-                        dst[..3].fill(0);
-                    }
-                }
+                blur_rgba(result.as_chunks_mut::<4>().0, width as usize, rx, ry, q);
             }
             FilterSpec::Glow {
                 color,
@@ -1986,6 +1958,105 @@ fn composite_effect(pixel: &mut [u8; 4], effect: [f64; 4], placement: &str, knoc
     pixel[3] = byte(alpha * 255.);
     if pixel[3] == 0 {
         pixel[..3].fill(0);
+    }
+}
+
+// The validated maximum radius is 128. Each sum fits in u32 even before
+// rounding: at most 257 premultiplied samples of 255 * 255 per channel.
+#[derive(Clone, Copy, Default)]
+struct BlurWindow([u32; 4]);
+
+impl BlurWindow {
+    #[inline]
+    fn advance(&mut self, incoming: [u16; 4], outgoing: [u16; 4]) {
+        for c in 0..4 {
+            self.0[c] = self.0[c] - u32::from(outgoing[c]) + u32::from(incoming[c]);
+        }
+    }
+
+    #[inline]
+    fn pixel(self, span: u32) -> [u16; 4] {
+        if self.0[3] == 0 {
+            return [0; 4];
+        }
+        self.0.map(|sum| ((sum + span / 2) / span) as u16)
+    }
+}
+
+fn blur_rgba(pixels: &mut [[u8; 4]], width: usize, rx: usize, ry: usize, quality: usize) {
+    let height = pixels.len() / width;
+    let mut source: Vec<[u16; 4]> = pixels
+        .iter()
+        .map(|&[r, g, b, a]| {
+            let a = u16::from(a);
+            [
+                u16::from(r) * a,
+                u16::from(g) * a,
+                u16::from(b) * a,
+                255 * a,
+            ]
+        })
+        .collect();
+    let mut target = vec![[0; 4]; source.len()];
+    let mut columns = vec![BlurWindow::default(); if ry > 0 { width } else { 0 }];
+    for _ in 0..quality {
+        if rx > 0 {
+            let span = (rx * 2 + 1) as u32;
+            for (row, dst) in source
+                .chunks_exact(width)
+                .zip(target.chunks_exact_mut(width))
+            {
+                let mut window = BlurWindow::default();
+                for &pixel in row.iter().take(rx + 1) {
+                    window.advance(pixel, [0; 4]);
+                }
+                for (x, pixel) in dst.iter_mut().enumerate() {
+                    *pixel = window.pixel(span);
+                    let old = if x >= rx { row[x - rx] } else { [0; 4] };
+                    let new = row.get(x + rx + 1).copied().unwrap_or_default();
+                    window.advance(new, old);
+                }
+            }
+            std::mem::swap(&mut source, &mut target);
+        }
+        if ry > 0 {
+            // Advance all columns together, so even tall images stream through
+            // contiguous rows instead of walking the raster once per channel.
+            let span = (ry * 2 + 1) as u32;
+            columns.fill(BlurWindow::default());
+            for row in source.chunks_exact(width).take(ry + 1) {
+                for (window, &pixel) in columns.iter_mut().zip(row) {
+                    window.advance(pixel, [0; 4]);
+                }
+            }
+            for (y, dst) in target.chunks_exact_mut(width).enumerate() {
+                let outgoing = (y >= ry).then(|| (y - ry) * width);
+                let incoming = (y + ry + 1 < height).then(|| (y + ry + 1) * width);
+                for (x, (window, pixel)) in columns.iter_mut().zip(dst).enumerate() {
+                    *pixel = window.pixel(span);
+                    let old = outgoing.map_or([0; 4], |start| source[start + x]);
+                    let new = incoming.map_or([0; 4], |start| source[start + x]);
+                    window.advance(new, old);
+                }
+            }
+            std::mem::swap(&mut source, &mut target);
+        }
+    }
+    for (dst, [r, g, b, a]) in pixels.iter_mut().zip(source) {
+        // Premultiplication and every rounded box average preserve RGB <= A.
+        // Integer round-half-up is exact for these non-negative ratios.
+        let a = u32::from(a);
+        if a < 128 {
+            *dst = [0; 4];
+        } else {
+            let straight = |c: u16| ((u32::from(c) * 255 + a / 2) / a) as u8;
+            *dst = [
+                straight(r),
+                straight(g),
+                straight(b),
+                ((a + 127) / 255) as u8,
+            ];
+        }
     }
 }
 
@@ -2472,6 +2543,74 @@ impl FilterSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_blur_matches_channel_passes_and_float_rounding() {
+        let mut seed = 41_u32;
+        for (w, h) in [(1, 1), (1, 7), (9, 1), (5, 3), (33, 25), (263, 2), (2, 263)] {
+            let mut input: Vec<u8> = (0..w * h * 4)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            for (i, p) in input.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                match i % 8 {
+                    0 => *p = [255; 4],
+                    1 => p[3] = 0,
+                    2 => p[3] = 1,
+                    3 => p[3] = 127,
+                    _ => {}
+                }
+            }
+            for (x, y, quality) in [
+                (0., 10., 1),
+                (5.5, 0., 3),
+                (20., 20., 1),
+                (0.1, 3.2, 15),
+                (255., 0., 1),
+                (0., 255., 1),
+                (255., 255., 2),
+            ] {
+                let filter = FilterSpec::Blur {
+                    blur_x: x,
+                    blur_y: y,
+                    quality,
+                };
+                let (rx, ry, q) = filter.radii();
+                let values = input
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| {
+                        let a = p[3] as u16;
+                        [p[0] as u16 * a, p[1] as u16 * a, p[2] as u16 * a, a * 255]
+                    })
+                    .collect();
+                let reference = blur(values, w, h, 4, rx, ry, q);
+                let actual = filter_rgba(w as u32, h as u32, &input, &[filter]).unwrap();
+                for (i, (dst, src)) in actual
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(reference.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    let a = f64::from(src[3]);
+                    let expected = if byte(a / 255.) == 0 {
+                        [0; 4]
+                    } else {
+                        let color = |c: u16| byte(f64::from(c) * 255. / a);
+                        [color(src[0]), color(src[1]), color(src[2]), byte(a / 255.)]
+                    };
+                    assert_eq!(
+                        *dst, expected,
+                        "{w}x{h} blur ({x},{y}) x{quality} pixel {i}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn filter_extension_family() {

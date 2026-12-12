@@ -1940,7 +1940,7 @@
         },
         {
           "id": "canvas-host",
-          "title": "Canvas playback with incremental scene updates and frame pacing through 60 fps",
+          "title": "Canvas playback with incremental updates, efficient full-canvas masks and frame pacing through 60 fps",
           "status": "working"
         },
         {

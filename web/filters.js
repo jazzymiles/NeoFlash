@@ -178,7 +178,7 @@
       for(const id of clips.keys())visit(id);
       for(const id of this.clips.keys())if(!live.has(id))this.clips.delete(id);
     }
-    draw(context,snapshot,{bounds,paint,composite,viewport=null}={}){
+    draw(context,snapshot,{bounds,paint,composite,viewport=null,clipBounds=null}={}){
       if(typeof bounds!=='function'||typeof paint!=='function'||typeof composite!=='function')throw new TypeError('Filter renderer requires geometry, leaf paint and clipped composite callbacks.');
       this.framePixels=0;this.clipVersions(snapshot);
       const nodes=new Map(),root={id:null,entries:[],clip_ids:[]},live=new Set();
@@ -194,7 +194,26 @@
       const clipKeys=(ids,deferred=[])=>ids.filter(id=>!deferred.includes(id)).map(id=>{const version=this.clips.get(id)?.version;if(version===undefined)throw new Error('Missing clip in filter source.');return[id,version];});
       const paddingFor=filters=>{let pad=this.paddings.get(filters);if(!pad){pad=JSON.parse(this.player.filter_padding(filters));if(this.paddings.size>=256)this.paddings.clear();this.paddings.set(filters,pad);}return pad;};
       const prepare=node=>{
-        let area=null;for(const entry of node.entries){if(entry.group){prepare(entry.group);area=union(area,entry.group.bounds);}else area=union(area,entry.bounds);}
+        // A blur samples transparent black outside its source. For a top-level
+        // blur, crop empty margins before adding kernel padding. Keep the
+        // original integer raster grid and defer the owner's own clips.
+        const crop=clipBounds&&node!==root&&node.parent_id==null&&!node.opaque_background&&
+          (!node.composite_operation||node.composite_operation==='source-over')&&
+          node.filters.length&&node.filters.every(f=>f.type==='blur');
+        let area=null;
+        for(const entry of node.entries){
+          if(entry.group){
+            prepare(entry.group);
+            area=union(area,entry.group.bounds);
+          }else{
+            let source=entry.bounds;
+            if(crop&&source&&entry.item.clip_ids?.length){
+              const ids=entry.item.clip_ids.filter(id=>!node.clip_ids.includes(id));
+              if(ids.length)source=clipBounds(source,ids);
+            }
+            area=union(area,source);
+          }
+        }
         if(node===root)return;
         const filters=JSON.stringify(node.filters),pad=paddingFor(filters);
         const entryClips=node.entries.map(entry=>entry.group?clipKeys(entry.group.clip_ids,node.clip_ids):clipKeys(entry.item.clip_ids||[],node.clip_ids));
@@ -241,7 +260,7 @@
           if(!node.isIdentityFilters){
             const source=target.getImageData(0,0,width,height),bytes=this.player.filter_rgba(width,height,source.data,node.filtersJSON);this.framePixels+=width*height;
             if(bytes.length!==width*height*4)throw new Error('Rust filter kernel returned an invalid RGBA length.');
-            const result=target.createImageData(width,height);result.data.set(bytes);target.setTransform(1,0,0,1,0,0);target.putImageData(result,0,0);
+            source.data.set(bytes);target.setTransform(1,0,0,1,0,0);target.putImageData(source,0,0);
           }
           success=true;
           if(record.key!==null&&node.cache_as_bitmap!==false){record.surface=surface;surface.owner=node.id;}return surface;

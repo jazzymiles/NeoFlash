@@ -681,7 +681,11 @@
       };
       if(snapshot?.filter_groups?.length){
         if(!filterHost)throw new Error('Display filters require the shared filter runtime. Re-export this project.');
-        filterHost.renderer.draw(context,snapshot,{bounds:item=>bounded(item,true),paint:paintLeaf,composite,viewport});
+        filterHost.renderer.draw(context,snapshot,{
+          bounds:item=>bounded(item,true),
+          clipBounds:(area,ids)=>clippings.sourceBounds(area,ids,clips),
+          paint:paintLeaf,composite,viewport
+        });
         // Filter effects are not new interaction geometry. Read the original
         // fully clipped source only for semantic ancestors, even on cache hits.
         for(const item of scene)if(item.filter_id&&item.clip_ids?.length&&semanticCoverage(item)){
