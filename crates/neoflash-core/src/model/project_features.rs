@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Clamp a byte budget to a complete UTF-8 prefix, including on Rust 1.88.
+pub(crate) fn floor_char_boundary_at(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 impl Project {
     /// Deterministic migration rule for pre-`R-102` documents where `script_language` is `None`.
     pub fn infer_script_language(&self) -> ScriptLanguage {
@@ -216,55 +225,59 @@ impl Project {
 
     pub const SWATCHES_RESOURCE_PATH: &'static str = "palette/swatches.json";
 
-    /// Document-specific custom colour swatches stored portably in the project.
-    pub fn custom_swatches(&self) -> Vec<Color> {
-        let Some(unit) = self
+    fn read_json_resource<T: serde::de::DeserializeOwned>(&self, path: &str) -> Option<T> {
+        let unit = self
             .resources
             .iter()
-            .find(|r| r.path.eq_ignore_ascii_case(Self::SWATCHES_RESOURCE_PATH))
-        else {
-            return Vec::new();
-        };
-        let Ok(bytes) = unit.decoded_bytes() else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<Vec<Color>>(&bytes).unwrap_or_default()
+            .find(|r| r.path.eq_ignore_ascii_case(path))?;
+        serde_json::from_slice(unit.decoded_slice().ok()?).ok()
     }
 
-    /// Persist document-specific custom colour swatches in the project.
-    pub fn set_custom_swatches(&mut self, swatches: &[Color]) {
-        if swatches.is_empty() {
-            self.resources
-                .retain(|r| !r.path.eq_ignore_ascii_case(Self::SWATCHES_RESOURCE_PATH));
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec(swatches) else {
-            return;
-        };
-        let existing_id = self
-            .resources
-            .iter()
-            .find(|r| r.path.eq_ignore_ascii_case(Self::SWATCHES_RESOURCE_PATH))
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| new_id("resource"));
-        let Ok(unit) = crate::ResourceUnit::from_bytes(
-            existing_id,
-            Self::SWATCHES_RESOURCE_PATH,
-            "application/json",
-            &bytes,
-        ) else {
+    fn remove_json_resource(&mut self, path: &str) {
+        self.resources
+            .retain(|r| !r.path.eq_ignore_ascii_case(path));
+    }
+
+    /// Keep a metadata resource's identity and ordering on updates. Default values have
+    /// no resource, and a failed replacement leaves the previous value intact.
+    fn set_json_resource<T: Serialize + ?Sized>(&mut self, path: &str, value: Option<&T>) {
+        let Some(value) = value else {
+            self.remove_json_resource(path);
             return;
         };
-        if let Some(slot) = self
+        let Ok(bytes) = serde_json::to_vec(value) else {
+            return;
+        };
+        let slot = self
             .resources
             .iter_mut()
-            .find(|r| r.path.eq_ignore_ascii_case(Self::SWATCHES_RESOURCE_PATH))
-        {
+            .find(|r| r.path.eq_ignore_ascii_case(path));
+        let id = slot
+            .as_ref()
+            .map_or_else(|| new_id("resource"), |r| r.id.clone());
+        let Ok(unit) = crate::ResourceUnit::from_bytes(id, path, "application/json", &bytes) else {
+            return;
+        };
+        if let Some(slot) = slot {
             *slot = unit;
         } else {
             self.resources.push(unit);
         }
         self.format_version = self.format_version.max(3);
+    }
+
+    /// Document-specific custom colour swatches stored portably in the project.
+    pub fn custom_swatches(&self) -> Vec<Color> {
+        self.read_json_resource(Self::SWATCHES_RESOURCE_PATH)
+            .unwrap_or_default()
+    }
+
+    /// Persist document-specific custom colour swatches in the project.
+    pub fn set_custom_swatches(&mut self, swatches: &[Color]) {
+        self.set_json_resource(
+            Self::SWATCHES_RESOURCE_PATH,
+            (!swatches.is_empty()).then_some(swatches),
+        );
     }
 
     /// Collect every occupied document identity across `self` (root, scenes, symbols, layers,
@@ -330,16 +343,8 @@ impl Project {
 
     /// Shared Library linkage entries stored portably in the project (`T-128`).
     pub fn shared_libraries(&self) -> Vec<SharedLibraryLinkage> {
-        let Some(unit) = self.resources.iter().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::SHARED_LIBRARIES_RESOURCE_PATH)
-        }) else {
-            return Vec::new();
-        };
-        let Ok(bytes) = unit.decoded_bytes() else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<Vec<SharedLibraryLinkage>>(&bytes).unwrap_or_default()
+        self.read_json_resource(Self::SHARED_LIBRARIES_RESOURCE_PATH)
+            .unwrap_or_default()
     }
 
     /// Shared Library linkage metadata for `symbol_id` (`T-128`).
@@ -357,42 +362,10 @@ impl Project {
             item.symbol_id = symbol_id.to_owned();
             entries.push(item);
         }
-        if entries.is_empty() {
-            self.resources.retain(|r| {
-                !r.path
-                    .eq_ignore_ascii_case(Self::SHARED_LIBRARIES_RESOURCE_PATH)
-            });
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec(&entries) else {
-            return;
-        };
-        let existing_id = self
-            .resources
-            .iter()
-            .find(|r| {
-                r.path
-                    .eq_ignore_ascii_case(Self::SHARED_LIBRARIES_RESOURCE_PATH)
-            })
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| new_id("resource"));
-        let Ok(unit) = crate::ResourceUnit::from_bytes(
-            existing_id,
+        self.set_json_resource(
             Self::SHARED_LIBRARIES_RESOURCE_PATH,
-            "application/json",
-            &bytes,
-        ) else {
-            return;
-        };
-        if let Some(slot) = self.resources.iter_mut().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::SHARED_LIBRARIES_RESOURCE_PATH)
-        }) {
-            *slot = unit;
-        } else {
-            self.resources.push(unit);
-        }
-        self.format_version = self.format_version.max(3);
+            (!entries.is_empty()).then_some(&entries),
+        );
     }
 
     /// Synchronize imported Shared Library symbols in `self` from `donor` (`T-128`, `T-231`).
@@ -662,6 +635,7 @@ impl Project {
         let mut occupied_ids: HashSet<Id> = HashSet::new();
         occupied_ids.insert(self.root.clone());
         occupied_ids.extend(self.scenes.iter().cloned());
+        occupied_ids.extend(self.sources.iter().map(|source| source.id.clone()));
         for sym in &self.symbols {
             occupied_ids.insert(sym.id.clone());
             if !replaced_symbol_ids.contains(&sym.id) {
@@ -696,13 +670,16 @@ impl Project {
                 return pref.to_owned();
             }
             let stem = preferred.filter(|p| !p.is_empty()).unwrap_or(prefix);
-            let first = format!("shared-{stem}");
-            if occupied.insert(first.clone()) {
-                return first;
-            }
-            let mut n = 2usize;
+            let mut n = 1usize;
             loop {
-                let cand = format!("shared-{stem}-{n}");
+                let suffix = if n == 1 {
+                    String::new()
+                } else {
+                    format!("-{n}")
+                };
+                let available = 256 - "shared-".len() - suffix.len();
+                let stem = &stem[..floor_char_boundary_at(stem, available)];
+                let cand = format!("shared-{stem}{suffix}");
                 if occupied.insert(cand.clone()) {
                     return cand;
                 }
@@ -721,7 +698,7 @@ impl Project {
         let mut occupied_paths: HashSet<String> = self
             .resources
             .iter()
-            .map(|r| r.path.to_ascii_lowercase())
+            .map(|r| r.path.to_lowercase())
             .collect();
         let mut res_map: BTreeMap<Id, Id> = BTreeMap::new();
         for res_id in &needed_resources {
@@ -734,32 +711,13 @@ impl Project {
             {
                 continue;
             }
-            if let Some(existing) = self.resources.iter().find(|r| {
-                r.media_type == donor_res.media_type && r.data_base64 == donor_res.data_base64
-            }) {
+            if let Some(existing) = self.resources.iter().find(|r| r.same_asset(donor_res)) {
                 res_map.insert(res_id.clone(), existing.id.clone());
                 continue;
             }
             let new_id = alloc_id("res", Some(&donor_res.id), &mut occupied_ids);
-            let new_path = if occupied_paths.insert(donor_res.path.to_ascii_lowercase()) {
-                donor_res.path.clone()
-            } else {
-                let (stem, ext) = match donor_res.path.rsplit_once('.') {
-                    Some((s, e)) => (s, format!(".{e}")),
-                    None => (donor_res.path.as_str(), String::new()),
-                };
-                let mut candidate_path = format!("{stem}-{new_id}{ext}");
-                let mut n = 2usize;
-                while !occupied_paths.insert(candidate_path.to_ascii_lowercase()) {
-                    candidate_path = format!("{stem}-{new_id}-{n}{ext}");
-                    n += 1;
-                }
-                candidate_path
-            };
-            let mut imported = donor_res.clone();
-            imported.id = new_id.clone();
-            imported.path = new_path;
-            self.resources.push(imported);
+            self.resources
+                .push(donor_res.copy_for_import(new_id.clone(), &mut occupied_paths));
             res_map.insert(res_id.clone(), new_id);
         }
 
@@ -1006,98 +964,46 @@ impl Project {
 
     /// Document-level accessibility settings (auto-label, title, description, reading order, `T-117`).
     pub fn document_accessibility(&self) -> crate::DocumentAccessibility {
-        let Some(unit) = self.resources.iter().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
-        }) else {
-            return crate::DocumentAccessibility::default();
-        };
-        let Ok(bytes) = unit.decoded_bytes() else {
-            return crate::DocumentAccessibility::default();
-        };
-        serde_json::from_slice::<crate::DocumentAccessibility>(&bytes).unwrap_or_default()
+        self.read_json_resource(Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
+            .unwrap_or_default()
     }
 
     /// Persist document-level accessibility settings in the project (`T-117`).
     pub fn set_document_accessibility(&mut self, doc_acc: &crate::DocumentAccessibility) {
-        if doc_acc.is_default() {
-            self.resources.retain(|r| {
-                !r.path
-                    .eq_ignore_ascii_case(Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
-            });
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec(doc_acc) else {
-            return;
-        };
-        let existing_id = self
-            .resources
-            .iter()
-            .find(|r| {
-                r.path
-                    .eq_ignore_ascii_case(Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
-            })
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| new_id("resource"));
-        let Ok(unit) = crate::ResourceUnit::from_bytes(
-            existing_id,
+        self.set_json_resource(
             Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH,
-            "application/json",
-            &bytes,
-        ) else {
-            return;
-        };
-        if let Some(slot) = self.resources.iter_mut().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::DOCUMENT_ACCESSIBILITY_RESOURCE_PATH)
-        }) {
-            *slot = unit;
-        } else {
-            self.resources.push(unit);
-        }
-        self.format_version = self.format_version.max(3);
+            (!doc_acc.is_default()).then_some(doc_acc),
+        );
     }
 
     /// Document-level HTML5 publish settings (`render_mode`, `breakpoints`, `T-307`).
     pub fn publish_settings(&self) -> PublishSettings {
-        let Some(unit) = self.resources.iter().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
-        }) else {
-            return PublishSettings::default();
-        };
-        let Ok(bytes) = unit.decoded_bytes() else {
-            return PublishSettings::default();
-        };
-        serde_json::from_slice::<PublishSettings>(&bytes).unwrap_or_default()
+        self.read_json_resource(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
+            .unwrap_or_default()
     }
 
     /// Persist document-level HTML5 publish settings (`T-307`).
     /// Removes the internal resource when settings equal [`PublishSettings::default`] so default
     /// Canvas documents remain byte-for-byte compatible.
     pub fn set_publish_settings(&mut self, settings: &PublishSettings) {
+        #[derive(Deserialize)]
+        struct PreviousFormat {
+            prev_format_version: u32,
+        }
         let prev_saved_ver = self
-            .resources
-            .iter()
-            .find(|r| {
-                r.path
-                    .eq_ignore_ascii_case(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
-            })
-            .and_then(|r| r.decoded_bytes().ok())
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("prev_format_version")?.as_u64())
-            .map(|v| v as u32);
+            .read_json_resource::<PreviousFormat>(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
+            .map(|saved| saved.prev_format_version)
+            .filter(|version| matches!(version, 1 | 2));
 
         if settings.is_default() {
-            self.resources.retain(|r| {
-                !r.path
-                    .eq_ignore_ascii_case(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
-            });
+            self.remove_json_resource(Self::PUBLISH_SETTINGS_RESOURCE_PATH);
             if let Some(prev) = prev_saved_ver
                 && self.resources.is_empty()
                 && self.format_version == 3
             {
+                // A program or layer properties may have been added since settings were enabled.
                 self.format_version = prev;
+                self.upgrade_format_for_features();
             }
             return;
         }
@@ -1110,35 +1016,7 @@ impl Project {
         {
             obj.insert("prev_format_version".into(), serde_json::Value::from(prev));
         }
-        let Ok(bytes) = serde_json::to_vec(&val) else {
-            return;
-        };
-        let existing_id = self
-            .resources
-            .iter()
-            .find(|r| {
-                r.path
-                    .eq_ignore_ascii_case(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
-            })
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| new_id("resource"));
-        let Ok(unit) = crate::ResourceUnit::from_bytes(
-            existing_id,
-            Self::PUBLISH_SETTINGS_RESOURCE_PATH,
-            "application/json",
-            &bytes,
-        ) else {
-            return;
-        };
-        if let Some(slot) = self.resources.iter_mut().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::PUBLISH_SETTINGS_RESOURCE_PATH)
-        }) {
-            *slot = unit;
-        } else {
-            self.resources.push(unit);
-        }
-        self.format_version = self.format_version.max(3);
+        self.set_json_resource(Self::PUBLISH_SETTINGS_RESOURCE_PATH, Some(&val));
     }
 
     /// Resolved HTML5 stage rendering mode stored on this document (`Canvas` default, `T-307`).
@@ -1169,56 +1047,16 @@ impl Project {
 
     /// Document-level named global colour swatches linked to elements (T-114).
     pub fn global_swatches(&self) -> Vec<GlobalSwatch> {
-        let Some(unit) = self.resources.iter().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::GLOBAL_SWATCHES_RESOURCE_PATH)
-        }) else {
-            return Vec::new();
-        };
-        let Ok(bytes) = unit.decoded_bytes() else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<Vec<GlobalSwatch>>(&bytes).unwrap_or_default()
+        self.read_json_resource(Self::GLOBAL_SWATCHES_RESOURCE_PATH)
+            .unwrap_or_default()
     }
 
     /// Persist named global colour swatches in the project (T-114).
     pub fn set_global_swatches(&mut self, swatches: &[GlobalSwatch]) {
-        if swatches.is_empty() {
-            self.resources.retain(|r| {
-                !r.path
-                    .eq_ignore_ascii_case(Self::GLOBAL_SWATCHES_RESOURCE_PATH)
-            });
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec(swatches) else {
-            return;
-        };
-        let existing_id = self
-            .resources
-            .iter()
-            .find(|r| {
-                r.path
-                    .eq_ignore_ascii_case(Self::GLOBAL_SWATCHES_RESOURCE_PATH)
-            })
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| new_id("resource"));
-        let Ok(unit) = crate::ResourceUnit::from_bytes(
-            existing_id,
+        self.set_json_resource(
             Self::GLOBAL_SWATCHES_RESOURCE_PATH,
-            "application/json",
-            &bytes,
-        ) else {
-            return;
-        };
-        if let Some(slot) = self.resources.iter_mut().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::GLOBAL_SWATCHES_RESOURCE_PATH)
-        }) {
-            *slot = unit;
-        } else {
-            self.resources.push(unit);
-        }
-        self.format_version = self.format_version.max(3);
+            (!swatches.is_empty()).then_some(swatches),
+        );
     }
 
     /// Update a global swatch's colour and propagate the change to all elements and appearance stacks linked to `swatch_id` (T-114).
@@ -1293,56 +1131,16 @@ impl Project {
 
     /// Document-level reusable vector styles (T-114).
     pub fn vector_styles(&self) -> Vec<VectorStyle> {
-        let Some(unit) = self.resources.iter().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::VECTOR_STYLES_RESOURCE_PATH)
-        }) else {
-            return Vec::new();
-        };
-        let Ok(bytes) = unit.decoded_bytes() else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<Vec<VectorStyle>>(&bytes).unwrap_or_default()
+        self.read_json_resource(Self::VECTOR_STYLES_RESOURCE_PATH)
+            .unwrap_or_default()
     }
 
     /// Persist reusable vector styles in the project (T-114).
     pub fn set_vector_styles(&mut self, styles: &[VectorStyle]) {
-        if styles.is_empty() {
-            self.resources.retain(|r| {
-                !r.path
-                    .eq_ignore_ascii_case(Self::VECTOR_STYLES_RESOURCE_PATH)
-            });
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec(styles) else {
-            return;
-        };
-        let existing_id = self
-            .resources
-            .iter()
-            .find(|r| {
-                r.path
-                    .eq_ignore_ascii_case(Self::VECTOR_STYLES_RESOURCE_PATH)
-            })
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| new_id("resource"));
-        let Ok(unit) = crate::ResourceUnit::from_bytes(
-            existing_id,
+        self.set_json_resource(
             Self::VECTOR_STYLES_RESOURCE_PATH,
-            "application/json",
-            &bytes,
-        ) else {
-            return;
-        };
-        if let Some(slot) = self.resources.iter_mut().find(|r| {
-            r.path
-                .eq_ignore_ascii_case(Self::VECTOR_STYLES_RESOURCE_PATH)
-        }) {
-            *slot = unit;
-        } else {
-            self.resources.push(unit);
-        }
-        self.format_version = self.format_version.max(3);
+            (!styles.is_empty()).then_some(styles),
+        );
     }
 
     /// Propagate a named `VectorStyle` to all elements linked to `style_id` across the project (T-114).

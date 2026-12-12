@@ -545,6 +545,53 @@ fn persistence_validation_and_import_id_reservation() {
 }
 
 #[test]
+fn metadata_updates_keep_identity_and_restore_only_compatible_versions() {
+    let mut project = Project::blank();
+    let original = project.to_nflash_bytes().unwrap();
+    project.set_large_bundle(true);
+    project.set_large_bundle(false);
+    assert_eq!(project.to_nflash_bytes().unwrap(), original);
+
+    project.set_large_bundle(true);
+    project.sources.push(SourceUnit {
+        id: "script".into(),
+        path: "script.js".into(),
+        language: ScriptLanguage::JavaScript,
+        source: "let x = 1;".into(),
+    });
+    let mut project = Project::from_nflash_bytes(&project.to_nflash_bytes().unwrap()).unwrap();
+    project.set_large_bundle(false);
+    assert_eq!(project.format_version, 2);
+    project.validate().unwrap();
+    project.set_large_bundle(true);
+    project.set_large_bundle(false);
+    assert_eq!(project.format_version, 2);
+
+    // Swatches raised the version before publish settings were enabled.
+    // Removing the settings must not downgrade an existing format-3 document.
+    project.set_custom_swatches(&[[0, 0, 0, 255]]);
+    project.set_large_bundle(true);
+    let id = project.resources[0].id.clone();
+    project.resources[0].path.make_ascii_uppercase();
+    let colors = [[1, 2, 3, 255]];
+    project.set_custom_swatches(&colors);
+    assert_eq!(project.resources.len(), 2);
+    assert_eq!(project.resources[0].id, id);
+    assert_eq!(project.custom_swatches(), colors);
+    project.set_custom_swatches(&[]);
+    project.set_large_bundle(false);
+    assert_eq!(project.format_version, 3);
+
+    project.symbols[0].timeline.layers[0].properties.outline = true;
+    project.upgrade_format_for_features();
+    assert_eq!(project.format_version, 4);
+    assert_eq!(
+        Project::from_json(&project.to_json().unwrap()).unwrap(),
+        project
+    );
+}
+
+#[test]
 fn validation_catches_cycles_missing_references_and_duplicate_identity() {
     let cyclic = project(vec![symbol(
         "root",

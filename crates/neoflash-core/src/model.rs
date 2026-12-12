@@ -626,50 +626,58 @@ impl Project {
 
     /// Raise the format version after an edit that uses a newer document feature.
     pub fn upgrade_format_for_features(&mut self) {
-        if self.has_program() {
-            self.format_version = self.format_version.max(2);
+        // A higher version includes all earlier features. Skip scans for gates the
+        // document already satisfies, including all lower gates after the first match.
+        if self.format_version < 16 && self.uses_format_16() {
+            self.format_version = 16;
         }
-        if !self.resources.is_empty() {
-            self.format_version = self.format_version.max(3);
+        if self.format_version < 15 && self.uses_format_15() {
+            self.format_version = 15;
         }
-        if !self.library_folders.is_empty() || self.symbols.iter().any(|s| !s.folder.is_empty()) {
-            self.format_version = self.format_version.max(4);
+        if self.format_version < 14 && self.uses_format_14() {
+            self.format_version = 14;
         }
-        if self.uses_format_5() {
-            self.format_version = self.format_version.max(5);
+        if self.format_version < 13 && self.uses_format_13() {
+            self.format_version = 13;
         }
-        if self.uses_format_6() {
-            self.format_version = self.format_version.max(6);
+        if self.format_version < 12 && self.uses_format_12() {
+            self.format_version = 12;
         }
-        if self.uses_format_7() {
-            self.format_version = self.format_version.max(7);
+        if self.format_version < 11 && self.uses_format_11() {
+            self.format_version = 11;
         }
-        if self.uses_format_8() {
-            self.format_version = self.format_version.max(8);
+        if self.format_version < 10 && self.uses_format_10() {
+            self.format_version = 10;
         }
-        if self.uses_format_9() {
-            self.format_version = self.format_version.max(9);
+        if self.format_version < 9 && self.uses_format_9() {
+            self.format_version = 9;
         }
-        if self.uses_format_10() {
-            self.format_version = self.format_version.max(10);
+        if self.format_version < 8 && self.uses_format_8() {
+            self.format_version = 8;
         }
-        if self.uses_format_11() {
-            self.format_version = self.format_version.max(11);
+        if self.format_version < 7 && self.uses_format_7() {
+            self.format_version = 7;
         }
-        if self.uses_format_12() {
-            self.format_version = self.format_version.max(12);
+        if self.format_version < 6 && self.uses_format_6() {
+            self.format_version = 6;
         }
-        if self.uses_format_13() {
-            self.format_version = self.format_version.max(13);
+        if self.format_version < 5 && self.uses_format_5() {
+            self.format_version = 5;
         }
-        if self.uses_format_14() {
-            self.format_version = self.format_version.max(14);
+        if self.format_version < 4
+            && (!self.library_folders.is_empty()
+                || self.symbols.iter().any(|s| {
+                    !s.folder.is_empty()
+                        || s.timeline.layers.iter().any(|l| !l.properties.is_default())
+                }))
+        {
+            self.format_version = 4;
         }
-        if self.uses_format_15() {
-            self.format_version = self.format_version.max(15);
+        if self.format_version < 3 && !self.resources.is_empty() {
+            self.format_version = 3;
         }
-        if self.uses_format_16() {
-            self.format_version = self.format_version.max(16);
+        if self.format_version < 2 && self.has_program() {
+            self.format_version = 2;
         }
     }
 

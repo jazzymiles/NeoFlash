@@ -1066,6 +1066,59 @@ fn new_stage_text_and_selected_text_accept_plain_text_paste_and_focus_editor() {
 }
 
 #[test]
+fn cross_document_asset_import_preserves_sources_and_export_settings_on_repeated_paste() {
+    use crate::clipboard::{SeedAssetRefs, import_cross_document_assets};
+
+    let mut destination = Project::blank();
+    let mut donor = [
+        ResourceUnit::from_bytes("video", "media/Film.mp4", "video/mp4", &[]).unwrap(),
+        ResourceUnit::from_bytes("sound", "media/sound.wav", "audio/wav", b"sample").unwrap(),
+        ResourceUnit::from_bytes("image", "media/image.png", "image/png", b"sample").unwrap(),
+    ];
+    destination.resources.extend_from_slice(&donor);
+    destination.resources[0].path = "media/film.mp4".into();
+    destination.upgrade_format_for_features();
+    donor[1].audio_export = Some(SoundExportSettings::mp3_default());
+    donor[2].bitmap_export = Some(BitmapExportSettings::webp_default());
+    let original = destination.resources.clone();
+    for _ in 0..2 {
+        let mut seeds = SeedAssetRefs::default();
+        for resource in &donor {
+            seeds.add_resource(&resource.id);
+        }
+        let maps = import_cross_document_assets(
+            &mut destination,
+            &[],
+            &Default::default(),
+            &donor,
+            &[],
+            seeds,
+        )
+        .unwrap();
+        destination.validate().unwrap();
+        assert_eq!(&destination.resources[..3], original.as_slice());
+        assert_eq!(destination.resources.len(), 6);
+        let imported_video =
+            resolve_video_resource_source(&destination, &maps.res_map["video"]).unwrap();
+        assert_eq!(imported_video.url_or_path, "media/Film.mp4");
+        assert_eq!(
+            destination
+                .resource(&maps.res_map["sound"])
+                .unwrap()
+                .audio_export,
+            donor[1].audio_export
+        );
+        assert_eq!(
+            destination
+                .resource(&maps.res_map["image"])
+                .unwrap()
+                .bitmap_export,
+            donor[2].bitmap_export
+        );
+    }
+}
+
+#[test]
 fn t318_cross_tab_copy_cut_paste_and_paste_in_place_transitively_deduplicate_all_assets() {
     use crate::panels::font_embedding::EmbeddedFontEntry;
     use image::{ImageFormat, Rgba, RgbaImage};

@@ -90,57 +90,7 @@ fn atomic_save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Bounded `.nflash` / `.json` project loader supporting both ordinary UTF-8 JSON (`<= 128 MiB`)
 /// and self-contained `NFLASHB1` binary bundles (`<= 640 MiB`) (`T-471`).
 pub(crate) fn read_nflash_project_file(path: &Path) -> Result<Project, String> {
-    use std::io::Read as _;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let declared_len = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut prefix = [0u8; 8];
-    let mut prefix_len = 0usize;
-    while prefix_len < prefix.len() {
-        match file.read(&mut prefix[prefix_len..]) {
-            Ok(0) => break,
-            Ok(n) => prefix_len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    if &prefix[..prefix_len] == neoflash_core::NFLASH_BUNDLE_MAGIC {
-        if declared_len > neoflash_core::MAX_NFLASH_BUNDLE_BYTES as u64 {
-            return Err("document exceeds the 640 MiB NFLASHB1 bundle limit".into());
-        }
-        let cap = usize::try_from(declared_len)
-            .unwrap_or(neoflash_core::MAX_NFLASH_BUNDLE_BYTES)
-            .min(neoflash_core::MAX_NFLASH_BUNDLE_BYTES);
-        let mut bytes = Vec::with_capacity(cap);
-        bytes.extend_from_slice(&prefix[..prefix_len]);
-        let rem_cap = (neoflash_core::MAX_NFLASH_BUNDLE_BYTES - prefix_len) as u64 + 1;
-        file.take(rem_cap)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > neoflash_core::MAX_NFLASH_BUNDLE_BYTES {
-            return Err("document exceeds the 640 MiB NFLASHB1 bundle limit".into());
-        }
-        return Project::from_nflash_bytes(&bytes).map_err(|e| e.to_string());
-    }
-    if neoflash_core::has_nflash_bundle_prefix(&prefix[..prefix_len]) {
-        return Err("truncated or unsupported NFLASHB1 bundle header".into());
-    }
-    if declared_len > neoflash_core::MAX_PROJECT_JSON_BYTES as u64 {
-        return Err("document exceeds the 128 MiB encoded JSON limit".into());
-    }
-    let cap = usize::try_from(declared_len)
-        .unwrap_or(neoflash_core::MAX_PROJECT_JSON_BYTES)
-        .min(neoflash_core::MAX_PROJECT_JSON_BYTES);
-    let mut bytes = Vec::with_capacity(cap);
-    bytes.extend_from_slice(&prefix[..prefix_len]);
-    let rem_cap = (neoflash_core::MAX_PROJECT_JSON_BYTES - prefix_len) as u64 + 1;
-    file.take(rem_cap)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > neoflash_core::MAX_PROJECT_JSON_BYTES {
-        return Err("document exceeds the 128 MiB encoded JSON limit".into());
-    }
-    let raw = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-    Project::from_json(raw).map_err(|e| e.to_string())
+    neoflash_export::read_nflash_project_file(path).map_err(|error| error.to_string())
 }
 
 pub struct Editor {

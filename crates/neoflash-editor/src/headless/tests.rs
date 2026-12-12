@@ -168,7 +168,7 @@ fn project_loaders_reject_oversized_input_before_lenient_validation_fallback() {
     let tmp = TempDirGuard::new("oversized-project");
     let path = tmp.path.join("oversized.nflash");
     let file = fs::File::create(&path).expect("create sparse oversized project");
-    file.set_len(MAX_PROJECT_JSON_BYTES as u64 + 1)
+    file.set_len(neoflash_core::MAX_PROJECT_JSON_BYTES as u64 + 1)
         .expect("extend sparse oversized project");
     drop(file);
 

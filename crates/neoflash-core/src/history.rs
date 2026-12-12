@@ -1,6 +1,6 @@
 use crate::{BlendMode, Color, Element, ElementKind, Id, Project, new_id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum steps allowed in a single saved/replayed authoring command.
@@ -414,8 +414,22 @@ fn next_revision() -> u64 {
 /// Deduplicate `ResourcePayload` (`Arc<[u8]>`) resource buffers against `reference` so history
 /// snapshots share identical resource allocations even after reload or copy-on-write edits.
 fn share_resources_slice(reference: &[crate::ResourceUnit], target: &mut [crate::ResourceUnit]) {
-    for unit in target.iter_mut() {
-        if let Some(existing) = reference.iter().find(|r| r.id == unit.id)
+    // Most edits preserve the order. Only build an index when a resource moves.
+    let mut by_id = None;
+    for (index, unit) in target.iter_mut().enumerate() {
+        let existing = reference
+            .get(index)
+            .filter(|r| r.id == unit.id)
+            .or_else(|| {
+                let map = by_id.get_or_insert_with(|| {
+                    reference
+                        .iter()
+                        .map(|r| (r.id.as_str(), r))
+                        .collect::<HashMap<_, _>>()
+                });
+                map.get(unit.id.as_str()).copied()
+            });
+        if let Some(existing) = existing
             && !crate::ResourcePayload::ptr_eq(&existing.data_base64, &unit.data_base64)
             && existing.data_base64 == unit.data_base64
         {
@@ -2006,20 +2020,33 @@ mod tests {
         let unit =
             ResourceUnit::from_bytes("res-1", "images/hero.png", "image/png", &bytes).unwrap();
         project.resources.push(unit);
+        project.resources.push(
+            ResourceUnit::from_bytes("res-2", "other.bin", "application/octet-stream", b"before")
+                .unwrap(),
+        );
 
         let mut history = History::new(50);
         // Simulate a round-trip / distinct Arc<[u8]> allocation with identical payload bytes.
         history.begin(&project);
-        project.name = "Edited".into();
-        project.resources[0].data_base64 = crate::ResourcePayload::from_bytes(bytes.clone());
+        project.resources[0].data_base64 = crate::ResourcePayload::from_bytes(bytes);
+        project.resources[1].data_base64 = crate::ResourcePayload::from_bytes(b"after".as_slice());
+        project.resources.swap(0, 1);
         assert!(history.commit(&project));
 
-        let live_arc = project.resources[0].data_base64.clone();
+        let live_arc = project.resources[1].data_base64.clone();
         assert!(history.undo(&mut project));
-        assert!(
-            crate::ResourcePayload::ptr_eq(&project.resources[0].data_base64, &live_arc),
-            "Undo snapshot must share the same Arc<[u8]> buffer pointer"
-        );
+        assert_eq!(project.resources[0].id, "res-1");
+        assert!(crate::ResourcePayload::ptr_eq(
+            &project.resources[0].data_base64,
+            &live_arc
+        ));
+        assert_eq!(project.resources[1].decoded_slice().unwrap(), b"before");
+        assert!(history.redo(&mut project));
+        assert!(crate::ResourcePayload::ptr_eq(
+            &project.resources[1].data_base64,
+            &live_arc
+        ));
+        assert_eq!(project.resources[0].decoded_slice().unwrap(), b"after");
     }
 
     #[test]

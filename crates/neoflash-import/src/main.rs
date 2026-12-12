@@ -1,7 +1,4 @@
-use neoflash_core::{
-    GlobalSwatch, MAX_NFLASH_BUNDLE_BYTES, MAX_PROJECT_JSON_BYTES, NFLASH_BUNDLE_MAGIC, Project,
-    ProjectError, has_nflash_bundle_prefix,
-};
+use neoflash_core::{GlobalSwatch, Project, read_nflash_bytes};
 use neoflash_import::{
     Diagnostic, FigmaImportOptions, ImportError, ImportFormat, ImportReport, PsdImportOptions,
     Severity, Statistics, VectorImportOptions, import_act_palette, import_ase_palette,
@@ -12,7 +9,7 @@ use neoflash_import::{
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::atomic::{AtomicU64, Ordering},
@@ -241,59 +238,11 @@ fn import_or_inspect_paths(
     }
 }
 
-fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, io::Error> {
-    let file = File::open(path)?;
-    if let Ok(meta) = file.metadata()
-        && meta.len() > max_bytes as u64
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: {label} exceeds the {} MiB size limit",
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: {label} exceeds the {} MiB size limit",
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-    Ok(bytes)
-}
-
 fn read_nflash_project_file(path: &Path) -> Result<Project, Box<dyn std::error::Error>> {
-    let mut file = File::open(path)?;
-    let mut prefix = [0u8; 8];
-    let mut prefix_len = 0usize;
-    while prefix_len < prefix.len() {
-        let n = file.read(&mut prefix[prefix_len..])?;
-        if n == 0 {
-            break;
-        }
-        prefix_len += n;
-    }
-    drop(file);
-    let head = &prefix[..prefix_len];
-    if head == NFLASH_BUNDLE_MAGIC {
-        let bytes = read_bounded_file(path, MAX_NFLASH_BUNDLE_BYTES, "project bundle")?;
-        return Ok(Project::from_nflash_bytes(&bytes)?);
-    }
-    if has_nflash_bundle_prefix(head) {
-        return Err(ProjectError::Invalid(
-            "truncated or unsupported NFLASHB1 bundle header".into(),
-        )
-        .into());
-    }
-    let bytes = read_bounded_file(path, MAX_PROJECT_JSON_BYTES, "project JSON")?;
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let bytes = read_nflash_bytes(file, Some(len))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(Project::from_nflash_bytes(&bytes)?)
 }
 
@@ -948,7 +897,7 @@ mod tests {
         let mut proj = Project::demo();
         proj.set_large_bundle(true);
         let bundle_bytes = proj.to_nflash_bytes().expect("encode NFLASHB1");
-        assert!(bundle_bytes.starts_with(NFLASH_BUNDLE_MAGIC));
+        assert!(neoflash_core::is_nflash_bundle_bytes(&bundle_bytes));
         let bundle_path = temp.join("demo_binary.nflash");
         fs::write(&bundle_path, &bundle_bytes).unwrap();
 

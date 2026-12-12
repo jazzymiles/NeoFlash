@@ -1921,15 +1921,17 @@ impl Editor {
             "image/webp" => "webp",
             _ => "png",
         };
+        let mut occupied_ids = collect_occupied_project_ids(&self.project);
         let mut index = self.project.resources.len() + 1;
         let (cand_resource_id, path) = loop {
             let cand_id = format!("res-pasted-{index}");
             let cand_path = format!("bitmaps/pasted-{index}.{ext}");
-            if !self
-                .project
-                .resources
-                .iter()
-                .any(|r| r.id == cand_id || r.path == cand_path)
+            if !occupied_ids.contains(&cand_id)
+                && !self
+                    .project
+                    .resources
+                    .iter()
+                    .any(|r| r.path.eq_ignore_ascii_case(&cand_path))
             {
                 break (cand_id, cand_path);
             }
@@ -1948,19 +1950,19 @@ impl Editor {
             }
         };
         let mut candidate = self.project.clone();
-        let resource_id = if let Some(existing) = candidate.resources.iter().find(|r| {
-            !is_internal_registry_resource_path(&r.path)
-                && r.media_type == unit.media_type
-                && r.data_base64 == unit.data_base64
-        }) {
+        let resource_id = if let Some(existing) = candidate
+            .resources
+            .iter()
+            .find(|r| !is_internal_registry_resource_path(&r.path) && r.same_asset(&unit))
+        {
             existing.id.clone()
         } else {
             let id = unit.id.clone();
+            occupied_ids.insert(id.clone());
             candidate.resources.push(unit);
             candidate.format_version = candidate.format_version.max(3);
             id
         };
-        let mut occupied_ids = collect_occupied_project_ids(&candidate);
         let element_id = alloc_unique_id("bitmap", &mut occupied_ids);
         let placement_matrix = if in_place && self.editing_in_place() {
             let Some(inv) = self
@@ -3119,38 +3121,9 @@ fn write_embedded_font_entries(
 pub(crate) fn collect_occupied_project_ids(
     project: &neoflash_core::Project,
 ) -> std::collections::HashSet<Id> {
-    let mut ids = std::collections::HashSet::new();
-    ids.insert(project.root.clone());
-    ids.extend(project.scenes.iter().cloned());
-    for src in &project.sources {
-        ids.insert(src.id.clone());
-    }
-    for res in &project.resources {
-        ids.insert(res.id.clone());
-    }
-    for sw in project.global_swatches() {
-        ids.insert(sw.id);
-    }
-    for st in project.vector_styles() {
-        ids.insert(st.id);
-    }
-    for sym in &project.symbols {
-        ids.insert(sym.id.clone());
-        for layer in &sym.timeline.layers {
-            ids.insert(layer.id.clone());
-            for g in &layer.properties.groups {
-                ids.insert(g.id.clone());
-            }
-            for kf in &layer.keyframes {
-                for arm in &kf.ik_armatures {
-                    ids.insert(arm.id.clone());
-                }
-                for el in &kf.elements {
-                    ids.insert(el.id.clone());
-                }
-            }
-        }
-    }
+    let mut ids = project.collect_all_ids();
+    ids.extend(project.global_swatches().into_iter().map(|sw| sw.id));
+    ids.extend(project.vector_styles().into_iter().map(|style| style.id));
     ids
 }
 
@@ -3928,7 +3901,7 @@ pub(crate) fn import_cross_document_assets(
     let mut occupied_paths: HashSet<String> = candidate
         .resources
         .iter()
-        .map(|r| r.path.to_ascii_lowercase())
+        .map(|r| r.path.to_lowercase())
         .collect();
     let mut res_map = BTreeMap::<Id, Id>::new();
     for res_id in &seeds.resource_ids {
@@ -3938,13 +3911,11 @@ pub(crate) fn import_cross_document_assets(
         if is_internal_registry_resource_path(&donor_res.path) {
             continue;
         }
-        if let Some(existing) = candidate.resources.iter().find(|r| {
-            !is_internal_registry_resource_path(&r.path)
-                && r.media_type == donor_res.media_type
-                && r.data_base64 == donor_res.data_base64
-                && r.video_source == donor_res.video_source
-                && (!donor_res.data_base64.is_empty() || r.path == donor_res.path)
-        }) {
+        if let Some(existing) = candidate
+            .resources
+            .iter()
+            .find(|r| !is_internal_registry_resource_path(&r.path) && r.same_asset(donor_res))
+        {
             res_map.insert(res_id.clone(), existing.id.clone());
             continue;
         }
@@ -3953,27 +3924,9 @@ pub(crate) fn import_cross_document_assets(
         } else {
             alloc_unique_id("resource", &mut occupied_ids)
         };
-        let new_path = if occupied_paths.insert(donor_res.path.to_ascii_lowercase()) {
-            donor_res.path.clone()
-        } else {
-            let (stem, ext) = match donor_res.path.rsplit_once('.') {
-                Some((s, e)) => (s, format!(".{e}")),
-                None => (donor_res.path.as_str(), String::new()),
-            };
-            let mut n = 2usize;
-            loop {
-                let cand_path = format!("{stem}-{n}{ext}");
-                if occupied_paths.insert(cand_path.to_ascii_lowercase()) {
-                    break cand_path;
-                }
-                n += 1;
-            }
-        };
-        let mut imported = donor_res.clone();
-        imported.id = new_id.clone();
-        imported.path = new_path;
-        imported.video_source = donor_res.video_source.clone();
-        candidate.resources.push(imported);
+        candidate
+            .resources
+            .push(donor_res.copy_for_import(new_id.clone(), &mut occupied_paths));
         res_map.insert(res_id.clone(), new_id);
         candidate.format_version = candidate.format_version.max(3);
     }

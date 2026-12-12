@@ -17,57 +17,70 @@ pub enum ProjectError {
     Invalid(String),
 }
 
+fn validation_result(issues: Vec<ValidationIssue>) -> Result<(), ProjectError> {
+    if issues.is_empty() {
+        return Ok(());
+    }
+    Err(ProjectError::Invalid(
+        issues
+            .into_iter()
+            .map(|issue| format!("{}: {}", issue.path, issue.message))
+            .collect::<Vec<_>>()
+            .join("; "),
+    ))
+}
+
 impl Project {
     pub fn validate(&self) -> Result<(), ProjectError> {
-        let issues = validate(self);
-        if issues.is_empty() {
-            crate::model::reserve_ids(self);
-            Ok(())
-        } else {
-            Err(ProjectError::Invalid(
-                issues
-                    .into_iter()
-                    .map(|i| format!("{}: {}", i.path, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ))
-        }
+        self.validate_and_reserve_ids(false, self.is_large_bundle())
     }
 
     /// Validate against `NFLASHB1` large-bundle resource limits (`128 MiB` per resource,
-    /// `512 MiB` total resources, `4096` resources) (`T-471`).
+    /// `512 MiB` total resources, `4096` resources).
     pub fn validate_for_bundle(&self) -> Result<(), ProjectError> {
-        let issues = validate_with_mode(self, false, true, false);
-        if issues.is_empty() {
-            crate::model::reserve_ids(self);
-            Ok(())
-        } else {
-            Err(ProjectError::Invalid(
-                issues
-                    .into_iter()
-                    .map(|i| format!("{}: {}", i.path, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ))
-        }
+        self.validate_and_reserve_ids(false, true)
+    }
+
+    fn validate_and_reserve_ids(
+        &self,
+        allow_external_sprite_sheet: bool,
+        bundle_limits: bool,
+    ) -> Result<(), ProjectError> {
+        validation_result(validate_with_options(
+            self,
+            allow_external_sprite_sheet,
+            bundle_limits,
+        ))?;
+        crate::model::reserve_ids(self);
+        Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, ProjectError> {
         self.validate()?;
+        self.validated_inline_json()?.ok_or_else(|| {
+            ProjectError::Invalid("document exceeds the 128 MiB encoded JSON limit".into())
+        })
+    }
+
+    /// Serialize an already validated project. Only a size overflow can select a binary bundle.
+    pub(crate) fn validated_inline_json(&self) -> Result<Option<String>, ProjectError> {
+        if self
+            .resources
+            .iter()
+            .map(|r| r.data_base64.len())
+            .sum::<usize>()
+            > MAX_PROJECT_JSON_BYTES
+        {
+            return Ok(None);
+        }
         let pretty = serde_json::to_string_pretty(self)?;
         if pretty.len() <= MAX_PROJECT_JSON_BYTES {
-            return Ok(pretty);
+            return Ok(Some(pretty));
         }
-        // Indentation alone can push a densely layered, otherwise valid document over
-        // the file limit. The reader accepts both forms and enforces the same byte cap.
+        // Indentation alone can push a densely layered document over the limit.
         drop(pretty);
         let json = serde_json::to_string(self)?;
-        if json.len() > MAX_PROJECT_JSON_BYTES {
-            return Err(ProjectError::Invalid(
-                "document exceeds the 128 MiB encoded JSON limit".into(),
-            ));
-        }
-        Ok(json)
+        Ok((json.len() <= MAX_PROJECT_JSON_BYTES).then_some(json))
     }
 
     pub fn from_json(json: &str) -> Result<Self, ProjectError> {
@@ -83,18 +96,7 @@ impl Project {
     /// Validate an already-deserialized published bundle `Project` (allowing externalized
     /// sprite-sheet / `assets/` resources with empty `data_base64`) (`T-259`).
     pub fn validate_published_bundle(&self) -> Result<(), ProjectError> {
-        let issues = validate_with_options(self, true);
-        if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(ProjectError::Invalid(
-                issues
-                    .into_iter()
-                    .map(|i| format!("{}: {}", i.path, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ))
-        }
+        validation_result(validate_with_options(self, true, self.is_large_bundle()))
     }
 
     fn parse_and_validate_json(
@@ -108,19 +110,8 @@ impl Project {
         }
         let mut project: Self = serde_json::from_str(json)?;
         apply_legacy_format_upgrades(&mut project);
-        let issues = validate_with_options(&project, allow_external_sprite_sheet);
-        if issues.is_empty() {
-            crate::model::reserve_ids(&project);
-            Ok(project)
-        } else {
-            Err(ProjectError::Invalid(
-                issues
-                    .into_iter()
-                    .map(|i| format!("{}: {}", i.path, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ))
-        }
+        project.validate_and_reserve_ids(allow_external_sprite_sheet, project.is_large_bundle())?;
+        Ok(project)
     }
 }
 
@@ -138,31 +129,19 @@ pub(crate) fn apply_legacy_format_upgrades(project: &mut Project) {
     if has_timeline_video && project.format_version < 9 {
         project.format_version = 9;
     }
-    if project.uses_format_11() && project.format_version < 11 {
+    if project.format_version < 11 && project.uses_format_11() {
         project.format_version = 11;
     }
 }
 
 pub fn validate(project: &Project) -> Vec<ValidationIssue> {
-    validate_with_options(project, false)
-}
-
-pub(crate) fn validate_inline_only(project: &Project) -> Vec<ValidationIssue> {
-    validate_with_mode(project, false, false, true)
+    validate_with_options(project, false, project.is_large_bundle())
 }
 
 fn validate_with_options(
     project: &Project,
     allow_external_sprite_sheet: bool,
-) -> Vec<ValidationIssue> {
-    validate_with_mode(project, allow_external_sprite_sheet, false, false)
-}
-
-fn validate_with_mode(
-    project: &Project,
-    allow_external_sprite_sheet: bool,
-    force_bundle_limits: bool,
-    force_inline_limits: bool,
+    bundle_limits: bool,
 ) -> Vec<ValidationIssue> {
     let mut issues = vec![];
     let mut add = |path: String, message: String| issues.push(ValidationIssue { path, message });
@@ -175,74 +154,74 @@ fn validate_with_mode(
             ),
         );
     }
-    if project.uses_format_6() && project.format_version < 6 {
+    if project.format_version < 6 && project.uses_format_6() {
         add(
             "format_version".into(),
             "scenes, shape/motion tweens, motion guides, frame sounds, and project script language policy require document version 6"
                 .into(),
         );
     }
-    if project.uses_format_7() && project.format_version < 7 {
+    if project.format_version < 7 && project.uses_format_7() {
         add(
             "format_version".into(),
             "parametric shape options, custom transformation points, Bounce/Elastic and per-property eases, motion sync/snap options, custom sound envelopes or trim points, merge-drawing shapes, and authored display filters/blending/visibility require document version 7"
                 .into(),
         );
     }
-    if project.uses_format_8() && project.format_version < 8 {
+    if project.format_version < 8 && project.uses_format_8() {
         add(
             "format_version".into(),
             "editable motion paths, classic guide endpoint snapping, layer blend modes and timeline-synced layers require document version 8"
                 .into(),
         );
     }
-    if project.uses_format_9() && project.format_version < 9 {
+    if project.format_version < 9 && project.uses_format_9() {
         add(
             "format_version".into(),
             "painted-alpha/luminance or inverted timeline masks, per-resource export settings, and timeline video require document version 9".into(),
         );
     }
-    if project.uses_format_10() && project.format_version < 10 {
+    if project.format_version < 10 && project.uses_format_10() {
         add(
             "format_version".into(),
             "object-scoped Motion Tween tracks and property keys require document version 10"
                 .into(),
         );
     }
-    if project.uses_format_11() && project.format_version < 11 {
+    if project.format_version < 11 && project.uses_format_11() {
         add(
             "format_version".into(),
             "layer/keyframe display-filter stacks and External/Progressive timeline-video deployment require document version 11"
                 .into(),
         );
     }
-    if project.uses_format_12() && project.format_version < 12 {
+    if project.format_version < 12 && project.uses_format_12() {
         add(
             "format_version".into(),
             "timeline-video out-point trims and linked montage layers require document version 12"
                 .into(),
         );
     }
-    if project.uses_format_13() && project.format_version < 13 {
+    if project.format_version < 13 && project.uses_format_13() {
         add(
             "format_version".into(),
             "layer-owned frame scripts require document version 13".into(),
         );
     }
-    if project.uses_format_14() && project.format_version < 14 {
+    if project.format_version < 14 && project.uses_format_14() {
         add(
             "format_version".into(),
             "per-instance symbol behavior overrides and frame label types require document version 14"
                 .into(),
         );
     }
-    if project.uses_format_15() && project.format_version < 15 {
+    if project.format_version < 15 && project.uses_format_15() {
         add(
             "format_version".into(),
             "publishing hidden layers requires document version 15".into(),
         );
     }
-    if project.uses_format_16() && project.format_version < 16 {
+    if project.format_version < 16 && project.uses_format_16() {
         add(
             "format_version".into(),
             "vector mesh paints, persisted IK joint specs/skins, and Ragged/Stipple/Hatched pattern strokes require document version 16".into(),
@@ -286,7 +265,7 @@ fn validate_with_mode(
             }
         }
     }
-    if project.has_program() && project.format_version < 2 {
+    if project.format_version < 2 && project.has_program() {
         add(
             "format_version".into(),
             "project sources and class linkage require document version 2".into(),
@@ -339,7 +318,6 @@ fn validate_with_mode(
     if project.symbol(&project.root).is_none() {
         add("root".into(), "root symbol does not exist".into());
     }
-    let bundle_limits = !force_inline_limits && (force_bundle_limits || project.is_large_bundle());
     let max_resources = if bundle_limits {
         crate::MAX_BUNDLE_RESOURCES
     } else {
@@ -417,72 +395,51 @@ fn validate_with_mode(
             &mut add,
         );
         let vs_mode = resource.video_source.as_ref().map(|vs| vs.deployment);
+        let video_url = resource.is_video()
+            && (resource.path.contains("://")
+                || ["file:", "javascript:", "data:"].iter().any(|prefix| {
+                    resource
+                        .path
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                }));
         let is_prog_video = resource.is_video()
             && (progressive_video_resources.contains(resource.id.as_str())
                 || vs_mode == Some(VideoDeploymentMode::Progressive)
-                || (vs_mode.is_none()
-                    && resource.data_base64.is_empty()
-                    && (resource.path.contains("://")
-                        || resource
-                            .path
-                            .to_ascii_lowercase()
-                            .starts_with("javascript:")
-                        || resource.path.to_ascii_lowercase().starts_with("data:"))));
+                || (vs_mode.is_none() && resource.data_base64.is_empty() && video_url));
         let is_ext_video = resource.is_video()
             && !is_prog_video
             && (external_video_resources.contains(resource.id.as_str())
                 || vs_mode == Some(VideoDeploymentMode::External)
                 || (vs_mode.is_none() && resource.data_base64.is_empty()));
-        if is_prog_video {
-            let path_is_url = resource.path.contains("://")
-                || resource.path.to_ascii_lowercase().starts_with("file:")
-                || resource
-                    .path
-                    .to_ascii_lowercase()
-                    .starts_with("javascript:")
-                || resource.path.to_ascii_lowercase().starts_with("data:");
-            if path_is_url {
-                if let Err(err) = crate::validate_progressive_video_url(&resource.path) {
-                    add(format!("{path}.path"), err);
-                }
-            } else if let Err(err) = crate::validate_external_video_path(&resource.path) {
+        if is_prog_video || is_ext_video {
+            if let Err(error) = resource.validate_media_type() {
+                add(format!("{path}.media_type"), error.to_string());
+            }
+            let path_result = if is_prog_video && video_url {
+                crate::validate_progressive_video_url(&resource.path)
+            } else {
+                crate::validate_external_video_path(&resource.path)
+            };
+            if let Err(err) = path_result {
                 add(format!("{path}.path"), err);
             }
-            if !resource.data_base64.is_empty() {
-                if !embedded_video_resources.contains(resource.id.as_str())
-                    && !external_video_resources.contains(resource.id.as_str())
-                {
-                    add(
-                        format!("{path}.data_base64"),
-                        "progressive-only video resource must have empty data_base64 (no duplicate local bytes)"
-                            .into(),
-                    );
-                } else if encoded_size_ok {
-                    match resource.decoded_len_checked(max_resource_bytes) {
-                        Ok(len) => resource_bytes = resource_bytes.saturating_add(len),
-                        Err(error) => add(format!("{path}.data_base64"), error.to_string()),
-                    }
-                }
-            }
-        } else if is_ext_video {
-            if let Err(err) = crate::validate_external_video_path(&resource.path) {
-                add(format!("{path}.path"), err);
-            }
-            if !resource.data_base64.is_empty() && encoded_size_ok {
-                match resource.decoded_len_checked(max_resource_bytes) {
-                    Ok(len) => resource_bytes = resource_bytes.saturating_add(len),
-                    Err(error) => add(format!("{path}.data_base64"), error.to_string()),
-                }
-            }
-        } else {
-            if let Err(error) = resource.validate_metadata() {
-                add(path.clone(), error.to_string());
-            }
-            if encoded_size_ok {
-                match resource.decoded_len_checked(max_resource_bytes) {
-                    Ok(len) => resource_bytes = resource_bytes.saturating_add(len),
-                    Err(error) => add(format!("{path}.data_base64"), error.to_string()),
-                }
+        } else if let Err(error) = resource.validate_metadata() {
+            add(path.clone(), error.to_string());
+        }
+        if is_prog_video
+            && !resource.data_base64.is_empty()
+            && !embedded_video_resources.contains(resource.id.as_str())
+            && !external_video_resources.contains(resource.id.as_str())
+        {
+            add(
+                format!("{path}.data_base64"),
+                "progressive-only video resource must have empty data_base64 (no duplicate local bytes)".into(),
+            );
+        } else if encoded_size_ok {
+            match resource.decoded_len_checked(max_resource_bytes) {
+                Ok(len) => resource_bytes = resource_bytes.saturating_add(len),
+                Err(error) => add(format!("{path}.data_base64"), error.to_string()),
             }
         }
         if !resource_paths.insert(resource.path.to_lowercase()) {
@@ -1699,63 +1656,24 @@ fn validate_with_mode(
                                 ),
                             }
                         }
-                        VideoDeploymentMode::External => {
+                        VideoDeploymentMode::External | VideoDeploymentMode::Progressive => {
+                            let progressive = video.deployment == VideoDeploymentMode::Progressive;
                             if video.external_path.is_some() && video.stream_url.is_some() {
+                                let (mode, field) = if progressive {
+                                    ("progressive", "external_path")
+                                } else {
+                                    ("external", "stream_url")
+                                };
                                 add(
-                                    format!("{kp}.video.stream_url"),
-                                    "external video span cannot set stream_url".into(),
+                                    format!("{kp}.video.{field}"),
+                                    format!("{mode} video span cannot set {field}"),
                                 );
                             }
-                            let res = if video.resource.is_empty() {
-                                None
-                            } else {
-                                match project.resources.iter().find(|r| r.id == video.resource) {
-                                    Some(resource) if resource.is_video() => Some(resource),
-                                    Some(_) => {
-                                        add(
-                                            format!("{kp}.video.resource"),
-                                            format!(
-                                                "resource '{}' is not video (video/*)",
-                                                video.resource
-                                            ),
-                                        );
-                                        None
-                                    }
-                                    None => {
-                                        add(
-                                            format!("{kp}.video.resource"),
-                                            format!(
-                                                "video resource '{}' does not exist",
-                                                video.resource
-                                            ),
-                                        );
-                                        None
-                                    }
-                                }
-                            };
-                            let ext_path = video
-                                .external_path
-                                .as_deref()
-                                .or(video.stream_url.as_deref())
-                                .or_else(|| res.map(|r| r.path.as_str()))
-                                .unwrap_or("");
-                            if let Err(err) = crate::validate_external_video_path(ext_path) {
-                                add(format!("{kp}.video.external_path"), err);
-                            }
-                        }
-                        VideoDeploymentMode::Progressive => {
-                            if video.external_path.is_some() && video.stream_url.is_some() {
-                                add(
-                                    format!("{kp}.video.external_path"),
-                                    "progressive video span cannot set external_path".into(),
-                                );
-                            }
-                            let res = if video.resource.is_empty() {
-                                None
-                            } else {
-                                match project.resources.iter().find(|r| r.id == video.resource) {
+                            if !video.resource.is_empty() {
+                                match project.resource(&video.resource) {
                                     Some(resource) if resource.is_video() => {
-                                        if !resource.data_base64.is_empty()
+                                        if progressive
+                                            && !resource.data_base64.is_empty()
                                             && !embedded_video_resources
                                                 .contains(video.resource.as_str())
                                             && !external_video_resources
@@ -1769,38 +1687,41 @@ fn validate_with_mode(
                                                 ),
                                             );
                                         }
-                                        Some(resource)
                                     }
-                                    Some(_) => {
-                                        add(
-                                            format!("{kp}.video.resource"),
-                                            format!(
-                                                "resource '{}' is not video (video/*)",
-                                                video.resource
-                                            ),
-                                        );
-                                        None
-                                    }
-                                    None => {
-                                        add(
-                                            format!("{kp}.video.resource"),
-                                            format!(
-                                                "video resource '{}' does not exist",
-                                                video.resource
-                                            ),
-                                        );
-                                        None
-                                    }
+                                    Some(_) => add(
+                                        format!("{kp}.video.resource"),
+                                        format!(
+                                            "resource '{}' is not video (video/*)",
+                                            video.resource
+                                        ),
+                                    ),
+                                    None => add(
+                                        format!("{kp}.video.resource"),
+                                        format!(
+                                            "video resource '{}' does not exist",
+                                            video.resource
+                                        ),
+                                    ),
                                 }
+                            }
+                            // Match playback and publishing, including Library source metadata
+                            // when the span does not specify its own path or URL.
+                            let location = crate::resolve_video_source(project, video)
+                                .map(|source| source.url_or_path)
+                                .unwrap_or_default();
+                            let (field, result) = if progressive {
+                                (
+                                    "stream_url",
+                                    crate::validate_progressive_video_url(&location),
+                                )
+                            } else {
+                                (
+                                    "external_path",
+                                    crate::validate_external_video_path(&location),
+                                )
                             };
-                            let stream_url = video
-                                .stream_url
-                                .as_deref()
-                                .or(video.external_path.as_deref())
-                                .or_else(|| res.map(|r| r.path.as_str()))
-                                .unwrap_or("");
-                            if let Err(err) = crate::validate_progressive_video_url(stream_url) {
-                                add(format!("{kp}.video.stream_url"), err);
+                            if let Err(err) = result {
+                                add(format!("{kp}.video.{field}"), err);
                             }
                         }
                     }

@@ -564,83 +564,37 @@ pub enum NflashFileReadError {
     },
 }
 
-/// Bounded, format-aware `.nflash` project loader (`IO-02`).
-///
-/// Peeks the first 8 bytes of `path`, enforces `MAX_NFLASH_BUNDLE_BYTES` (`640 MiB`) for `NFLASHB1`
-/// binary bundles and `MAX_PROJECT_JSON_BYTES` (`128 MiB`) for UTF-8 JSON documents, rejects
-/// truncated `NFLASHB*` headers, and decodes + upgrades older format versions via
-/// [`Project::from_nflash_bytes`].
-pub fn read_nflash_project_file(path: &Path) -> Result<Project, NflashFileReadError> {
-    use std::io::Read as _;
+/// Read a single bounded snapshot for recovery checksums or lenient inspection.
+/// The caller must still decode and validate the returned bytes before using the project.
+pub fn read_nflash_project_bytes(path: &Path) -> Result<Vec<u8>, NflashFileReadError> {
+    use neoflash_core::NflashReadError;
 
-    let mut file = fs::File::open(path).map_err(|source| NflashFileReadError::Io {
+    let io_error = |source| NflashFileReadError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    let declared_len = file
-        .metadata()
-        .map_err(|source| NflashFileReadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
-
-    let mut prefix = [0u8; 8];
-    let mut prefix_len = 0usize;
-    while prefix_len < prefix.len() {
-        match file.read(&mut prefix[prefix_len..]) {
-            Ok(0) => break,
-            Ok(n) => prefix_len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(source) => {
-                return Err(NflashFileReadError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
-
-    let head = &prefix[..prefix_len];
-    let (max_bytes, label) = if head == neoflash_core::NFLASH_BUNDLE_MAGIC {
-        (neoflash_core::MAX_NFLASH_BUNDLE_BYTES, "PROJECT BUNDLE")
-    } else if neoflash_core::has_nflash_bundle_prefix(head) {
-        return Err(NflashFileReadError::TruncatedBundleHeader {
-            path: path.to_path_buf(),
-        });
-    } else {
-        (neoflash_core::MAX_PROJECT_JSON_BYTES, "PROJECT")
     };
-
-    if declared_len > max_bytes as u64 {
-        return Err(NflashFileReadError::LimitExceeded {
+    let file = fs::File::open(path).map_err(io_error)?;
+    let len = file.metadata().map_err(io_error)?.len();
+    neoflash_core::read_nflash_bytes(file, Some(len)).map_err(|error| match error {
+        NflashReadError::Io(source) => io_error(source),
+        NflashReadError::TruncatedBundleHeader => NflashFileReadError::TruncatedBundleHeader {
             path: path.to_path_buf(),
-            label,
+        },
+        NflashReadError::LimitExceeded { max_bytes } => NflashFileReadError::LimitExceeded {
+            path: path.to_path_buf(),
+            label: if max_bytes == neoflash_core::MAX_NFLASH_BUNDLE_BYTES {
+                "PROJECT BUNDLE"
+            } else {
+                "PROJECT"
+            },
             limit_mib: max_bytes / (1024 * 1024),
-        });
-    }
+        },
+    })
+}
 
-    let initial_cap = usize::try_from(declared_len)
-        .unwrap_or(max_bytes)
-        .min(max_bytes)
-        .max(prefix_len);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    bytes.extend_from_slice(head);
-    let remaining_budget = max_bytes.saturating_sub(prefix_len) as u64;
-    file.take(remaining_budget + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| NflashFileReadError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if bytes.len() > max_bytes {
-        return Err(NflashFileReadError::LimitExceeded {
-            path: path.to_path_buf(),
-            label,
-            limit_mib: max_bytes / (1024 * 1024),
-        });
-    }
-
+/// Load and validate a bounded UTF-8 JSON or binary `.nflash` document.
+pub fn read_nflash_project_file(path: &Path) -> Result<Project, NflashFileReadError> {
+    let bytes = read_nflash_project_bytes(path)?;
     Project::from_nflash_bytes(&bytes).map_err(|source| NflashFileReadError::Project {
         path: path.to_path_buf(),
         source,

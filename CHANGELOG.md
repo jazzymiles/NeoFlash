@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Recovery now checks the exact snapshot it opens and rejects a copy that changed after launch. A failed checksum can no longer be bypassed by retrying the same file as a fallback.
+- Large projects save without a second full copy of the media. Opening a binary document with embedded video and resetting publish settings both preserve the document version required by the content.
+- Shared Library updates and cross-document paste distinguish video sources and media export settings, even when two resources have identical bytes.
+- The Info panel samples the current bitmap after replacing an image or switching between documents that reuse its resource ID.
+- HTML5 publishing preserves large embedded fonts and can place audio and video above 16 MiB in the assets folder. Using one video in multiple deployment modes keeps separate file paths and streaming URLs.
+
 - Fixed macOS multi-window Stage cursor displacement and simultaneous dual-cursor rendering when moving the pointer across floating studio panels such as `Actions` or `Tools` while the main window holds focus (`T-525`): routed AppKit `WinitView::mouseMoved:` events strictly to the frontmost NeoFlash window at the global screen cursor coordinate (emitting `mouseExited:` / `CursorLeft` to departed windows instead of interpreting floating-window coordinates inside `keyWindow`), restored OS cursor visibility and reset non-default macOS cursor rects on `CursorLeft` in `egui-winit`, and verified frontmost root-window pointer ownership in `stage_cursor.rs`.
 
 ## 0.1.0-beta.2 — 6 December 2026

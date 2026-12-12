@@ -8,6 +8,7 @@ use neoflash_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 const FONT_EMBEDDING_METADATA_PATH: &str = "fonts/embedding.json";
@@ -72,8 +73,8 @@ fn embedding_metadata(project: &Project) -> BTreeMap<String, EmbeddedFontMetadat
                 .path
                 .eq_ignore_ascii_case(FONT_EMBEDDING_METADATA_PATH)
         })
-        .and_then(|resource| resource.decoded_bytes().ok())
-        .and_then(|bytes| serde_json::from_slice::<Vec<EmbeddedFontMetadata>>(&bytes).ok())
+        .and_then(|resource| resource.decoded_bundle_slice().ok())
+        .and_then(|bytes| serde_json::from_slice::<Vec<EmbeddedFontMetadata>>(bytes).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|entry| !entry.id.is_empty())
@@ -1609,11 +1610,11 @@ pub fn convert_project_text_to_outlines_with_diagnostics(
     project: &mut Project,
 ) -> (usize, Vec<String>) {
     let metadata = embedding_metadata(project);
-    let mut font_bytes_by_face: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut font_bytes_by_family: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut font_bytes_by_face = BTreeMap::new();
+    let mut font_bytes_by_family = BTreeMap::new();
     for res in &project.resources {
         if is_font_resource(res)
-            && let Ok(bytes) = res.decoded_bytes()
+            && let Ok(bytes) = res.decoded_bundle_slice()
         {
             let entry = metadata.get(&res.id);
             let family = entry
@@ -1622,10 +1623,10 @@ pub fn convert_project_text_to_outlines_with_diagnostics(
                 .map(str::to_owned)
                 .unwrap_or_else(|| font_family_for_resource(res));
             let style = entry.map_or("Regular", |entry| entry.style.as_str());
-            font_bytes_by_face.insert(face_key(&family, style), bytes.clone());
+            font_bytes_by_face.insert(face_key(&family, style), bytes);
             font_bytes_by_family
                 .entry(family.to_ascii_lowercase())
-                .or_insert_with(|| bytes.clone());
+                .or_insert(bytes);
             font_bytes_by_family.insert(res.id.to_ascii_lowercase(), bytes);
         }
     }
@@ -1634,7 +1635,7 @@ pub fn convert_project_text_to_outlines_with_diagnostics(
             .get(&face_key(&fmt.font, requested_style(fmt.bold, fmt.italic)))
             .or_else(|| font_bytes_by_face.get(&face_key(&fmt.font, "Regular")))
             .or_else(|| font_bytes_by_family.get(&fmt.font.to_ascii_lowercase()))
-            .map(Vec::as_slice)
+            .copied()
             .unwrap_or_else(|| fallback_font(&fmt.font, fmt.bold))
     };
 
@@ -1669,7 +1670,7 @@ pub fn convert_project_text_to_outlines_with_diagnostics(
                                 .or_else(|| {
                                     font_bytes_by_family.get(&font_family.to_ascii_lowercase())
                                 })
-                                .map(Vec::as_slice);
+                                .copied();
                             match extract_text_outline_commands_with_diagnostics(
                                 &location,
                                 text,
@@ -2822,7 +2823,6 @@ enum SubsetOutcome {
         diagnostic: Option<String>,
     },
     PreservedComplete {
-        bytes: Vec<u8>,
         diagnostic: String,
     },
 }
@@ -3237,7 +3237,6 @@ fn subset_font_with_diagnostics(
             Some(sfnt) => std::borrow::Cow::Owned(sfnt),
             None => {
                 return SubsetOutcome::PreservedComplete {
-                    bytes: raw_bytes.to_vec(),
                     diagnostic: "Complete WOFF1 font preserved: could not unpack WOFF1 table stream cleanly for subsetting."
                         .to_owned(),
                 };
@@ -3254,7 +3253,6 @@ fn subset_font_with_diagnostics(
                     Some(woff) => woff,
                     None => {
                         return SubsetOutcome::PreservedComplete {
-                            bytes: raw_bytes.to_vec(),
                             diagnostic: "Complete WOFF1 font preserved: could not re-pack subset WOFF1 container cleanly."
                                 .to_owned(),
                         };
@@ -3266,7 +3264,6 @@ fn subset_font_with_diagnostics(
 
             if final_bytes.len() >= raw_bytes.len() {
                 SubsetOutcome::PreservedComplete {
-                    bytes: raw_bytes.to_vec(),
                     diagnostic: "Complete font preserved: subsetting would not reduce encoded font size for the requested glyphs."
                         .to_owned(),
                 }
@@ -3277,10 +3274,7 @@ fn subset_font_with_diagnostics(
                 }
             }
         }
-        Err(reason) => SubsetOutcome::PreservedComplete {
-            bytes: raw_bytes.to_vec(),
-            diagnostic: reason,
-        },
+        Err(reason) => SubsetOutcome::PreservedComplete { diagnostic: reason },
     }
 }
 
@@ -3357,7 +3351,7 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
             .filter(|family| !family.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| font_family_for_resource(res));
-        let Ok(raw_bytes) = res.decoded_bytes() else {
+        let Ok(raw_bytes) = res.decoded_bundle_slice() else {
             continue;
         };
         let original_bytes = raw_bytes.len();
@@ -3365,7 +3359,8 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
             .map(|entry| entry.style.trim())
             .filter(|style| !style.is_empty())
             .unwrap_or("Regular");
-        let active_bytes = if policy == FontExportPolicy::Subset {
+        let mut subset = None;
+        if policy == FontExportPolicy::Subset {
             let key = face_key(&family, style);
             let explicit_character_set = face.is_some_and(metadata_has_explicit_character_set);
             let runtime_mutable = usage.runtime_mutable_faces.contains(&key)
@@ -3435,15 +3430,12 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
                             .to_owned(),
                     ),
                 });
-                raw_bytes
             } else {
-                match subset_font_with_diagnostics(&raw_bytes, &codepoints, &shaped_texts) {
+                match subset_font_with_diagnostics(raw_bytes, &codepoints, &shaped_texts) {
                     SubsetOutcome::Subsetted {
                         bytes: subset_bytes,
                         diagnostic,
                     } => {
-                        res.data_base64 =
-                            neoflash_core::ResourcePayload::from_bytes(subset_bytes.clone());
                         let default_diag = Some(if runtime_mutable {
                             "Runtime-editable Dynamic/Input text is limited to the explicitly authored embedded-character ranges plus current text. GSUB-reachable glyphs, composite dependencies, GDEF, GPOS, and kern tables are preserved; this does not claim complete shaping-aware subsetting."
                                 .to_owned()
@@ -3459,31 +3451,28 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
                             subset_applied: true,
                             diagnostic: diagnostic.or(default_diag),
                         });
-                        subset_bytes
+                        subset = Some(subset_bytes);
                     }
-                    SubsetOutcome::PreservedComplete { bytes, diagnostic } => {
-                        let preserved_len = bytes.len();
+                    SubsetOutcome::PreservedComplete { diagnostic } => {
                         bundle.subset_stats.push(FontSubsetStats {
                             family: family.clone(),
                             original_bytes,
-                            subset_bytes: preserved_len,
+                            subset_bytes: original_bytes,
                             codepoint_count: codepoints.len(),
                             subset_applied: false,
                             diagnostic: Some(diagnostic),
                         });
-                        bytes
                     }
                 }
             }
-        } else {
-            raw_bytes
-        };
+        }
 
+        let active_bytes = subset.as_deref().unwrap_or(raw_bytes);
         let is_regular = style.eq_ignore_ascii_case("Regular");
         let fam_lower = family.to_ascii_lowercase();
         if (is_regular || !metrics_has_regular.contains(&fam_lower))
             && let Ok(json_str) =
-                TextFormat::portable_font_metrics_json(&family, Some(&active_bytes))
+                TextFormat::portable_font_metrics_json(&family, Some(active_bytes))
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str)
         {
             if is_regular {
@@ -3516,11 +3505,15 @@ pub fn apply_font_policy(project: &mut Project, policy: FontExportPolicy) -> Fon
         } else {
             "font/ttf"
         };
-        let mime = neoflash_core::sniff_font_media_type(&active_bytes, fallback_mime);
-        bundle.css_rules.push_str(&format!(
-            "@font-face {{ font-family: \"{}\"; font-style: {}; font-weight: {}; src: url('data:{};base64,{}'); font-display: block; }}\n",
+        let mime = neoflash_core::sniff_font_media_type(active_bytes, fallback_mime);
+        if let Some(bytes) = subset {
+            res.data_base64 = neoflash_core::ResourcePayload::from_bytes(bytes);
+        }
+        writeln!(
+            bundle.css_rules,
+            "@font-face {{ font-family: \"{}\"; font-style: {}; font-weight: {}; src: url('data:{};base64,{}'); font-display: block; }}",
             css_family, css_style, css_weight, mime, res.data_base64
-        ));
+        ).expect("writing CSS to a String cannot fail");
     }
 
     bundle

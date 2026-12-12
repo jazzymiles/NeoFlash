@@ -12,16 +12,7 @@ use neoflash_ui::components as c;
 use neoflash_ui::{TextStyle, typography::rich};
 use std::collections::HashMap;
 
-#[derive(Clone)]
-struct CachedBitmap {
-    id: Id,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-}
-
 fn sample_bitmap_pixel(
-    ctx: &egui::Context,
     project: &Project,
     resource_id: &str,
     local: Pos2,
@@ -31,30 +22,9 @@ fn sample_bitmap_pixel(
     if drawn_w <= 0.0 || drawn_h <= 0.0 {
         return None;
     }
-    let cache_id = egui::Id::new("nf2-info-bitmap-cache");
-    let cached = ctx
-        .data(|d| d.get_temp::<CachedBitmap>(cache_id))
-        .filter(|b| b.id == resource_id);
-    let bmp = match cached {
-        Some(bmp) => bmp,
-        None => {
-            let res = project.resources.iter().find(|r| r.id == resource_id)?;
-            let bytes = res.decoded_bytes().ok()?;
-            let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-            let (width, height) = img.dimensions();
-            let bmp = CachedBitmap {
-                id: res.id.clone(),
-                width,
-                height,
-                rgba: img.into_raw(),
-            };
-            ctx.data_mut(|d| d.insert_temp(cache_id, bmp.clone()));
-            bmp
-        }
-    };
-    if bmp.width == 0 || bmp.height == 0 {
-        return None;
-    }
+    // The core cache follows the immutable payload, even when a replacement
+    // image or a different document reuses the same resource ID.
+    let bmp = project.resource(resource_id)?.decode_image().ok()?;
     let u = (local.x as f64 / drawn_w).clamp(0.0, 0.999_999);
     let v = (local.y as f64 / drawn_h).clamp(0.0, 0.999_999);
     let px = ((u * bmp.width as f64) as u32).min(bmp.width - 1);
@@ -64,12 +34,7 @@ fn sample_bitmap_pixel(
     Some([slice[0], slice[1], slice[2], slice[3]])
 }
 
-fn sample_draw_item(
-    ctx: &egui::Context,
-    project: &Project,
-    item: &DrawItem,
-    stage_pt: Pos2,
-) -> Option<Color> {
+fn sample_draw_item(project: &Project, item: &DrawItem, stage_pt: Pos2) -> Option<Color> {
     let base = match &item.kind {
         ElementKind::Rectangle { fill, stroke, .. }
         | ElementKind::Ellipse { fill, stroke, .. }
@@ -127,7 +92,6 @@ fn sample_draw_item(
         } => {
             let local = crate::stage::inverse(item.transform, stage_pt)?;
             let px = sample_bitmap_pixel(
-                ctx,
                 project,
                 resource_id,
                 local,
@@ -192,7 +156,7 @@ impl Editor {
         let scene = evaluate(&self.project, self.symbol_id(), self.frame);
         for item in scene.iter().rev() {
             if crate::stage::hit_item(item, &painter, stage_pt, self.zoom.max(0.01))
-                && let Some(c) = sample_draw_item(ctx, &self.project, item, stage_pt)
+                && let Some(c) = sample_draw_item(&self.project, item, stage_pt)
             {
                 return c;
             }

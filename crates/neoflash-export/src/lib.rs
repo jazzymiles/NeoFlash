@@ -61,8 +61,8 @@ pub(crate) use atomic_io::*;
 pub use atomic_io::{
     NflashFileReadError, PlannedExportOutputs, atomic_write, commit_staged_files_atomically,
     is_interchange_project_path, load_cli_project_source, path_is_inside_dir,
-    paths_refer_to_same_file, preflight_package_output_dir, read_nflash_project_file,
-    reserve_temp_file,
+    paths_refer_to_same_file, preflight_package_output_dir, read_nflash_project_bytes,
+    read_nflash_project_file, reserve_temp_file,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use bitmap_encode::{

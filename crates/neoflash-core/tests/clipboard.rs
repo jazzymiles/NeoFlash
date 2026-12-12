@@ -553,6 +553,48 @@ fn format_10_object_motion_tracks_survive_cross_session_symbol_clipboard() {
 }
 
 #[test]
+fn paste_rejects_conflicting_video_sources_but_follows_same_session_edits() {
+    let mut project = source();
+    project.resources.push(
+        ResourceUnit::new_video_source(
+            "video",
+            "clip.mp4",
+            "video/mp4",
+            VideoDeploymentMode::External,
+            "media/original.mp4",
+        )
+        .unwrap(),
+    );
+    project.symbol_mut("parent").unwrap().timeline.layers[0].keyframes[0].video =
+        Some(TimelineVideoSpan {
+            resource: "video".into(),
+            deployment: VideoDeploymentMode::External,
+            ..Default::default()
+        });
+    project.upgrade_format_for_features();
+    let captured = payload(&project);
+    project.resources[0]
+        .video_source
+        .as_mut()
+        .unwrap()
+        .source_url_or_path = "media/live.mp4".into();
+    let paste = |session| captured.paste_into(&project, session, "root", "root-layer", 0, [0., 0.]);
+    let err = paste("document-B").unwrap_err().to_string();
+    assert!(
+        err.contains("clip.mp4") && err.contains("resource conflict"),
+        "{err}"
+    );
+    let pasted = paste("document-A").unwrap();
+    assert_eq!(pasted.project.resources, project.resources);
+    assert_eq!(
+        resolve_video_resource_source(&pasted.project, "video")
+            .unwrap()
+            .url_or_path,
+        "media/live.mp4"
+    );
+}
+
+#[test]
 fn same_session_uses_current_library_graph_and_does_not_resurrect_old_dependencies() {
     let original = source();
     let p = payload(&original);

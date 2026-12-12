@@ -15,10 +15,9 @@ use crate::build_info::BuildIdentity;
 use crate::panels::compiler_errors::{LocatedScriptDiagnostic, collect_located_script_diagnostics};
 use neoflash_core::{
     AuthoredDraw, AuthoredPlayback, Color, Easing, Element, ElementKind, FrameScript, Layer,
-    LayerRole, MAX_NFLASH_BUNDLE_BYTES, MAX_PROJECT_JSON_BYTES, NFLASH_BUNDLE_MAGIC, ObjectEvent,
-    PathCommand, Project, ResourceUnit, Script, ScriptLanguage, Symbol, SymbolKind, TweenKind,
-    flatten_scenes_cow, has_nflash_bundle_prefix, layer_effectively_visible,
-    sample_layer_in_at_fps, scene_ranges, validate as validate_project_model,
+    LayerRole, ObjectEvent, PathCommand, Project, ResourceUnit, Script, ScriptLanguage, Symbol,
+    SymbolKind, TweenKind, flatten_scenes_cow, layer_effectively_visible, sample_layer_in_at_fps,
+    scene_ranges, validate as validate_project_model,
 };
 use neoflash_export::{embedded_font_families, load_profiles_from_project};
 use neoflash_script::{ConversionTarget, DiagnosticSeverity};
@@ -26,7 +25,6 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -528,9 +526,13 @@ pub(crate) fn write_json_error<W1: Write, W2: Write>(
 /// Load a `.nflash` file into a `Project`, tolerating validation issues so `inspect`/`validate`
 /// can report every `ValidationIssue` cleanly.
 pub(crate) fn load_project_lenient(path: &Path) -> Result<Project, CliError> {
-    let (prefix, prefix_len) = peek_file_prefix_8(path, "project")?;
-    if &prefix[..prefix_len] == NFLASH_BUNDLE_MAGIC {
-        let bytes = read_bytes_file_limited(path, MAX_NFLASH_BUNDLE_BYTES, "project bundle")?;
+    let bytes = neoflash_export::read_nflash_project_bytes(path).map_err(|err| match err {
+        neoflash_export::NflashFileReadError::TruncatedBundleHeader { .. } => {
+            CliError::runtime("invalid_bundle", err.to_string())
+        }
+        _ => project_read_error(err),
+    })?;
+    if neoflash_core::is_nflash_bundle_bytes(&bytes) {
         return Project::from_nflash_bytes(&bytes).map_err(|e| {
             CliError::runtime(
                 "invalid_bundle",
@@ -538,19 +540,15 @@ pub(crate) fn load_project_lenient(path: &Path) -> Result<Project, CliError> {
             )
         });
     }
-    if has_nflash_bundle_prefix(&prefix[..prefix_len]) {
-        return Err(CliError::runtime(
-            "invalid_bundle",
-            format!(
-                "Truncated or unsupported NFLASHB1 bundle header in '{}'",
-                path.display()
-            ),
-        ));
-    }
-    let raw = read_utf8_file_limited(path, MAX_PROJECT_JSON_BYTES, "project")?;
-    match Project::from_json(&raw) {
+    let raw = std::str::from_utf8(&bytes).map_err(|e| {
+        CliError::runtime(
+            "io_error",
+            format!("Failed to read project '{}': {e}", path.display()),
+        )
+    })?;
+    match Project::from_json(raw) {
         Ok(project) => Ok(project),
-        Err(neoflash_core::ProjectError::Invalid(_)) => serde_json::from_str::<Project>(&raw)
+        Err(neoflash_core::ProjectError::Invalid(_)) => serde_json::from_str::<Project>(raw)
             .map_err(|e| {
                 CliError::runtime(
                     "invalid_json",
@@ -566,208 +564,44 @@ pub(crate) fn load_project_lenient(path: &Path) -> Result<Project, CliError> {
 
 /// Load and strictly validate a `.nflash` project before mutating, compiling, evaluating, or exporting.
 pub(crate) fn load_project_valid(path: &Path) -> Result<Project, CliError> {
-    neoflash_export::read_nflash_project_file(path).map_err(|err| match err {
-        neoflash_export::NflashFileReadError::Io { .. } => {
-            CliError::runtime("io_error", err.to_string())
-        }
-        neoflash_export::NflashFileReadError::LimitExceeded { .. } => {
-            CliError::runtime("resource_limit_exceeded", err.to_string())
-        }
-        neoflash_export::NflashFileReadError::TruncatedBundleHeader { .. }
-        | neoflash_export::NflashFileReadError::Project { .. }
-        | neoflash_export::NflashFileReadError::Import { .. } => {
-            CliError::runtime("invalid_project", err.to_string())
-        }
-    })
+    neoflash_export::read_nflash_project_file(path).map_err(project_read_error)
 }
 
-fn peek_file_prefix_8(path: &Path, label: &str) -> Result<([u8; 8], usize), CliError> {
-    let mut file = fs::File::open(path).map_err(|e| {
-        CliError::runtime(
-            "io_error",
-            format!("Failed to read {label} '{}': {e}", path.display()),
-        )
-    })?;
-    let mut buf = [0u8; 8];
-    let mut read = 0usize;
-    while read < buf.len() {
-        match file.read(&mut buf[read..]) {
-            Ok(0) => break,
-            Ok(n) => read += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                return Err(CliError::runtime(
-                    "io_error",
-                    format!("Failed to read {label} '{}': {e}", path.display()),
-                ));
+fn project_read_error(err: neoflash_export::NflashFileReadError) -> CliError {
+    use neoflash_export::NflashFileReadError;
+    let code = match err {
+        NflashFileReadError::Io { .. } => "io_error",
+        NflashFileReadError::LimitExceeded { .. } => "resource_limit_exceeded",
+        NflashFileReadError::TruncatedBundleHeader { .. }
+        | NflashFileReadError::Project { .. }
+        | NflashFileReadError::Import { .. } => "invalid_project",
+    };
+    CliError::runtime(code, err.to_string())
+}
+
+/// CLI-authored standalone video elements have historically been saved as format 9.
+pub(crate) fn upgrade_project_format_versions(project: &mut Project) {
+    project.upgrade_format_for_features();
+    if project.format_version < 9 {
+        for element in project
+            .symbols
+            .iter()
+            .flat_map(|symbol| &symbol.timeline.layers)
+            .flat_map(|layer| &layer.keyframes)
+            .flat_map(|key| &key.elements)
+        {
+            match element.kind {
+                ElementKind::Video { .. } => {
+                    project.format_version = 9;
+                    break;
+                }
+                ElementKind::Bitmap { .. } => {
+                    project.format_version = project.format_version.max(3)
+                }
+                _ => {}
             }
         }
     }
-    Ok((buf, read))
-}
-
-fn read_bytes_file_limited(
-    path: &Path,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>, CliError> {
-    let file = fs::File::open(path).map_err(|e| {
-        CliError::runtime(
-            "io_error",
-            format!("Failed to read {label} '{}': {e}", path.display()),
-        )
-    })?;
-    let declared_len = file.metadata().map_err(|e| {
-        CliError::runtime(
-            "io_error",
-            format!("Failed to inspect {label} '{}': {e}", path.display()),
-        )
-    })?;
-    if declared_len.len() > max_bytes as u64 {
-        return Err(CliError::runtime(
-            "resource_limit_exceeded",
-            format!(
-                "{} '{}' exceeds the {} MiB encoded input limit",
-                label.to_ascii_uppercase(),
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-    let mut bytes = Vec::with_capacity(
-        usize::try_from(declared_len.len())
-            .unwrap_or(max_bytes)
-            .min(max_bytes),
-    );
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            CliError::runtime(
-                "io_error",
-                format!("Failed to read {label} '{}': {e}", path.display()),
-            )
-        })?;
-    if bytes.len() > max_bytes {
-        return Err(CliError::runtime(
-            "resource_limit_exceeded",
-            format!(
-                "{} '{}' exceeds the {} MiB encoded input limit",
-                label.to_ascii_uppercase(),
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Read a UTF-8 CLI input without allocating beyond its established encoded-size boundary.
-/// Metadata rejects ordinary oversized files before reading, while `take(max + 1)` also handles
-/// files that grow between the metadata check and the read.
-fn read_utf8_file_limited(path: &Path, max_bytes: usize, label: &str) -> Result<String, CliError> {
-    let file = fs::File::open(path).map_err(|e| {
-        CliError::runtime(
-            "io_error",
-            format!("Failed to read {label} '{}': {e}", path.display()),
-        )
-    })?;
-    let declared_len = file.metadata().map_err(|e| {
-        CliError::runtime(
-            "io_error",
-            format!("Failed to inspect {label} '{}': {e}", path.display()),
-        )
-    })?;
-    if declared_len.len() > max_bytes as u64 {
-        return Err(CliError::runtime(
-            "resource_limit_exceeded",
-            format!(
-                "{} '{}' exceeds the {} MiB encoded input limit",
-                label.to_ascii_uppercase(),
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-
-    let mut raw = String::with_capacity(
-        usize::try_from(declared_len.len())
-            .unwrap_or(max_bytes)
-            .min(max_bytes),
-    );
-    file.take(max_bytes as u64 + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| {
-            CliError::runtime(
-                "io_error",
-                format!("Failed to read {label} '{}': {e}", path.display()),
-            )
-        })?;
-    if raw.len() > max_bytes {
-        return Err(CliError::runtime(
-            "resource_limit_exceeded",
-            format!(
-                "{} '{}' exceeds the {} MiB encoded input limit",
-                label.to_ascii_uppercase(),
-                path.display(),
-                max_bytes / (1024 * 1024)
-            ),
-        ));
-    }
-    Ok(raw)
-}
-
-/// Upgrade document `format_version` across all v2..=v13 feature gates enforced by `validation.rs`.
-pub(crate) fn upgrade_project_format_versions(project: &mut Project) {
-    if project.has_program() {
-        project.format_version = project.format_version.max(2);
-    }
-    let has_bitmap_el = project
-        .symbols
-        .iter()
-        .flat_map(|s| &s.timeline.layers)
-        .flat_map(|l| &l.keyframes)
-        .flat_map(|k| &k.elements)
-        .any(|e| matches!(e.kind, ElementKind::Bitmap { .. }));
-    if !project.resources.is_empty() || has_bitmap_el {
-        project.format_version = project.format_version.max(3);
-    }
-    if !project.library_folders.is_empty() || project.symbols.iter().any(|s| !s.folder.is_empty()) {
-        project.format_version = project.format_version.max(4);
-    }
-    let uses_v5 = project.symbols.iter().any(|s| {
-        s.timeline.layers.iter().any(|l| {
-            l.properties.end_frame.is_some()
-                || l.keyframes.iter().any(|k| {
-                    matches!(k.tween, Some(Easing::Flash { .. }))
-                        || k.property_eases
-                            .iter()
-                            .any(|(_, e)| matches!(e, Easing::Flash { .. }))
-                        || k.elements.iter().any(|el| {
-                            el.transform.skew != 0.0
-                                || !el.transform.color_transform.is_identity()
-                                || matches!(el.kind, ElementKind::PaintedPath { .. })
-                        })
-                })
-        })
-    });
-    if uses_v5 {
-        project.format_version = project.format_version.max(5);
-    }
-    let has_timeline_video = project
-        .symbols
-        .iter()
-        .flat_map(|s| &s.timeline.layers)
-        .flat_map(|l| &l.keyframes)
-        .any(|k| {
-            k.video.is_some()
-                || k.elements
-                    .iter()
-                    .any(|e| matches!(e.kind, ElementKind::Video { .. }))
-        });
-    if has_timeline_video {
-        project.format_version = project.format_version.max(9);
-    }
-    project.upgrade_format_for_features();
 }
 
 /// Upgrade document format version, validate invariants, serialize `.nflash` (UTF-8 JSON or

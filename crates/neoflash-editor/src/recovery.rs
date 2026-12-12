@@ -1,7 +1,7 @@
 //! Autosave timer and crash-recovery storage (`Preferences ▸ General ▸ Autosave`).
 //!
-//! Recovery snapshots live exclusively under `<app_support>/Recovery/<stable_id>.nflash` paired
-//! with a `<stable_id>.json` metadata sidecar, never next to the user's authored file.
+//! Recovery snapshots live under `<app_support>/Recovery/<stable_id>.g<n>.nflash` paired
+//! with a `<stable_id>.json` metadata sidecar. Legacy snapshots omit the generation suffix.
 use crate::app::Editor;
 use eframe::egui;
 use neoflash_core::Project;
@@ -287,12 +287,12 @@ pub(crate) struct RecoverySidecar {
 }
 
 /// Lightweight crash-recovery candidate metadata discovered on launch (`ED-06`).
-/// The full [`Project`] is loaded on demand only when the user accepts recovery.
+/// Only the digest and metadata survive inspection. Restore reads the project again on demand.
 #[derive(Clone, Debug)]
 pub(crate) struct RecoveryCandidate {
     pub(crate) id: String,
     pub(crate) content_path: PathBuf,
-    pub(crate) expected_sha256: Option<String>,
+    expected_sha256: String,
     pub(crate) original_path: Option<PathBuf>,
     pub(crate) document_name: String,
     pub(crate) timestamp_unix_secs: u64,
@@ -680,7 +680,8 @@ impl RecoveryManager {
     }
 
     pub(crate) fn load_candidate_project(cand: &RecoveryCandidate) -> Result<Project, String> {
-        load_recovery_candidate_project(cand)
+        read_recovery_snapshot(&cand.content_path, Some(&cand.expected_sha256))
+            .map(|(project, _)| project)
     }
 
     /// Atomically write `<active_id>.json` and `<active_id>.nflash` in the recovery directory.
@@ -845,10 +846,8 @@ impl RecoveryManager {
                 None
             };
 
-            let mut resolved_candidate: Option<RecoveryCandidate> = None;
-
-            if let Some((ref meta, explicit_standalone)) = parsed_sidecar {
-                let preferred_path = match &meta.content_file {
+            let preferred_path = parsed_sidecar.as_ref().and_then(|(meta, _)| {
+                match &meta.content_file {
                     Some(cf) if is_id_owned_nflash_filename(&id, cf) => Some(dir.join(cf)),
                     Some(cf) => {
                         warnings.push(format!(
@@ -865,77 +864,45 @@ impl RecoveryManager {
                             files.first().map(|(_, p)| p.clone())
                         }
                     }
-                };
-
-                if let Some(target_path) = preferred_path {
-                    match inspect_recovery_content_file(&target_path, meta.sha256.as_deref()) {
-                        Ok(header) => {
-                            let name = if meta.document_name.trim().is_empty() {
-                                header.fallback_name
-                            } else {
-                                meta.document_name.clone()
-                            };
-                            let standalone_opt = if meta.standalone_script {
-                                Some(true)
-                            } else {
-                                explicit_standalone
-                            };
-                            resolved_candidate = Some(RecoveryCandidate {
-                                id: id.clone(),
-                                content_path: target_path,
-                                expected_sha256: meta.sha256.clone(),
-                                original_path: meta.original_path.clone(),
-                                document_name: name,
-                                timestamp_unix_secs: meta.timestamp_unix_secs,
-                                standalone_script: standalone_opt,
-                                is_pure_standalone_wrapper: header.is_pure_standalone_wrapper,
-                            });
-                        }
-                        Err(e) => {
-                            warnings.push(format!(
-                                "Recovery file {} skipped: {e}",
-                                target_path.display()
-                            ));
-                        }
-                    }
                 }
-            }
+            });
 
-            if resolved_candidate.is_none() {
-                for (_, fallback_path) in &files {
-                    if let Some((ref meta, _)) = parsed_sidecar
-                        && let Some(ref cf) = meta.content_file
-                        && is_id_owned_nflash_filename(&id, cf)
-                        && *fallback_path == dir.join(cf)
-                    {
+            // Never retry a failed checksum as an unsigned fallback, even when the sidecar
+            // implicitly chose the legacy file or the newest generation.
+            let fallbacks = files
+                .iter()
+                .map(|(_, path)| path)
+                .filter(|path| Some(*path) != preferred_path.as_ref());
+            for path in preferred_path.iter().chain(fallbacks) {
+                let sidecar = parsed_sidecar
+                    .as_ref()
+                    .filter(|_| Some(path) == preferred_path.as_ref());
+                let meta = sidecar.map(|(meta, _)| meta);
+                let expected = meta.and_then(|m| m.sha256.as_deref());
+                let (project, digest) = match read_recovery_snapshot(path, expected) {
+                    Ok(snapshot) => snapshot,
+                    Err(e) => {
+                        warnings.push(format!("Recovery file {} skipped: {e}", path.display()));
                         continue;
                     }
-                    match inspect_recovery_content_file(fallback_path, None) {
-                        Ok(header) => {
-                            resolved_candidate = Some(RecoveryCandidate {
-                                id: id.clone(),
-                                content_path: fallback_path.clone(),
-                                expected_sha256: None,
-                                original_path: None,
-                                document_name: header.fallback_name,
-                                timestamp_unix_secs: file_mtime_unix_secs(fallback_path),
-                                standalone_script: None,
-                                is_pure_standalone_wrapper: header.is_pure_standalone_wrapper,
-                            });
-                            break;
-                        }
-                        Err(e) => {
-                            warnings.push(format!(
-                                "Recovery file {} skipped: {e}",
-                                fallback_path.display()
-                            ));
-                        }
-                    }
-                }
-            }
-
-            if let Some(cand) = resolved_candidate {
-                candidates.push(cand);
+                };
+                candidates.push(RecoveryCandidate {
+                    id: id.clone(),
+                    content_path: path.clone(),
+                    expected_sha256: digest,
+                    original_path: meta.and_then(|m| m.original_path.clone()),
+                    document_name: meta
+                        .filter(|m| !m.document_name.trim().is_empty())
+                        .map_or_else(
+                            || fallback_doc_name(&project, &id),
+                            |m| m.document_name.clone(),
+                        ),
+                    timestamp_unix_secs: meta
+                        .map_or_else(|| file_mtime_unix_secs(path), |m| m.timestamp_unix_secs),
+                    standalone_script: sidecar.and_then(|(_, flag)| *flag),
+                    is_pure_standalone_wrapper: project_is_pure_standalone_script_wrapper(&project),
+                });
+                break;
             }
         }
 
@@ -2225,11 +2192,6 @@ fn file_mtime_unix_secs(path: &Path) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-struct InspectedRecoveryHeader {
-    fallback_name: String,
-    is_pure_standalone_wrapper: bool,
-}
-
 fn parse_recovery_nflash_stem(stem: &str) -> (&str, Option<u64>) {
     if let Some((base, gen_part)) = stem.rsplit_once(".g")
         && !base.is_empty()
@@ -2311,42 +2273,24 @@ fn prune_superseded_generations(dir: &Path, id: &str, keep_file_name: &str) {
     }
 }
 
-fn verify_recovery_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+/// Hash and decode the same bounded snapshot. Pin even legacy files without a sidecar
+/// checksum so Restore cannot silently load a different project than the one offered.
+fn read_recovery_snapshot(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<(Project, String), String> {
+    let bytes = neoflash_export::read_nflash_project_bytes(path).map_err(|e| e.to_string())?;
     let actual = neoflash_core::sha256::Sha256::digest_hex(&bytes);
-    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+    if let Some(expected_hex) = expected_sha256
+        && !actual.eq_ignore_ascii_case(expected_hex.trim())
+    {
         return Err(format!(
             "SHA-256 mismatch (expected {}, got {actual})",
             expected_hex.trim()
         ));
     }
-    Ok(())
-}
-
-fn inspect_recovery_content_file(
-    path: &Path,
-    expected_sha256: Option<&str>,
-) -> Result<InspectedRecoveryHeader, String> {
-    if let Some(expected) = expected_sha256 {
-        verify_recovery_file_sha256(path, expected)?;
-    }
-    let project = crate::app::read_nflash_project_file(path)?;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| parse_recovery_nflash_stem(s).0)
-        .unwrap_or("Untitled");
-    Ok(InspectedRecoveryHeader {
-        fallback_name: fallback_doc_name(&project, stem),
-        is_pure_standalone_wrapper: project_is_pure_standalone_script_wrapper(&project),
-    })
-}
-
-fn load_recovery_candidate_project(cand: &RecoveryCandidate) -> Result<Project, String> {
-    if let Some(expected) = cand.expected_sha256.as_deref() {
-        verify_recovery_file_sha256(&cand.content_path, expected)?;
-    }
-    crate::app::read_nflash_project_file(&cand.content_path)
+    let project = Project::from_nflash_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok((project, actual))
 }
 
 fn atomic_write(tmp: &Path, dst: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -3493,6 +3437,71 @@ mod tests {
     }
 
     #[test]
+    fn recovery_checks_the_file_budget_before_verifying_a_sidecar_digest() {
+        let dir = TempDir::new("recovery-size-limit");
+        let path = dir.path().join("large.g1.nflash");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(neoflash_core::MAX_PROJECT_JSON_BYTES as u64 + 1)
+            .unwrap();
+        let sidecar = RecoverySidecar {
+            content_file: Some("large.g1.nflash".into()),
+            sha256: Some("0".repeat(64)),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join("large.json"),
+            serde_json::to_vec(&sidecar).unwrap(),
+        )
+        .unwrap();
+
+        let mut recovery = RecoveryManager::default();
+        recovery.set_dir(Some(dir.path().to_owned()));
+        let warnings = recovery.scan_on_launch();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("128 MiB"), "{warnings:?}");
+        assert!(!recovery.has_prompt());
+    }
+
+    #[test]
+    fn recovery_rejects_replaced_snapshots_with_implicit_sidecar_paths() {
+        let dir = TempDir::new("recovery-implicit-path");
+        let mut recovery = RecoveryManager::default();
+        recovery.set_dir(Some(dir.path().to_owned()));
+        let original = Project::blank().to_nflash_bytes().unwrap();
+        let replacement = Project::demo().to_nflash_bytes().unwrap();
+        let digest = neoflash_core::sha256::Sha256::digest_hex(&original);
+        let sidecar = RecoverySidecar {
+            sha256: Some(format!(" {} ", digest.to_uppercase())),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join("doc.json"),
+            serde_json::to_vec(&sidecar).unwrap(),
+        )
+        .unwrap();
+        for name in ["doc.nflash", "doc.g1.nflash"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &original).unwrap();
+            assert!(recovery.scan_on_launch().is_empty());
+            let candidate = recovery.current_prompt().unwrap();
+            assert_eq!(candidate.content_path, path);
+            std::fs::write(&path, &replacement).unwrap();
+            let err = RecoveryManager::load_candidate_project(candidate).unwrap_err();
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
+
+            let warnings = recovery.scan_on_launch();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("SHA-256 mismatch"));
+            assert!(
+                !recovery.has_prompt(),
+                "failed digest was ignored for {name}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn t511_recovery_generational_fallback_and_on_demand_restore_preserve_disk_files_on_failure() {
         let rec_dir = TempDir::new("rec-generational-ed06-ed09");
         let ctx = egui::Context::default();
@@ -3543,8 +3552,13 @@ mod tests {
             "fallback generation must not inherit mismatched future sidecar timestamp"
         );
 
-        // Corrupt g1 AFTER scan_on_launch to verify on-demand load failure preserves disk files!
+        // Even a valid replacement cannot stand in for the unsigned fallback shown at launch.
         let saved_gen1_bytes = std::fs::read(&gen1_path).unwrap();
+        std::fs::write(&gen1_path, Project::blank().to_nflash_bytes().unwrap()).unwrap();
+        let err = RecoveryManager::load_candidate_project(&cand).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+
+        // A corrupt snapshot must also survive a failed restore on disk.
         std::fs::write(&gen1_path, b"{corrupt after launch").unwrap();
         relaunched.restore_recovery_prompt(&ctx);
         assert!(

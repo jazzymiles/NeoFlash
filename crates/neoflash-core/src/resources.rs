@@ -598,6 +598,77 @@ impl ResourceUnit {
         Ok(result)
     }
 
+    // Older projects store the external path or stream URL directly in the
+    // resource path. That path is part of the asset, even with no inline bytes.
+    fn video_reference(&self) -> Option<(VideoDeploymentMode, &str)> {
+        if let Some(source) = &self.video_source {
+            return Some((source.deployment, &source.source_url_or_path));
+        }
+        if !self.is_video() || !self.data_base64.is_empty() {
+            return None;
+        }
+        let mode = if self.path.contains("://") {
+            VideoDeploymentMode::Progressive
+        } else {
+            VideoDeploymentMode::External
+        };
+        Some((mode, &self.path))
+    }
+
+    /// Whether a cross-document import can reuse this asset without changing
+    /// the media it plays or the export settings of either document.
+    #[must_use]
+    pub fn same_asset(&self, other: &Self) -> bool {
+        self.media_type == other.media_type
+            && self.audio_export == other.audio_export
+            && self.bitmap_export == other.bitmap_export
+            && self.video_reference() == other.video_reference()
+            && (!self.data_base64.is_empty() || self.is_video() || self.path == other.path)
+            && self.data_base64 == other.data_base64
+    }
+
+    /// Copy an asset under a fresh identity, reserving its lowercase logical
+    /// path in the destination. A renamed video must still play its original source.
+    #[must_use]
+    pub fn copy_for_import(
+        &self,
+        id: Id,
+        occupied_paths: &mut std::collections::HashSet<String>,
+    ) -> Self {
+        let mut copy = self.clone();
+        copy.id = id;
+        if occupied_paths.insert(self.path.to_lowercase()) {
+            return copy;
+        }
+        if copy.video_source.is_none()
+            && let Some((deployment, source)) = self.video_reference()
+        {
+            copy.video_source = Some(ResourceVideoSource {
+                deployment,
+                source_url_or_path: source.to_owned(),
+            });
+        }
+        let (stem, extension) = self
+            .path
+            .rfind('.')
+            .filter(|&dot| !self.path[dot..].contains('/'))
+            .map_or((self.path.as_str(), ""), |dot| self.path.split_at(dot));
+        let mut n = 2;
+        loop {
+            let mut path = format!("{stem}-{n}{extension}");
+            // A URL is a source, never a filename to edit. Keep the new
+            // library path portable even for a maximum-length original.
+            if self.path.contains("://") || path.len() > 1024 {
+                path = format!("asset-{n}");
+            }
+            if occupied_paths.insert(path.to_lowercase()) {
+                copy.path = path;
+                return copy;
+            }
+            n += 1;
+        }
+    }
+
     /// Audio resources (`audio/*`) can be attached to keyframes as timeline sounds.
     pub fn is_audio(&self) -> bool {
         self.media_type
@@ -752,6 +823,10 @@ impl ResourceUnit {
         {
             return Err(ResourceError("path must be a normalized relative path of at most 1024 UTF-8 bytes without query, fragment, control characters or traversal".into()));
         }
+        self.validate_media_type()
+    }
+
+    pub(crate) fn validate_media_type(&self) -> Result<(), ResourceError> {
         let token = |part: &str| {
             !part.is_empty()
                 && part

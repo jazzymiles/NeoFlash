@@ -194,6 +194,163 @@ fn temporary_path_guard_cleans_files_and_directories_on_early_return() {
 }
 
 #[test]
+fn assets_folder_extracts_large_media_and_preserves_each_video_source() {
+    use neoflash_core::{ResourceUnit, TimelineVideoSpan, VideoDeploymentMode};
+
+    let dir = temp();
+    let _cleanup = TemporaryPathGuard::new(dir.clone());
+    runtime(&dir);
+    let cfg = HtmlPublishConfig {
+        assets_folder: true,
+        ..HtmlPublishConfig::clean_publish_default()
+    };
+    let publish = |project: &Project| {
+        let prepared = prepare_with_config(
+            project,
+            &dir,
+            FontExportPolicy::Embed,
+            AudioExportPolicy::Original,
+            Some(&cfg),
+        )
+        .unwrap();
+        let package =
+            assemble_with_config(project, &prepared, &SizeLevel::Balanced, Some(&cfg), None)
+                .unwrap();
+        let files: std::collections::BTreeMap<_, _> = package.files.into_iter().collect();
+        let json = std::str::from_utf8(&files["bundle.js"])
+            .unwrap()
+            .strip_prefix("globalThis.NeoFlashBundle = ")
+            .unwrap()
+            .strip_suffix(";\n")
+            .unwrap();
+        let bundle: serde_json::Value = serde_json::from_str(json).unwrap();
+        let published: Project = serde_json::from_value(bundle["project"].clone()).unwrap();
+        published.validate_published_bundle().unwrap();
+        assert_eq!(
+            bundle["video_manifest"],
+            serde_json::to_value(published.video_manifest_entries()).unwrap()
+        );
+        (files, bundle, published)
+    };
+
+    let mut project = Project::blank();
+    project.set_large_bundle(true);
+    let clip = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+    let sound = vec![0x51; neoflash_core::MAX_RESOURCE_BYTES + 1];
+    project.resources.extend([
+        ResourceUnit::from_bytes("clip", "video/clip.mp4", "video/mp4", clip).unwrap(),
+        ResourceUnit::new_large("sound", "audio/long", "Audio/WAV", &sound).unwrap(),
+        ResourceUnit::from_bytes("chime", "audio/chime.mp3", "audio/mpeg", b"sound").unwrap(),
+        ResourceUnit::from_bytes("echo", "audio/echo.mp3", "audio/mpeg", b"sound").unwrap(),
+    ]);
+    project.symbols[0].timeline.layers[0].keyframes[0].video =
+        Some(TimelineVideoSpan::embedded("clip"));
+    project.upgrade_format_for_features();
+    assert_eq!(project.format_version, 9);
+    {
+        let (files, bundle, published) = publish(&project);
+        assert_eq!(published.format_version, 11);
+        let urls = &bundle["asset_urls"];
+        let path = urls["audio/long"].as_str().unwrap();
+        assert!(path.starts_with("assets/long-") && path.ends_with(".wav"));
+        assert_eq!(files[path], sound);
+        assert!(published.resource("sound").unwrap().data_base64.is_empty());
+        assert_eq!(urls["audio/chime.mp3"], urls["audio/echo.mp3"]);
+        assert_eq!(files[urls["audio/chime.mp3"].as_str().unwrap()], b"sound");
+        assert_eq!(
+            files
+                .keys()
+                .filter(|name| name.starts_with("assets/"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            project
+                .resource("sound")
+                .unwrap()
+                .decoded_bundle_slice()
+                .unwrap(),
+            sound
+        );
+    }
+
+    project.resources.retain(|r| r.is_video());
+    let stream = "https://cdn.example.com/clip.mp4";
+    let timeline = &mut project.symbols[0].timeline;
+    timeline.frame_count = 3;
+    let keys = &mut timeline.layers[0].keyframes;
+    for (frame, span) in [
+        (
+            1,
+            TimelineVideoSpan {
+                resource: "clip".into(),
+                deployment: VideoDeploymentMode::External,
+                ..Default::default()
+            },
+        ),
+        (2, TimelineVideoSpan::progressive("clip", stream)),
+    ] {
+        let mut key = keys[0].clone();
+        key.frame = frame;
+        key.video = Some(span);
+        keys.push(key);
+    }
+    project.upgrade_format_for_features();
+    let (files, bundle, published) = publish(&project);
+    let entries = published.video_manifest_entries();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0].source.url_or_path,
+        bundle["asset_urls"]["video/clip.mp4"]
+    );
+    assert_eq!(files[&entries[0].source.url_or_path], clip);
+    assert_eq!(entries[1].source.url_or_path, "assets/video/clip.mp4");
+    assert_eq!(files["assets/video/clip.mp4"], clip);
+    assert!(entries[2].requires_network_cors && !entries[2].requires_external_file);
+    assert_eq!(entries[2].source.url_or_path, stream);
+}
+
+#[test]
+fn large_bundle_font_survives_css_extraction() {
+    let dir = temp();
+    let _cleanup = TemporaryPathGuard::new(dir.clone());
+    runtime(&dir);
+    let mut project = Project::blank();
+    project.set_large_bundle(true);
+    let mut font = include_bytes!("../../neoflash-ui/assets/fonts/Inter-Regular.ttf").to_vec();
+    font.resize(neoflash_core::MAX_RESOURCE_BYTES + 1, 0);
+    project.resources.push(
+        neoflash_core::ResourceUnit::new_large("font", "fonts/Large.ttf", "font/ttf", &font)
+            .unwrap(),
+    );
+    let prepared = prepare(
+        &project,
+        &dir,
+        FontExportPolicy::Embed,
+        AudioExportPolicy::Original,
+    )
+    .unwrap();
+    assert!(
+        prepared
+            .published
+            .resource("font")
+            .unwrap()
+            .data_base64
+            .is_empty()
+    );
+    let encoded = prepared
+        .fonts
+        .css_rules
+        .split_once("data:font/ttf;base64,")
+        .unwrap()
+        .1
+        .split_once("')")
+        .unwrap()
+        .0;
+    assert_eq!(STANDARD.decode(encoded).unwrap(), font);
+}
+
+#[test]
 fn empty_external_video_still_rejects_generated_package_path_collision() {
     let dir = temp();
     let runtime_dir = dir.join("runtime");

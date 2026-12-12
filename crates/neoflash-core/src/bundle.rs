@@ -21,9 +21,9 @@ use crate::sha256::Sha256;
 use crate::{
     Id, MAX_BUNDLE_RESOURCE_BYTES, MAX_BUNDLE_RESOURCE_TOTAL_BYTES, MAX_BUNDLE_RESOURCES,
     MAX_NFLASH_BUNDLE_BYTES, MAX_PROJECT_JSON_BYTES, Project, ProjectError, ResourcePayload,
-    ResourceUnit,
 };
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 /// 8-byte magic header identifying a binary `.nflash` bundle (`b"NFLASHB1"`).
 pub const NFLASH_BUNDLE_MAGIC: &[u8; 8] = b"NFLASHB1";
@@ -69,6 +69,31 @@ pub fn has_nflash_bundle_prefix(bytes: &[u8]) -> bool {
         && NFLASH_BUNDLE_MAGIC.starts_with(bytes)
 }
 
+/// Errors while taking a bounded snapshot, before decoding or project validation.
+#[derive(Debug, thiserror::Error)]
+pub enum NflashReadError {
+    #[error("failed reading project: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("truncated or unsupported NFLASHB1 bundle header")]
+    TruncatedBundleHeader,
+    #[error("{}", if *max_bytes == MAX_NFLASH_BUNDLE_BYTES {
+        "bundle exceeds the 640 MiB container limit"
+    } else {
+        "document exceeds the 128 MiB encoded JSON limit"
+    })]
+    LimitExceeded { max_bytes: usize },
+}
+
+fn input_budget(header: &[u8]) -> Result<usize, NflashReadError> {
+    if is_nflash_bundle_bytes(header) {
+        Ok(MAX_NFLASH_BUNDLE_BYTES)
+    } else if has_nflash_bundle_prefix(header) {
+        Err(NflashReadError::TruncatedBundleHeader)
+    } else {
+        Ok(MAX_PROJECT_JSON_BYTES)
+    }
+}
+
 /// Determine the maximum allowed byte budget for a `.nflash` input stream from its initial header
 /// bytes (`<= 8` bytes is sufficient, `IO-02`).
 ///
@@ -77,15 +102,35 @@ pub fn has_nflash_bundle_prefix(bytes: &[u8]) -> bool {
 ///   `NFLASH` / `NFLASHB*` binary prefix.
 /// - Returns `Ok(MAX_PROJECT_JSON_BYTES)` (`128 MiB`) otherwise (plain UTF-8 JSON `.nflash`).
 pub fn peek_nflash_file_budget(header: &[u8]) -> Result<usize, ProjectError> {
-    if is_nflash_bundle_bytes(header) {
-        return Ok(MAX_NFLASH_BUNDLE_BYTES);
+    input_budget(header).map_err(|e| ProjectError::Invalid(e.to_string()))
+}
+
+/// Read exactly one bounded snapshot. File length is only a hint: a growing file or a
+/// stream without metadata must obey the same limit. Classification and content always
+/// come from the same reader. Use [`Project::from_nflash_bytes`] to validate the result.
+pub fn read_nflash_bytes(
+    mut reader: impl Read,
+    declared_len: Option<u64>,
+) -> Result<Vec<u8>, NflashReadError> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(NFLASH_BUNDLE_MAGIC.len() as u64)
+        .read_to_end(&mut bytes)?;
+    let max_bytes = input_budget(&bytes)?;
+    if let Some(len) = declared_len {
+        if len > max_bytes as u64 {
+            return Err(NflashReadError::LimitExceeded { max_bytes });
+        }
+        bytes.reserve_exact((len as usize).saturating_sub(bytes.len()));
     }
-    if has_nflash_bundle_prefix(header) {
-        return Err(ProjectError::Invalid(
-            "truncated or unsupported NFLASHB1 bundle header".into(),
-        ));
+    reader
+        .take((max_bytes - bytes.len() + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(NflashReadError::LimitExceeded { max_bytes });
     }
-    Ok(MAX_PROJECT_JSON_BYTES)
+    Ok(bytes)
 }
 
 impl Project {
@@ -97,12 +142,11 @@ impl Project {
     /// [`Project::validate`] (honoring `is_large_bundle()`) and emits a self-contained `NFLASHB1`
     /// binary bundle.
     pub fn to_nflash_bytes(&self) -> Result<Vec<u8>, ProjectError> {
-        if !self.is_large_bundle() && crate::validation::validate_inline_only(self).is_empty() {
-            match self.to_json() {
-                Ok(json) => return Ok(json.into_bytes()),
-                Err(ProjectError::Invalid(msg)) if msg.contains("128 MiB encoded JSON limit") => {}
-                Err(err) => return Err(err),
-            }
+        self.validate()?;
+        if !self.is_large_bundle()
+            && let Some(json) = self.validated_inline_json()?
+        {
+            return Ok(json.into_bytes());
         }
         self.encode_nflash_bundle()
     }
@@ -110,18 +154,14 @@ impl Project {
     /// Parse and validate `.nflash` file bytes from either plain UTF-8 JSON or an `NFLASHB1`
     /// binary container.
     pub fn from_nflash_bytes(bytes: &[u8]) -> Result<Self, ProjectError> {
+        let max_bytes = peek_nflash_file_budget(bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(ProjectError::Invalid(
+                NflashReadError::LimitExceeded { max_bytes }.to_string(),
+            ));
+        }
         if is_nflash_bundle_bytes(bytes) {
             return decode_nflash_bundle(bytes);
-        }
-        if has_nflash_bundle_prefix(bytes) {
-            return Err(ProjectError::Invalid(
-                "truncated or unsupported NFLASHB1 bundle header".into(),
-            ));
-        }
-        if bytes.len() > MAX_PROJECT_JSON_BYTES {
-            return Err(ProjectError::Invalid(
-                "document exceeds the 128 MiB encoded JSON limit".into(),
-            ));
         }
         let raw = std::str::from_utf8(bytes)
             .map_err(|e| ProjectError::Invalid(format!("invalid UTF-8 in project JSON: {e}")))?;
@@ -131,121 +171,48 @@ impl Project {
     /// Parse and validate `.nflash` bytes from any [`std::io::Read`] stream (zero `std::fs`)
     /// while enforcing [`peek_nflash_file_budget`] (`640 MiB` for `NFLASHB1`, `128 MiB` for JSON)
     /// before allocating or decoding (`IO-02`).
-    pub fn from_nflash_reader<R: std::io::Read>(mut reader: R) -> Result<Self, ProjectError> {
-        use std::io::Read as _;
-        let mut prefix = [0u8; 8];
-        let mut prefix_len = 0usize;
-        while prefix_len < prefix.len() {
-            match reader.read(&mut prefix[prefix_len..]) {
-                Ok(0) => break,
-                Ok(n) => prefix_len += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(ProjectError::Invalid(format!(
-                        "failed reading project: {e}"
-                    )));
-                }
-            }
-        }
-        let budget = peek_nflash_file_budget(&prefix[..prefix_len])?;
-        let mut bytes = Vec::with_capacity(prefix_len.max(4096));
-        bytes.extend_from_slice(&prefix[..prefix_len]);
-        let max_tail = budget.saturating_sub(prefix_len).saturating_add(1);
-        reader
-            .take(max_tail as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| ProjectError::Invalid(format!("failed reading project: {e}")))?;
-        if bytes.len() > budget {
-            let msg = if budget == MAX_NFLASH_BUNDLE_BYTES {
-                "bundle exceeds the 640 MiB container limit"
-            } else {
-                "document exceeds the 128 MiB encoded JSON limit"
-            };
-            return Err(ProjectError::Invalid(msg.into()));
-        }
+    pub fn from_nflash_reader<R: Read>(reader: R) -> Result<Self, ProjectError> {
+        let bytes =
+            read_nflash_bytes(reader, None).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         Self::from_nflash_bytes(&bytes)
     }
 
+    /// The caller validates the project and its resource limits before choosing the container.
     fn encode_nflash_bundle(&self) -> Result<Vec<u8>, ProjectError> {
-        self.validate()?;
-
-        let total_blob_bytes = self
-            .resources
-            .iter()
-            .try_fold(0usize, |acc, res| acc.checked_add(res.byte_len()))
-            .ok_or_else(|| {
-                ProjectError::Invalid("bundle resource byte length overflowed".into())
-            })?;
-        if total_blob_bytes > MAX_BUNDLE_RESOURCE_TOTAL_BYTES {
-            return Err(ProjectError::Invalid(
-                "decoded resources exceed the 512 MiB total budget".into(),
-            ));
-        }
-
-        let stripped_resources: Vec<ResourceUnit> = self
-            .resources
-            .iter()
-            .map(|res| ResourceUnit {
-                id: res.id.clone(),
-                path: res.path.clone(),
-                media_type: res.media_type.clone(),
-                data_base64: ResourcePayload::empty(),
-                audio_export: res.audio_export,
-                bitmap_export: res.bitmap_export,
-                video_source: res.video_source.clone(),
-            })
-            .collect();
-
-        let skeleton = Project {
-            format_version: self.format_version,
-            name: self.name.clone(),
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-            background: self.background,
-            root: self.root.clone(),
-            symbols: self.symbols.clone(),
-            library_folders: self.library_folders.clone(),
-            sources: self.sources.clone(),
-            resources: stripped_resources,
-            document_class: self.document_class.clone(),
-            scenes: self.scenes.clone(),
-            script_language: self.script_language,
-            also_compile_compatible_scripts: self.also_compile_compatible_scripts,
+        let skeleton_json = {
+            // ResourcePayload clones only an Arc. Drop the skeleton before hashing the media.
+            let mut skeleton = self.clone();
+            for resource in &mut skeleton.resources {
+                resource.data_base64 = ResourcePayload::empty();
+            }
+            serde_json::to_vec(&skeleton)?
         };
-
-        let skeleton_json = serde_json::to_vec(&skeleton)?;
         if skeleton_json.len() > MAX_PROJECT_JSON_BYTES {
             return Err(ProjectError::Invalid(
                 "bundle project skeleton exceeds the 128 MiB JSON limit".into(),
             ));
         }
 
-        let mut raw_blobs = Vec::with_capacity(total_blob_bytes);
+        // Hash borrowed media in manifest order. Copy it only once, into the final container.
+        let mut blobs = Vec::with_capacity(self.resources.len());
         let mut entries = Vec::with_capacity(self.resources.len());
+        let mut offset = 0usize;
         for res in &self.resources {
-            let start = raw_blobs.len();
             let raw = res
                 .decoded_bundle_slice()
                 .map_err(|e| ProjectError::Invalid(format!("invalid resource base64: {e}")))?;
-            raw_blobs.extend_from_slice(raw);
-            let end = raw_blobs.len();
-            let len = end - start;
-            if len > MAX_BUNDLE_RESOURCE_BYTES {
-                return Err(ProjectError::Invalid(format!(
-                    "bundle resource '{}' exceeds 128 MiB",
-                    res.id
-                )));
-            }
-            let sha256 = Sha256::digest_hex(&raw_blobs[start..end]);
             entries.push(NflashBundleEntry {
                 id: res.id.clone(),
                 path: res.path.clone(),
                 media_type: res.media_type.clone(),
-                offset: start as u64,
-                len: len as u64,
-                sha256,
+                offset: offset as u64,
+                len: raw.len() as u64,
+                sha256: Sha256::digest_hex(raw),
             });
+            offset = offset.checked_add(raw.len()).ok_or_else(|| {
+                ProjectError::Invalid("bundle resource byte length overflowed".into())
+            })?;
+            blobs.push(raw);
         }
 
         let manifest = NflashBundleManifest {
@@ -262,7 +229,7 @@ impl Project {
         let total_len = NFLASH_BUNDLE_HEADER_BYTES
             .checked_add(skeleton_json.len())
             .and_then(|n| n.checked_add(manifest_bytes.len()))
-            .and_then(|n| n.checked_add(raw_blobs.len()))
+            .and_then(|n| n.checked_add(offset))
             .ok_or_else(|| ProjectError::Invalid("bundle container size overflowed".into()))?;
         if total_len > MAX_NFLASH_BUNDLE_BYTES {
             return Err(ProjectError::Invalid(
@@ -277,17 +244,14 @@ impl Project {
         out.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(&skeleton_json);
         out.extend_from_slice(&manifest_bytes);
-        out.extend_from_slice(&raw_blobs);
+        for blob in blobs {
+            out.extend_from_slice(blob);
+        }
         Ok(out)
     }
 }
 
 fn decode_nflash_bundle(bytes: &[u8]) -> Result<Project, ProjectError> {
-    if bytes.len() > MAX_NFLASH_BUNDLE_BYTES {
-        return Err(ProjectError::Invalid(
-            "bundle exceeds the 640 MiB container limit".into(),
-        ));
-    }
     if bytes.len() < NFLASH_BUNDLE_HEADER_BYTES {
         return Err(ProjectError::Invalid(
             "truncated NFLASHB1 bundle header".into(),
@@ -412,7 +376,6 @@ fn decode_nflash_bundle(bytes: &[u8]) -> Result<Project, ProjectError> {
         ProjectError::Invalid(format!("invalid UTF-8 in NFLASHB1 project JSON: {e}"))
     })?;
     let mut project: Project = serde_json::from_str(project_json_str)?;
-    crate::validation::apply_legacy_format_upgrades(&mut project);
 
     if project.resources.len() != manifest.resources.len() {
         return Err(ProjectError::Invalid(format!(
@@ -440,6 +403,8 @@ fn decode_nflash_bundle(bytes: &[u8]) -> Result<Project, ProjectError> {
         res.data_base64 = ResourcePayload::from_bytes(&blob_section[start..end]);
     }
 
+    // Empty skeleton payloads are not evidence of externally deployed video.
+    crate::validation::apply_legacy_format_upgrades(&mut project);
     project.validate()?;
     Ok(project)
 }
@@ -447,6 +412,7 @@ fn decode_nflash_bundle(bytes: &[u8]) -> Result<Project, ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ResourceUnit;
 
     #[test]
     fn ordinary_project_emits_plain_utf8_json_and_large_bundle_round_trips_with_sha256() {
@@ -476,6 +442,17 @@ mod tests {
             )
             .unwrap(),
         );
+        // A stripped video in the skeleton must not cause a spurious format-11 upgrade.
+        large.resources.push(
+            ResourceUnit::from_bytes(
+                "embedded",
+                "movie.mp4",
+                "video/mp4",
+                b"embedded video bytes",
+            )
+            .unwrap(),
+        );
+        assert_eq!(large.format_version, 3);
         large.validate().expect("large_bundle validates");
 
         let bundled = large.to_nflash_bytes().expect("encode NFLASHB1");

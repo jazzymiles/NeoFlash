@@ -12,7 +12,7 @@ use neoflash_core::{DecodedImage, ResolvedVideoPlacement, VideoSyncMode};
 use super::ffprobe_ffmpeg::{decode_ffmpeg_pam_window, parse_ffprobe_rate};
 use super::*;
 
-pub(super) fn read_bounded_video_file_with_limit(
+pub(crate) fn read_bounded_video_file_with_limit(
     path: &Path,
     label: &str,
     limit: usize,

@@ -123,11 +123,43 @@ fn t511_io02_peek_budget_and_streaming_reader() {
     let from_json = Project::from_nflash_reader(Cursor::new(json.as_bytes())).unwrap();
     assert_eq!(from_json.name, project.name);
 
+    let mut project = project;
+    project.set_large_bundle(true);
     let bundle = project.to_nflash_bytes().unwrap();
-    let from_bundle = Project::from_nflash_reader(Cursor::new(&bundle)).unwrap();
-    assert_eq!(from_bundle.name, project.name);
-
+    assert!(is_nflash_bundle_bytes(&bundle));
+    assert_eq!(
+        Project::from_nflash_reader(Cursor::new(&bundle)).unwrap(),
+        project
+    );
     assert!(Project::from_nflash_reader(Cursor::new(b"NFLASHB")).is_err());
+
+    // Partial reads and Interrupted can occur in the middle of the magic header.
+    struct Fragmented<'a>(&'a [u8], bool);
+    impl std::io::Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let len = buf.len().min(3);
+            self.0.read(&mut buf[..len])
+        }
+    }
+    assert_eq!(
+        read_nflash_bytes(Fragmented(&bundle, false), Some(2)).unwrap(),
+        bundle
+    );
+    for (bytes, limit) in [
+        (json.as_bytes(), MAX_PROJECT_JSON_BYTES),
+        (&bundle[..], MAX_NFLASH_BUNDLE_BYTES),
+    ] {
+        let mut reader = Cursor::new(bytes);
+        assert!(
+            matches!(read_nflash_bytes(&mut reader, Some(limit as u64 + 1)),
+            Err(NflashReadError::LimitExceeded { max_bytes }) if max_bytes == limit)
+        );
+        assert_eq!(reader.position(), NFLASH_BUNDLE_MAGIC.len() as u64);
+    }
 }
 
 #[test]
@@ -279,6 +311,15 @@ fn t511_ed02_video_resource_source_survives_last_span_removal_and_bundle_roundtr
     project.upgrade_format_for_features();
     project.validate().unwrap();
 
+    project.resources[0].media_type = "video/".into();
+    assert!(
+        project
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("media_type")
+    );
+    project.resources[0].media_type = "video/mp4".into();
     project.symbols[0].timeline.layers[0].keyframes[0].video = None;
     project.validate().unwrap();
 
@@ -1268,6 +1309,101 @@ fn t511_ed45_shared_library_sync_respects_donor_url_and_always_update() {
             .is_empty(),
         "always_update=false symbol must not auto-sync on open"
     );
+
+    // Both films have an empty payload. The donor's ID is already a source
+    // ID here and its library path collides after Unicode case conversion.
+    let id = "ф".repeat(128);
+    let donor_url = "https://example.org/donor.mp4";
+    let local_url = "https://example.org/local.mp4";
+    donor_right.resources.push(
+        ResourceUnit::new_video_source(
+            &id,
+            "media/Épisode.mp4",
+            "video/mp4",
+            VideoDeploymentMode::Progressive,
+            donor_url,
+        )
+        .unwrap(),
+    );
+    donor_right.symbol_mut("d-btn").unwrap().timeline.layers[0].keyframes[0].video =
+        Some(TimelineVideoSpan {
+            resource: id.clone(),
+            deployment: VideoDeploymentMode::Progressive,
+            ..Default::default()
+        });
+    recipient.sources.push(SourceUnit {
+        id: id.clone(),
+        path: "script.js".into(),
+        language: ScriptLanguage::JavaScript,
+        source: String::new(),
+    });
+    recipient.resources.push(
+        ResourceUnit::new_video_source(
+            "local",
+            "media/épisode.mp4",
+            "video/mp4",
+            VideoDeploymentMode::Progressive,
+            local_url,
+        )
+        .unwrap(),
+    );
+    // Older files use the path itself as the URL. A collision must only
+    // rename the logical library entry, never the case-sensitive URL.
+    let legacy_url = "https://example.org/Film.mp4";
+    let mut legacy = ResourceUnit::from_bytes("legacy", "film.mp4", "video/mp4", &[]).unwrap();
+    legacy.path = legacy_url.into();
+    donor_right.resources.push(legacy.clone());
+    legacy.id = "local-legacy".into();
+    legacy.path = legacy_url.to_lowercase();
+    recipient.resources.push(legacy);
+    let mut layer = make_layer("legacy-film", "Film");
+    layer.keyframes[0].video = Some(TimelineVideoSpan {
+        resource: "legacy".into(),
+        deployment: VideoDeploymentMode::Progressive,
+        ..Default::default()
+    });
+    donor_right
+        .symbol_mut("d-btn")
+        .unwrap()
+        .timeline
+        .layers
+        .push(layer);
+    donor_right.upgrade_format_for_features();
+    donor_right.validate().unwrap();
+    recipient.upgrade_format_for_features();
+    recipient.validate().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            recipient.sync_shared_library_for_open(&donor_right, Some("libs/shared.swf")),
+            1
+        );
+        recipient.validate().unwrap();
+        let span = recipient.symbol("r-auto").unwrap().timeline.layers[0].keyframes[0]
+            .video
+            .as_ref()
+            .unwrap();
+        assert_ne!(span.resource, id);
+        assert_eq!(
+            resolve_video_source(&recipient, span).unwrap().url_or_path,
+            donor_url
+        );
+        assert_eq!(
+            resolve_video_resource_source(&recipient, "local")
+                .unwrap()
+                .url_or_path,
+            local_url
+        );
+        assert_eq!(
+            resolve_video_resource_source(&recipient, "legacy")
+                .unwrap()
+                .url_or_path,
+            legacy_url
+        );
+        assert_eq!(
+            recipient.resources.iter().filter(|r| r.is_video()).count(),
+            4
+        );
+    }
 }
 
 #[test]

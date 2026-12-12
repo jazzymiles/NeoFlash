@@ -106,8 +106,8 @@ pub use avi::{
 };
 pub use bundle::{
     NFLASH_BUNDLE_HEADER_BYTES, NFLASH_BUNDLE_MAGIC, NFLASH_BUNDLE_VERSION, NflashBundleEntry,
-    NflashBundleManifest, has_nflash_bundle_prefix, is_nflash_bundle_bytes,
-    peek_nflash_file_budget,
+    NflashBundleManifest, NflashReadError, has_nflash_bundle_prefix, is_nflash_bundle_bytes,
+    peek_nflash_file_budget, read_nflash_bytes,
 };
 pub use clipboard::{
     CLIPBOARD_PREFIX, ClipboardError, ClipboardPayload, MAX_CLIPBOARD_BYTES, PasteResult,

@@ -6,15 +6,24 @@ Status: accepted for the first resource/loading increment, 2026-10-27.
 
 A project stores resource files as `ResourceUnit { id, path, media_type, data_base64 }`. Paths are canonical relative logical names, independent of the author's filesystem. The serialized document contains bytes rather than machine paths or implicit adjacent folders. Names are unique without case distinctions; identifiers share the document entity namespace. MIME metadata is a bounded type/subtype token. Standard base64 is checked strictly, including padding and trailing bits.
 
-Documents containing resources use format version 3. Versions 1 and 2 remain readable, and projects without resources need no migration. The version boundary makes older editors refuse the new document instead of silently discarding its files. Limits are 1,024 resources, 16 MiB decoded per resource, 64 MiB decoded in total and 128 MiB serialized document size, checked on save and load.
+Resources require document version 3 or later. A project with no resources can retain version 1 or 2 when its other features permit. Container choice is independent of the document version.
 
-Resource data uses immutable shared `Arc<str>` backing in native snapshots. Ordinary Undo and saved-state comparison share the bytes. The editor compares its current model to a saved model snapshot instead of serializing every resource on every dirty-state query. Resource imports validate a complete candidate before applying one history transaction. Metadata edits and removal use the same document history; original files are never modified.
+| Limit | Inline JSON | Large bundle |
+| --- | ---: | ---: |
+| Resources | 1,024 | 4,096 |
+| Decoded size per resource | 16 MiB | 128 MiB |
+| Total decoded size | 64 MiB | 512 MiB |
+| File size | 128 MiB | 640 MiB |
+
+Large bundles use the `NFLASHB1` container with JSON metadata, a manifest and raw media. An ordinary project that exceeds the JSON size limit after compact serialization can use the same container while retaining its inline resource limits. Only opting in to large bundles raises the resource limits.
+
+Resource payloads use immutable shared `Arc<[u8]>` storage in memory. JSON serialization writes canonical base64. Binary serialization hashes borrowed bytes and copies them directly into the output buffer. Undo reuses unchanged payloads by ID even when resources move. The editor compares model snapshots to detect edits and validates imported resources before applying one history transaction.
 
 ## Library and clipboard
 
 The Library contains Resource files alongside Symbols. Authors import one or several local files, edit the logical project path/content type, or remove a file. File reads are bounded before model insertion. Import does not place an image on Stage or add a second graphics renderer; resources are available to scripts and form the storage foundation for later image/audio/video authoring.
 
-Clipboard capture conservatively includes all resources because a script can compute a URL at runtime. Exact matching path spelling/type/bytes reuse a destination resource; case-only path collisions and conflicting content is rejected before changing the destination. Resource identities remap with other document identities. The existing 8 MiB clipboard transfer cap remains explicit: oversized payloads fail rather than dropping bytes. No local file handles or filesystem reads occur while parsing clipboard data.
+Cross-document reuse checks the media type, payload, export settings and video source. A legacy video can store its external path or stream URL in the resource path. If a Library import needs to rename that path, it preserves the original reference in the video metadata. Clipboard transfer rejects conflicting same-path resources before changing the destination. The serialized clipboard limit is 8 MiB.
 
 ## Browser service
 

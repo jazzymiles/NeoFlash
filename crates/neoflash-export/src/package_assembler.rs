@@ -1,6 +1,8 @@
 //! HTML5 package preparation, media staging, bundle assembly, module rendering, and HTML shell generation.
 
 use super::*;
+use neoflash_core::{ResourceUnit, ResourceVideoSource, VideoDeploymentMode};
+use std::collections::{BTreeMap, HashMap};
 
 /// The compiled project and runtime files every size level starts from.
 pub(crate) struct Prepared {
@@ -10,7 +12,6 @@ pub(crate) struct Prepared {
     pub(crate) scenes: Vec<SceneRange>,
     pub(crate) fonts: FontBundle,
     pub(crate) external_videos: Vec<neoflash_core::ExternalVideoAsset>,
-    pub(crate) video_manifest: Vec<neoflash_core::VideoManifestEntry>,
     pub(crate) sequence_pack_atlas: bool,
     pub(crate) resource_aliases: std::collections::BTreeMap<String, String>,
     pub(crate) warnings: Vec<String>,
@@ -235,7 +236,6 @@ pub(crate) fn prepare_with_config(
         sequence_pack_atlas = pack_atlas;
         seq_warnings = warnings;
     }
-    let video_manifest = neoflash_core::video_manifest_entries(&published);
     let external_videos = neoflash_core::try_strip_non_embedded_video_bytes(&mut published)
         .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
     let fonts = apply_font_policy(&mut published, font_policy);
@@ -281,7 +281,6 @@ pub(crate) fn prepare_with_config(
         scenes,
         fonts,
         external_videos,
-        video_manifest,
         sequence_pack_atlas,
         resource_aliases,
         warnings,
@@ -296,6 +295,19 @@ pub(crate) fn transcode_avi_resources_for_html5(
 ) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
     let mut warnings = Vec::new();
     let ffmpeg = video::detect_ffmpeg();
+    let (resource_limit, total_limit) = if project.is_large_bundle() {
+        (
+            neoflash_core::MAX_BUNDLE_RESOURCE_BYTES,
+            neoflash_core::MAX_BUNDLE_RESOURCE_TOTAL_BYTES,
+        )
+    } else {
+        (
+            neoflash_core::MAX_RESOURCE_BYTES,
+            neoflash_core::MAX_RESOURCE_TOTAL_BYTES,
+        )
+    };
+    let mut available =
+        total_limit.saturating_sub(project.resources.iter().map(ResourceUnit::byte_len).sum());
     let mut path_renames: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     let mut used_paths_lower: std::collections::HashSet<String> = project
@@ -308,15 +320,15 @@ pub(crate) fn transcode_avi_resources_for_html5(
             || resource.media_type.eq_ignore_ascii_case("video/avi");
         let is_flv_mime = resource.media_type.eq_ignore_ascii_case("video/x-flv")
             || resource.media_type.eq_ignore_ascii_case("video/flv");
-        let Ok(raw_bytes) = resource.decoded_bytes() else {
+        let Ok(raw_bytes) = resource.decoded_bundle_slice() else {
             continue;
         };
         if raw_bytes.is_empty() {
             continue;
         }
-        let is_avi = is_avi_mime || neoflash_core::is_avi_bytes(&raw_bytes);
+        let is_avi = is_avi_mime || neoflash_core::is_avi_bytes(raw_bytes);
         let is_flv =
-            !is_avi && (is_flv_mime || neoflash_core::timeline_video::is_flv_bytes(&raw_bytes));
+            !is_avi && (is_flv_mime || neoflash_core::timeline_video::is_flv_bytes(raw_bytes));
         if !is_avi && !is_flv {
             continue;
         }
@@ -334,8 +346,7 @@ pub(crate) fn transcode_avi_resources_for_html5(
             }
             continue;
         };
-        let use_webm_alpha =
-            is_flv && neoflash_core::timeline_video::flv_has_vp6a_alpha(&raw_bytes);
+        let use_webm_alpha = is_flv && neoflash_core::timeline_video::flv_has_vp6a_alpha(raw_bytes);
         static AVI_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -346,9 +357,14 @@ pub(crate) fn transcode_avi_resources_for_html5(
             "neoflash-avi-transcode-{}-{nonce}-{seq}",
             std::process::id()
         ));
-        if std::fs::create_dir_all(&temp_dir).is_err() {
+        if let Err(error) = fs::create_dir(&temp_dir) {
+            warnings.push(format!(
+                "Could not stage video '{}' for transcoding: {error}. Preserving original container.",
+                resource.path
+            ));
             continue;
         }
+        let _cleanup = TemporaryPathGuard::new(temp_dir.clone());
         let in_path = temp_dir.join(if is_flv { "input.flv" } else { "input.avi" });
         let (target_ext, target_mime) = if use_webm_alpha {
             ("webm", "video/webm")
@@ -356,14 +372,15 @@ pub(crate) fn transcode_avi_resources_for_html5(
             ("mp4", "video/mp4")
         };
         let out_path = temp_dir.join(format!("output.{target_ext}"));
-        let transcoded = std::fs::write(&in_path, &raw_bytes).ok().and_then(|()| {
+        let output_limit = resource_limit.min(available + raw_bytes.len());
+        let transcoded = fs::write(&in_path, raw_bytes).ok().and_then(|()| {
             let mut cmd = std::process::Command::new(ffmpeg_bin);
             video::configure_media_subprocess_command(&mut cmd, ffmpeg_bin);
             cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
             if is_flv {
                 cmd.args(["-f", "flv"]);
             }
-            cmd.args(["-i", in_path.to_str()?]);
+            cmd.arg("-i").arg(&in_path);
             if use_webm_alpha {
                 cmd.args([
                     "-c:v",
@@ -399,18 +416,18 @@ pub(crate) fn transcode_avi_resources_for_html5(
                     "128k",
                 ]);
             }
-            let status = cmd.arg(out_path.to_str()?).status().ok()?;
+            let status = cmd.arg(&out_path).status().ok()?;
             if status.success() {
-                std::fs::read(&out_path).ok()
+                video::read_bounded_video_file_with_limit(&out_path, &resource.path, output_limit)
+                    .ok()
             } else {
                 None
             }
         });
-        let _ = std::fs::remove_dir_all(&temp_dir);
         if let Some(out_bytes) = transcoded
             && !out_bytes.is_empty()
-            && out_bytes.len() <= neoflash_core::MAX_RESOURCE_BYTES
         {
+            available = available + raw_bytes.len() - out_bytes.len();
             let old_path = resource.path.clone();
             used_paths_lower.remove(&old_path.to_ascii_lowercase());
             let stem = old_path
@@ -460,6 +477,164 @@ pub(crate) fn transcode_avi_resources_for_html5(
         }
     }
     (warnings, path_renames)
+}
+
+fn validate_video_path(path: &str) -> Result<(), ExportError> {
+    neoflash_core::validate_external_video_path(path).map_err(ExportError::Options)?;
+    if reserved_publish_path(path) {
+        return Err(ExportError::Options(format!(
+            "external video path '{path}' collides with a generated package file"
+        )));
+    }
+    Ok(())
+}
+
+fn media_asset_name(
+    resource: &ResourceUnit,
+    digest: [u8; 32],
+    used: &mut BTreeSet<String>,
+) -> String {
+    let file = resource.path.rsplit('/').next().unwrap_or(&resource.id);
+    let (stem, extension) = file.rsplit_once('.').unwrap_or((file, ""));
+    let stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() { "media" } else { &stem };
+    let ext = if !extension.is_empty() && extension.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        extension.to_ascii_lowercase()
+    } else {
+        let mime = resource.media_type.to_ascii_lowercase();
+        if mime.contains("mpeg") || mime.contains("mp3") {
+            "mp3"
+        } else if mime.contains("wav") {
+            "wav"
+        } else if mime.contains("ogg") {
+            "ogg"
+        } else if mime.contains("webm") {
+            "webm"
+        } else if mime.contains("flv") {
+            "flv"
+        } else if mime.contains("avi") || mime.contains("msvideo") {
+            "avi"
+        } else {
+            "mp4"
+        }
+        .to_owned()
+    };
+    let [a, b, c, d, ..] = digest;
+    let base = format!("assets/{stem}-{a:02x}{b:02x}{c:02x}{d:02x}");
+    let mut path = format!("{base}.{ext}");
+    let mut seq = 2;
+    while !used.insert(path.to_ascii_lowercase()) {
+        path = format!("{base}-{seq}.{ext}");
+        seq += 1;
+    }
+    path
+}
+
+/// Relocate explicit and inherited video sources before deriving the package manifest.
+/// A single Library item can supply embedded, external and progressive timeline spans.
+fn stage_media_assets(
+    original: &Project,
+    published: &mut Project,
+    external_paths: &mut [String],
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<BTreeMap<String, String>, ExportError> {
+    let mut relocated = HashMap::new();
+    for path in external_paths.iter_mut() {
+        validate_video_path(path)?;
+        if !path.to_ascii_lowercase().starts_with("assets/") {
+            let next = format!("assets/{path}");
+            relocated.insert(std::mem::replace(path, next.clone()), next);
+        }
+    }
+
+    let mut used: BTreeSet<_> = files
+        .iter()
+        .map(|(name, _)| name)
+        .chain(external_paths.iter())
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut by_digest = HashMap::new();
+    let mut asset_urls = BTreeMap::new();
+    let mut extracted = HashMap::new();
+    for resource in &mut published.resources {
+        let is_video = resource.is_video();
+        if !is_video && !resource.is_audio() {
+            continue;
+        }
+        let bytes = resource
+            .decoded_bundle_slice()
+            .map_err(|error| ExportError::InvalidProject(format!("{}: {error}", resource.path)))?;
+        if bytes.is_empty() {
+            if is_video {
+                let source = resource
+                    .video_source
+                    .as_ref()
+                    .map_or(&resource.path, |source| &source.source_url_or_path);
+                if let Some(path) = relocated.get(source) {
+                    resource.video_source = Some(ResourceVideoSource {
+                        deployment: VideoDeploymentMode::External,
+                        source_url_or_path: path.clone(),
+                    });
+                    asset_urls.insert(resource.path.clone(), path.clone());
+                }
+            }
+            continue;
+        }
+        let digest = sha256_bytes(bytes);
+        let path = by_digest.entry(digest).or_insert_with(|| {
+            let path = media_asset_name(resource, digest, &mut used);
+            files.push((path.clone(), bytes.to_vec()));
+            path
+        });
+        asset_urls.insert(resource.path.clone(), path.clone());
+        if is_video {
+            extracted.insert(resource.id.clone(), path.clone());
+            resource.video_source = Some(ResourceVideoSource {
+                deployment: VideoDeploymentMode::External,
+                source_url_or_path: path.clone(),
+            });
+        }
+        resource.data_base64 = neoflash_core::ResourcePayload::empty();
+    }
+
+    if !relocated.is_empty() || !extracted.is_empty() {
+        for span in published
+            .symbols
+            .iter_mut()
+            .flat_map(|symbol| &mut symbol.timeline.layers)
+            .flat_map(|layer| &mut layer.keyframes)
+            .filter_map(|key| key.video.as_mut())
+        {
+            let Some(source) = neoflash_core::resolve_video_source(original, span) else {
+                continue;
+            };
+            let next = match source.mode {
+                VideoDeploymentMode::Embedded => extracted.get(&span.resource),
+                VideoDeploymentMode::External => Some(
+                    relocated
+                        .get(&source.url_or_path)
+                        .unwrap_or(&source.url_or_path),
+                ),
+                VideoDeploymentMode::Progressive => None,
+            };
+            if let Some(path) = next {
+                span.deployment = VideoDeploymentMode::External;
+                span.external_path = Some(path.clone());
+                span.stream_url = None;
+            }
+        }
+        published.upgrade_format_for_features();
+    }
+    Ok(asset_urls)
 }
 
 pub(crate) fn assemble(
@@ -734,9 +909,6 @@ pub(crate) fn assemble_with_config_inner(
     };
 
     let mut effective_published = prepared.published.clone();
-    let mut effective_video_manifest = prepared.video_manifest.clone();
-    let mut asset_urls: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
     let mut extra_asset_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut sprite_sheet_bundle: Option<SpriteSheetBundle> = None;
 
@@ -769,164 +941,28 @@ pub(crate) fn assemble_with_config_inner(
         }
     }
 
-    let mut effective_external_videos = prepared.external_videos.clone();
-    if assets_folder {
-        let mut ext_relocations: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for ext_vid in &mut effective_external_videos {
-            neoflash_core::validate_external_video_path(&ext_vid.relative_path)
-                .map_err(ExportError::Options)?;
-            if reserved_publish_path(&ext_vid.relative_path) {
-                return Err(ExportError::Options(format!(
-                    "external video path '{}' collides with a generated package file",
-                    ext_vid.relative_path
-                )));
-            }
-            if !ext_vid
-                .relative_path
-                .to_ascii_lowercase()
-                .starts_with("assets/")
-            {
-                let next = format!("assets/{}", ext_vid.relative_path);
-                ext_relocations.insert(ext_vid.relative_path.clone(), next.clone());
-                ext_vid.relative_path = next;
-            }
-        }
-        if !ext_relocations.is_empty() {
-            for entry in &mut effective_video_manifest {
-                if let Some(next) = ext_relocations.get(&entry.source.url_or_path) {
-                    entry.source.url_or_path = next.clone();
-                }
-            }
-            for symbol in &mut effective_published.symbols {
-                for layer in &mut symbol.timeline.layers {
-                    for key in &mut layer.keyframes {
-                        if let Some(video) = &mut key.video
-                            && let Some(ext) = &mut video.external_path
-                            && let Some(next) = ext_relocations.get(ext)
-                        {
-                            *ext = next.clone();
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut written_digests: std::collections::HashMap<[u8; 32], String> =
-            std::collections::HashMap::new();
-        let mut used_asset_names: BTreeSet<String> = extra_asset_files
-            .iter()
-            .map(|(n, _)| n.to_ascii_lowercase())
-            .chain(
-                effective_external_videos
-                    .iter()
-                    .map(|v| v.relative_path.to_ascii_lowercase()),
-            )
-            .collect();
-        let mut extracted_video_paths: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-
-        for res in &mut effective_published.resources {
-            let is_audio = res.media_type.starts_with("audio/");
-            let is_video = res.is_video();
-            if (!is_audio && !is_video) || res.data_base64.is_empty() {
-                continue;
-            }
-            let Ok(raw) = res.decoded_bytes() else {
-                continue;
-            };
-            if raw.is_empty() {
-                continue;
-            }
-            let digest = sha256_bytes(&raw);
-            let rel_path = if let Some(existing) = written_digests.get(&digest) {
-                existing.clone()
-            } else {
-                let hash8 = &sha256_hex(&raw)[..8];
-                let file_part = res.path.rsplit('/').next().unwrap_or(res.id.as_str());
-                let (raw_stem, raw_ext) = file_part.rsplit_once('.').unwrap_or((file_part, ""));
-                let safe_stem: String = raw_stem
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                let stem = if safe_stem.is_empty() {
-                    "media"
-                } else {
-                    safe_stem.as_str()
-                };
-                let ext =
-                    if !raw_ext.is_empty() && raw_ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-                        raw_ext.to_ascii_lowercase()
-                    } else if res.media_type.contains("mpeg") || res.media_type.contains("mp3") {
-                        "mp3".to_owned()
-                    } else if res.media_type.contains("wav") {
-                        "wav".to_owned()
-                    } else if res.media_type.contains("ogg") {
-                        "ogg".to_owned()
-                    } else if res.media_type.contains("webm") {
-                        "webm".to_owned()
-                    } else if res.media_type.contains("flv") {
-                        "flv".to_owned()
-                    } else if res.media_type.contains("avi") || res.media_type.contains("msvideo") {
-                        "avi".to_owned()
-                    } else {
-                        "mp4".to_owned()
-                    };
-                let mut candidate = format!("assets/{stem}-{hash8}.{ext}");
-                let mut seq = 2usize;
-                while used_asset_names.contains(&candidate.to_ascii_lowercase()) {
-                    candidate = format!("assets/{stem}-{hash8}-{seq}.{ext}");
-                    seq += 1;
-                }
-                used_asset_names.insert(candidate.to_ascii_lowercase());
-                extra_asset_files.push((candidate.clone(), raw));
-                written_digests.insert(digest, candidate.clone());
-                candidate
-            };
-            asset_urls.insert(res.path.clone(), rel_path.clone());
-            if is_video {
-                extracted_video_paths.insert(res.id.clone(), rel_path);
-            }
-            res.data_base64 = neoflash_core::ResourcePayload::empty();
-        }
-
-        if !extracted_video_paths.is_empty() {
-            effective_published.format_version = effective_published.format_version.max(10);
-            for symbol in &mut effective_published.symbols {
-                for layer in &mut symbol.timeline.layers {
-                    for key in &mut layer.keyframes {
-                        if let Some(video) = &mut key.video
-                            && video.deployment == neoflash_core::VideoDeploymentMode::Embedded
-                            && let Some(rel) = extracted_video_paths.get(&video.resource)
-                        {
-                            video.deployment = neoflash_core::VideoDeploymentMode::External;
-                            video.external_path = Some(rel.clone());
-                        }
-                    }
-                }
-            }
-            for entry in &mut effective_video_manifest {
-                if let Some(rel) = extracted_video_paths.get(&entry.resource_id) {
-                    entry.embedded_in_bundle = false;
-                    entry.requires_external_file = true;
-                    entry.bundled_byte_len = 0;
-                    entry.source.mode = neoflash_core::VideoDeploymentMode::External;
-                    entry.source.url_or_path = rel.clone();
-                }
-            }
-        }
-    }
+    // Keep borrowed media in Prepared until each external file is actually added to the package.
+    let mut external_paths: Vec<String> = prepared
+        .external_videos
+        .iter()
+        .map(|video| video.relative_path.clone())
+        .collect();
+    let asset_urls = if assets_folder {
+        stage_media_assets(
+            &prepared.published,
+            &mut effective_published,
+            &mut external_paths,
+            &mut extra_asset_files,
+        )?
+    } else {
+        BTreeMap::new()
+    };
+    let effective_video_manifest = neoflash_core::video_manifest_entries(&effective_published);
 
     if *level == SizeLevel::Full
         && (sprite_sheet_bundle.is_some()
             || !extra_asset_files.is_empty()
-            || !effective_external_videos.is_empty())
+            || !external_paths.is_empty())
     {
         warnings.push(
             "SizeLevel::Full is combined with externalized assets (sprite sheet, assets/ folder or external video); serve the output directory over HTTP(S) rather than moving index.html alone."
@@ -1107,29 +1143,23 @@ pub(crate) fn assemble_with_config_inner(
         .map(|(name, _)| name.clone())
         .collect();
     files.extend(extra_asset_files);
-    let mut external_paths = Vec::<String>::new();
-    for ext_vid in &effective_external_videos {
-        neoflash_core::validate_external_video_path(&ext_vid.relative_path)
-            .map_err(ExportError::Options)?;
-        if reserved_publish_path(&ext_vid.relative_path) {
-            return Err(ExportError::Options(format!(
-                "external video path '{}' collides with a generated package file",
-                ext_vid.relative_path
-            )));
-        }
-        if let Some(previous) = external_paths
+    for (index, (path, ext_vid)) in external_paths
+        .iter()
+        .zip(&prepared.external_videos)
+        .enumerate()
+    {
+        validate_video_path(path)?;
+        if let Some(previous) = external_paths[..index]
             .iter()
-            .find(|previous| package_paths_collide(previous, &ext_vid.relative_path))
+            .find(|previous| package_paths_collide(previous, path))
         {
             return Err(ExportError::Options(format!(
-                "external video paths '{}' and '{}' collide by name or file/directory prefix",
-                previous, ext_vid.relative_path
+                "external video paths '{previous}' and '{path}' collide by name or file/directory prefix"
             )));
         }
-        external_paths.push(ext_vid.relative_path.clone());
-        module_assets.push(ext_vid.relative_path.clone());
+        module_assets.push(path.clone());
         if !ext_vid.bytes.is_empty() {
-            files.push((ext_vid.relative_path.clone(), ext_vid.bytes.clone()));
+            files.push((path.clone(), ext_vid.bytes.clone()));
         }
     }
     let mut module_runtime_files = Vec::with_capacity(modules.len() + 4);

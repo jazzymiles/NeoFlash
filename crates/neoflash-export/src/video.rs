@@ -30,10 +30,6 @@ mod tests;
 #[cfg(test)]
 mod tests_progressive;
 
-pub(crate) use self::{
-    decoder::has_nfvf_box_header,
-    render::{SequentialVideoFrameSession, render_local_brush},
-};
 pub use self::{
     decoder::{
         DecodedVideoFrame, DecodedVideoStream, OnDemandVideoDecoder,
@@ -52,6 +48,10 @@ pub use self::{
         render_authored_scene_rgba, render_authored_scene_with_video_rgba,
         render_project_frame_rgba, render_project_frame_rgba_with_base_dir,
     },
+};
+pub(crate) use self::{
+    decoder::{has_nfvf_box_header, read_bounded_video_file_with_limit},
+    render::{SequentialVideoFrameSession, render_local_brush},
 };
 
 /// Target container/sequence format for `Dialog / Export video` (`DL-05`).

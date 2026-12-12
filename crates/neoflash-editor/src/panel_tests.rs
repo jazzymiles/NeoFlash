@@ -3106,6 +3106,35 @@ fn info_panel_edits_selection_bounds_and_samples_live_stage_cursor_and_rgba() {
     d.step(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
     d.step(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
     assert!(d.texts().iter().any(|l| l == "—"));
+
+    // Two tabs may share both the egui context and a resource ID.
+    for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba(color))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut project = Project::blank();
+        project.resources.push(
+            ResourceUnit::from_bytes("photo", "photo.png", "image/png", png.get_ref()).unwrap(),
+        );
+        project.upgrade_format_for_features();
+        let mut tab = Editor::from_project(&d.ctx, project);
+        tab.add_element(
+            ElementKind::Bitmap {
+                resource_id: "photo".into(),
+                width: 2,
+                height: 2,
+                smoothing: false,
+            },
+            20.,
+            20.,
+        );
+        tab.project.validate().unwrap();
+        assert_eq!(
+            tab.sample_stage_color_at(&d.ctx, Pos2::new(21., 21.)),
+            color
+        );
+    }
 }
 
 #[test]

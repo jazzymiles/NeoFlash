@@ -674,22 +674,25 @@ impl ClipboardPayload {
         }
         let mut candidate = destination.clone();
         candidate.format_version = candidate.format_version.max(self.document_version());
+        // Both documents already validated their case-insensitive path uniqueness.
+        let destination_resources: HashMap<_, _> = destination
+            .resources
+            .iter()
+            .map(|r| (r.path.to_lowercase(), r))
+            .collect();
         for resource in &self.resources {
-            if let Some(existing) = candidate
-                .resources
-                .iter()
-                .find(|existing| existing.path.to_lowercase() == resource.path.to_lowercase())
-            {
-                // Both documents were validated above, so canonical base64
-                // equality is byte equality without another decoded allocation.
-                if existing.media_type != resource.media_type
-                    || (!same_session
-                        && (existing.path != resource.path
-                            || existing.data_base64 != resource.data_base64))
-                {
-                    return invalid(
-                        "a resource path conflicts with different destination spelling, media type or bytes; resolve the resource conflict before pasting",
-                    );
+            if let Some(existing) = destination_resources.get(&resource.path.to_lowercase()) {
+                // A same-session paste follows edits made to the live resource since Copy.
+                let compatible = if same_session {
+                    existing.media_type == resource.media_type
+                } else {
+                    existing.path == resource.path && existing.same_asset(resource)
+                };
+                if !compatible {
+                    return invalid(format!(
+                        "resource path '{}' conflicts with destination spelling, media type, source, export settings or bytes; resolve the resource conflict before pasting",
+                        resource.path
+                    ));
                 }
                 identities.insert(resource.id.clone(), existing.id.clone());
             } else {
@@ -1009,14 +1012,6 @@ impl ClipboardPayload {
         // serde_json writes UTF-8, and the prefix is ASCII.
         Ok(String::from_utf8(writer.bytes).expect("JSON serializer produced UTF-8"))
     }
-}
-
-fn floor_char_boundary_at(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 fn find_svg_opening_tag_end(svg: &str) -> Option<(usize, bool)> {

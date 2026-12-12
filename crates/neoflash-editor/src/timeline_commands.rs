@@ -391,47 +391,8 @@ fn prune_modified_timeline_side_tables(
     }
 }
 
-/// Upgrade `project.format_version` across all format gates (v2..=v13) whenever corresponding
-/// document features are present, while preserving `format_version == 1` for plain v1 documents.
+/// Keep editor commands on the same feature gates as other document writers.
 pub(crate) fn upgrade_all_format_versions(project: &mut Project) {
-    if project.has_program() {
-        project.format_version = project.format_version.max(2);
-    }
-    if !project.resources.is_empty() {
-        project.format_version = project.format_version.max(3);
-    }
-    if !project.library_folders.is_empty()
-        || project.symbols.iter().any(|s| {
-            !s.folder.is_empty() || s.timeline.layers.iter().any(|l| !l.properties.is_default())
-        })
-    {
-        project.format_version = project.format_version.max(4);
-    }
-    if project.symbols.iter().any(|s| {
-        s.timeline.layers.iter().any(|l| {
-            l.properties.end_frame.is_some()
-                || l.keyframes.iter().any(|k| {
-                    matches!(k.tween, Some(Easing::Flash { .. }))
-                        || k.property_eases
-                            .iter()
-                            .any(|(_, ease)| matches!(ease, Easing::Flash { .. }))
-                        || k.elements.iter().any(|e| {
-                            e.transform.skew != 0.0
-                                || !e.transform.color_transform.is_identity()
-                                || matches!(e.kind, ElementKind::PaintedPath { .. })
-                        })
-                })
-        })
-    }) {
-        project.format_version = project.format_version.max(5);
-    }
-    if project
-        .symbols
-        .iter()
-        .any(|s| !s.timeline.guides.is_empty())
-    {
-        project.format_version = project.format_version.max(6);
-    }
     project.upgrade_format_for_features();
 }
 
