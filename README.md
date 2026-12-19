@@ -2,9 +2,9 @@
 
 Open-source vector animation, interactive media, and application authoring studio in Rust, inspired by classic Macromedia/Adobe Flash before Animate. Primary target: self-contained HTML5 + WebAssembly (Canvas or semantic DOM) with no Flash Player, browser plug-in, or external CDN.
 
-**Beta 2 (`0.1.0-beta.2`) supports macOS 15+ on Apple Silicon and macOS 12+ on Intel, with Windows x64 and Ubuntu 24.04 x64 Technical Previews.** Open items and format boundaries are tracked in the [compatibility matrix](docs/COMPATIBILITY.md) and [roadmap](docs/ROADMAP.md).
+**Beta 3 (`0.1.0-beta.3`) supports macOS 15+ on Apple Silicon and macOS 12+ on Intel, with Windows x64 and Ubuntu 24.04 x64 Technical Previews.** Open items and format boundaries are tracked in the [compatibility matrix](docs/COMPATIBILITY.md) and [roadmap](docs/ROADMAP.md).
 
-**[Website](https://redinger.cc/neoflash/) · [Design System](https://redinger.cc/neoflash/design-system.html) · [Downloads (`v0.1.0-beta.2`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2) · [Progress Dashboard](https://jazzymiles.github.io/NeoFlash/)**
+**[Website](https://redinger.cc/neoflash/) · [Design System](https://redinger.cc/neoflash/design-system.html) · [Downloads (`v0.1.0-beta.3`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.3) · [Progress Dashboard](https://jazzymiles.github.io/NeoFlash/)**
 
 ## Screenshots
 
@@ -18,7 +18,7 @@ Open-source vector animation, interactive media, and application authoring studi
 
 ## Capabilities
 
-| Area | Supported in `0.1.0-beta.2` & `main` |
+| Area | Supported in `0.1.0-beta.3` & `main` |
 | --- | --- |
 | **Project files** | Portable [`.nflash` documents](docs/decisions/0013-portable-resources-and-loading.md), opt-in binary bundles with up to 512 MiB of resources, Undo and automatic recovery copies |
 | **Drawing & illustration** | Merge & Object Drawing (`J`), Pen (`P`), Subselection (`A`), Pencil (`Y`), calligraphic & artistic Brush (`B`) presets + `Ragged`/`Stipple`/`Hatched` strokes & tablet pressure/tilt, Free Transform (`Q`), Gradient Transform (`F`), true-vector mesh gradients, persisted IK `Bind` multi-bone rigging, Paint Bucket gap closing, partial stroke/fill Eraser modes, boolean Combine Objects, **Trace Bitmap**, 7 live filter families & 14 blend modes |
@@ -57,9 +57,9 @@ Test-backed declaration statuses only (not an overall Flash compatibility score)
 Generated from `docs/progress/`; GitHub Pages rebuilds on every push to `main`.
 <!-- progress:end -->
 
-## Download & Install (`0.1.0-beta.2`)
+## Download & Install (`0.1.0-beta.3`)
 
-Download **[NeoFlash Beta 2 (build 666)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2)** and verify archives against `NeoFlash-0.1.0-beta.2-SHA256SUMS.txt` on the release page (newer `main` additions below — such as single-file portable HTML `--single-file` / `--asset-root`, unified SWF Publish Settings, and streamed layered PSD export — can be built locally via `./scripts/package-macos.sh` ahead of the next tagged beta):
+Download **[NeoFlash Beta 3 (build 702)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.3)** and verify archives against `NeoFlash-0.1.0-beta.3-SHA256SUMS.txt` on the release page:
 
 | Platform | Package | Install & update |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ Download **[NeoFlash Beta 2 (build 666)](https://github.com/jazzymiles/NeoFlash/
 | **Linux · x64** | **Bare-metal Intel Retina laptop** (`MacBookPro11,4` `2880×1800` HiDPI, Ubuntu 24.04.5 LTS `amd64`, X11/Wayland, Vulkan/GLES) · Ubuntu 24.04 ARM64 + Rosetta VM · GitHub Actions `ubuntu-24.04` | `.deb` desktop install & portable `.tar.gz`, GUI authoring, HiDPI Chrome `Test Movie`, bundled static-codec `ffmpeg`/`ffprobe`, headless CLI |
 | **Windows · x64 / ARM64** | **Bare-metal Windows 10 Pro x64** (`MacBookPro11,4`, Core i7-4770HQ, Intel Iris Pro 5200, `2880×1800` Retina HiDPI) · **Windows 11 24H2 ARM64 VM** (UTM, DX12 native `arm64` & `x86_64` emulation) · GitHub Actions `windows-2022` (MSVC + DX12 WARP) | Portable & per-user `Install-NeoFlash.ps1` launch, DX12 / OpenGL 3.3+ (`WGL`) hardware GUI rendering & 150%/200% HiDPI multi-window hit-testing, headless CLI/JSFL authoring, bundled `ffmpeg`/`ffprobe` H.264 MP4, HTML5 & SWF export |
 
-- **Known Beta 2 limits:** Spoken macOS VoiceOver output is unverified; graphics-tablet pressure, tilt, and eraser switching are experimental; Windows `0.1.0-beta.2` preview builds link static MSVC CRT, embed PE `.res` icon/version/PerMonitorV2 manifests, add hardware OpenGL 3.3+ `WGL` fallback before CPU WARP, suppress background GUI consoles, connect the private Win32 pipe Chromium `Test Movie` debugger, and ship `-Sign` Authenticode + `Install-NeoFlash.ps1` tooling, while remaining unsigned without a provisioned certificate and awaiting interactive physical Windows 11 desktop sign-off; Linux packages target Ubuntu 24.04 x64 (`glibc 2.39+`, with self-contained AppImage staging); legacy FLA, SWF, and ActionScript remain bounded by [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and [docs/IMPORTS.md](docs/IMPORTS.md).
+- **Known Beta 3 limits:** Spoken macOS VoiceOver output is unverified; graphics-tablet pressure, tilt, and eraser switching are experimental; Windows `0.1.0-beta.3` preview builds link static MSVC CRT, embed PE `.res` icon/version/PerMonitorV2 manifests, add hardware OpenGL 3.3+ `WGL` fallback before CPU WARP, suppress background GUI consoles, connect the private Win32 pipe Chromium `Test Movie` debugger, and ship `-Sign` Authenticode + `Install-NeoFlash.ps1` tooling, while remaining unsigned without a provisioned certificate and awaiting interactive physical Windows 11 desktop sign-off; Linux packages target Ubuntu 24.04 x64 (`glibc 2.39+`, with self-contained AppImage staging); legacy FLA, SWF, and ActionScript remain bounded by [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and [docs/IMPORTS.md](docs/IMPORTS.md).
 
 ### Build from source
 

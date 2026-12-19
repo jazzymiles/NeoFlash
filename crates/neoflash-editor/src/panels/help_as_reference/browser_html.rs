@@ -743,9 +743,9 @@ fn write_as_chapter_reference_html(index: usize, out: &mut String) {
             const MEDIA_ROW: &str = "<tr><td><code>Bundled Media &amp; Licences</code></td><td><code>media/bin/</code> (or <code>/usr/lib/neoflash/media/bin/</code>)</td><td><code>ffmpeg</code>/<code>ffprobe</code>, exact application/Rust/media licence evidence and checksum manifests are included; corresponding source is supplied beside the platform archive. Set <code>NEOFLASH_FFMPEG</code> / <code>NEOFLASH_FFPROBE</code> only for custom overrides.</td></tr>";
 
             out.push_str(
-                "<h3>NeoFlash 0.1.0-beta.2 — Release Identity, Install, Updates, Media &amp; Known Issues</h3>\
-                 <table class=\"ref-table\"><thead><tr><th>Area</th><th>0.1.0-beta.2 Specification</th><th>Details &amp; Operational Guidance</th></tr></thead><tbody>\
-                 <tr><td><code>Release Identity</code></td><td><code>NeoFlash 0.1.0-beta.2</code> · macOS 15+ Apple Silicon · macOS 12+ Intel (<code>x86_64</code>) · Windows/Linux x64 Technical Previews</td><td>macOS DMG/ZIP bundles are Developer ID signed and Apple notarized; Windows is an unsigned portable ZIP (with per-user <code>Install-NeoFlash.ps1</code>); Linux ships as an Ubuntu 24.04 <code>amd64</code> <code>.deb</code> and portable <code>tar.gz</code>.</td></tr>",
+                "<h3>NeoFlash 0.1.0-beta.3 — Release Identity, Install, Updates, Media &amp; Known Issues</h3>\
+                 <table class=\"ref-table\"><thead><tr><th>Area</th><th>0.1.0-beta.3 Specification</th><th>Details &amp; Operational Guidance</th></tr></thead><tbody>\
+                 <tr><td><code>Release Identity</code></td><td><code>NeoFlash 0.1.0-beta.3</code> · macOS 15+ Apple Silicon · macOS 12+ Intel (<code>x86_64</code>) · Windows/Linux x64 Technical Previews</td><td>macOS DMG/ZIP bundles are Developer ID signed and Apple notarized; Windows is an unsigned portable ZIP (with per-user <code>Install-NeoFlash.ps1</code>); Linux ships as an Ubuntu 24.04 <code>amd64</code> <code>.deb</code> and portable <code>tar.gz</code>.</td></tr>",
             );
             out.push_str(INSTALL_ROW);
             out.push_str(MEDIA_ROW);
@@ -1251,7 +1251,7 @@ pub(crate) fn render_browser_help_html_for_project(
 
     html.push_str(
         "<header class=\"top-header\" id=\"top\"><div>\
-         <h1>NeoFlash Help &amp; Reference (0.1.0-beta.2 · macOS Apple Silicon &amp; Intel + Windows/Linux x64 previews)</h1>\
+         <h1>NeoFlash Help &amp; Reference (0.1.0-beta.3 · macOS Apple Silicon &amp; Intel + Windows/Linux x64 previews)</h1>\
          <p>",
     );
     html.push_str(HEADER_SUMMARY);

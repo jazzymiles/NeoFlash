@@ -2,11 +2,11 @@
 
 NeoFlash provides an open-source Flash-inspired studio in Rust for interactive websites, web applications, 2D games, and animation, with HTML5 + WebAssembly as its primary publishing target.
 
-**[Beta 2 (`0.1.0-beta.2`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2) ships Developer ID signed, Apple-notarized builds for macOS 15+ (Apple Silicon) and macOS 12+ (Intel), alongside Windows x64 and Ubuntu 24.04 x64 Technical Previews.** What already works today is recorded in the [detailed capability registry](progress/DETAILS.md), [ActionScript declaration audit](progress/ACTIONSCRIPT.md), and [compatibility matrix](COMPATIBILITY.md). This page tracks remaining product, runtime, and platform work.
+**[Beta 3 (`0.1.0-beta.3`)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.3) ships Developer ID signed, Apple-notarized builds for macOS 15+ (Apple Silicon) and macOS 12+ (Intel), alongside Windows x64 and Ubuntu 24.04 x64 Technical Previews.** What already works today is recorded in the [detailed capability registry](progress/DETAILS.md), [ActionScript declaration audit](progress/ACTIONSCRIPT.md), and [compatibility matrix](COMPATIBILITY.md). This page tracks remaining product, runtime, and platform work.
 
 ## Remaining Product & Platform Work
 
-| Area | Open work beyond `0.1.0-beta.2` |
+| Area | Open work beyond `0.1.0-beta.3` |
 | --- | --- |
 | **Drawing & stage tools** | Predictive stroke-smoothing preview, multi-object group numeric skew, and richer direct Stage gestures for `Deco` / `Spray Brush` symbol templates (Merge & Object Drawing partial fill/stroke erasing with Round/Square brushes, `Ragged`/`Stipple`/`Hatched` stroke styles, calligraphic/artistic `Brushes` presets, and persisted IK `Bind` multi-bone skin weights & joint constraints already work). |
 | **Timelines, text & media** | Lower peak memory during large project loads, OS-native IME candidate-window parity across platforms and richer HTML/CSS text authoring controls (OpenType `GSUB`/`GPOS` + UAX #9 Bidi complex-script shaping, `>100,000`-node element-patch Undo budgets, and dropped-frame Web Audio `Stream` resynchronization already work). |

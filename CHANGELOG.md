@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0-beta.3 — 19 December 2026
+
+Download build **702** for Apple Silicon (macOS 15+) or Intel (macOS 12+) as a Developer ID signed and notarized disk image or ZIP. Windows x64 and Ubuntu 24.04 x64 are available as Technical Previews. [Downloads and checksums](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.3)
+
+- Added `--profile criteo` ZIP routing and `--scriptless` script-stripping support to `--headless export --target banner` and transactional `batch` banner exports, eliminated Windows MSVC `-D warnings` diagnostics across `neoflash-editor` and `neoflash-export`, and aligned the HTML5 paired A/B performance baseline with incremental `snapshot_delta` rendering (`T-553`).
 - Hardened cross-platform updater staging and `Info.plist`/ZIP verification, enforced bounded raster/XML/ZIP/SVG-font decoding and containment-checked `Progressive`/`External` media paths across import and export, ordered same-frame ActionScript execution top-to-bottom across timeline layers, preserved non-empty timeline layers on PSD import and `8BIM` `luni` Unicode layer names on PSD export, wired `Save As (converted)` callback teardown (`onEnterFrame = null` / `delete on*`) and `Preferences ▸ Text ▸ Anti-alias`, and blocked `ExternalInterface.call` eval sinks and `ByteArray` out-of-bounds allocations in HTML5 publications (`T-552`).
 - Streamed layered Photoshop `.psd` export one layer at a time with a 256 MiB preflight cap, expanded PSD/PSB import across vector shapes, fill/adjustment layers, clipping masks and layer masks, resolved Figma `OverrideStashV2` component-instance overrides, and hardened EPS, FXG, SWC and SWF interchange (`T-551`).
 - Fixed an ActionScript 3 compiler crash when `delete` appeared inside `with` or E4X filter scopes, restricted the `Test Movie` loopback server to loopback `Host`/`Origin` headers, `Cross-Origin-Resource-Policy: same-origin`, allowlisted media/SWF sidecar extensions and 128-bit session nonces, rejected oversized deflate streams and symlinks in SWC archives, and required matching Apple Developer ID team signatures when updating notarized macOS installations (`T-551`).
