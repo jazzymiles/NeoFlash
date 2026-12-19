@@ -1740,9 +1740,10 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
                 ctrl.state
             );
         };
+        let expected_live_version = env!("CARGO_PKG_VERSION");
         assert_eq!(
-            update.version, "0.1.0-beta.2",
-            "expected live GitHub release tag v0.1.0-beta.2 for {platform:?}"
+            update.version, expected_live_version,
+            "expected live GitHub release tag v{expected_live_version} for {platform:?}"
         );
         assert!(
             validate_release_url(&update.release_notes_url, None).is_ok(),
@@ -1789,9 +1790,10 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         }));
     }
 
-    // Also verify live UpToDate behavior when current_version == "0.1.0-beta.2" on Beta & Stable.
+    // Also verify live UpToDate behavior when current_version == CARGO_PKG_VERSION on Beta & Stable.
+    let expected_live_version = env!("CARGO_PKG_VERSION");
     let mut ctrl_beta_cur = UpdaterController::new(UpdaterConfig {
-        current_version: "0.1.0-beta.2".into(),
+        current_version: expected_live_version.into(),
         platform: PlatformTarget::MacosArm64,
         check_timeout: Duration::from_secs(20),
         ..Default::default()
@@ -1805,14 +1807,14 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
                 channel: UpdateChannel::Beta,
                 latest_version: Some(v),
                 ..
-            } if v == "0.1.0-beta.2"
+            } if v == expected_live_version
         ),
-        "expected UpToDate at 0.1.0-beta.2 on Beta, got {:?}",
+        "expected UpToDate at {expected_live_version} on Beta, got {:?}",
         ctrl_beta_cur.state
     );
 
     let mut ctrl_stable_cur = UpdaterController::new(UpdaterConfig {
-        current_version: "0.1.0-beta.2".into(),
+        current_version: expected_live_version.into(),
         platform: PlatformTarget::MacosArm64,
         check_timeout: Duration::from_secs(20),
         ..Default::default()
@@ -1834,14 +1836,39 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         ctrl_stable_cur.state
     );
 
-    // 2. Sandboxed Build-605 -> Newer Build Upgrade & Rollback Handoff
+    // 2. Sandboxed Stapled Baseline (Build 666 / fallback Build 605) -> Newer Build Upgrade & Rollback Handoff
+    let backup_666_app =
+        workspace_root.join("target/artifacts/beta2-666/stapled-arm64-backup/NeoFlash.app");
     let backup_605_app =
         workspace_root.join("target/artifacts/t488-stapled-arm64-605-backup/NeoFlash.app");
+    let (
+        baseline_backup_app,
+        expected_baseline_build,
+        expected_baseline_cdhash,
+        baseline_from_version,
+        simulated_target_version,
+    ) = if backup_666_app.is_dir() {
+        (
+            backup_666_app,
+            666_u64,
+            "45f4f5682a03416025f9d248a1b3be194dd9a5bb",
+            "0.1.0-beta.2",
+            "0.1.0-beta.3",
+        )
+    } else {
+        (
+            backup_605_app,
+            605_u64,
+            "16ca314c9e6174cbb6c88f8d4da1a73282403989",
+            "0.1.0-beta.1",
+            "0.1.0-beta.2",
+        )
+    };
     let newer_source_app = workspace_root.join("dist/NeoFlash.app");
     assert!(
-        backup_605_app.is_dir(),
-        "missing stapled build-605 backup app at {}",
-        backup_605_app.display()
+        baseline_backup_app.is_dir(),
+        "missing stapled baseline backup app at {}",
+        baseline_backup_app.display()
     );
     assert!(
         newer_source_app.is_dir(),
@@ -1900,11 +1927,11 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
 
     let installed_app = sandbox_apps.join("NeoFlash.app");
     let status = Command::new("/usr/bin/ditto")
-        .arg(&backup_605_app)
+        .arg(&baseline_backup_app)
         .arg(&installed_app)
         .status()
-        .expect("ditto build-605 into sandbox");
-    assert!(status.success(), "ditto copy of build-605 failed");
+        .expect("ditto baseline bundle into sandbox");
+    assert!(status.success(), "ditto copy of baseline bundle failed");
 
     let inspect_app_bundle = |app_path: &std::path::Path| -> serde_json::Value {
         let exe = app_path.join("Contents/MacOS/neoflash-editor");
@@ -1945,20 +1972,20 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         })
     };
 
-    let initial_605_info = inspect_app_bundle(&installed_app);
-    assert_eq!(initial_605_info["codesign_strict_ok"], json!(true));
+    let initial_baseline_info = inspect_app_bundle(&installed_app);
+    assert_eq!(initial_baseline_info["codesign_strict_ok"], json!(true));
     assert_eq!(
-        initial_605_info["cdhash"],
-        json!("16ca314c9e6174cbb6c88f8d4da1a73282403989"),
-        "sandboxed build-605 must preserve notarized CDHash"
+        initial_baseline_info["cdhash"],
+        json!(expected_baseline_cdhash),
+        "sandboxed baseline bundle must preserve notarized CDHash"
     );
     assert_eq!(
-        initial_605_info["version_json"]["build_number"],
-        json!(605),
-        "expected initial build_number 605, got {initial_605_info}"
+        initial_baseline_info["version_json"]["build_number"],
+        json!(expected_baseline_build),
+        "expected initial build_number {expected_baseline_build}, got {initial_baseline_info}"
     );
 
-    // Stage simulated v0.1.0-beta.2 release ZIP from the newer dist/NeoFlash.app bundle.
+    // Stage simulated newer release ZIP from the newer dist/NeoFlash.app bundle.
     let newer_stage_parent = sandbox_dir.join("release-stage");
     std::fs::create_dir_all(&newer_stage_parent).unwrap();
     let newer_staged_app = newer_stage_parent.join("NeoFlash.app");
@@ -1970,8 +1997,9 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
             .unwrap()
             .success()
     );
-    let release_zip_name = "NeoFlash-0.1.0-beta.2-macos-arm64.zip";
-    let release_zip_path = sandbox_dir.join(release_zip_name);
+    let release_zip_name = format!("NeoFlash-{simulated_target_version}-macos-arm64.zip");
+    let release_sums_name = format!("NeoFlash-{simulated_target_version}-SHA256SUMS.txt");
+    let release_zip_path = sandbox_dir.join(&release_zip_name);
     assert!(
         Command::new("/usr/bin/ditto")
             .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
@@ -1980,7 +2008,7 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
             .status()
             .unwrap()
             .success(),
-        "failed creating v0.1.0-beta.2 release zip"
+        "failed creating v{simulated_target_version} release zip"
     );
     let zip_bytes = std::fs::read(&release_zip_path).unwrap();
     let zip_bytes_len = zip_bytes.len();
@@ -1990,8 +2018,8 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     let base = server.base_url.clone();
     let release_json = json!([
         {
-            "tag_name": "v0.1.0-beta.2",
-            "html_url": format!("{base}/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2"),
+            "tag_name": format!("v{simulated_target_version}"),
+            "html_url": format!("{base}/jazzymiles/NeoFlash/releases/tag/v{simulated_target_version}"),
             "draft": false,
             "prerelease": true,
             "assets": [
@@ -2001,8 +2029,8 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
                     "size": zip_bytes.len() as u64
                 },
                 {
-                    "name": "NeoFlash-0.1.0-beta.2-SHA256SUMS.txt",
-                    "browser_download_url": format!("{base}/dl/NeoFlash-0.1.0-beta.2-SHA256SUMS.txt"),
+                    "name": release_sums_name,
+                    "browser_download_url": format!("{base}/dl/{release_sums_name}"),
                     "size": 128
                 }
             ]
@@ -2028,7 +2056,7 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     // 2a. Corrupted SHA-256 fail-closed check: tampered manifest MUST abort and delete partial output!
     let wrong_sha = "0".repeat(64);
     server.set_route(
-        "/dl/NeoFlash-0.1.0-beta.2-SHA256SUMS.txt",
+        &format!("/dl/{release_sums_name}"),
         FixtureResponse::Static {
             status: 200,
             headers: vec![("Content-Type".into(), "text/plain".into())],
@@ -2038,22 +2066,22 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
 
     let mut handoff_ctrl = UpdaterController::new(UpdaterConfig {
         api_base_override: Some(base.clone()),
-        current_version: "0.1.0-beta.1".into(),
+        current_version: baseline_from_version.into(),
         platform: PlatformTarget::MacosArm64,
         max_download_bytes: 512 * 1024 * 1024,
         ..Default::default()
     });
     handoff_ctrl.start_check(UpdateChannel::Beta, &ctx);
     wait_until_idle(&mut handoff_ctrl, &ctx, Duration::from_secs(10));
-    let available_beta2 = match &handoff_ctrl.state {
+    let available_update = match &handoff_ctrl.state {
         UpdateState::UpdateAvailable { update, .. } => update.clone(),
-        other => panic!("expected UpdateAvailable for v0.1.0-beta.2, got {other:?}"),
+        other => panic!("expected UpdateAvailable for v{simulated_target_version}, got {other:?}"),
     };
 
-    let tampered_dest = downloads_dir.join("tampered-beta2.zip");
+    let tampered_dest = downloads_dir.join("tampered-update.zip");
     handoff_ctrl.start_download_to_path(
         UpdateChannel::Beta,
-        available_beta2.clone(),
+        available_update.clone(),
         tampered_dest.clone(),
         &ctx,
     );
@@ -2072,19 +2100,19 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         "downloads_dir must have zero .part leftovers after fail-closed rejection"
     );
 
-    // 2b. Authentic SHA-256 verified download -> atomic bundle handoff (605 -> newer)
+    // 2b. Authentic SHA-256 verified download -> atomic bundle handoff (baseline -> newer)
     server.set_route(
-        "/dl/NeoFlash-0.1.0-beta.2-SHA256SUMS.txt",
+        &format!("/dl/{release_sums_name}"),
         FixtureResponse::Static {
             status: 200,
             headers: vec![("Content-Type".into(), "text/plain".into())],
             body: format!("{zip_sha256}  {release_zip_name}\n").into_bytes(),
         },
     );
-    let verified_dest = downloads_dir.join(release_zip_name);
+    let verified_dest = downloads_dir.join(&release_zip_name);
     handoff_ctrl.start_download_to_path(
         UpdateChannel::Beta,
-        available_beta2,
+        available_update,
         verified_dest.clone(),
         &ctx,
     );
@@ -2093,7 +2121,7 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         matches!(
             &handoff_ctrl.state,
             UpdateState::VerifiedDownloaded { path, version, .. }
-                if path == &verified_dest && version == "0.1.0-beta.2"
+                if path == &verified_dest && version == simulated_target_version
         ),
         "expected VerifiedDownloaded, got {:?}",
         handoff_ctrl.state
@@ -2102,7 +2130,7 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     assert_eq!(downloaded_sha, zip_sha256);
 
     // Unpack verified archive into staging dir and atomically swap sandbox/Applications/NeoFlash.app
-    let unpack_dir = sandbox_dir.join("unpack-beta2");
+    let unpack_dir = sandbox_dir.join("unpack-newer");
     std::fs::create_dir_all(&unpack_dir).unwrap();
     assert!(
         Command::new("/usr/bin/ditto")
@@ -2115,8 +2143,9 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         "failed unpacking verified update zip"
     );
     let unpacked_app = unpack_dir.join("NeoFlash.app");
-    let rollback_backup_app = sandbox_apps.join("NeoFlash-605-rollback.app");
-    std::fs::rename(&installed_app, &rollback_backup_app).expect("stage 605 rollback bundle");
+    let rollback_backup_app =
+        sandbox_apps.join(format!("NeoFlash-{expected_baseline_build}-rollback.app"));
+    std::fs::rename(&installed_app, &rollback_backup_app).expect("stage baseline rollback bundle");
     std::fs::rename(&unpacked_app, &installed_app).expect("activate upgraded bundle");
 
     let upgraded_info = inspect_app_bundle(&installed_app);
@@ -2125,8 +2154,8 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         .as_u64()
         .expect("upgraded build_number");
     assert!(
-        upgraded_build > 605,
-        "expected upgraded build_number > 605, got {upgraded_info}"
+        upgraded_build > expected_baseline_build,
+        "expected upgraded build_number > {expected_baseline_build}, got {upgraded_info}"
     );
     let support_hashes_after_upgrade = snapshot_support_hashes();
     assert_eq!(
@@ -2134,21 +2163,21 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
         "Application Support preferences, recent files, and recovery snapshot must survive upgrade untouched"
     );
 
-    // 2c. Atomic rollback (newer -> 605) & exact notarized CDHash restoration
+    // 2c. Atomic rollback (newer -> baseline) & exact notarized CDHash restoration
     let replaced_newer_app = sandbox_apps.join("NeoFlash-upgraded-prev.app");
     std::fs::rename(&installed_app, &replaced_newer_app).expect("park newer bundle");
-    std::fs::rename(&rollback_backup_app, &installed_app).expect("restore build-605 bundle");
+    std::fs::rename(&rollback_backup_app, &installed_app).expect("restore baseline bundle");
     let rolled_back_info = inspect_app_bundle(&installed_app);
     assert_eq!(rolled_back_info["codesign_strict_ok"], json!(true));
     assert_eq!(
         rolled_back_info["cdhash"],
-        json!("16ca314c9e6174cbb6c88f8d4da1a73282403989"),
-        "rolled-back bundle must match exact notarized build-605 CDHash"
+        json!(expected_baseline_cdhash),
+        "rolled-back bundle must match exact notarized baseline CDHash"
     );
     assert_eq!(
         rolled_back_info["version_json"]["build_number"],
-        json!(605),
-        "rolled-back bundle must report build 605"
+        json!(expected_baseline_build),
+        "rolled-back bundle must report build {expected_baseline_build}"
     );
     let support_hashes_after_rollback = snapshot_support_hashes();
     assert_eq!(
@@ -2161,17 +2190,17 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
     assert!(!sandbox_dir.exists());
 
     let report = json!({
-        "task": "T-520",
-        "verified_at_utc": "2026-12-06",
+        "task": "T-553",
+        "verified_at_utc": "2026-12-19",
         "github_repo": "jazzymiles/NeoFlash",
         "live_github_releases_check": {
             "endpoint": "https://api.github.com/repos/jazzymiles/NeoFlash/releases?per_page=20",
             "beta_from_pre_beta1": live_platforms,
-            "beta_at_0_1_0_beta_2": "UpToDate (0.1.0-beta.2)",
-            "stable_at_0_1_0_beta_2": "NoReleasesFound / UpToDate",
+            "beta_at_current_pkg_version": format!("UpToDate ({expected_live_version})"),
+            "stable_at_current_pkg_version": "NoReleasesFound / UpToDate",
         },
         "sandbox_upgrade_and_rollback": {
-            "initial_build_605": initial_605_info,
+            "initial_baseline_build": initial_baseline_info,
             "simulated_release_archive": {
                 "name": release_zip_name,
                 "bytes": zip_bytes_len,
@@ -2184,7 +2213,7 @@ fn t347_live_github_release_and_sandboxed_build_605_handoff_verification() {
             },
             "verified_download_sha256": downloaded_sha,
             "upgraded_bundle": upgraded_info,
-            "rolled_back_build_605": rolled_back_info,
+            "rolled_back_baseline_build": rolled_back_info,
             "application_support_preserved": {
                 "before_sha256": support_hashes_before,
                 "after_upgrade_sha256": support_hashes_after_upgrade,
@@ -3964,10 +3993,7 @@ fn t511_b19_b20_b21_portable_user_files_pagination_and_streaming_archives() {
 
 #[test]
 fn t552_updater_plist_top_level_depth_duplicate_zip_rejection_and_private_staging_dir() {
-    use crate::updater::{
-        StagingDirGuard, extract_plist_string_value, extract_zip_archive_safely,
-        inspect_zip_safety_file,
-    };
+    use crate::updater::{StagingDirGuard, extract_plist_string_value, inspect_zip_safety_file};
     let dir = TempDirGuard::new("t552-updater-security");
 
     // 1. `extract_plist_string_value` ignores commented-out keys and nested `<dict>` keys,
@@ -4030,8 +4056,10 @@ fn t552_updater_plist_top_level_depth_duplicate_zip_rejection_and_private_stagin
     // 3. `StagingDirGuard` creates an exclusive unpredictable staging directory (`0700` on Unix)
     //    and `extract_zip_archive_safely` refuses writing through a pre-planted symlink inside `dest_dir`.
     let stage = StagingDirGuard::new("t552-stage").expect("create private staging dir");
+    assert!(stage.path.is_dir());
     #[cfg(unix)]
     {
+        use crate::updater::extract_zip_archive_safely;
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::symlink_metadata(&stage.path)
             .unwrap()

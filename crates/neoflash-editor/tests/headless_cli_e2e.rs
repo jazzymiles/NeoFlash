@@ -2261,4 +2261,113 @@ fn subprocess_review_regressions_folder_swc_symbol_shadowing_and_bounds() {
     assert_eq!(v1_jsfl_res.code, 0, "stdout: {}", v1_jsfl_res.stdout);
     let v1_jsfl_proj = Project::from_json(&fs::read_to_string(&v1_jsfl_path).unwrap()).unwrap();
     assert_eq!(v1_jsfl_proj.format_version, 4);
+
+    // 7. `--target banner` honors `--profile criteo` (writing a ZIP creative archive instead of raw HTML)
+    //    and `--scriptless` (stripping scripts on a cloned candidate while preserving strict script-blocking
+    //    preflight when `--scriptless` is omitted), across both `export` and transactional `batch`.
+    let blocked_banner = run_bin(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            v1_batch_out.to_str().unwrap(),
+            "--target",
+            "banner",
+            "--out",
+            tmp.path.join("blocked_banner.html").to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        blocked_banner.code, 1,
+        "scripted project without --scriptless must fail banner preflight: {}",
+        blocked_banner.stdout
+    );
+    assert!(!tmp.path.join("blocked_banner.html").exists());
+
+    let native_banner_out = tmp.path.join("scriptless_banner.html");
+    let ok_native_banner = run_bin(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            v1_batch_out.to_str().unwrap(),
+            "--target",
+            "banner",
+            "--scriptless",
+            "--out",
+            native_banner_out.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        ok_native_banner.code, 0,
+        "stdout: {}",
+        ok_native_banner.stdout
+    );
+    let native_banner_bytes = fs::read(&native_banner_out).unwrap();
+    assert!(
+        std::str::from_utf8(&native_banner_bytes)
+            .unwrap()
+            .to_ascii_lowercase()
+            .starts_with("<!doctype html>")
+    );
+
+    let criteo_cli_zip = tmp.path.join("criteo_cli.zip");
+    let ok_criteo_cli = run_bin(
+        &[
+            "--headless",
+            "export",
+            "--project",
+            v1_batch_out.to_str().unwrap(),
+            "--target",
+            "banner",
+            "--profile",
+            "criteo",
+            "--scriptless",
+            "--out",
+            criteo_cli_zip.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(ok_criteo_cli.code, 0, "stdout: {}", ok_criteo_cli.stdout);
+    let criteo_cli_json = ok_criteo_cli.parse_stdout_json();
+    assert_eq!(criteo_cli_json["render_mode"], "criteo-native");
+    let criteo_zip_bytes = fs::read(&criteo_cli_zip).unwrap();
+    assert_eq!(
+        &criteo_zip_bytes[..4],
+        b"PK\x03\x04",
+        "--target banner --profile criteo must write a ZIP archive, not raw HTML"
+    );
+
+    let criteo_batch_zip = tmp.path.join("criteo_batch.zip");
+    let criteo_batch_ops = json!([
+        {
+            "op": "export",
+            "target": "banner",
+            "profile": "criteo",
+            "scriptless": true,
+            "out": criteo_batch_zip.to_str().unwrap()
+        }
+    ]);
+    let criteo_batch_res = run_bin(
+        &[
+            "--headless",
+            "batch",
+            "--project",
+            v1_batch_out.to_str().unwrap(),
+            "--stdin",
+        ],
+        &[],
+        Some(serde_json::to_string(&criteo_batch_ops).unwrap().as_bytes()),
+    );
+    assert_eq!(
+        criteo_batch_res.code, 0,
+        "stdout: {}",
+        criteo_batch_res.stdout
+    );
+    assert_eq!(&fs::read(&criteo_batch_zip).unwrap()[..4], b"PK\x03\x04");
 }

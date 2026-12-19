@@ -1,9 +1,8 @@
 //! Standalone CLI routing and output integrity for the non-interactive targets.
 use neoflash_core::Project;
 use neoflash_export::{
-    AepOptions, AtlasOptions, AudioBitDepth, AudioChannels, ImageExportFormat, ImageExportOptions,
-    SvgOptions, encode_wav, export_project_aep, export_project_atlas, export_project_image,
-    export_project_svg,
+    AtlasOptions, AudioBitDepth, AudioChannels, ImageExportFormat, ImageExportOptions, SvgOptions,
+    encode_wav, export_project_atlas, export_project_image, export_project_svg,
 };
 use std::fs;
 use std::path::Path;
@@ -172,6 +171,7 @@ fn wav_pads_odd_mono_payload_without_counting_padding_as_a_sample() {
 #[cfg(unix)]
 #[test]
 fn jsx_refuses_a_footage_link_and_preserves_every_previous_output() {
+    use neoflash_export::{AepOptions, export_project_aep};
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let outside = dir.path().join("existing");

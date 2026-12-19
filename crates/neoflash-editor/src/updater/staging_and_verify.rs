@@ -33,10 +33,10 @@ pub(crate) struct StagingDirGuard {
 }
 
 fn generate_staging_nonce_hex() -> String {
-    let mut bytes = [0u8; 16];
     #[cfg(unix)]
     {
         use std::io::Read as _;
+        let mut bytes = [0u8; 16];
         if let Ok(mut f) = std::fs::File::open("/dev/urandom")
             && f.read_exact(&mut bytes).is_ok()
         {

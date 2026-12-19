@@ -336,7 +336,16 @@ fn collect_planned_export_outputs(
         ExportTarget::Desktop | ExportTarget::Xcode | ExportTarget::Xfl => {
             planned.add_owned_dir(&spec.out);
         }
-        ExportTarget::Banner => plan_banner(&spec.out, &mut planned),
+        ExportTarget::Banner => {
+            if matches!(
+                resolve_banner_target_profile(project, spec)?,
+                Some((_, BuiltinHtmlRoute::Criteo))
+            ) {
+                planned.add_file(criteo_output(project, &spec.out)?);
+            } else {
+                plan_banner(&spec.out, &mut planned);
+            }
+        }
         ExportTarget::Fla => {
             let fla_profile = match spec.fla_profile.as_deref() {
                 Some(raw) => parse_fla_profile(raw)?,
@@ -589,7 +598,16 @@ pub(crate) fn plan_export_effects(
                 .map_err(|error| CliError::runtime("export_failed", error.to_string()))?;
             effects.plan_tree(&spec.out)?;
         }
-        ExportTarget::Banner => plan_banner_effects(&spec.out, effects)?,
+        ExportTarget::Banner => {
+            if matches!(
+                resolve_banner_target_profile(project, spec)?,
+                Some((_, BuiltinHtmlRoute::Criteo))
+            ) {
+                effects.plan_path(criteo_output(project, &spec.out)?)?;
+            } else {
+                plan_banner_effects(&spec.out, effects)?;
+            }
+        }
         ExportTarget::Fla => {
             let fla_profile = match spec.fla_profile.as_deref() {
                 Some(raw) => parse_fla_profile(raw)?,
@@ -3635,6 +3653,56 @@ fn resolve_publish_profile_and_options(
     Ok((profile, has_stored_or_preset, route))
 }
 
+fn resolve_banner_target_profile(
+    project: &Project,
+    spec: &ExportSpec,
+) -> Result<Option<(PublishProfile, BuiltinHtmlRoute)>, CliError> {
+    if spec.profile.is_some() || spec.import_profile.is_some() {
+        let (profile, _, route) = resolve_publish_profile_and_options(project, spec)?;
+        return match route {
+            BuiltinHtmlRoute::Criteo | BuiltinHtmlRoute::BannerNative => Ok(Some((profile, route))),
+            BuiltinHtmlRoute::Standard | BuiltinHtmlRoute::DesktopApp => Err(CliError::usage(
+                "invalid_argument",
+                format!(
+                    "Profile '{}' is not a banner profile; expected 'Web Banner · Native' or 'Criteo · HTML5 ZIP'",
+                    profile.name
+                ),
+            )),
+        };
+    }
+    let (profile, has_stored, route) = resolve_publish_profile_and_options(project, spec)?;
+    if has_stored
+        && route == BuiltinHtmlRoute::Criteo
+        && (ext_lower(&spec.out).as_deref() == Some("zip") || spec.out.is_dir())
+    {
+        return Ok(Some((profile, BuiltinHtmlRoute::Criteo)));
+    }
+    if spec.banner_max_zip.is_some() && ext_lower(&spec.out).as_deref() == Some("zip") {
+        let (criteo_profile, criteo_route) =
+            resolve_builtin_profile("criteo", None)?.expect("built-in criteo profile must resolve");
+        return Ok(Some((criteo_profile, criteo_route)));
+    }
+    Ok(None)
+}
+
+fn strip_scripts_for_scriptless_export(project: &Project) -> Project {
+    let mut stripped = project.clone();
+    stripped.sources.clear();
+    stripped.document_class = None;
+    for sym in &mut stripped.symbols {
+        sym.class_name = None;
+        sym.timeline.scripts.clear();
+        for layer in &mut sym.timeline.layers {
+            for kf in &mut layer.keyframes {
+                for el in &mut kf.elements {
+                    el.scripts.clear();
+                }
+            }
+        }
+    }
+    stripped
+}
+
 fn build_html_publish_config(
     spec: &ExportSpec,
     clean_base: bool,
@@ -4058,6 +4126,10 @@ fn export_target_with_spec_inner(
                 .as_deref()
                 .map(|sym_id| isolate_symbol_for_html5_export(project, sym_id));
             let project = isolated_symbol_project.as_ref().unwrap_or(project);
+            let scriptless_project = spec
+                .scriptless
+                .then(|| strip_scripts_for_scriptless_export(project));
+            let project = scriptless_project.as_ref().unwrap_or(project);
             let (profile, _has_stored, route) = resolve_publish_profile_and_options(project, spec)?;
             match route {
                 BuiltinHtmlRoute::Criteo => {
@@ -4081,6 +4153,9 @@ fn export_target_with_spec_inner(
                     let mut opts = BannerOptions::default();
                     if let Some(max_gz) = spec.banner_max_gzip {
                         opts.max_gzip_bytes = Some(max_gz);
+                    }
+                    if spec.outline_text || spec.text_as_outlines {
+                        opts.text_as_outlines = true;
                     }
                     let report =
                         neoflash_export::export_native_banner_html(project, &spec.out, &opts)
@@ -4180,6 +4255,10 @@ fn export_target_with_spec_inner(
                 .as_deref()
                 .map(|sym_id| isolate_symbol_for_html5_export(project, sym_id));
             let project = isolated_symbol_project.as_ref().unwrap_or(project);
+            let scriptless_project = spec
+                .scriptless
+                .then(|| strip_scripts_for_scriptless_export(project));
+            let project = scriptless_project.as_ref().unwrap_or(project);
             let runtime_dir = resolve_web_runtime(spec.runtime.as_deref())?;
             let (profile, _, _) = resolve_publish_profile_and_options(project, spec)?;
             let (cfg, _) = build_html_publish_config(spec, true)?;
@@ -4202,18 +4281,47 @@ fn export_target_with_spec_inner(
                 .as_deref()
                 .map(|sym_id| isolate_symbol_for_html5_export(project, sym_id));
             let project = isolated_symbol_project.as_ref().unwrap_or(project);
+            let scriptless_project = spec
+                .scriptless
+                .then(|| strip_scripts_for_scriptless_export(project));
+            let project = scriptless_project.as_ref().unwrap_or(project);
+            if let Some((profile, BuiltinHtmlRoute::Criteo)) =
+                resolve_banner_target_profile(project, spec)?
+            {
+                let path = criteo_output(project, &spec.out)?;
+                let budget = spec
+                    .banner_max_zip
+                    .or_else(|| profile.criteo_max_zip_kib.map(|kib| kib as usize * 1024))
+                    .unwrap_or(neoflash_export::DEFAULT_CRITEO_MAX_ZIP_BYTES);
+                let report = neoflash_export::export_criteo_banner_zip(project, &path, budget)
+                    .map_err(|e| CliError::runtime("export_failed", e.to_string()))?;
+                return Ok(json!({
+                    "target": target.as_str(),
+                    "profile": profile.name,
+                    "render_mode": "criteo-native",
+                    "output_path": path,
+                    "html_bytes": report.html_bytes,
+                    "zip_bytes": report.zip_bytes,
+                    "scriptless": spec.scriptless,
+                }));
+            }
             let mut opts = BannerOptions::default();
             if let Some(max_gz) = spec.banner_max_gzip {
                 opts.max_gzip_bytes = Some(max_gz);
+            }
+            if spec.outline_text || spec.text_as_outlines {
+                opts.text_as_outlines = true;
             }
             let report = neoflash_export::export_native_banner_html(project, &spec.out, &opts)
                 .map_err(|e| CliError::runtime("export_failed", e.to_string()))?;
             Ok(json!({
                 "target": target.as_str(),
+                "render_mode": "native-banner",
                 "output_path": report.html_path.display().to_string(),
                 "raw_bytes": report.raw_bytes,
                 "gzip_bytes": report.gzip_bytes,
                 "frame_count": report.frame_count,
+                "scriptless": spec.scriptless,
             }))
         }
         ExportTarget::Fla => {

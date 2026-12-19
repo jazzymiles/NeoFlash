@@ -10,11 +10,11 @@ fn secure_process_preview_dir(kind: &str) -> PathBuf {
     static PREVIEW_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let root = PREVIEW_ROOT.get_or_init(|| {
         let pid = std::process::id();
-        let mut nonce_bytes = [0u8; 16];
         let mut nonce = String::new();
         #[cfg(unix)]
         {
             use std::io::Read as _;
+            let mut nonce_bytes = [0u8; 16];
             if let Ok(mut f) = std::fs::File::open("/dev/urandom")
                 && f.read_exact(&mut nonce_bytes).is_ok()
             {
