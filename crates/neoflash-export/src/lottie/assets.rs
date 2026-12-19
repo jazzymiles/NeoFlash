@@ -156,13 +156,23 @@ impl<'a> LottieBuilder<'a> {
         } else {
             format!("{prefix}{slug}")
         };
-        if self.used_asset_ids.insert(base.clone()) {
+        if !self
+            .used_asset_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&base))
+        {
+            self.used_asset_ids.insert(base.clone());
             return base;
         }
         let mut suffix = 2u32;
         loop {
             let candidate = format!("{base}_{suffix}");
-            if self.used_asset_ids.insert(candidate.clone()) {
+            if !self
+                .used_asset_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&candidate))
+            {
+                self.used_asset_ids.insert(candidate.clone());
                 return candidate;
             }
             suffix += 1;

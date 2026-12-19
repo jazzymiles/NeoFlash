@@ -695,16 +695,39 @@ fn build_psd_bytes_with_composite(
             out.push(0); // filler
 
             // Extra data field: mask (0 bytes) + blending ranges (0 bytes) + Pascal name padded to 4 bytes
-            let name_bytes = name.as_bytes();
+            // + `8BIM` `luni` UTF-16BE Unicode layer name block so non-ASCII and >31-char names round-trip losslessly.
+            let mut ascii_fallback = String::with_capacity(name.len().min(31));
+            for ch in name.chars() {
+                if ascii_fallback.len() >= 31 {
+                    break;
+                }
+                ascii_fallback.push(if ch.is_ascii() { ch } else { '_' });
+            }
+            let name_bytes = ascii_fallback.as_bytes();
             let name_len = name_bytes.len().min(255);
             let pascal_total = (1 + name_len + 3) & !3;
-            let extra_len = 4 + 4 + pascal_total;
+
+            let utf16_units: Vec<u16> = name.encode_utf16().take(255).collect();
+            let luni_payload_len = 4 + utf16_units.len() * 2;
+            let luni_padded_len = (luni_payload_len + 3) & !3;
+            let luni_block_len = 12 + luni_padded_len;
+
+            let extra_len = 4 + 4 + pascal_total + luni_block_len;
             out.extend_from_slice(&(extra_len as u32).to_be_bytes());
             out.extend_from_slice(&0u32.to_be_bytes()); // layer mask data length
             out.extend_from_slice(&0u32.to_be_bytes()); // layer blending ranges length
             out.push(name_len as u8);
             out.extend_from_slice(&name_bytes[..name_len]);
             out.resize(out.len() + pascal_total - (1 + name_len), 0);
+
+            out.extend_from_slice(b"8BIM");
+            out.extend_from_slice(b"luni");
+            out.extend_from_slice(&(luni_padded_len as u32).to_be_bytes());
+            out.extend_from_slice(&(utf16_units.len() as u32).to_be_bytes());
+            for unit in &utf16_units {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out.resize(out.len() + (luni_padded_len - luni_payload_len), 0);
         }
 
         let budget = MAX_PSD_EXPORT_BYTES.saturating_sub(frame_bytes + 2 + 4 + 1);
@@ -4442,6 +4465,236 @@ mod tests {
             psd_static_bytes, psd_rt_bytes,
             "PSD export must honor options.runtime_capture when scripts move stage instances"
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t552_psd_unicode_luni_xfl_mimetype_banner_and_progressive_containment() {
+        let dir = std::env::temp_dir().join(format!("neoflash_t552_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Layered PSD export writes <=31-byte ASCII Pascal fallback + `8BIMluni` Unicode name
+        //    and round-trips the full >31-byte Unicode layer name cleanly through `import_psd_bytes`.
+        let unicode_layer_name = "Слой с длинным юникодным именем 🚀 0123456789";
+        let mut proj = Project::blank();
+        proj.width = 32;
+        proj.height = 32;
+        let root_id = proj.root.clone();
+        {
+            let root = proj.symbol_mut(&root_id).unwrap();
+            root.timeline.layers[0].name = unicode_layer_name.into();
+            root.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: new_id("element"),
+                name: String::new(),
+                transform: Transform::default(),
+                kind: ElementKind::Rectangle {
+                    width: 16.0,
+                    height: 16.0,
+                    fill: [40, 140, 240, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                ..Element::default()
+            });
+        }
+        let mut psd_opts = ImageExportOptions::for_project(&proj, 0);
+        psd_opts.format = ImageExportFormat::Psd;
+        let psd_path = dir.join("unicode.psd");
+        export_project_image(&proj, &psd_path, &psd_opts).expect("export unicode PSD");
+        let psd_bytes = fs::read(&psd_path).unwrap();
+        assert!(
+            psd_bytes.windows(8).any(|w| w == b"8BIMluni"),
+            "PSD export must emit 8BIM luni Unicode layer name block"
+        );
+        let (reimported, _) = neoflash_import::import_psd_bytes(
+            &psd_bytes,
+            "unicode",
+            &neoflash_import::PsdImportOptions::default(),
+        )
+        .expect("reimport unicode PSD");
+        let re_root = reimported.symbol(&reimported.root).unwrap();
+        assert_eq!(re_root.timeline.layers[0].name, unicode_layer_name);
+
+        // 2. XFL `.fla` archive writes uncompressed `mimetype` (`application/vnd.adobe.xfl`) first
+        //    and sanitizes `..` symbol folder segments.
+        let mut fla_proj = proj.clone();
+        fla_proj.symbols.push(neoflash_core::Symbol {
+            id: "sym_sub".into(),
+            name: "Hero".into(),
+            kind: neoflash_core::SymbolKind::Graphic,
+            linkage_id: None,
+            class_name: None,
+            folder: "../outside//nested".into(),
+            timeline: neoflash_core::Timeline {
+                frame_count: 1,
+                layers: vec![neoflash_core::Layer {
+                    id: "l_sub".into(),
+                    name: "Art".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![neoflash_core::Keyframe::default()],
+                    properties: neoflash_core::LayerProperties::default(),
+                }],
+                scripts: Vec::new(),
+                guides: Vec::new(),
+            },
+        });
+        let fla_path = dir.join("packaged.fla");
+        crate::export_fla_with_profile(
+            &fla_proj,
+            crate::FlaTargetProfile::FlashCS6,
+            &crate::FlaExportOptions::default(),
+            &fla_path,
+        )
+        .expect("export FLA");
+        let fla_file = fs::File::open(&fla_path).unwrap();
+        let mut zip_arch = zip::ZipArchive::new(fla_file).unwrap();
+        {
+            let mut first = zip_arch.by_index(0).unwrap();
+            assert_eq!(first.name(), "mimetype");
+            assert_eq!(first.compression(), zip::CompressionMethod::Stored);
+            let mut mime = String::new();
+            std::io::Read::read_to_string(&mut first, &mut mime).unwrap();
+            assert_eq!(mime, "application/vnd.adobe.xfl");
+        }
+        for i in 0..zip_arch.len() {
+            let entry = zip_arch.by_index(i).unwrap();
+            assert!(
+                !entry.name().contains(".."),
+                "XFL archive entry must never contain `..`: {}",
+                entry.name()
+            );
+        }
+
+        // 3. Banner preflight diagnoses `VectorMeshPaint`, and Banner SVG emits `fill-opacity` + multiline `<tspan>`.
+        let mut mesh_proj = Project::blank();
+        let mesh_root_id = mesh_proj.root.clone();
+        {
+            let root = mesh_proj.symbol_mut(&mesh_root_id).unwrap();
+            root.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: "el_mesh".into(),
+                name: String::new(),
+                transform: Transform::default(),
+                kind: ElementKind::Rectangle {
+                    width: 40.0,
+                    height: 40.0,
+                    fill: [255, 0, 0, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                ..Element::default()
+            });
+            root.timeline.layers[0].keyframes[0].vector_effects.push(
+                neoflash_core::ElementVectorEffects {
+                    element_id: "el_mesh".into(),
+                    vector_mesh: Some(neoflash_core::VectorMeshPaint {
+                        patches: Vec::new(),
+                        triangles: vec![neoflash_core::VectorMeshTriangle {
+                            points: [[0.0, 0.0], [40.0, 0.0], [0.0, 40.0]],
+                            colors: [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+                        }],
+                        linear_rgb: false,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        mesh_proj.upgrade_format_for_features();
+        let preflight = crate::preflight_native_banner(&mesh_proj);
+        assert!(
+            preflight
+                .iter()
+                .any(|d| d.code == "banner-unsupported-vector-mesh" && d.blocking),
+            "expected banner-unsupported-vector-mesh diagnostic, got {preflight:?}"
+        );
+
+        let mut text_banner_proj = Project::blank();
+        let tb_root_id = text_banner_proj.root.clone();
+        {
+            let root = text_banner_proj.symbol_mut(&tb_root_id).unwrap();
+            root.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: "el_txt".into(),
+                name: String::new(),
+                transform: Transform::default(),
+                kind: ElementKind::Text {
+                    text: "Semi".into(),
+                    font_family: "Inter".into(),
+                    font_size: 18.0,
+                    color: [255, 80, 40, 128],
+                },
+                ..Element::default()
+            });
+            root.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: "el_box".into(),
+                name: String::new(),
+                transform: Transform::default(),
+                kind: ElementKind::TextBox {
+                    text: "Line 1\nLine 2".into(),
+                    width: 120.0,
+                    height: 60.0,
+                    format: neoflash_core::TextFormat {
+                        bold: true,
+                        italic: true,
+                        ..neoflash_core::TextFormat::default()
+                    },
+                    word_wrap: true,
+                    multiline: true,
+                },
+                ..Element::default()
+            });
+        }
+        let banner_html_path = dir.join("banner_out/index.html");
+        crate::export_native_banner_html(
+            &text_banner_proj,
+            &banner_html_path,
+            &crate::BannerOptions {
+                text_as_outlines: false,
+                ..crate::BannerOptions::default()
+            },
+        )
+        .expect("export banner");
+        let banner_html = fs::read_to_string(&banner_html_path).unwrap();
+        assert!(banner_html.contains("fill-opacity="), "{banner_html}");
+        assert!(banner_html.contains("<tspan"), "{banner_html}");
+
+        // 4. `resolve_progressive_local_path` rejects `base_dir == None`, `file://`, and symlinks escaping `base_dir`.
+        let base = dir.join("proj_base");
+        let outside = dir.join("outside_secret");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_clip = base.join("intro.mp4");
+        let outside_clip = outside.join("secret.mp4");
+        fs::write(&inside_clip, b"inside").unwrap();
+        fs::write(&outside_clip, b"outside").unwrap();
+
+        assert!(
+            crate::video::resolve_progressive_local_path("intro.mp4", None, None).is_none(),
+            "base_dir == None must never probe working directory"
+        );
+        assert!(
+            crate::video::resolve_progressive_local_path(
+                &format!("file://{}", outside_clip.display()),
+                None,
+                Some(&base),
+            )
+            .is_none(),
+            "file:// URLs must never resolve local host files"
+        );
+        assert!(
+            crate::video::resolve_progressive_local_path("intro.mp4", None, Some(&base)).is_some()
+        );
+        #[cfg(unix)]
+        {
+            let escape_link = base.join("escape.mp4");
+            std::os::unix::fs::symlink(&outside_clip, &escape_link).unwrap();
+            assert!(
+                crate::video::resolve_progressive_local_path("escape.mp4", None, Some(&base))
+                    .is_none(),
+                "symlink pointing outside canonical base_dir must be rejected"
+            );
+        }
 
         let _ = fs::remove_dir_all(dir);
     }

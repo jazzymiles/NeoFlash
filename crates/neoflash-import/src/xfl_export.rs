@@ -1028,16 +1028,16 @@ fn dedup_exact_name(used: &mut HashSet<String>, desired: &str) -> String {
 
 fn normalize_bitmap_bytes(raw: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     if raw.starts_with(b"\x89PNG\r\n\x1a\n")
-        && image::load_from_memory_with_format(raw, image::ImageFormat::Png).is_ok()
+        && crate::load_image_from_memory_bounded(raw, Some(image::ImageFormat::Png)).is_ok()
     {
         return Some((raw.to_vec(), "png"));
     }
     if raw.starts_with(&[0xff, 0xd8, 0xff])
-        && image::load_from_memory_with_format(raw, image::ImageFormat::Jpeg).is_ok()
+        && crate::load_image_from_memory_bounded(raw, Some(image::ImageFormat::Jpeg)).is_ok()
     {
         return Some((raw.to_vec(), "jpg"));
     }
-    let decoded = image::load_from_memory(raw).ok()?;
+    let decoded = crate::load_image_from_memory_bounded(raw, None).ok()?;
     let mut png_bytes = Vec::new();
     decoded
         .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)

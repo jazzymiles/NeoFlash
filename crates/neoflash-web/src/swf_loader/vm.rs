@@ -1889,7 +1889,7 @@ pub(super) fn parse_abc_tag(data: &[u8], is_do_abc2: bool) -> Result<AbcFile, St
         let method_idx = r.read_u30()?;
         let _max_stack = r.read_u30()?;
         let _local_count = r.read_u30()?;
-        let init_scope_depth = r.read_u30()?;
+        let init_scope_depth = r.read_u30()?.min(64);
         let _max_scope = r.read_u30()?;
         let code_len = r.read_u30()? as usize;
         if r.pos + code_len > r.data.len() {
@@ -3610,15 +3610,16 @@ fn compile_avm2_method_factory(
         ));
     }
     let exc_lit = format!("[{}]", exc_entries.join(","));
-    let init_scope_depth = body.init_scope_depth;
+    let init_scope_depth = body.init_scope_depth.min(64);
 
     let mut js = String::new();
     js.push_str(&format!(
         "(__rawOuter, __ownerCls) => {{\n\
   const __outerSc = (() => {{\n\
     const __arr = Array.isArray(__rawOuter) ? [...__rawOuter] : [__nfSwfEnv.globals];\n\
-    while (__arr.length < {init_scope_depth}) __arr.unshift(__nfSwfEnv.globals);\n\
-    return __arr.length > {init_scope_depth} && {init_scope_depth} > 0 ? __arr.slice(__arr.length - {init_scope_depth}) : __arr;\n\
+    const __pad = {init_scope_depth} - __arr.length;\n\
+    const __padded = __pad > 0 ? [...new Array(__pad).fill(__nfSwfEnv.globals), ...__arr] : __arr;\n\
+    return __padded.length > {init_scope_depth} && {init_scope_depth} > 0 ? __padded.slice(__padded.length - {init_scope_depth}) : __padded;\n\
   }})();\n\
   return __nfSwfFn(function(...__callArgs) {{\n\
     if (++__nfSwfEnv.callDepth > 64) {{ __nfSwfEnv.callDepth--; return undefined; }}\n\

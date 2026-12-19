@@ -444,7 +444,10 @@ pub(super) struct Parser<'a> {
     pub(super) file: &'a str,
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
+    pub(super) depth: usize,
 }
+
+const MAX_JSFL_PARSE_DEPTH: usize = 64;
 
 impl<'a> Parser<'a> {
     pub(super) fn new(file: &'a str, tokens: Vec<Token>) -> Self {
@@ -452,7 +455,22 @@ impl<'a> Parser<'a> {
             file,
             tokens,
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), JsflDiagnostic> {
+        if self.depth >= MAX_JSFL_PARSE_DEPTH {
+            let span = self.span();
+            return Err(JsflDiagnostic::new(
+                self.file,
+                span.line,
+                span.column,
+                format!("JSFL syntax nesting exceeds recursion limit ({MAX_JSFL_PARSE_DEPTH})."),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     pub(super) fn peek(&self) -> &Token {
@@ -553,6 +571,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_stmt(&mut self) -> Result<Stmt, JsflDiagnostic> {
+        self.enter_depth()?;
+        let res = self.parse_stmt_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, JsflDiagnostic> {
         let span = self.span();
         if self.match_kind(&TokenKind::Semi) {
             return Ok(Stmt {
@@ -862,7 +887,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_expr(&mut self) -> Result<Expr, JsflDiagnostic> {
-        self.parse_assignment()
+        self.enter_depth()?;
+        let res = self.parse_assignment();
+        self.depth -= 1;
+        res
     }
 
     pub(super) fn parse_assignment(&mut self) -> Result<Expr, JsflDiagnostic> {
@@ -1053,6 +1081,13 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_unary(&mut self) -> Result<Expr, JsflDiagnostic> {
+        self.enter_depth()?;
+        let res = self.parse_unary_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, JsflDiagnostic> {
         let span = self.span();
         if self.match_kind(&TokenKind::Bang) {
             return Ok(Expr {

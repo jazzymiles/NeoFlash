@@ -3373,7 +3373,7 @@ fn chapter_symbols_9slice_and_library(ui: &mut Ui, _state: &mut HelpManualState)
         &[
             "1) Movie Clip: Runs on its own independent clock at runtime (continues playing even if the main Timeline is stopped on frame 1). Supports Instance Name targeting in AS2/AS3/JS/TS, Display Filters, Blend Modes, 3D Transforms, and Cache as Bitmap.",
             "2) Button: Interactive 4-frame state machine (Up, Over, Down, Hit). Enable Control ▸ Enable Simple Buttons to test button states directly on the authoring Stage.",
-            "3) Graphic: Deterministically locked to the parent Timeline's playhead so multi-frame animations scrub live on the Stage. Offers 3 Looping modes in Properties: Loop, Play Once, and Single Frame (with interactive Frame Picker).",
+            "3) Graphic: Deterministically locked to the parent Timeline's playhead by default so multi-frame animations scrub live on the Stage. Offers 4 Playback modes in Properties (Independent, Loop, Play once, and Single frame) plus a numeric First frame control.",
         ],
     );
     mode_card(

@@ -1140,6 +1140,9 @@ where
             || effective_options.image_mode == LottieImageMode::Folder
             || effective_options.html_preview);
     if write_external_folder_images {
+        crate::validate_package_path_set(
+            external_images.iter().map(|img| img.relative_path.as_str()),
+        )?;
         let base_dir = output_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

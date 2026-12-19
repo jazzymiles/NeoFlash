@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    env,
+    env, fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -427,28 +427,33 @@ pub fn lookup_staged_progressive_video_bytes(key: &str) -> Option<Arc<[u8]>> {
         })
 }
 
-/// Resolve a local or staged progressive file path from `url_or_path` / `resource_path` and `base_dir` (`T-274`).
+/// Resolve a local or staged progressive file path strictly inside `base_dir` (`T-274` / `T-552`).
 pub fn resolve_progressive_local_path(
     url_or_path: &str,
     resource_path: Option<&str>,
     base_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    let dir = base_dir?;
+    let canon_base = fs::canonicalize(dir).ok()?;
+
     fn extract_path_candidates(raw: &str, out: &mut Vec<String>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
         }
         let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
-        if let Some(rest) = without_query
-            .strip_prefix("file://localhost")
-            .or_else(|| without_query.strip_prefix("file://"))
+        let lower = without_query.to_ascii_lowercase();
+        if lower.starts_with("file:")
+            || lower.starts_with("javascript:")
+            || lower.starts_with("data:")
+            || lower.starts_with("vbscript:")
         {
-            if !rest.is_empty() {
-                out.push(rest.to_owned());
-            }
             return;
         }
-        if let Some((_, after_scheme)) = without_query.split_once("://") {
+        if let Some((scheme, after_scheme)) = without_query.split_once("://") {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return;
+            }
             if let Some((_, url_path)) = after_scheme.split_once('/') {
                 let clean = url_path.trim_start_matches('/');
                 if !clean.is_empty() {
@@ -458,7 +463,7 @@ pub fn resolve_progressive_local_path(
                     }
                 }
             }
-        } else {
+        } else if !without_query.contains(':') {
             out.push(without_query.to_owned());
             if let Some(fname) = Path::new(without_query)
                 .file_name()
@@ -476,20 +481,20 @@ pub fn resolve_progressive_local_path(
     }
 
     for rel in &rel_candidates {
-        let p = Path::new(rel);
-        if p.is_file() {
-            return Some(p.to_path_buf());
+        if validate_external_video_path(rel).is_err() {
+            continue;
         }
-        if let Some(dir) = base_dir {
-            for candidate in [
-                dir.join(rel),
-                dir.join("media").join(rel),
-                dir.join("video").join(rel),
-                dir.join("clips").join(rel),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+        for candidate in [
+            dir.join(rel),
+            dir.join("media").join(rel),
+            dir.join("video").join(rel),
+            dir.join("clips").join(rel),
+        ] {
+            if let Ok(canon) = fs::canonicalize(&candidate)
+                && canon.starts_with(&canon_base)
+                && canon.is_file()
+            {
+                return Some(canon);
             }
         }
     }
@@ -617,12 +622,27 @@ pub fn resolve_and_decode_project_video(
             if let Some(dir) = base_dir {
                 let candidate = dir.join(&spec.url_or_path);
                 if candidate.exists() {
-                    return decode_external_video_file(
-                        &candidate,
-                        &spec.url_or_path,
-                        &spec.mime_type,
-                    )
-                    .map(Arc::new);
+                    let canon_base = fs::canonicalize(dir).map_err(|e| {
+                        format!(
+                            "Cannot canonicalize project directory '{}': {e}",
+                            dir.display()
+                        )
+                    })?;
+                    let canon = fs::canonicalize(&candidate).map_err(|e| {
+                        format!(
+                            "Cannot resolve external video '{}': {e}",
+                            candidate.display()
+                        )
+                    })?;
+                    if !canon.starts_with(&canon_base) {
+                        return Err(format!(
+                            "External video '{}' escapes the project directory '{}'.",
+                            spec.url_or_path,
+                            dir.display()
+                        ));
+                    }
+                    return decode_external_video_file(&canon, &spec.url_or_path, &spec.mime_type)
+                        .map(Arc::new);
                 }
                 return Err(format!(
                     "External video file '{}' for resource '{resource_id}' was not found at '{}'. Ensure the relative media file exists beside the project or switch deployment to Embedded.",

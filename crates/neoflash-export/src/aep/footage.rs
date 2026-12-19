@@ -68,9 +68,20 @@ pub(super) fn extract_aep_footage(
         let explicit_webp = res
             .bitmap_export
             .is_some_and(|s| matches!(s.compression, neoflash_core::BitmapCompression::Webp));
+        let decode_bounded = |buf: &[u8]| -> Option<image::DynamicImage> {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(buf))
+                .with_guessed_format()
+                .ok()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(128 * 1024 * 1024);
+            reader.limits(limits);
+            reader.decode().ok()
+        };
         if !explicit_webp
             && effective_media_type.eq_ignore_ascii_case("image/webp")
-            && let Ok(decoded_webp) = image::load_from_memory(&bytes)
+            && let Some(decoded_webp) = decode_bounded(&bytes)
         {
             let rgba = decoded_webp.to_rgba8();
             if let Ok(png_buf) =
@@ -97,8 +108,7 @@ pub(super) fn extract_aep_footage(
 
         let dest = footage_dir.join(&file_name);
         let (w, h) = if effective_media_type.starts_with("image/") {
-            image::load_from_memory(&bytes)
-                .ok()
+            decode_bounded(&bytes)
                 .map(|img| (Some(img.width()), Some(img.height())))
                 .unwrap_or((None, None))
         } else {
@@ -119,7 +129,9 @@ pub(super) fn extract_aep_footage(
     }
 
     // Also stage any external timeline videos (`VideoDeploymentMode::External`) resolvable from `base_dir`.
-    if let Some(base) = base_dir {
+    if let Some(base) = base_dir
+        && let Ok(canon_base) = fs::canonicalize(base)
+    {
         let mut seen_ext = BTreeSet::new();
         for sym in &project.symbols {
             for layer in &sym.timeline.layers {
@@ -130,7 +142,13 @@ pub(super) fn extract_aep_footage(
                         && seen_ext.insert(ext_rel.clone())
                     {
                         let src_path = base.join(ext_rel);
-                        if let Ok(bytes) = fs::read(&src_path)
+                        if let Ok(canon_src) = fs::canonicalize(&src_path)
+                            && canon_src.starts_with(&canon_base)
+                            && let Ok(meta) = fs::metadata(&canon_src)
+                            && meta.is_file()
+                            && meta.len() > 0
+                            && meta.len() <= crate::video::MAX_VIDEO_INPUT_BYTES as u64
+                            && let Ok(bytes) = fs::read(&canon_src)
                             && !bytes.is_empty()
                         {
                             let ext = extension_for_media_type("", ext_rel);

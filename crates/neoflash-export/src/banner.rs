@@ -256,6 +256,17 @@ pub fn preflight_native_banner(project: &Project) -> Vec<BannerDiagnostic> {
                             message: "Only Blur, DropShadow, and Glow display filters are supported in Web Banner · Native; use Standard Web or remove unsupported filters.".into(),
                         });
                     }
+                    if kf
+                        .vector_effects(&el.id)
+                        .is_some_and(|fx| fx.resolved_vector_mesh(el).is_some())
+                    {
+                        diagnostics.push(BannerDiagnostic {
+                            blocking: true,
+                            code: "banner-unsupported-vector-mesh".into(),
+                            location: el_loc.clone(),
+                            message: "Vector gradient meshes are not supported in Web Banner · Native; use Standard Web or convert the mesh to a bitmap.".into(),
+                        });
+                    }
                     if matches!(el.kind, ElementKind::Video { .. }) {
                         diagnostics.push(BannerDiagnostic {
                             blocking: true,
@@ -866,6 +877,11 @@ fn render_banner_draw(
             color,
         } => {
             let tc = apply_ct(*color, ct);
+            let op_attr = if tc[3] < 255 {
+                format!(" fill-opacity=\"{}\"", fmt_num(f64::from(tc[3]) / 255.0, 2))
+            } else {
+                String::new()
+            };
             if options.text_as_outlines {
                 let bytes =
                     crate::fonts::resolve_project_font_bytes(project, font_family, false, false);
@@ -880,13 +896,17 @@ fn render_banner_draw(
                 let d = path_d(&outlines, prec);
                 if !d.is_empty() {
                     let pid = defs.intern_path(&d);
-                    let _ = write!(out, "<use href=\"#{pid}\" fill=\"{}\"{xf}/>", color_hex(tc));
+                    let _ = write!(
+                        out,
+                        "<use href=\"#{pid}\" fill=\"{}\"{op_attr}{xf}/>",
+                        color_hex(tc)
+                    );
                 }
             } else {
                 let safe_font = html_escape(&font_family.replace('"', "'"));
                 let _ = write!(
                     out,
-                    "<text x=\"0\" y=\"{}\" font-family=\"{safe_font}\" font-size=\"{}\" fill=\"{}\"{xf}>{}</text>",
+                    "<text x=\"0\" y=\"{}\" font-family=\"{safe_font}\" font-size=\"{}\" fill=\"{}\"{op_attr}{xf}>{}</text>",
                     fmt_num(*font_size, prec),
                     fmt_num(*font_size, prec),
                     color_hex(tc),
@@ -894,7 +914,12 @@ fn render_banner_draw(
                 );
             }
         }
-        ElementKind::TextBox { text, format, .. } => {
+        ElementKind::TextBox {
+            text,
+            width,
+            format,
+            ..
+        } => {
             let base: Color = [
                 ((format.color >> 16) & 0xFF) as u8,
                 ((format.color >> 8) & 0xFF) as u8,
@@ -902,6 +927,11 @@ fn render_banner_draw(
                 255,
             ];
             let tc = apply_ct(base, ct);
+            let op_attr = if tc[3] < 255 {
+                format!(" fill-opacity=\"{}\"", fmt_num(f64::from(tc[3]) / 255.0, 2))
+            } else {
+                String::new()
+            };
             if options.text_as_outlines {
                 let field = neoflash_core::TextFieldState::from_kind(&item.kind).expect("text box");
                 let bytes = crate::fonts::resolve_project_font_bytes(
@@ -919,18 +949,66 @@ fn render_banner_draw(
                 let d = path_d(&outlines, prec);
                 if !d.is_empty() {
                     let pid = defs.intern_path(&d);
-                    let _ = write!(out, "<use href=\"#{pid}\" fill=\"{}\"{xf}/>", color_hex(tc));
+                    let _ = write!(
+                        out,
+                        "<use href=\"#{pid}\" fill=\"{}\"{op_attr}{xf}/>",
+                        color_hex(tc)
+                    );
                 }
             } else {
                 let safe_font = html_escape(&format.font.replace('"', "'"));
-                let _ = write!(
-                    out,
-                    "<text x=\"0\" y=\"{}\" font-family=\"{safe_font}\" font-size=\"{}\" fill=\"{}\"{xf}>{}</text>",
-                    fmt_num(format.size, prec),
-                    fmt_num(format.size, prec),
-                    color_hex(tc),
-                    html_escape(text)
-                );
+                let weight_attr = if format.bold {
+                    " font-weight=\"bold\""
+                } else {
+                    ""
+                };
+                let style_attr = if format.italic {
+                    " font-style=\"italic\""
+                } else {
+                    ""
+                };
+                let (anchor_x, anchor_attr) = match format.align {
+                    neoflash_core::TextAlign::Center => (*width * 0.5, " text-anchor=\"middle\""),
+                    neoflash_core::TextAlign::Right => (*width, " text-anchor=\"end\""),
+                    _ => (0.0, ""),
+                };
+                let lines: Vec<&str> = text.split('\n').collect();
+                if lines.len() <= 1 {
+                    let _ = write!(
+                        out,
+                        "<text x=\"{}\" y=\"{}\" font-family=\"{safe_font}\" font-size=\"{}\"{weight_attr}{style_attr}{anchor_attr} fill=\"{}\"{op_attr}{xf}>{}</text>",
+                        fmt_num(anchor_x, prec),
+                        fmt_num(format.size, prec),
+                        fmt_num(format.size, prec),
+                        color_hex(tc),
+                        html_escape(lines.first().copied().unwrap_or("").trim_end_matches('\r'))
+                    );
+                } else {
+                    let line_step = (format.size * 1.2 + format.leading).max(1.0);
+                    let x_str = fmt_num(anchor_x, prec);
+                    let _ = write!(
+                        out,
+                        "<text x=\"{x_str}\" y=\"{}\" font-family=\"{safe_font}\" font-size=\"{}\"{weight_attr}{style_attr}{anchor_attr} fill=\"{}\"{op_attr}{xf}>",
+                        fmt_num(format.size, prec),
+                        fmt_num(format.size, prec),
+                        color_hex(tc)
+                    );
+                    for (idx, raw_line) in lines.iter().enumerate() {
+                        let clean = raw_line.trim_end_matches('\r');
+                        if idx == 0 {
+                            let _ =
+                                write!(out, "<tspan x=\"{x_str}\">{}</tspan>", html_escape(clean));
+                        } else {
+                            let _ = write!(
+                                out,
+                                "<tspan x=\"{x_str}\" dy=\"{}\">{}</tspan>",
+                                fmt_num(line_step, prec),
+                                html_escape(clean)
+                            );
+                        }
+                    }
+                    out.push_str("</text>");
+                }
             }
         }
         ElementKind::Video { .. } | ElementKind::Instance { .. } => {}
@@ -1030,6 +1108,15 @@ fn compile_native_banner_html_inner(
             }
         }
         let scene = playback.scene(&eval_project, false, true);
+        for (f_path, specs, _, _) in
+            scene.resolve_node_filters_for_scene(&eval_project, &root_id, Some(f))
+        {
+            if let Some(leaf_id) = f_path.last()
+                && !specs.is_empty()
+            {
+                frame_element_filters.insert(leaf_id.clone(), specs);
+            }
+        }
         let mut frame_clips: BTreeMap<String, String> = BTreeMap::new();
         for clip in &scene.clips {
             let mut clip_body = String::new();

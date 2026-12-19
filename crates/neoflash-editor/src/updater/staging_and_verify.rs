@@ -27,32 +27,85 @@ impl Drop for PreparedSelfUpdate {
     }
 }
 
-pub(super) struct StagingDirGuard {
-    pub(super) path: PathBuf,
+pub(crate) struct StagingDirGuard {
+    pub(crate) path: PathBuf,
     pub(super) armed: bool,
 }
 
-impl StagingDirGuard {
-    pub(super) fn new(prefix: &str) -> Result<Self, String> {
-        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{seq}"));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Could not create isolated update staging directory: {e}"))?;
-        #[cfg(unix)]
+fn generate_staging_nonce_hex() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let mut out = String::with_capacity(32);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{b:02x}");
+            }
+            return out;
         }
-        Ok(Self {
-            path: dir,
-            armed: true,
-        })
+    }
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let h1 = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let h2 = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!("{h1:016x}{h2:016x}")
+}
+
+impl StagingDirGuard {
+    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        for _ in 0..8 {
+            let nonce = generate_staging_nonce_hex();
+            let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{nonce}"));
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created = std::fs::DirBuilder::new().create(&dir);
+
+            match created {
+                Ok(()) => {
+                    let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+                        format!("Could not verify isolated update staging directory: {e}")
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(
+                            "Isolated update staging path is not a regular directory.".into()
+                        );
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                            .map_err(|e| {
+                                let _ = std::fs::remove_dir_all(&dir);
+                                format!("Could not secure update staging permissions: {e}")
+                            })?;
+                    }
+                    return Ok(Self {
+                        path: dir,
+                        armed: true,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Could not create isolated update staging directory: {e}"
+                    ));
+                }
+            }
+        }
+        Err("Could not allocate a unique update staging directory.".into())
     }
 
     pub(super) fn disarm(mut self) -> PathBuf {
@@ -122,8 +175,43 @@ pub(crate) fn default_auto_download_path(asset_name: &str) -> Option<PathBuf> {
     {
         return Some(downloads.join(asset_name));
     }
-    let fallback = std::env::temp_dir().join("neoflash-updates");
-    std::fs::create_dir_all(&fallback).ok()?;
+    let user_tag = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_owned())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect::<String>();
+    let fallback = std::env::temp_dir().join(format!(
+        "neoflash-updates-{}",
+        if user_tag.is_empty() {
+            "user"
+        } else {
+            &user_tag
+        }
+    ));
+    if !fallback.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&fallback)
+                .ok()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::DirBuilder::new().create(&fallback).ok()?;
+        }
+    }
+    let meta = std::fs::symlink_metadata(&fallback).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
     verify_directory_writable(&fallback).ok()?;
     Some(fallback.join(asset_name))
 }
@@ -1394,37 +1482,161 @@ pub(crate) fn parse_macos_info_plist(plist_path: &Path) -> Result<MacosPlistIden
     })
 }
 
-pub(super) fn strip_xml_comments(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + 4..];
-        let Some(end) = after_start.find("-->") else {
-            return out;
-        };
-        rest = &after_start[end + 3..];
-    }
-    out.push_str(rest);
-    out
-}
+pub(crate) fn extract_plist_string_value(xml: &str, key_name: &str) -> Option<String> {
+    // Parse strictly at top-level `<plist><dict>` (`depth == 2`) while respecting
+    // `<!-- ... -->` comments and `<![CDATA[ ... ]]>` sections so nested dictionaries
+    // (such as `CFBundleDocumentTypes`) cannot spoof root bundle keys.
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut in_root_plist = false;
+    let mut pending_root_key: Option<String> = None;
 
-pub(super) fn extract_plist_string_value(xml: &str, key_name: &str) -> Option<String> {
-    let cleaned = strip_xml_comments(xml);
-    let needle = format!("<key>{key_name}</key>");
-    let start = cleaned.find(&needle)? + needle.len();
-    let rest = cleaned[start..].trim_start();
-    let after_open = rest.strip_prefix("<string>")?;
-    let end = after_open.find("</string>")?;
-    Some(unescape_basic_xml(after_open[..end].trim()))
+    fn read_element_text(xml: &str, pos: &mut usize, close_tag: &str) -> Option<String> {
+        let mut out = String::new();
+        while *pos < xml.len() {
+            let tail = &xml[*pos..];
+            if tail.starts_with(close_tag) {
+                *pos += close_tag.len();
+                return Some(out);
+            }
+            if let Some(after_comment) = tail.strip_prefix("<!--") {
+                let end = after_comment.find("-->")?;
+                *pos += 4 + end + 3;
+            } else if let Some(after_cdata) = tail.strip_prefix("<![CDATA[") {
+                let end = after_cdata.find("]]>")?;
+                out.push_str(&after_cdata[..end]);
+                *pos += 9 + end + 3;
+            } else if tail.starts_with('<') {
+                return None;
+            } else {
+                let next_special = tail.find('<').unwrap_or(tail.len());
+                out.push_str(&unescape_basic_xml(&tail[..next_special]));
+                *pos += next_special;
+            }
+        }
+        None
+    }
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            break;
+        };
+        pos += rel_lt;
+        let tail = &xml[pos..];
+        if let Some(after_comment) = tail.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            pos += 4 + end + 3;
+            continue;
+        }
+        if let Some(after_cdata) = tail.strip_prefix("<![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            pos += 9 + end + 3;
+            continue;
+        }
+        let rel_gt = tail.find('>')?;
+        let raw_tag = tail[1..rel_gt].trim();
+        pos += rel_gt + 1;
+        if raw_tag.starts_with('?') || raw_tag.starts_with('!') {
+            continue;
+        }
+        if let Some(closing) = raw_tag.strip_prefix('/') {
+            let close_name = closing.split_whitespace().next().unwrap_or("");
+            depth = depth.saturating_sub(1);
+            if depth == 0 && close_name == "plist" {
+                in_root_plist = false;
+            }
+            if depth < 2 {
+                pending_root_key = None;
+            }
+            continue;
+        }
+        let self_closing = raw_tag.ends_with('/');
+        let clean_tag = raw_tag.trim_end_matches('/').trim();
+        let tag_name = clean_tag.split_whitespace().next().unwrap_or("");
+
+        if depth == 0 && tag_name == "plist" && !self_closing {
+            in_root_plist = true;
+            depth = 1;
+            continue;
+        }
+        if !in_root_plist {
+            if !self_closing {
+                depth += 1;
+            }
+            continue;
+        }
+        if depth == 1 && tag_name == "dict" && !self_closing {
+            depth = 2;
+            continue;
+        }
+        if depth == 2 {
+            if tag_name == "key" {
+                if self_closing {
+                    pending_root_key = Some(String::new());
+                } else {
+                    let k = read_element_text(xml, &mut pos, "</key>")?;
+                    pending_root_key = Some(k.trim().to_owned());
+                }
+                continue;
+            }
+            let active_key = pending_root_key.take();
+            if tag_name == "string" {
+                let val = if self_closing {
+                    String::new()
+                } else {
+                    read_element_text(xml, &mut pos, "</string>")?
+                };
+                if active_key.as_deref() == Some(key_name) {
+                    return Some(val.trim().to_owned());
+                }
+                continue;
+            }
+        }
+        if !self_closing {
+            depth += 1;
+        }
+    }
+    None
 }
 
 pub(super) fn unescape_basic_xml(raw: &str) -> String {
-    raw.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+            } else {
+                out.push('&');
+                out.push_str(ent);
+                out.push(';');
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(super) fn verify_macos_bundle_plist(
@@ -1479,6 +1691,7 @@ pub(super) fn verify_macos_executable(exe_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_codesign_team_identifier(codesign_dv_stderr: &str) -> Option<String> {
     for line in codesign_dv_stderr.lines() {
         if let Some(team) = line.trim().strip_prefix("TeamIdentifier=") {
@@ -1495,27 +1708,20 @@ pub(super) fn parse_codesign_team_identifier(codesign_dv_stderr: &str) -> Option
     None
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn inspect_macos_bundle_team_id(app_path: &Path) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        if !app_path.is_dir() {
-            return None;
-        }
-        let out = std::process::Command::new("/usr/bin/codesign")
-            .args(["-dv", "--verbose=2"])
-            .arg(app_path)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        parse_codesign_team_identifier(&String::from_utf8_lossy(&out.stderr))
+    if !app_path.is_dir() {
+        return None;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app_path;
-        None
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(app_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
+    parse_codesign_team_identifier(&String::from_utf8_lossy(&out.stderr))
 }
 
 pub(super) fn verify_macos_codesign(staged_app: &Path, target_app: &Path) -> Result<(), String> {

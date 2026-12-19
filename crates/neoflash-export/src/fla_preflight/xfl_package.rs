@@ -10,6 +10,15 @@ pub(super) struct XflExportManifest {
     pub(super) files: Vec<String>,
 }
 
+pub(super) fn sanitize_xfl_folder_path(raw: &str) -> String {
+    raw.split(['/', '\\'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .map(|seg| sanitize_xfl_item_name(seg, "Folder"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub(super) fn is_safe_xfl_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
@@ -25,21 +34,20 @@ pub(super) struct XflPackage {
 }
 
 pub(super) fn validate_xfl_package_paths(pkg: &XflPackage) -> Result<(), ExportError> {
-    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
     for path in pkg.text_files.keys().chain(pkg.binary_files.keys()) {
         if !is_safe_xfl_relative_path(path) {
             return Err(ExportError::InvalidProject(format!(
                 "Invalid XFL archive entry path {path:?}."
             )));
         }
-        let lower = path.to_ascii_lowercase();
-        if !seen_lower.insert(lower) {
-            return Err(ExportError::InvalidProject(format!(
-                "Case-insensitive XFL archive path collision for {path:?}."
-            )));
-        }
     }
-    Ok(())
+    crate::validate_package_path_set(
+        pkg.text_files
+            .keys()
+            .chain(pkg.binary_files.keys())
+            .map(String::as_str),
+    )
+    .map_err(|err| ExportError::InvalidProject(err.to_string()))
 }
 
 pub(super) fn write_uncompressed_xfl_dir(
@@ -92,8 +100,16 @@ pub(super) fn write_zipped_xfl_bytes(
     validate_xfl_package_paths(&pkg)?;
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
+    let stored_opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
+
+    if !pkg.text_files.contains_key("mimetype") && !pkg.binary_files.contains_key("mimetype") {
+        zip.start_file("mimetype", stored_opts)
+            .map_err(|e| ExportError::Io(std::io::Error::other(e.to_string())))?;
+        zip.write_all(b"application/vnd.adobe.xfl")?;
+    }
 
     for (rel, content) in &pkg.text_files {
         zip.start_file(rel, opts)
@@ -553,10 +569,11 @@ pub(super) fn build_xfl_package(
             continue;
         }
         let base_name = sanitize_xfl_item_name(&sym.name, "Symbol");
-        let full_name = if sym.folder.trim().is_empty() {
+        let clean_folder = sanitize_xfl_folder_path(&sym.folder);
+        let full_name = if clean_folder.is_empty() {
             base_name
         } else {
-            format!("{}/{}", sym.folder.trim_matches('/'), base_name)
+            format!("{clean_folder}/{base_name}")
         };
         let mut candidate = full_name.clone();
         let mut suffix = 2usize;
@@ -814,16 +831,16 @@ pub(super) fn build_xfl_package(
     // Folders XML
     let mut all_folders: BTreeSet<String> = BTreeSet::new();
     for f in &project.library_folders {
-        let norm = f.trim().trim_matches('/');
+        let norm = sanitize_xfl_folder_path(f);
         if !norm.is_empty() {
-            all_folders.insert(norm.to_owned());
+            all_folders.insert(norm);
         }
     }
     for sym in &project.symbols {
         if !scene_set.contains(sym.id.as_str()) {
-            let norm = sym.folder.trim().trim_matches('/');
+            let norm = sanitize_xfl_folder_path(&sym.folder);
             if !norm.is_empty() {
-                all_folders.insert(norm.to_owned());
+                all_folders.insert(norm);
             }
         }
     }

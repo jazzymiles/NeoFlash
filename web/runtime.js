@@ -3395,7 +3395,12 @@
             return (ret!==null&&(typeof ret==='object'||typeof ret==='function'))?ret:inst;
           }
           if(swfAllowedHostCtors.has(ctor)||(typeof currentBuiltins==='object'&&currentBuiltins?.__nfNativeClassName?.(ctor))){
-            return sanitizeSwfValue(Reflect.construct(ctor,toBoundedSwfArgs(args)));
+            const inst=sanitizeSwfValue(Reflect.construct(ctor,toBoundedSwfArgs(args)));
+            if(inst&&(typeof inst==='object'||typeof inst==='function')){
+              swfMediaOwners.set(inst,swfEnv);
+              if(typeof inst.stop==='function'&&typeof inst.reset==='function'&&swfEnv.ownedTimers)swfEnv.ownedTimers.add(inst);
+            }
+            return inst;
           }
           return {};
         },null);
@@ -3590,6 +3595,20 @@
             for(const name of clean.flashVars)delete clean.root[name];
           }
           clean.swfEnv.avm1?.releaseInput?.();
+          if(clean.swfEnv.ownedTimers){
+            for(const t of clean.swfEnv.ownedTimers){try{t.stop?.();}catch(_){}}
+            clean.swfEnv.ownedTimers.clear();
+          }
+          const clearIntervalFn=currentBuiltins?.['flash.utils.clearInterval']||currentBuiltins?.clearInterval||timerHost?.clearInterval;
+          if(clean.swfEnv.ownedIntervals&&typeof clearIntervalFn==='function'){
+            for(const id of clean.swfEnv.ownedIntervals){try{clearIntervalFn(id);}catch(_){}}
+            clean.swfEnv.ownedIntervals.clear();
+          }
+          const clearTimeoutFn=currentBuiltins?.['flash.utils.clearTimeout']||currentBuiltins?.clearTimeout||timerHost?.clearTimeout;
+          if(clean.swfEnv.ownedTimeouts&&typeof clearTimeoutFn==='function'){
+            for(const id of clean.swfEnv.ownedTimeouts){try{clearTimeoutFn(id);}catch(_){}}
+            clean.swfEnv.ownedTimeouts.clear();
+          }
           // Bound callbacks outlive the frame script that created the stream.
           // Retire only media created by this movie, before removing its resources.
           const owned=media=>swfMediaOwners.get(media)===clean.swfEnv;
@@ -3852,16 +3871,61 @@
                 ?new Error(`Failed to hydrate child bundle sprite sheet: ${describeThrown(err)}`, {cause: err})
                 :err;
             }
+            const appendedProjectResourceIds=[];
             if(typeof project!=='undefined'&&Array.isArray(project?.resources)){
               const existingIds=new Set(project.resources.map(r=>r.id));
-              for(const res of remappedResources){if(!existingIds.has(res.id))project.resources.push(res);}
+              for(const res of remappedResources){
+                if(!existingIds.has(res.id)){
+                  project.resources.push(res);
+                  appendedProjectResourceIds.push(res.id);
+                }
+              }
             }
             const mut=mounted.mutation||mounted;
             const contentTargetKey=JSON.stringify(mut.content_ref||record.ref);
-            if(normUrl)mountedTargetUrl.set(contentTargetKey,sourceKeyUrl);
-            const mountScopeKey=mountedPrefix||contentTargetKey||'__nfpub_child__';
             const scriptKeys=[];
             const swfEnv=Object.create(null);
+            swfEnv.ownedTimers=new Set();
+            swfEnv.ownedIntervals=new Set();
+            swfEnv.ownedTimeouts=new Set();
+            const rollbackFailedChildMount=()=>{
+              swfEnv.retired=true;
+              for(const t of swfEnv.ownedTimers){try{t.stop?.();}catch(_){}}
+              swfEnv.ownedTimers.clear();
+              const clearIntervalFn=currentBuiltins?.['flash.utils.clearInterval']||currentBuiltins?.clearInterval||timerHost?.clearInterval;
+              if(typeof clearIntervalFn==='function'){
+                for(const id of swfEnv.ownedIntervals){try{clearIntervalFn(id);}catch(_){}}
+              }
+              swfEnv.ownedIntervals.clear();
+              const clearTimeoutFn=currentBuiltins?.['flash.utils.clearTimeout']||currentBuiltins?.clearTimeout||timerHost?.clearTimeout;
+              if(typeof clearTimeoutFn==='function'){
+                for(const id of swfEnv.ownedTimeouts){try{clearTimeoutFn(id);}catch(_){}}
+              }
+              swfEnv.ownedTimeouts.clear();
+              const owned=media=>swfMediaOwners.get(media)===swfEnv;
+              videoHost?.releaseLegacyMedia?.(owned,addedIds);
+              audioHost?.releaseLegacyMedia?.(owned);
+              if(addedPaths.length)netHost?.unregisterResources?.(addedPaths);
+              if(addedIds.length)audioHost?.unregisterResources?.(addedIds);
+              if(appendedProjectResourceIds.length&&typeof project!=='undefined'&&Array.isArray(project?.resources)){
+                const drop=new Set(appendedProjectResourceIds);
+                project.resources=project.resources.filter(r=>!drop.has(r.id));
+              }
+              if(mountedPrefix)mountedByPrefix.delete(mountedPrefix);
+              if(contentTargetKey){
+                mountedByTargetKey.delete(contentTargetKey);
+                mountedTargetUrl.delete(contentTargetKey);
+              }
+              for(const k of scriptKeys)functions.delete(k);
+              record.publishedCleanup=null;
+              try{
+                player.loader_unload_published?.(JSON.stringify(record.ref),Boolean(record.as2),true);
+                drainRetiredPublished();
+              }catch(_){}
+            };
+            try{
+            if(normUrl)mountedTargetUrl.set(contentTargetKey,sourceKeyUrl);
+            const mountScopeKey=mountedPrefix||contentTargetKey||'__nfpub_child__';
             swfEnv.loaderRecord=record;
             swfEnv.level=n=>movieLevel(n);
             swfEnv.prefix=mountedPrefix;
@@ -3878,24 +3942,62 @@
                 if(typeof pctor==='function'&&!blockedSwfCallables.has(pctor))swfAllowedHostCtors.add(pctor);
               }
             }
+            const childOwnedCtors=new Map();
+            const wrapOwnedCtor=(Base,trackTimer=false)=>{
+              if(typeof Base!=='function')return Base;
+              const proxy=new Proxy(Base,{
+                construct(target,argList,newTarget){
+                  const inst=Reflect.construct(target,argList,newTarget===proxy?target:newTarget);
+                  if(inst&&(typeof inst==='object'||typeof inst==='function')){
+                    swfMediaOwners.set(inst,swfEnv);
+                    if(trackTimer)swfEnv.ownedTimers.add(inst);
+                  }
+                  return inst;
+                }
+              });
+              return proxy;
+            };
+            const registerOwnedCtor=(Base,trackTimer=false)=>{
+              if(typeof Base!=='function')return Base;
+              if(!childOwnedCtors.has(Base))childOwnedCtors.set(Base,wrapOwnedCtor(Base,trackTimer));
+              return childOwnedCtors.get(Base);
+            };
             let childProgram=program;
             const childPrelude=childBundle?.as_prelude||bundle?.as_prelude||(typeof global?.__neoflashAsIntrinsics==='string'&&global.__neoflashAsIntrinsics?global.__neoflashAsIntrinsics:undefined)||(typeof globalThis!=='undefined'&&typeof globalThis.__neoflashAsIntrinsics==='string'&&globalThis.__neoflashAsIntrinsics?globalThis.__neoflashAsIntrinsics:undefined);
             const childScopedNet=mountResourcePrefix&&netHost?.scoped?netHost.scoped(mountResourcePrefix):null;
-            const childBuiltins=currentBuiltins&&(childScopedNet?{...currentBuiltins,'flash.net.URLLoader':childScopedNet.URLLoader,URLLoader:childScopedNet.URLLoader,LoadVars:childScopedNet.LoadVars}:currentBuiltins);
+            let childBuiltins=currentBuiltins;
+            if(currentBuiltins&&typeof currentBuiltins==='object'){
+              const ownedSound=registerOwnedCtor(currentBuiltins['flash.media.Sound']||currentBuiltins.Sound);
+              const ownedNetStream=registerOwnedCtor(currentBuiltins['flash.net.NetStream']||currentBuiltins.NetStream);
+              const ownedTimer=registerOwnedCtor(currentBuiltins['flash.utils.Timer']||currentBuiltins.Timer,true);
+              const ownedLegacySound=registerOwnedCtor(currentBuiltins.LegacySound);
+              const baseSetInterval=currentBuiltins['flash.utils.setInterval']||currentBuiltins.setInterval||timerHost?.setInterval;
+              const baseSetTimeout=currentBuiltins['flash.utils.setTimeout']||currentBuiltins.setTimeout||timerHost?.setTimeout;
+              const wrappedSetInterval=typeof baseSetInterval==='function'?(...a)=>{const id=baseSetInterval(...a);swfEnv.ownedIntervals.add(id);return id;}:null;
+              const wrappedSetTimeout=typeof baseSetTimeout==='function'?(...a)=>{const id=baseSetTimeout(...a);swfEnv.ownedTimeouts.add(id);return id;}:null;
+              const baseLegacyTimers=currentBuiltins.__nfLegacy?.timers;
+              const scopedLegacy=baseLegacyTimers?Object.freeze({
+                ...currentBuiltins.__nfLegacy,
+                timers:Object.freeze({
+                  ...baseLegacyTimers,
+                  ...(typeof baseLegacyTimers.setInterval==='function'?{setInterval:(...a)=>{const id=baseLegacyTimers.setInterval(...a);swfEnv.ownedIntervals.add(id);return id;}}:{}),
+                  ...(typeof baseLegacyTimers.setTimeout==='function'?{setTimeout:(...a)=>{const id=baseLegacyTimers.setTimeout(...a);swfEnv.ownedTimeouts.add(id);return id;}}:{}),
+                }),
+              }):currentBuiltins.__nfLegacy;
+              childBuiltins={
+                ...currentBuiltins,
+                ...(scopedLegacy?{__nfLegacy:scopedLegacy}:{}),
+                ...(childScopedNet?{'flash.net.URLLoader':childScopedNet.URLLoader,URLLoader:childScopedNet.URLLoader,LoadVars:childScopedNet.LoadVars}:{}),
+                ...(ownedSound?{'flash.media.Sound':ownedSound,Sound:ownedSound}:{}),
+                ...(ownedNetStream?{'flash.net.NetStream':ownedNetStream,NetStream:ownedNetStream}:{}),
+                ...(ownedTimer?{'flash.utils.Timer':ownedTimer,Timer:ownedTimer}:{}),
+                ...(ownedLegacySound?{LegacySound:ownedLegacySound}:{}),
+                ...(wrappedSetInterval?{'flash.utils.setInterval':wrappedSetInterval,setInterval:wrappedSetInterval}:{}),
+                ...(wrappedSetTimeout?{'flash.utils.setTimeout':wrappedSetTimeout,setTimeout:wrappedSetTimeout}:{}),
+              };
+            }
             if(childBundle.program?.code&&typeof childBuiltins==='object'&&childBuiltins){
-              let compiledChildUnit;
-              try{
-                compiledChildUnit=withMountResourcePrefix(mountResourcePrefix,()=>typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude,'child'):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL=neoflash-child-project.js'));
-              }catch(compileErr){
-                if(addedPaths.length)netHost?.unregisterResources?.(addedPaths);
-                if(addedIds.length)audioHost?.unregisterResources?.(addedIds);
-                if(normUrl)mountedTargetUrl.delete(contentTargetKey);
-                try{
-                  player.loader_unload_published?.(JSON.stringify(record.ref),Boolean(record.as2),true);
-                  drainRetiredPublished();
-                }catch(_){}
-                throw compileErr;
-              }
+              const compiledChildUnit=withMountResourcePrefix(mountResourcePrefix,()=>typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude,'child'):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL=neoflash-child-project.js'));
               try{
                 childProgram=withMountResourcePrefix(mountResourcePrefix,()=>compiledChildUnit(childBuiltins));
                 if(childProgram?.classes){
@@ -3947,7 +4049,15 @@
             swfEnv.root=initReceiver;
             swfEnv.mouseVisibility=visible=>legacyHost?.setVisible?.(visible,swfEnv);
             swfEnv.ownsInputTarget=target=>references.has(target)&&display.alive(target)&&resolveMountedSwfEnvHook(null,target)===swfEnv;
-            const childLegacyGlobals=(mountResourcePrefix&&netHost?.scoped&&legacyGlobals)?Object.freeze({...legacyGlobals,LoadVars:netHost.scoped(mountResourcePrefix).LoadVars}):legacyGlobals;
+            const baseLegacy=legacyGlobals&&typeof legacyGlobals==='object'?{
+              ...legacyGlobals,
+              ...(mountResourcePrefix&&netHost?.scoped?{LoadVars:netHost.scoped(mountResourcePrefix).LoadVars}:{}),
+              ...(typeof legacyGlobals.Sound==='function'?{Sound:registerOwnedCtor(legacyGlobals.Sound)}:{}),
+              ...(typeof legacyGlobals.NetStream==='function'?{NetStream:registerOwnedCtor(legacyGlobals.NetStream)}:{}),
+              ...(typeof legacyGlobals.setInterval==='function'?{setInterval:(...a)=>{const id=legacyGlobals.setInterval(...a);swfEnv.ownedIntervals.add(id);return id;}}:{}),
+              ...(typeof legacyGlobals.setTimeout==='function'?{setTimeout:(...a)=>{const id=legacyGlobals.setTimeout(...a);swfEnv.ownedTimeouts.add(id);return id;}}:{}),
+            }:legacyGlobals;
+            const childLegacyGlobals=baseLegacy&&typeof baseLegacy==='object'?Object.freeze(baseLegacy):baseLegacy;
             cleanEntry.legacyGlobals=childLegacyGlobals;
             for(const unit of childBundle.scripts||[]){
               if(unit.location==='avm2-abc-init'){
@@ -3988,6 +4098,10 @@
               height:Number(mounted.height||childBundle.project?.height)||400,
               frameRate:Number(mounted.fps||childBundle.project?.fps)||runtimeFrameRate,
             };
+            }catch(mountErr){
+              rollbackFailedChildMount();
+              throw mountErr;
+            }
             };
             const gateFonts=typeof mountAfterBundleFonts==='function'?mountAfterBundleFonts:null;
             if(!gateFonts)return mount();

@@ -1101,6 +1101,9 @@ pub(super) fn decode_oid(bytes: &[u8]) -> String {
 
 pub(super) fn parse_asn1_time_ms(tag: u8, bytes: &[u8]) -> Result<f64, String> {
     let s = std::str::from_utf8(bytes).map_err(|_| "Invalid ASN.1 time string")?;
+    if !s.is_ascii() {
+        return Err("Invalid non-ASCII ASN.1 time string".into());
+    }
     let (year, rest) = if tag == 0x17 {
         // UTCTime YYMMDDHHMMSSZ
         if s.len() < 10 {
@@ -1123,11 +1126,15 @@ pub(super) fn parse_asn1_time_ms(tag: u8, bytes: &[u8]) -> Result<f64, String> {
     let day: u32 = rest[2..4].parse().map_err(|_| "Invalid day")?;
     let hour: u32 = rest[4..6].parse().map_err(|_| "Invalid hour")?;
     let min: u32 = rest[6..8].parse().map_err(|_| "Invalid minute")?;
-    let sec: u32 = if rest.len() >= 10 && rest[8..10].chars().all(|c| c.is_ascii_digit()) {
-        rest[8..10].parse().unwrap_or(0)
+    let sec: u32 = if rest.len() >= 10 && rest[8..10].bytes().all(|b| b.is_ascii_digit()) {
+        rest[8..10].parse().map_err(|_| "Invalid second")?
     } else {
         0
     };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour >= 24 || min >= 60 || sec > 60
+    {
+        return Err("Out-of-range ASN.1 calendar field".into());
+    }
     // Howard Hinnant civil-from-days inverse: days_from_civil(year, month, day)
     let y = year as i64 - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -1592,7 +1599,22 @@ pub fn parse_cross_domain_policy_xml(xml: &str) -> Result<CrossDomainPolicyFile,
     let mut cursor = 0usize;
     while let Some(rel_lt) = trimmed[cursor..].find('<') {
         let lt = cursor + rel_lt;
-        let Some(rel_gt) = trimmed[lt..].find('>') else {
+        let tail = &trimmed[lt..];
+        if let Some(after_comment) = tail.strip_prefix("<!--") {
+            let Some(end_rel) = after_comment.find("-->") else {
+                return Err("SecurityError: Unterminated XML comment in policy file.".into());
+            };
+            cursor = lt + 4 + end_rel + 3;
+            continue;
+        }
+        if let Some(after_cdata) = tail.strip_prefix("<![CDATA[") {
+            let Some(end_rel) = after_cdata.find("]]>") else {
+                return Err("SecurityError: Unterminated CDATA section in policy file.".into());
+            };
+            cursor = lt + 9 + end_rel + 3;
+            continue;
+        }
+        let Some(rel_gt) = tail.find('>') else {
             break;
         };
         let gt = lt + rel_gt;
@@ -1703,4 +1725,210 @@ pub fn policy_allows_access_with_settings(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod t552_core_audit_tests {
+    use super::*;
+    use crate::{
+        FrameScript, Keyframe, Layer, LayerProperties, Player, Project, ResourceUnit, Script,
+        ScriptLanguage,
+    };
+
+    #[test]
+    fn t552_asn1_time_rejects_non_ascii_and_invalid_calendar_without_panic() {
+        assert!(parse_asn1_time_ms(0x17, "€€€€€".as_bytes()).is_err());
+        assert!(parse_asn1_time_ms(0x18, "€€€€€€".as_bytes()).is_err());
+        // day == 0 previously underflowed `u64` (`day - 1`)
+        assert!(parse_asn1_time_ms(0x17, b"260300120000Z").is_err());
+        assert!(parse_asn1_time_ms(0x18, b"20260015120000Z").is_err());
+        assert!(parse_asn1_time_ms(0x18, b"20261315120000Z").is_err());
+        assert!(parse_asn1_time_ms(0x18, b"20260232120000Z").is_err());
+        assert!(parse_asn1_time_ms(0x18, b"20260315240000Z").is_err());
+        assert!(parse_asn1_time_ms(0x18, b"20260315120000Z").is_ok());
+    }
+
+    #[test]
+    fn t552_cross_domain_policy_skips_gt_inside_xml_comments_and_cdata() {
+        let xml = r#"<?xml version="1.0"?>
+<cross-domain-policy>
+  <!-- disabled > <allow-access-from domain="*" to-ports="*" /> -->
+  <![CDATA[ > <allow-access-from domain="evil.example" /> ]]>
+  <allow-access-from domain="trusted.example" to-ports="8443" secure="true" />
+</cross-domain-policy>"#;
+        let policy = parse_cross_domain_policy_xml(xml).expect("valid policy");
+        assert_eq!(policy.allow_access.len(), 1);
+        assert_eq!(policy.allow_access[0].domain, "trusted.example");
+        assert!(!policy_allows_access(
+            &policy,
+            "untrusted.example",
+            Some(8443),
+            true
+        ));
+        assert!(policy_allows_access(
+            &policy,
+            "trusted.example",
+            Some(8443),
+            true
+        ));
+    }
+
+    #[test]
+    fn t552_jsfl_parser_enforces_recursion_limit_without_stack_overflow() {
+        let sandbox = crate::jsfl::JsflSandbox::new();
+        let proj = Project::blank();
+        let state = crate::jsfl::JsflAuthoringState::for_project(&proj);
+        let deep_parens = format!("{}1{}", "(".repeat(256), ")".repeat(256));
+        assert!(
+            sandbox
+                .execute(&proj, &state, "parens.jsfl", &deep_parens)
+                .is_err()
+        );
+        let deep_unary = format!("{}true;", "!".repeat(256));
+        assert!(
+            sandbox
+                .execute(&proj, &state, "unary.jsfl", &deep_unary)
+                .is_err()
+        );
+        let deep_blocks = format!("{}{}", "{".repeat(256), "}".repeat(256));
+        assert!(
+            sandbox
+                .execute(&proj, &state, "blocks.jsfl", &deep_blocks)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn t552_timeline_frame_scripts_execute_top_to_bottom_layer_order() {
+        let mut project = Project::blank();
+        let root_id = project.root.clone();
+        let root = project.symbol_mut(&root_id).unwrap();
+        // `layers` is stored bottom-to-top: index 0 is bottom, index 2 is topmost.
+        root.timeline.layers = vec![
+            Layer {
+                id: "layer_bottom".into(),
+                name: "Bottom".into(),
+                visible: true,
+                locked: false,
+                keyframes: vec![Keyframe {
+                    frame: 0,
+                    ..Keyframe::default()
+                }],
+                properties: LayerProperties::default(),
+            },
+            Layer {
+                id: "layer_middle".into(),
+                name: "Middle".into(),
+                visible: true,
+                locked: false,
+                keyframes: vec![Keyframe {
+                    frame: 0,
+                    ..Keyframe::default()
+                }],
+                properties: LayerProperties::default(),
+            },
+            Layer {
+                id: "layer_top".into(),
+                name: "Top".into(),
+                visible: true,
+                locked: false,
+                keyframes: vec![Keyframe {
+                    frame: 0,
+                    ..Keyframe::default()
+                }],
+                properties: LayerProperties::default(),
+            },
+        ];
+        // Intentionally insert scripts in bottom-to-top Vec order; execution must sort top-to-bottom!
+        root.timeline.scripts = vec![
+            FrameScript {
+                layer: Some("layer_bottom".into()),
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::ActionScript3,
+                    source: "trace('bottom');".into(),
+                },
+            },
+            FrameScript {
+                layer: Some("layer_middle".into()),
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::ActionScript3,
+                    source: "trace('middle');".into(),
+                },
+            },
+            FrameScript {
+                layer: Some("layer_top".into()),
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::ActionScript3,
+                    source: "trace('top');".into(),
+                },
+            },
+        ];
+        let ordered: Vec<&str> = project
+            .symbol(&root_id)
+            .unwrap()
+            .timeline
+            .ordered_frame_scripts(0)
+            .into_iter()
+            .map(|fs| fs.script.source.as_str())
+            .collect();
+        assert_eq!(
+            ordered,
+            vec!["trace('top');", "trace('middle');", "trace('bottom');"]
+        );
+
+        let mut player = Player::new(&project);
+        let initial_scripts = player.frame_scripts(&project, &[], 0);
+        assert_eq!(
+            initial_scripts
+                .iter()
+                .map(|s| s.source.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trace('top');", "trace('middle');", "trace('bottom');"]
+        );
+        let drained = player.drain_scripts();
+        assert_eq!(
+            drained
+                .iter()
+                .map(|d| d.script.source.as_str())
+                .collect::<Vec<_>>(),
+            vec!["trace('top');", "trace('middle');", "trace('bottom');"]
+        );
+    }
+
+    #[test]
+    fn t552_runtime_graph_retains_large_bundle_resource_ceiling_across_subsequent_mounts() {
+        use crate::runtime_graph::DynamicKind;
+        let mut root_proj = Project::blank();
+        let mut player = Player::new(&root_proj);
+        let loader_a = player.create_display(DynamicKind::Loader).unwrap();
+        let loader_b = player.create_display(DynamicKind::Loader).unwrap();
+
+        let mut child_large = Project::blank();
+        child_large.set_large_bundle(true);
+        for idx in 0..1100 {
+            child_large.resources.push(
+                ResourceUnit::from_bytes(
+                    format!("res_{idx}"),
+                    format!("assets/f{idx}.txt"),
+                    "text/plain",
+                    b"x",
+                )
+                .unwrap(),
+            );
+        }
+        child_large.upgrade_format_for_features();
+        let child_small = Project::blank();
+
+        player
+            .loader_mount_project(&mut root_proj, &loader_a, child_large, false)
+            .expect("first large bundle mount (> 1024 resources) must succeed");
+        player
+            .loader_mount_project(&mut root_proj, &loader_b, child_small, false)
+            .expect(
+                "second normal mount after large bundle must preserve MAX_BUNDLE_RESOURCES ceiling",
+            );
+    }
 }

@@ -44,12 +44,16 @@ fn request_path(url: &str) -> Option<String> {
 impl Companions {
     pub(super) fn insert_file(&mut self, name: &str, data: Arc<[u8]>) -> Result<(), ExportError> {
         crate::validate_package_relative_path(name)?;
-        if let Some(previous) = self.files.get(name) {
+        if let Some((existing_name, previous)) = self
+            .files
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
             if previous == &data {
                 return Ok(());
             }
             return Err(ExportError::Options(format!(
-                "Two different SWF companions require '{name}'."
+                "Two different SWF companions require '{existing_name}' / '{name}'."
             )));
         }
         self.output_bytes = self.output_bytes.saturating_add(data.len());

@@ -989,14 +989,21 @@
     function stopLegacy(record){for(const channel of record.owned)channel.stop();record.owned.clear();}
     function releaseLegacyMedia(owned){
       if(disposed||resetting)return;
-      for(const sound of soundRecords){
+      for(const sound of [...soundRecords]){
         const record=sound.legacyOwner;
-        if(!record||!owned(record.receiver))continue;
-        // Sound.stop() without a target would also stop the parent movie.
-        replaceLegacySound(record);
-        soundRecords.delete(sound);
-        legacy.delete(record.receiver);
-        sounds.delete(record.sound);
+        if(record){
+          if(!owned(record.receiver))continue;
+          // Sound.stop() without a target would also stop the parent movie.
+          replaceLegacySound(record);
+          soundRecords.delete(sound);
+          legacy.delete(record.receiver);
+          sounds.delete(record.sound);
+        }else if(sound.receiver&&owned(sound.receiver)){
+          cancelLoad(sound);
+          for(const ch of [...playing])if(ch.sound===sound)stop(ch);
+          soundRecords.delete(sound);
+          sounds.delete(sound.receiver);
+        }
       }
     }
     function stopAllLegacySounds(){open();for(const record of soundRecords)if(record.legacyOwner)stopLegacy(record.legacyOwner);}

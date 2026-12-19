@@ -1025,7 +1025,15 @@ pub fn in_comment_or_string(source: &str, at: usize) -> bool {
                 text.starts_with("/*") && text.len() >= 4 && text.ends_with("*/")
             }
             RegionKind::String => {
-                text.len() >= 2 && text.ends_with(&text[..1]) && !text.ends_with("\\\"")
+                text.len() >= 2
+                    && text.ends_with(&text[..1])
+                    && text[1..text.len() - 1]
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'\\')
+                        .count()
+                        % 2
+                        == 0
             }
         };
         range.start < byte && (byte < range.end || (byte == range.end && !closed))
@@ -1571,6 +1579,219 @@ mod tests {
         assert!(
             missing_import(real_with_comment, "flash.geom.Point").is_none(),
             "parsed import with trailing comment before `;` should be recognized"
+        );
+    }
+
+    #[test]
+    fn t552_escaped_quote_scanner_as2_super_guards_and_converter_teardown() {
+        use crate::{ConversionTarget, check_project, compile_project, convert_project_scripts};
+        use neoflash_core::{
+            Element, ElementKind, FrameScript, InstancePlayback, Keyframe, Layer, LayerProperties,
+            LayerRole, Project, Script, ScriptLanguage, SourceUnit, Symbol, SymbolKind, Timeline,
+            Transform,
+        };
+
+        // 1. Escaped single/double quotes and trailing even backslashes in `in_comment_or_string`.
+        let escaped_single = "var s:String = 'foo\\' import flash.geom.Point;';\nvar p:Point;\n";
+        assert!(
+            missing_import(escaped_single, "flash.geom.Point").is_some(),
+            "import inside escaped-quote string must not satisfy missing_import"
+        );
+        let even_backslashes =
+            "var s:String = \"trail\\\\\";\nimport flash.geom.Point;\nvar p:Point;\n";
+        assert!(
+            missing_import(even_backslashes, "flash.geom.Point").is_none(),
+            "real import after string ending with even backslashes must be recognized"
+        );
+
+        // 2. AS2 class `super = 1`, `delete super`, and standalone `var x = super` must diagnose cleanly.
+        for bad_body in ["super = 1;", "delete super;", "var s = super;"] {
+            let mut p = Project::blank();
+            p.script_language = Some(ScriptLanguage::ActionScript2);
+            p.sources.push(SourceUnit {
+                id: "src_bad".into(),
+                path: "Child.as".into(),
+                language: ScriptLanguage::ActionScript2,
+                source: format!(
+                    "class Base {{ function Base() {{}} }}\nclass Child extends Base {{ function Child() {{ super(); {bad_body} }} }}\n"
+                ),
+            });
+            assert!(
+                check_project(&p).is_err(),
+                "expected AS2 compiler diagnostic for `{bad_body}`"
+            );
+        }
+
+        // 3. `AS3 -> AS2` populates `linkage_id` for `class_name`-only symbols before stage indexing
+        //    and avoids attaching synthesized frame scripts to a bottom `Folder` layer.
+        let mut as3_proj = Project::blank();
+        as3_proj.script_language = Some(ScriptLanguage::ActionScript3);
+        as3_proj.document_class = Some("App".into());
+        as3_proj.symbols.push(Symbol {
+            id: "sym_enemy".into(),
+            name: "EnemyClip".into(),
+            kind: SymbolKind::MovieClip,
+            linkage_id: None,
+            class_name: Some("Enemy".into()),
+            folder: String::new(),
+            timeline: Timeline {
+                frame_count: 1,
+                layers: vec![Layer {
+                    id: "enemy_l0".into(),
+                    name: "Art".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe::default()],
+                    properties: LayerProperties::default(),
+                }],
+                scripts: Vec::new(),
+                guides: Vec::new(),
+            },
+        });
+        let root_id = as3_proj.root.clone();
+        if let Some(root) = as3_proj.symbol_mut(&root_id) {
+            root.timeline.layers = vec![
+                Layer {
+                    id: "folder_bottom".into(),
+                    name: "Folder".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: Vec::new(),
+                    properties: LayerProperties {
+                        role: LayerRole::Folder,
+                        ..LayerProperties::default()
+                    },
+                },
+                Layer {
+                    id: "content_top".into(),
+                    name: "Content".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe::default()],
+                    properties: LayerProperties::default(),
+                },
+            ];
+            root.timeline.scripts = vec![FrameScript {
+                layer: Some("content_top".into()),
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::ActionScript3,
+                    source: "var e:Enemy = new Enemy();\naddChild(e);\n".into(),
+                },
+            }];
+        }
+        as3_proj.sources.extend([
+            SourceUnit {
+                id: "s_app".into(),
+                path: "App.as".into(),
+                language: ScriptLanguage::ActionScript3,
+                source: "package { import flash.display.MovieClip; public class App extends MovieClip { public function App() {} } }".into(),
+            },
+            SourceUnit {
+                id: "s_enemy".into(),
+                path: "Enemy.as".into(),
+                language: ScriptLanguage::ActionScript3,
+                source: "package { import flash.display.MovieClip; public class Enemy extends MovieClip { public function Enemy() {} } }".into(),
+            },
+        ]);
+        let (as2_conv, _) = convert_project_scripts(&as3_proj, ConversionTarget::ActionScript2)
+            .expect("convert AS3 -> AS2");
+        let enemy_sym = as2_conv
+            .symbols
+            .iter()
+            .find(|s| s.id == "sym_enemy")
+            .unwrap();
+        assert_eq!(enemy_sym.linkage_id.as_deref(), Some("Enemy"));
+        let root_f0 = &as2_conv.symbol(&root_id).unwrap().timeline.scripts[0];
+        assert_ne!(root_f0.layer.as_deref(), Some("folder_bottom"));
+        assert!(
+            root_f0.script.source.contains("attachMovie(\"Enemy\""),
+            "expected attachMovie for linked Enemy symbol, got:\n{}",
+            root_f0.script.source
+        );
+        assert!(
+            check_project(&as2_conv).is_ok(),
+            "converted AS2 project must compile cleanly: {:?}",
+            check_project(&as2_conv).err()
+        );
+
+        // 4. `AS2 -> AS3` and `AS2 -> JS` handle `onEnterFrame = null`, `delete this.onEnterFrame`,
+        //    and `delete localVar` without invalid AS3 `delete` errors or JS strict-mode SyntaxError.
+        let mut as2_proj = Project::blank();
+        as2_proj.script_language = Some(ScriptLanguage::ActionScript2);
+        let r2_id = as2_proj.root.clone();
+        as2_proj.symbols.push(Symbol {
+            id: "sym_btn".into(),
+            name: "Btn".into(),
+            kind: SymbolKind::MovieClip,
+            linkage_id: None,
+            class_name: None,
+            folder: String::new(),
+            timeline: Timeline {
+                frame_count: 1,
+                layers: vec![Layer {
+                    id: "bl0".into(),
+                    name: "Art".into(),
+                    visible: true,
+                    locked: false,
+                    keyframes: vec![Keyframe::default()],
+                    properties: LayerProperties::default(),
+                }],
+                scripts: Vec::new(),
+                guides: Vec::new(),
+            },
+        });
+        if let Some(r2) = as2_proj.symbol_mut(&r2_id) {
+            r2.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: "el_box".into(),
+                name: "box_mc".into(),
+                transform: Transform::default(),
+                kind: ElementKind::Instance {
+                    symbol_id: "sym_btn".into(),
+                    playback: InstancePlayback::Independent,
+                },
+                ..Element::default()
+            });
+            r2.timeline.scripts.push(FrameScript {
+                layer: Some(r2.timeline.layers[0].id.clone()),
+                frame: 0,
+                script: Script {
+                    language: ScriptLanguage::ActionScript2,
+                    source: "var localCount:Number = 1;\ndelete localCount;\nthis.onEnterFrame = function():Void { this.onEnterFrame = null; };\nbox_mc.onRelease = function():Void { delete box_mc.onRelease; };\n".into(),
+                },
+            });
+        }
+        let (to_as3, _) = convert_project_scripts(&as2_proj, ConversionTarget::ActionScript3)
+            .expect("convert AS2 -> AS3");
+        let as3_src = &to_as3.symbol(&r2_id).unwrap().timeline.scripts[0]
+            .script
+            .source;
+        assert!(
+            as3_src.contains("removeEventListener"),
+            "AS3 conversion must emit removeEventListener for cleared onEnterFrame/onRelease:\n{as3_src}"
+        );
+        assert!(
+            check_project(&to_as3).is_ok(),
+            "AS2 -> AS3 with delete localVar & cleared callbacks must pass check_project: {:?}",
+            check_project(&to_as3).err()
+        );
+
+        let (to_js, _) = convert_project_scripts(&as2_proj, ConversionTarget::JavaScript)
+            .expect("convert AS2 -> JS");
+        let js_src = &to_js.symbol(&r2_id).unwrap().timeline.scripts[0]
+            .script
+            .source;
+        assert!(
+            js_src.contains("removeEventListener"),
+            "JS conversion must emit removeEventListener for cleared onEnterFrame/onRelease:\n{js_src}"
+        );
+        assert!(
+            !js_src.contains("delete localCount"),
+            "JS strict-mode module must not emit unqualified `delete localCount`:\n{js_src}"
+        );
+        assert!(
+            compile_project(&to_js).is_ok(),
+            "AS2 -> JS must compile cleanly through oxc strict ES module validation"
         );
     }
 }

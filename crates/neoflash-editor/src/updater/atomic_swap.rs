@@ -400,6 +400,7 @@ pub(crate) fn build_macos_swap_script_with_readiness(
          fi\n\
          rm -f \"$READY_FILE\" 2>/dev/null || true\n\
          BUNDLE_EXE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$TARGET/Contents/Info.plist\" 2>/dev/null || printf 'neoflash-editor')\n\
+         case \"$BUNDLE_EXE\" in \"\"|*/*|*\\\\*|..|.) BUNDLE_EXE=\"neoflash-editor\" ;; esac\n\
          RELAUNCH_EXE=\"$TARGET/Contents/MacOS/$BUNDLE_EXE\"\n\
          launch_ok=0\n\
          CHILD_PID=\"\"\n\

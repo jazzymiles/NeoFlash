@@ -1081,14 +1081,35 @@ impl<'a> As3Emitter<'a> {
                         } else {
                             format!("{}.", self.emit_expr(&owner_expr))
                         };
+                        let owner_key =
+                            listener_target_key(&owner_expr).unwrap_or_else(|| "this".into());
                         if matches!(rhs.as_ref(), Expr::Literal(l) if l == "null" || l == "undefined")
                         {
+                            if let Some(prev_fn) = self
+                                .mouse_handlers
+                                .remove(&(owner_key, "onEnterFrame".into()))
+                            {
+                                return format!(
+                                    "{pad}{recv}removeEventListener(Event.ENTER_FRAME, {prev_fn});"
+                                );
+                            }
                             return format!("{pad}/* cleared onEnterFrame */");
                         }
+                        let prev_remove = self
+                            .mouse_handlers
+                            .get(&(owner_key.clone(), "onEnterFrame".into()))
+                            .map(|prev_fn| {
+                                format!(
+                                    "{pad}{recv}removeEventListener(Event.ENTER_FRAME, {prev_fn});\n"
+                                )
+                            })
+                            .unwrap_or_default();
                         let fn_name = self.next_helper("onEnterFrame");
+                        self.mouse_handlers
+                            .insert((owner_key, "onEnterFrame".into()), fn_name.clone());
                         let body = self.emit_callback_body_for_owner(&owner_expr, rhs, "Event");
                         return format!(
-                            "{pad}function {fn_name}(event:Event):void {{\n{body}\n{pad}}}\n{pad}{recv}addEventListener(Event.ENTER_FRAME, {fn_name});"
+                            "{prev_remove}{pad}function {fn_name}(event:Event):void {{\n{body}\n{pad}}}\n{pad}{recv}addEventListener(Event.ENTER_FRAME, {fn_name});"
                         );
                     }
                     "onKeyDown" | "onKeyUp" => {
@@ -1122,6 +1143,24 @@ impl<'a> As3Emitter<'a> {
                         };
                         let owner_key =
                             listener_target_key(&owner_expr).unwrap_or_else(|| "this".into());
+                        if matches!(rhs.as_ref(), Expr::Literal(l) if l == "null" || l == "undefined")
+                        {
+                            if let Some(prev_fn) =
+                                self.mouse_handlers.remove(&(owner_key, cb_prop.to_owned()))
+                            {
+                                return format!(
+                                    "{pad}{recv}removeEventListener({ev_const}, {prev_fn});"
+                                );
+                            }
+                            return format!("{pad}/* cleared {cb_prop} */");
+                        }
+                        let prev_remove = self
+                            .mouse_handlers
+                            .get(&(owner_key.clone(), cb_prop.to_owned()))
+                            .map(|prev_fn| {
+                                format!("{pad}{recv}removeEventListener({ev_const}, {prev_fn});\n")
+                            })
+                            .unwrap_or_default();
                         if let Expr::Member(rhs_base, rhs_prop) = rhs.as_ref()
                             && let Some(rhs_key) = listener_target_key(rhs_base)
                             && let Some(existing_fn) = self
@@ -1132,7 +1171,7 @@ impl<'a> As3Emitter<'a> {
                             self.mouse_handlers
                                 .insert((owner_key, cb_prop.to_owned()), existing_fn.clone());
                             return format!(
-                                "{pad}{recv}addEventListener({ev_const}, {existing_fn});"
+                                "{prev_remove}{pad}{recv}addEventListener({ev_const}, {existing_fn});"
                             );
                         }
                         let fn_name = self.next_helper(cb_prop);
@@ -1141,7 +1180,7 @@ impl<'a> As3Emitter<'a> {
                         let body =
                             self.emit_callback_body_for_owner(&owner_expr, rhs, "MouseEvent");
                         return format!(
-                            "{pad}function {fn_name}(event:MouseEvent):void {{\n{body}\n{pad}}}\n{pad}{recv}addEventListener({ev_const}, {fn_name});"
+                            "{prev_remove}{pad}function {fn_name}(event:MouseEvent):void {{\n{body}\n{pad}}}\n{pad}{recv}addEventListener({ev_const}, {fn_name});"
                         );
                     }
                     _ => {}
@@ -1636,6 +1675,60 @@ impl<'a> As3Emitter<'a> {
             }
             Expr::TypeValue(ty_name, _) => self.map_type_annotation(ty_name, false),
             Expr::Delete(inner, _) => {
+                if let Some((owner_expr, cb_prop)) = extract_as2_callback_target(inner) {
+                    let owner_key =
+                        listener_target_key(&owner_expr).unwrap_or_else(|| "this".into());
+                    let ev_const = match cb_prop {
+                        "onEnterFrame" => {
+                            self.imports.insert("flash.events.Event".into());
+                            Some("Event.ENTER_FRAME")
+                        }
+                        "onRelease" => {
+                            self.imports.insert("flash.events.MouseEvent".into());
+                            Some("MouseEvent.CLICK")
+                        }
+                        "onPress" => {
+                            self.imports.insert("flash.events.MouseEvent".into());
+                            Some("MouseEvent.MOUSE_DOWN")
+                        }
+                        "onReleaseOutside" => {
+                            self.imports.insert("flash.events.MouseEvent".into());
+                            Some("MouseEvent.MOUSE_UP")
+                        }
+                        "onRollOver" => {
+                            self.imports.insert("flash.events.MouseEvent".into());
+                            Some("MouseEvent.ROLL_OVER")
+                        }
+                        "onRollOut" => {
+                            self.imports.insert("flash.events.MouseEvent".into());
+                            Some("MouseEvent.ROLL_OUT")
+                        }
+                        _ => None,
+                    };
+                    if let Some(ev_const) = ev_const
+                        && let Some(fn_name) = self
+                            .mouse_handlers
+                            .get(&(owner_key, cb_prop.to_owned()))
+                            .cloned()
+                    {
+                        let recv = if matches!(&owner_expr, Expr::Name(n) if n == "this") {
+                            String::new()
+                        } else {
+                            format!("{}.", self.emit_expr(&owner_expr))
+                        };
+                        return format!(
+                            "((function():Boolean {{ {recv}removeEventListener({ev_const}, {fn_name}); return true; }})())"
+                        );
+                    }
+                }
+                if let Expr::Name(ident) = inner.as_ref() {
+                    if self.is_shadowed_by_local(ident)
+                        || matches!(ident.as_str(), "this" | "super" | "arguments")
+                    {
+                        return "false".into();
+                    }
+                    return format!("delete this.{ident}");
+                }
                 let ic = self.emit_expr(inner);
                 format!("delete {ic}")
             }

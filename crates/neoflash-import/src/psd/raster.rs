@@ -74,10 +74,10 @@ struct Mask {
 impl Mask {
     fn sample(&self, x: i32, y: i32) -> u8 {
         let m = self.info;
-        let dx = x.wrapping_sub(m.left) as usize;
-        let dy = y.wrapping_sub(m.top) as usize;
-        let value = if dx < m.width && dy < m.height {
-            self.values[dy * m.width + dx]
+        let dx = i64::from(x) - i64::from(m.left);
+        let dy = i64::from(y) - i64::from(m.top);
+        let value = if dx >= 0 && dy >= 0 && (dx as usize) < m.width && (dy as usize) < m.height {
+            self.values[(dy as usize) * m.width + (dx as usize)]
         } else {
             m.outside
         };

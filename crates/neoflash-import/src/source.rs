@@ -209,9 +209,10 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
             if !peek_names.insert(n.clone()) {
                 return Err(ImportError::Container(format!("duplicate ZIP entry: {n}")));
             }
-            if peek_entry
-                .unix_mode()
-                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            if peek_entry.is_symlink()
+                || peek_entry
+                    .unix_mode()
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
                 return Err(ImportError::Container(format!("symlink ZIP entry: {n}")));
             }
@@ -262,28 +263,34 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                     "duplicate ZIP entry: {name}"
                 )));
             }
-            if entry
-                .unix_mode()
-                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            if entry.is_symlink()
+                || entry
+                    .unix_mode()
+                    .is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
                 return Err(ImportError::Container(format!("symlink ZIP entry: {name}")));
             }
-            total = total
-                .checked_add(entry.size())
-                .ok_or_else(|| ImportError::Container("ZIP size overflow".into()))?;
-            if entry.size() > MAX_FILE || total > MAX_TOTAL {
+            if entry.size() > MAX_FILE
+                || total
+                    .checked_add(entry.size())
+                    .is_none_or(|next| next > MAX_TOTAL)
+            {
                 return Err(ImportError::Container(
                     "ZIP exceeds 16 MiB per entry or 128 MiB total uncompressed limit".into(),
                 ));
             }
+            let remaining = MAX_TOTAL.saturating_sub(total);
+            let entry_cap = remaining.min(MAX_FILE);
+            let mut actual_len = 0u64;
             if !entry.is_dir() {
                 if name.ends_with(".xml") {
                     let mut content = String::new();
                     entry
                         .by_ref()
-                        .take(MAX_FILE + 1)
+                        .take(entry_cap + 1)
                         .read_to_string(&mut content)?;
-                    if content.len() as u64 > MAX_FILE {
+                    actual_len = content.len() as u64;
+                    if actual_len > entry_cap {
                         return Err(ImportError::Container(
                             "ZIP entry exceeded its size budget".into(),
                         ));
@@ -291,8 +298,9 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                     files.insert(name, content);
                 } else if is_xfl_actionscript(&name) {
                     let mut raw = Vec::new();
-                    entry.by_ref().take(MAX_FILE + 1).read_to_end(&mut raw)?;
-                    if raw.len() as u64 > MAX_FILE {
+                    entry.by_ref().take(entry_cap + 1).read_to_end(&mut raw)?;
+                    actual_len = raw.len() as u64;
+                    if actual_len > entry_cap {
                         return Err(ImportError::Container(
                             "ZIP entry exceeded its size budget".into(),
                         ));
@@ -306,15 +314,24 @@ pub(crate) fn read(path: &Path) -> Result<Source, ImportError> {
                     let mut content = Vec::new();
                     entry
                         .by_ref()
-                        .take(MAX_FILE + 1)
+                        .take(entry_cap + 1)
                         .read_to_end(&mut content)?;
-                    if content.len() as u64 > MAX_FILE {
+                    actual_len = content.len() as u64;
+                    if actual_len > entry_cap {
                         return Err(ImportError::Container(
                             "ZIP entry exceeded its size budget".into(),
                         ));
                     }
                     binary_files.insert(name, content);
                 }
+            }
+            total = total
+                .checked_add(actual_len.max(entry.size()))
+                .ok_or_else(|| ImportError::Container("ZIP size overflow".into()))?;
+            if total > MAX_TOTAL {
+                return Err(ImportError::Container(
+                    "ZIP exceeds 16 MiB per entry or 128 MiB total uncompressed limit".into(),
+                ));
             }
         }
         let format = if files.contains_key("DOMDocument.xml") {

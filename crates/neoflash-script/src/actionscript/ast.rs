@@ -173,7 +173,7 @@ impl Expr {
     pub(crate) fn assignable(&self) -> bool {
         match self {
             // Writes to globals are checked after lexical scope resolution.
-            Self::Name(name) => name != "this",
+            Self::Name(name) => !matches!(name.as_str(), "this" | "super"),
             Self::Member(_, _)
             | Self::Index(_, _)
             | Self::XmlWithAttr { .. }

@@ -102,7 +102,15 @@ impl Context<'_> {
                 if let Some(span) = &i.component_xml {
                     let xml = read_string(&s.original_bytes, span)?;
                     if !xml.is_empty() {
-                        let document = roxmltree::Document::parse(&xml).ok();
+                        let document = roxmltree::Document::parse_with_options(
+                            &xml,
+                            roxmltree::ParsingOptions {
+                                allow_dtd: false,
+                                nodes_limit: 100_000,
+                                ..roxmltree::ParsingOptions::default()
+                            },
+                        )
+                        .ok();
                         if document.as_ref().is_none_or(|document| {
                             let root = document.root_element();
                             root.tag_name().name() != "component"

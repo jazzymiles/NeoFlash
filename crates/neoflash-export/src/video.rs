@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 mod decoder;
 mod encode;
-mod ffprobe_ffmpeg;
+pub(crate) mod ffprobe_ffmpeg;
 mod progressive;
 mod render;
 #[cfg(test)]
@@ -883,7 +883,7 @@ const MAX_DECODED_VIDEO_WIDTH: u32 = 4096;
 const MAX_DECODED_VIDEO_HEIGHT: u32 = 4096;
 const MAX_DECODED_VIDEO_FRAMES: usize = 36_000;
 const MAX_DECODED_VIDEO_BATCH_FRAMES: usize = 144_000;
-const MAX_VIDEO_INPUT_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_VIDEO_INPUT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_DECODED_VIDEO_STREAM_BYTES: usize = 512 * 1024 * 1024;
 const MAX_DECODED_VIDEO_BATCH_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_DECODED_VIDEO_DURATION_MS: u64 = 60 * 60 * 1000;

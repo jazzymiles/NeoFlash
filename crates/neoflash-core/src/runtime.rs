@@ -1301,14 +1301,12 @@ impl Player {
                         );
                     }
                     if effective_kind == SymbolKind::MovieClip {
-                        for script in &symbol.timeline.scripts {
-                            if script.frame == node.frame {
-                                self.enqueue(
-                                    node.path.clone(),
-                                    ScriptEvent::Frame(node.frame),
-                                    script.script.clone(),
-                                );
-                            }
+                        for script in symbol.timeline.ordered_frame_scripts(node.frame) {
+                            self.enqueue(
+                                node.path.clone(),
+                                ScriptEvent::Frame(node.frame),
+                                script.script.clone(),
+                            );
                         }
                     }
                 }
@@ -1894,9 +1892,8 @@ impl Player {
         };
         symbol
             .timeline
-            .scripts
-            .iter()
-            .filter(|entry| entry.frame == frame)
+            .ordered_frame_scripts(frame)
+            .into_iter()
             .map(|entry| entry.script.clone())
             .collect()
     }

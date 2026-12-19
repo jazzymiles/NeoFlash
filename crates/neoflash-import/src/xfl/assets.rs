@@ -501,7 +501,7 @@ impl Parser<'_> {
         if let Some(raw) = external_bytes {
             let owned_png: Option<Vec<u8>> =
                 if detect_raster_format(raw).is_none() && raw.starts_with(b"BM") {
-                    image::load_from_memory_with_format(raw, image::ImageFormat::Bmp)
+                    crate::load_image_from_memory_bounded(raw, Some(image::ImageFormat::Bmp))
                         .ok()
                         .and_then(|img| {
                             let mut buf = std::io::Cursor::new(Vec::new());

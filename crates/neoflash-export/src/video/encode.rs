@@ -858,7 +858,8 @@ where
         cmd.arg("-an");
     }
 
-    cmd.arg(output_path)
+    let safe_output = super::ffprobe_ffmpeg::safe_media_cli_path(output_path);
+    cmd.arg(&safe_output)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -903,7 +904,10 @@ where
         drop(stdin);
     }
 
-    let status = match child.wait() {
+    let status = match super::ffprobe_ffmpeg::wait_child_with_timeout(
+        &mut child,
+        std::time::Duration::from_secs(300),
+    ) {
         Ok(status) => status,
         Err(e) => {
             let _ = child.kill();

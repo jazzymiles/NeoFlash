@@ -207,7 +207,7 @@ pub(super) fn build_dotlottie_zip_with_meta(
     for img in external_images {
         check_cancel_flag(cancel)?;
         validate_zip_entry_path(&img.relative_path)?;
-        if !seen_paths.insert(img.relative_path.clone()) {
+        if !seen_paths.insert(img.relative_path.to_ascii_lowercase()) {
             return Err(ExportError::Options(format!(
                 "Duplicate dotLottie archive entry '{}'.",
                 img.relative_path
@@ -250,13 +250,22 @@ pub fn validate_dotlottie_bytes(bytes: &[u8]) -> Result<Value, ExportError> {
             ExportError::Options(format!("Invalid dotLottie ZIP entry #{idx}: {e}"))
         })?;
         let name = entry.name().to_owned();
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(ExportError::Options(format!(
+                "dotLottie archive contains forbidden symlink entry '{name}'."
+            )));
+        }
         if entry.is_dir() {
             return Err(ExportError::Options(format!(
                 "dotLottie archive contains unexpected directory entry '{name}'."
             )));
         }
         validate_zip_entry_path(&name)?;
-        if entries.contains_key(&name) {
+        if entries.keys().any(|k| k.eq_ignore_ascii_case(&name)) {
             return Err(ExportError::Options(format!(
                 "Duplicate entry '{name}' in dotLottie archive."
             )));

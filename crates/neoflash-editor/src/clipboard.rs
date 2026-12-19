@@ -176,12 +176,10 @@ fn read_os_stage_clipboard_flavors(ctx: &egui::Context) -> Result<StageClipboard
 
 // This belongs to the GUI context, not a document tab. Headless editors retain
 // their injected clipboard path and never access the user's native clipboard.
-#[cfg(target_os = "macos")]
 pub(crate) fn enable_native_rich_clipboard(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("native-rich-clipboard"), true));
 }
 
-#[cfg(target_os = "macos")]
 fn native_rich_clipboard_enabled(ctx: &egui::Context) -> bool {
     ctx.data(|data| {
         data.get_temp::<bool>(egui::Id::new("native-rich-clipboard"))
@@ -848,8 +846,16 @@ impl Editor {
         }
         let scene = evaluate(&self.project, self.symbol_id(), self.frame);
         let painter = ctx.layer_painter(egui::LayerId::background());
-        let anchor = self
-            .selection_bounds(&scene, &painter)
+        let rect_bounds = self.selection_bounds(&scene, &painter);
+        let sel_bounds = rect_bounds.map(|b| {
+            [
+                f64::from(b.min.x),
+                f64::from(b.min.y),
+                f64::from(b.max.x),
+                f64::from(b.max.y),
+            ]
+        });
+        let anchor = rect_bounds
             .map(|bounds| [bounds.center().x as f64, bounds.center().y as f64])
             .unwrap_or_else(|| {
                 // Empty/invisible symbol instances still have a copyable placement.
@@ -866,10 +872,12 @@ impl Editor {
         let count = selected.len();
         let elements: Vec<neoflash_core::Element> =
             selected.into_iter().map(|(_, element)| element).collect();
+        let copy_svg =
+            self.workspace.clipboard_prefs.copy_svg && native_rich_clipboard_enabled(ctx);
         let prepared =
-            build_capture_project(&self.project, self.symbol_id(), self.frame, &elements)
-                .and_then(|capture_project| {
-                    ClipboardPayload::capture_at_frame(
+            build_capture_project(&self.project, self.symbol_id(), self.frame, &elements).and_then(
+                |capture_project| {
+                    let payload_text = ClipboardPayload::capture_at_frame(
                         &capture_project,
                         &capture_project.root,
                         0,
@@ -877,8 +885,21 @@ impl Editor {
                         &self.clipboard.session,
                         anchor,
                     )
-                })
-                .and_then(|payload| payload.to_text());
+                    .and_then(|payload| payload.to_text())?;
+                    if copy_svg
+                        && let Ok(svg) = neoflash_export::export_clipboard_svg(
+                            &capture_project,
+                            None,
+                            0,
+                            sel_bounds,
+                            Some(&payload_text),
+                        )
+                    {
+                        return Ok(svg);
+                    }
+                    Ok(payload_text)
+                },
+            );
         match prepared {
             Ok(text) => {
                 #[cfg(test)]

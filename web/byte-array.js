@@ -168,19 +168,19 @@
       if(records.size>=maxArrays)throw new RangeError('ByteArray publication instance limit exceeded.');
       const record={bytes:new Uint8Array(0),length:0,position:0,little:false,objectEncoding:defaultEncoding,generation};
       const proxy=new Proxy(target,{
-        get(object,key,receiver){const i=index(key);if(i===null)return Reflect.get(object,key,receiver);const r=state(receiver);size(i,'index');return i<r.length?r.bytes[i]:undefined;},
+        get(object,key,receiver){const i=index(key);if(i===null)return Reflect.get(object,key,receiver);const r=state(receiver);return i<r.length?r.bytes[i]:undefined;},
         set(object,key,value,receiver){
           const i=index(key);if(i===null)return Reflect.set(object,key,value,receiver);
           const r=state(receiver);number(value);const end=writeEnd(i,1);extend(r,end);r.bytes[i]=value;return true;
         },
-        has(object,key){const i=index(key);if(i===null)return Reflect.has(object,key);const r=state(proxy);size(i,'index');return i<r.length;},
+        has(object,key){const i=index(key);if(i===null)return Reflect.has(object,key);const r=state(proxy);return i<r.length;},
         deleteProperty(object,key){if(index(key)!==null)unsupported('delete indexed byte');return Reflect.deleteProperty(object,key);},
         defineProperty(object,key,descriptor){if(index(key)!==null)unsupported('define indexed property');return Reflect.defineProperty(object,key,descriptor);},
         getOwnPropertyDescriptor(object,key){
           const i=index(key);if(i===null)return Reflect.getOwnPropertyDescriptor(object,key);
-          const r=state(proxy);size(i,'index');return i<r.length?{value:r.bytes[i],writable:true,enumerable:true,configurable:true}:undefined;
+          const r=state(proxy);return i<r.length?{value:r.bytes[i],writable:true,enumerable:true,configurable:true}:undefined;
         },
-        ownKeys(object){const r=state(proxy),keys=[];for(let i=0;i<r.length;i++)keys.push(String(i));for(const k of Reflect.ownKeys(object))if(index(k)===null)keys.push(k);return keys;},
+        ownKeys(object){const r=state(proxy);if(r.length>65536)throw new RangeError('ByteArray indexed key enumeration exceeds 65536 bytes.');const keys=[];for(let i=0;i<r.length;i++)keys.push(String(i));for(const k of Reflect.ownKeys(object))if(index(k)===null)keys.push(k);return keys;},
         preventExtensions(){unsupported('preventExtensions');}
       });
       states.set(target,record);states.set(proxy,record);records.add(record);return proxy;
@@ -387,13 +387,13 @@
       const target=Object.create(ByteArray.prototype);
       const record={bytes:sub,length:sub.byteLength,position:0,little:endian===Endian.LITTLE_ENDIAN,objectEncoding:encoding(objectEncoding),generation,readOnly:true};
       const proxy=new Proxy(target,{
-        get(object,key,receiver){const i=index(key);if(i===null)return Reflect.get(object,key,receiver);const r=state(receiver);size(i,'index');return i<r.length?r.bytes[i]:undefined;},
+        get(object,key,receiver){const i=index(key);if(i===null)return Reflect.get(object,key,receiver);const r=state(receiver);return i<r.length?r.bytes[i]:undefined;},
         set(object,key,value,receiver){const i=index(key);if(i===null)return Reflect.set(object,key,value,receiver);writable(state(receiver));return false;},
-        has(object,key){const i=index(key);if(i===null)return Reflect.has(object,key);const r=state(proxy);size(i,'index');return i<r.length;},
+        has(object,key){const i=index(key);if(i===null)return Reflect.has(object,key);const r=state(proxy);return i<r.length;},
         deleteProperty(object,key){if(index(key)!==null)unsupported('delete indexed byte');return Reflect.deleteProperty(object,key);},
         defineProperty(object,key,descriptor){if(index(key)!==null)unsupported('define indexed property');return Reflect.defineProperty(object,key,descriptor);},
-        getOwnPropertyDescriptor(object,key){const i=index(key);if(i===null)return Reflect.getOwnPropertyDescriptor(object,key);const r=state(proxy);size(i,'index');return i<r.length?{value:r.bytes[i],writable:false,enumerable:true,configurable:true}:undefined;},
-        ownKeys(object){const r=state(proxy),keys=[];for(let i=0;i<r.length;i++)keys.push(String(i));for(const k of Reflect.ownKeys(object))if(index(k)===null)keys.push(k);return keys;},
+        getOwnPropertyDescriptor(object,key){const i=index(key);if(i===null)return Reflect.getOwnPropertyDescriptor(object,key);const r=state(proxy);return i<r.length?{value:r.bytes[i],writable:false,enumerable:true,configurable:true}:undefined;},
+        ownKeys(object){const r=state(proxy);if(r.length>65536)throw new RangeError('ByteArray indexed key enumeration exceeds 65536 bytes.');const keys=[];for(let i=0;i<r.length;i++)keys.push(String(i));for(const k of Reflect.ownKeys(object))if(index(k)===null)keys.push(k);return keys;},
         preventExtensions(){unsupported('preventExtensions');}
       });
       states.set(target,record);states.set(proxy,record);

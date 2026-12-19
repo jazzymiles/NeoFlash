@@ -430,6 +430,7 @@ pub(crate) struct PromotedAuthoredMeta {
 pub(crate) struct MountedPublicationIds {
     pub symbol_ids: BTreeSet<Id>,
     pub resource_ids: BTreeSet<Id>,
+    pub large_bundle: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -43,12 +43,13 @@ pub(crate) use staging_and_verify::{
     prepare_verified_install_with_config_cancellable, signal_startup_readiness_from_env,
     verify_portable_install_markers,
 };
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use staging_and_verify::{parse_macos_info_plist, prepare_verified_install};
 #[cfg(test)]
 pub(crate) use staging_and_verify::{
-    reject_dangerous_install_target, resolve_portable_exe_install_dir,
+    StagingDirGuard, extract_plist_string_value, reject_dangerous_install_target,
+    resolve_portable_exe_install_dir,
 };
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use staging_and_verify::{parse_macos_info_plist, prepare_verified_install};
 
 pub(crate) const GITHUB_REPO: &str = "jazzymiles/NeoFlash";
 pub(crate) const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";

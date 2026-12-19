@@ -1,6 +1,11 @@
 //! Embedded video soundtracks for native playback and offline exports.
 use neoflash_core::{ResolvedVideoPlacement, SoundCommand, VideoSyncMode};
-use std::{collections::HashMap, fs, path::Path, process::Command};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 /// Extract the first sound track, preserving native AVI PCM/MP3 when available.
 /// A video with no audio track is a normal silent placement.
@@ -34,9 +39,19 @@ pub fn extract_wav_with_resolved_ffmpeg(
     const MAX_WAV_BYTES: u64 = 44_100 * 4 * 600 + 65_536;
     let mut cmd = Command::new(helper);
     super::configure_media_subprocess_command(&mut cmd, helper);
-    let result = cmd
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(input)
+    let safe_in = crate::video::ffprobe_ffmpeg::safe_media_cli_path(&input);
+    let safe_out = crate::video::ffprobe_ffmpeg::safe_media_cli_path(&output);
+    let mut child = cmd
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(&safe_in)
         .args([
             "-map",
             "0:a:0?",
@@ -50,11 +65,28 @@ pub fn extract_wav_with_resolved_ffmpeg(
             "-fs",
         ])
         .arg(MAX_WAV_BYTES.to_string())
-        .arg(&output)
-        .output()
+        .arg(&safe_out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Could not start FFmpeg for the video soundtrack: {e}"))?;
-    if !result.status.success() {
-        let detail = String::from_utf8_lossy(&result.stderr);
+    let stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(65_536).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = crate::video::ffprobe_ffmpeg::wait_child_with_timeout(
+        &mut child,
+        std::time::Duration::from_secs(120),
+    )?;
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_bytes);
         if detail.contains("does not contain any stream") {
             return Ok(None);
         }

@@ -256,7 +256,6 @@ pub enum Pending {
 
 impl Editor {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        #[cfg(target_os = "macos")]
         crate::clipboard::enable_native_rich_clipboard(&cc.egui_ctx);
         // Wayland's `xdg_toplevel` protocol deliberately forbids client-controlled global window
         // coordinates (`OuterPosition`) and `WindowLevel::AlwaysOnTop`, which otherwise causes

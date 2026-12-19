@@ -1014,7 +1014,9 @@ fn format_13_frame_script_layer_ownership_roundtrips_and_validates_per_layer() {
         .into_iter()
         .map(|dispatch| dispatch.script.source)
         .collect();
-    assert_eq!(executed, vec!["first();", "second();"]);
+    // `timeline.layers` is stored in painter order (bottom-to-top), while Flash executes
+    // same-frame timeline scripts from topmost layer (`root-layer-2`) down to bottom (`root-layer`).
+    assert_eq!(executed, vec!["second();", "first();"]);
     let reopened = Project::from_json(&p.to_json().unwrap()).unwrap();
     assert_eq!(reopened, p);
 

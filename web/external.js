@@ -11,7 +11,7 @@
   'use strict';
   const MAX_VALUES=16384,MAX_DEPTH=64,MAX_STRING_UNITS=2*1024*1024,MAX_CALLBACKS=256,MAX_CALL_DEPTH=32;
   const identifier=/^[$_\p{ID_Start}][$_\u200c\u200d\p{ID_Continue}]*$/u;
-  const forbidden=new Set(['__proto__','prototype','constructor']);
+  const forbidden=new Set(['__proto__','prototype','constructor','eval','Function']);
   function names(value,callback=false){
     if(typeof value!=='string'||!value||value.length>1024)throw new TypeError('ExternalInterface requires a nonempty function name of at most 1024 characters.');
     const parts=value.split('.');
@@ -84,6 +84,10 @@
           }
         }catch(error){return exception(error,enabled);}
         if(typeof method!=='function')return null;
+        const tail=parts[parts.length-1];
+        if(method===global.eval||method===hostGlobal?.eval||method===Function||method===global.Function||method===hostGlobal?.Function||((tail==='setTimeout'||tail==='setInterval'||method===global.setTimeout||method===hostGlobal?.setTimeout||method===global.setInterval||method===hostGlobal?.setInterval)&&typeof input[0]!=='function')){
+          return exception(new TypeError('ExternalInterface rejects dynamic code evaluation via eval, Function, or string timer callbacks.'),enabled);
+        }
         let result;try{result=Reflect.apply(method,receiver,input);}catch(error){return exception(error,enabled);}
         current(token);return copy(result,token);
       });
@@ -136,7 +140,7 @@
       if(method==='GET'){
         if(/^mailto:/i.test(url)){
           if(typeof hostGlobal.location?.assign==='function'){hostGlobal.location.assign(url);return;}
-          if(typeof hostGlobal.open==='function'){hostGlobal.open(url,target);return;}
+          if(typeof hostGlobal.open==='function'){const win=hostGlobal.open(url,target);try{if(win)win.opener=null;}catch(_){}return;}
           throw new Error('Browser mailto: navigation is unavailable.');
         }
         if(target==='_self'||target==='_parent'||target==='_top'){
@@ -144,19 +148,24 @@
           if(typeof destination?.location?.assign!=='function')throw new Error('Browser location navigation is unavailable.');
           destination.location.assign(url);return;
         }
-        if(typeof hostGlobal.open!=='function'||!hostGlobal.open(url,target))throw new Error('Browser blocked this window navigation. Invoke it from a user gesture and allow popups for this publication.');
+        const openedWin=typeof hostGlobal.open==='function'?hostGlobal.open(url,target):null;
+        if(!openedWin)throw new Error('Browser blocked this window navigation. Invoke it from a user gesture and allow popups for this publication.');
+        try{openedWin.opener=null;}catch(_){}
         return;
       }
       const document=hostGlobal.document,submit=hostGlobal.HTMLFormElement?.prototype?.submit;
       if(method!=='POST'||!document?.body||typeof document.createElement!=='function'||typeof submit!=='function')throw new Error('Browser form navigation is unavailable.');
       const form=document.createElement('form'),append=form.appendChild.bind(form),remove=form.remove.bind(form);
       form.method='post';form.action=url;form.acceptCharset='UTF-8';form.enctype='application/x-www-form-urlencoded';form.hidden=true;
+      form.setAttribute?.('rel','noopener noreferrer');
       if(target==='_blank')target=`neoflash_navigation_${generation}_${++navigationSequence}_${Date.now()}`;
       form.target=target;
       // Capture native methods before named controls can shadow form members.
       for(const[name,value]of fields){const input=document.createElement('input');input.type='hidden';input.name=name;input.value=value;append(input);}
       if(!['_self','_parent','_top'].includes(target)){
-        if(typeof hostGlobal.open!=='function'||!hostGlobal.open('',target))throw new Error('Browser blocked the form navigation window. Submit it from a user gesture and allow popups for this publication.');
+        const formWin=typeof hostGlobal.open==='function'?hostGlobal.open('',target):null;
+        if(!formWin)throw new Error('Browser blocked the form navigation window. Submit it from a user gesture and allow popups for this publication.');
+        try{formWin.opener=null;}catch(_){}
       }
       document.body.appendChild(form);
       try{Reflect.apply(submit,form,[]);}catch(error){remove();throw error;}

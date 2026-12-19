@@ -900,15 +900,27 @@ impl Player {
             resource_id_map.insert(res.id.clone(), new_id);
         }
 
-        let max_resources = if project.is_large_bundle() || flat_child.is_large_bundle() {
-            crate::MAX_BUNDLE_RESOURCES
-        } else {
-            crate::MAX_RESOURCES
-        };
+        let child_is_large_bundle = flat_child.is_large_bundle();
+        let any_mounted_large_bundle = self
+            .graph
+            .mounted_publications
+            .values()
+            .any(|m| m.large_bundle);
+        let max_resources =
+            if project.is_large_bundle() || child_is_large_bundle || any_mounted_large_bundle {
+                crate::MAX_BUNDLE_RESOURCES
+            } else {
+                crate::MAX_RESOURCES
+            };
         if project.resources.len() + flat_child.resources.len() > max_resources {
             return Err(error(&format!(
                 "Mounting published bundle would exceed {max_resources} project resources"
             )));
+        }
+        if project.symbols.len() + flat_child.symbols.len() > 10_000 {
+            return Err(error(
+                "Mounting published bundle would exceed 10000 project symbols",
+            ));
         }
 
         let root_symbol_id = symbol_id_map
@@ -1128,6 +1140,7 @@ impl Player {
             MountedPublicationIds {
                 symbol_ids: owned_symbol_ids,
                 resource_ids: owned_resource_ids,
+                large_bundle: child_is_large_bundle,
             },
         );
 

@@ -1454,7 +1454,7 @@ async function launchFirefoxBidi(firefoxBin) {
   const parseEndpoint = chunk => {
     const text = chunk.toString('utf8');
     stderrTail = (stderrTail + text).slice(-4096);
-    const m = text.match(/WebDriver BiDi listening on (ws:\/\/127\.0\.0\.1:\d+)/);
+    const m = stderrTail.match(/WebDriver BiDi listening on (ws:\/\/127\.0\.0\.1:\d+)/);
     if (m) wsBase = m[1];
   };
   proc.stderr.on('data', parseEndpoint);
@@ -1729,6 +1729,9 @@ async function launchFirefoxBidi(firefoxBin) {
     const close = async () => {
       process.removeListener('SIGINT', onSignal);
       process.removeListener('SIGTERM', onSignal);
+      try {
+        await send('browser.close', {}, 2000);
+      } catch (_) {}
       try {
         await send('session.end', {}, 2000);
       } catch (_) {}

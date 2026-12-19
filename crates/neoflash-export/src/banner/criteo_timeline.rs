@@ -502,6 +502,12 @@ pub(crate) fn compile_criteo_banner_html(
                     unsupported("Destination blend mode");
                 }
                 for element in &key.elements {
+                    if key
+                        .vector_effects(&element.id)
+                        .is_some_and(|fx| fx.resolved_vector_mesh(element).is_some())
+                    {
+                        unsupported(&format!("Vector gradient mesh '{}'", element.id));
+                    }
                     if let ElementKind::TextBox {
                         text,
                         format,

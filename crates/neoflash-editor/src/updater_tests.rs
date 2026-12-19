@@ -3961,3 +3961,114 @@ fn t511_b19_b20_b21_portable_user_files_pagination_and_streaming_archives() {
         big_deflate
     );
 }
+
+#[test]
+fn t552_updater_plist_top_level_depth_duplicate_zip_rejection_and_private_staging_dir() {
+    use crate::updater::{
+        StagingDirGuard, extract_plist_string_value, extract_zip_archive_safely,
+        inspect_zip_safety_file,
+    };
+    let dir = TempDirGuard::new("t552-updater-security");
+
+    // 1. `extract_plist_string_value` ignores commented-out keys and nested `<dict>` keys,
+    //    and unescapes numeric XML character entities on top-level `<plist><dict>` keys.
+    let tricky_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- <key>CFBundleExecutable</key><string>../../commented-evil</string> -->
+    <key>NestedMetadata</key>
+    <dict>
+        <key>CFBundleExecutable</key>
+        <string>../../nested-spoof</string>
+        <key>CFBundleIdentifier</key>
+        <string>com.evil.nested</string>
+    </dict>
+    <key>CFBundleIdentifier</key>
+    <string>cc.redinger.neoflash</string>
+    <key>CFBundleExecutable</key>
+    <string>&#x6E;eoflash-&#101;ditor</string>
+</dict>
+</plist>"#;
+    assert_eq!(
+        extract_plist_string_value(tricky_plist, "CFBundleIdentifier").as_deref(),
+        Some("cc.redinger.neoflash")
+    );
+    assert_eq!(
+        extract_plist_string_value(tricky_plist, "CFBundleExecutable").as_deref(),
+        Some("neoflash-editor")
+    );
+
+    // 2. Duplicate normalized ZIP entry paths are rejected fail-closed (`inspect_zip_safety_file`).
+    let dup_zip_path = dir.0.join("duplicate-entry.zip");
+    std::fs::write(
+        &dup_zip_path,
+        build_synthetic_zip(&[
+            SyntheticZipEntry {
+                name: "pkg/neoflash-editor",
+                data: b"first",
+                unix_mode: 0o100755,
+                use_deflate: false,
+                force_zip64: false,
+            },
+            SyntheticZipEntry {
+                name: "pkg/NEOFLASH-EDITOR",
+                data: b"second",
+                unix_mode: 0o100755,
+                use_deflate: false,
+                force_zip64: false,
+            },
+        ]),
+    )
+    .unwrap();
+    let dup_err = inspect_zip_safety_file(&dup_zip_path, false).unwrap_err();
+    assert!(
+        dup_err.contains("duplicate"),
+        "expected duplicate ZIP path rejection, got: {dup_err}"
+    );
+
+    // 3. `StagingDirGuard` creates an exclusive unpredictable staging directory (`0700` on Unix)
+    //    and `extract_zip_archive_safely` refuses writing through a pre-planted symlink inside `dest_dir`.
+    let stage = StagingDirGuard::new("t552-stage").expect("create private staging dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&stage.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "StagingDirGuard must enforce 0o700 permissions"
+        );
+
+        let outside_dir = dir.0.join("outside-target");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let extract_dest = dir.0.join("extract-with-symlink");
+        std::fs::create_dir_all(&extract_dest).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, extract_dest.join("pkg")).unwrap();
+
+        let legit_zip = dir.0.join("single.zip");
+        std::fs::write(
+            &legit_zip,
+            build_synthetic_zip(&[SyntheticZipEntry {
+                name: "pkg/payload.txt",
+                data: b"escaped?",
+                unix_mode: 0o100644,
+                use_deflate: false,
+                force_zip64: false,
+            }]),
+        )
+        .unwrap();
+        let sym_err = extract_zip_archive_safely(&legit_zip, &extract_dest, false).unwrap_err();
+        assert!(
+            sym_err.contains("symlink"),
+            "expected symlink directory traversal rejection, got: {sym_err}"
+        );
+        assert!(
+            !outside_dir.join("payload.txt").exists(),
+            "ZIP extraction must never write through symlinked parent directory"
+        );
+    }
+}

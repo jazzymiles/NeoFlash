@@ -2815,3 +2815,171 @@ test('T-551: DisplayObject.transform setter, ByteArray self-readBytes & ownKeys,
     fakeBinary.dispose();
   }
 });
+
+test('T-552: ByteArray OOB proxy safety, ExternalInterface eval sink blocking & noopener, scrollRect cache updates, and child Timer/interval teardown', async () => {
+  // 1. ByteArray OOB index read/has/ownKeys never throws RangeError or allocates unbounded key arrays.
+  const binary = ByteArrayMod.create();
+  try {
+    const ba = new binary.ByteArray();
+    ba.writeByte(0x42);
+    assert.equal(ba[0], 0x42);
+    assert.equal(ba[20_000_000], undefined, 'Out-of-bounds ByteArray read must return undefined');
+    assert.equal(20_000_000 in ba, false, 'Out-of-bounds `in` check must return false');
+    assert.equal(Object.getOwnPropertyDescriptor(ba, '20000000'), undefined);
+    assert.deepEqual(
+      Object.keys(ba).filter((k) => /^\d+$/.test(k)),
+      ['0']
+    );
+  } finally {
+    binary.dispose();
+  }
+
+  // 2. ExternalInterface.call blocks eval/Function/string-timer sinks and navigate severs window.opener.
+  const ExternalMod = require('../external.js');
+  let lastOpenedWin = null;
+  const fakeHostGlobal = {
+    eval: () => 'SHOULD_NEVER_RUN',
+    Function,
+    setTimeout,
+    safeEcho: (x) => `ok:${x}`,
+    open(url, target) {
+      lastOpenedWin = { url, target, opener: fakeHostGlobal };
+      return lastOpenedWin;
+    },
+  };
+  fakeHostGlobal.aliasEval = fakeHostGlobal.eval;
+  fakeHostGlobal.window = fakeHostGlobal;
+  const ext = ExternalMod.create({ hostObject: makeFakeElement('canvas'), hostGlobal: fakeHostGlobal });
+  ext.ExternalInterface.marshallExceptions = true;
+  try {
+    assert.equal(ext.ExternalInterface.call('safeEcho', 'ping'), 'ok:ping');
+    assert.throws(() => ext.ExternalInterface.call('eval', '1+1'));
+    assert.throws(() => ext.ExternalInterface.call('window.eval', '1+1'));
+    assert.throws(() => ext.ExternalInterface.call('aliasEval', '1+1'), /rejects dynamic code evaluation/);
+    assert.throws(() => ext.ExternalInterface.call('Function', 'return 1'));
+    assert.throws(
+      () => ext.ExternalInterface.call('setTimeout', 'alert(1)', 0),
+      /rejects dynamic code evaluation/
+    );
+    ext.navigate({ url: 'https://example.com/docs', method: 'GET' }, '_blank');
+    assert.ok(lastOpenedWin, 'window.open must be called cleanly with 2 arguments');
+    assert.equal(lastOpenedWin.opener, null, 'opened window must have opener severed to null');
+  } finally {
+    ext.dispose();
+  }
+
+  // 3. Display `updateNodeTransformInCache` preserves `scrollRect` content_local_matrix offset on `.x` change.
+  const { runtimeWasm, createRuntimeHost } = await loadRustHostModules();
+  const srProj = makeSimpleProject({ name: 'ScrollRectCacheProj', frameCount: 1 });
+  const player = new runtimeWasm.WebPlayer(JSON.stringify(srProj));
+  const { host } = createRuntimeHost(root, player, [], {
+    project: srProj,
+    bundle: {
+      project: srProj,
+      program: {
+        source_url: 'sr-test.js',
+        code: 'return { builtins: __nfBuiltins, type(n){ return __nfBuiltins[n]; }, is(v,n){ return Boolean(__nfBuiltins[n]?.__nfIs?.(v)); } };',
+      },
+    },
+  });
+  try {
+    const builtins = host.program().builtins;
+    const Sprite = builtins['flash.display.Sprite'];
+    const Rectangle = builtins['flash.geom.Rectangle'];
+    const Point = builtins['flash.geom.Point'];
+    const rootClip = host.proxyFor([]);
+    const sp = new Sprite();
+    const child = new Sprite();
+    sp.addChild(child);
+    sp.x = 10;
+    sp.y = 20;
+    sp.scrollRect = new Rectangle(15, 25, 50, 40);
+    rootClip.addChild(sp);
+
+    // Seed scene cache (`10 - 15 = -5`, `20 - 25 = -5`), then mutate `sp.x = 30` (triggering `updateNodeTransformInCache`).
+    const ptBefore = child.localToGlobal(new Point(0, 0));
+    assert.equal(ptBefore.x, -5);
+    assert.equal(ptBefore.y, -5);
+
+    sp.x = 30;
+    const ptAfter = child.localToGlobal(new Point(0, 0));
+    // With x=30 and scrollRect.x=15, child global origin must be (15, -5), not (30, 20)!
+    assert.equal(ptAfter.x, 15, 'scrollRect x offset must survive cached .x update');
+    assert.equal(ptAfter.y, -5, 'scrollRect y offset must survive cached .x update');
+  } finally {
+    host.disposeFamily?.();
+    player.free?.();
+  }
+
+  // 4. Child `Loader` mount tracks child-constructed `Timer` & `setInterval` and stops them on `loader.unload()`.
+  const parentProj = makeSimpleProject({ name: 'ParentTimerHost', frameCount: 1 });
+  const childProj = makeSimpleProject({
+    name: 'ChildWithTimer',
+    frameCount: 1,
+    scripts: [{ frame: 0, source: 'startTimer();' }],
+  });
+  let childTicks = 0;
+  const childBundle = {
+    neoflash_format: 'published-bundle-v1',
+    project: childProj,
+    program: {
+      code: `return {
+        builtins: __nfBuiltins,
+        type(n) { return __nfBuiltins[n]; },
+      };`,
+    },
+    scripts: [
+      {
+        language: 'action_script3',
+        source: 'startTimer();',
+        location: 'child:frame0',
+        code: `
+          const Timer = __nfProgram.type('flash.utils.Timer');
+          const setInt = __nfProgram.type('flash.utils.setInterval');
+          const t = new Timer(5, 0);
+          t.addEventListener('timer', () => { trace('CHILD_TICK'); });
+          t.start();
+          setInt(() => { trace('CHILD_INTERVAL'); }, 5);
+        `,
+      },
+    ],
+  };
+  const p2 = new runtimeWasm.WebPlayer(JSON.stringify(parentProj));
+  const { host: h2, traceCalls: traces2 } = createRuntimeHost(root, p2, [], {
+    project: parentProj,
+    bundle: {
+      project: parentProj,
+      program: { code: 'return { type(n) { return __nfBuiltins[n]; } };' },
+    },
+    net: {
+      fetch: async () => {
+        const txt = JSON.stringify(childBundle);
+        return { ok: true, status: 200, text: async () => txt, arrayBuffer: async () => Buffer.from(txt, 'utf8') };
+      },
+    },
+  });
+  try {
+    const prog2 = h2.program();
+    const Loader = prog2.type('flash.display.Loader');
+    const URLRequest = prog2.type('flash.net.URLRequest');
+    const root2 = h2.proxyFor([]);
+    const loader = new Loader();
+    root2.addChild(loader);
+    loader.load(new URLRequest('http://example.test/child-timer/bundle.json'));
+    await new Promise((r) => setTimeout(r, 35));
+    childTicks = traces2.length;
+    assert.ok(childTicks >= 2, `Child timer/interval should fire while mounted, got ${childTicks}`);
+
+    loader.unload();
+    const afterUnloadCount = traces2.length;
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(
+      traces2.length,
+      afterUnloadCount,
+      'Unloading child bundle must stop child-created Timer and setInterval handles'
+    );
+  } finally {
+    h2.disposeFamily();
+    p2.free();
+  }
+});

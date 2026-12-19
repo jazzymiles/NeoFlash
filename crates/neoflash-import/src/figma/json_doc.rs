@@ -736,7 +736,7 @@ fn parse_json_node(
             };
             if let Some(path_str) = g.get("path").and_then(Value::as_str) {
                 let cmds = parse_svg_path_data(path_str);
-                if !cmds.is_empty() {
+                if !cmds.is_empty() && cmds.len() <= MAX_JSON_PATH_COMMANDS {
                     fill_paths.push((cmds, rule));
                 }
             }

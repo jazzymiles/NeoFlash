@@ -84,25 +84,34 @@ pub(super) fn collect_expanded_as3_frame_scripts(
     project: &Project,
     timeline: &Timeline,
 ) -> Result<Vec<(u32, String)>, ExportError> {
+    let mut frames: BTreeSet<u32> = timeline
+        .scripts
+        .iter()
+        .filter(|fs| fs.script.language == ScriptLanguage::ActionScript3)
+        .map(|fs| fs.frame)
+        .collect();
     let mut scripts_by_frame: BTreeMap<u32, String> = BTreeMap::new();
-    for fs in &timeline.scripts {
-        if fs.script.language == ScriptLanguage::ActionScript3 {
-            let expanded = expand_swf_includes(project, fs.script.language, "", &fs.script.source)
-                .map_err(|err| {
-                    ExportError::Options(format!(
-                        "Frame {} AS3 include failed: {err}",
-                        fs.frame + 1
-                    ))
-                })?;
-            scripts_by_frame
-                .entry(fs.frame)
-                .and_modify(|existing| {
-                    if !existing.ends_with('\n') {
-                        existing.push('\n');
-                    }
-                    existing.push_str(&expanded);
-                })
-                .or_insert(expanded);
+    for frame in std::mem::take(&mut frames) {
+        for fs in timeline.ordered_frame_scripts(frame) {
+            if fs.script.language == ScriptLanguage::ActionScript3 {
+                let expanded =
+                    expand_swf_includes(project, fs.script.language, "", &fs.script.source)
+                        .map_err(|err| {
+                            ExportError::Options(format!(
+                                "Frame {} AS3 include failed: {err}",
+                                fs.frame + 1
+                            ))
+                        })?;
+                scripts_by_frame
+                    .entry(fs.frame)
+                    .and_modify(|existing| {
+                        if !existing.ends_with('\n') {
+                            existing.push('\n');
+                        }
+                        existing.push_str(&expanded);
+                    })
+                    .or_insert(expanded);
+            }
         }
     }
     Ok(scripts_by_frame.into_iter().collect())

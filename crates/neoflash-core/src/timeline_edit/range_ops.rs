@@ -783,6 +783,30 @@ impl Timeline {
         self.inferred_action_layer_for_frame(script.frame)
     }
 
+    /// Return all scripts on `frame` sorted in Classic Flash top-to-bottom layer execution order
+    /// (descending layer index in `self.layers`, with unplaced/legacy top-ranked scripts first
+    /// and stable `self.scripts` index tie-breaking).
+    pub fn ordered_frame_scripts(&self, frame: u32) -> Vec<&FrameScript> {
+        let top_rank = self.layers.len();
+        let mut indexed: Vec<(usize, usize, &FrameScript)> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.frame == frame)
+            .map(|(ord, entry)| {
+                let layer_idx = entry
+                    .layer
+                    .as_ref()
+                    .and_then(|lid| self.layers.iter().position(|l| &l.id == lid))
+                    .or_else(|| self.action_layer_for_script(entry))
+                    .unwrap_or(top_rank);
+                (layer_idx, ord, entry)
+            })
+            .collect();
+        indexed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        indexed.into_iter().map(|(_, _, entry)| entry).collect()
+    }
+
     pub(super) fn inferred_action_layer_for_frame(&self, frame: u32) -> Option<usize> {
         self.visible_layer_indices().into_iter().find(|&index| {
             let layer = &self.layers[index];

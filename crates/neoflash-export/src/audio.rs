@@ -532,26 +532,42 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedAudio, String> {
                 let (_scratch, in_bin, out_wav) =
                     temp_audio_pair("dec.wav").map_err(|e| e.to_string())?;
                 if fs::write(&in_bin, bytes).is_ok() {
+                    const MAX_DECODED_AUDIO_WAV_BYTES: u64 = 128 * 1024 * 1024;
                     let mut cmd = Command::new(&ffmpeg);
                     configure_audio_ffmpeg_command(&mut cmd, &ffmpeg);
-                    let status = cmd
+                    let safe_in = crate::video::ffprobe_ffmpeg::safe_media_cli_path(&in_bin);
+                    let safe_out = crate::video::ffprobe_ffmpeg::safe_media_cli_path(&out_wav);
+                    let spawned = cmd
                         .args([
+                            "-nostdin",
                             "-y",
                             "-loglevel",
                             "error",
+                            "-protocol_whitelist",
+                            "file",
                             "-i",
-                            in_bin.to_str().unwrap_or_default(),
-                            "-vn",
-                            "-f",
-                            "wav",
-                            "-c:a",
-                            "pcm_s16le",
-                            out_wav.to_str().unwrap_or_default(),
                         ])
+                        .arg(&safe_in)
+                        .args(["-vn", "-f", "wav", "-c:a", "pcm_s16le", "-fs"])
+                        .arg(MAX_DECODED_AUDIO_WAV_BYTES.to_string())
+                        .arg(&safe_out)
+                        .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .status();
-                    let wav_res = if status.is_ok_and(|s| s.success()) {
+                        .spawn();
+                    let status_ok = if let Ok(mut child) = spawned {
+                        crate::video::ffprobe_ffmpeg::wait_child_with_timeout(
+                            &mut child,
+                            std::time::Duration::from_secs(120),
+                        )
+                        .is_ok_and(|s| s.success())
+                    } else {
+                        false
+                    };
+                    let wav_res = if status_ok
+                        && fs::metadata(&out_wav)
+                            .is_ok_and(|m| m.len() > 0 && m.len() < MAX_DECODED_AUDIO_WAV_BYTES)
+                    {
                         fs::read(&out_wav)
                             .ok()
                             .and_then(|b| decode_riff_wav(&b).ok())

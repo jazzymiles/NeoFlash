@@ -183,6 +183,12 @@ pub fn import_clr_palette(bytes: &[u8], prefix: &str) -> Result<Vec<GlobalSwatch
             Some(split_idx) => (&hex_rest[..split_idx], hex_rest[split_idx..].trim()),
             None => (hex_rest, ""),
         };
+        if !hex_part.is_ascii() {
+            return Err(ImportError::Container(format!(
+                "Invalid hex colour on line {}",
+                line_idx + 1
+            )));
+        }
         let color = match hex_part.len() {
             6 => {
                 let r = u8::from_str_radix(&hex_part[0..2], 16).map_err(|_| {
@@ -457,9 +463,15 @@ pub fn import_fxg_into_project(
     xml_text: &str,
     source_name: &str,
 ) -> Result<ImportReport, ImportError> {
-    let doc = Document::parse(xml_text).map_err(|e| {
-        ImportError::Container(format!("Invalid FXG 2.0 XML in '{source_name}': {e}"))
-    })?;
+    let doc = Document::parse_with_options(
+        xml_text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+            ..roxmltree::ParsingOptions::default()
+        },
+    )
+    .map_err(|e| ImportError::Container(format!("Invalid FXG 2.0 XML in '{source_name}': {e}")))?;
     let root = doc.root_element();
     if root.tag_name().name() != "Graphic" {
         return Err(ImportError::Container(format!(
@@ -691,7 +703,8 @@ fn parse_fxg_color(raw: Option<&str>, alpha: Option<&str>, default_rgb: [u8; 3])
         .strip_prefix('#')
         .or_else(|| s.strip_prefix("0x"))
         .unwrap_or(s);
-    if hex.len() == 6
+    if hex.is_ascii()
+        && hex.len() == 6
         && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&hex[0..2], 16),
             u8::from_str_radix(&hex[2..4], 16),
@@ -1487,11 +1500,11 @@ fn parse_fxg_node_into_elements(
                         transform.y = ty;
                     }
                     (
-                        (max[0] - min[0]).clamp(0.0, 1e9),
-                        (max[1] - min[1]).clamp(0.0, 1e9),
+                        (max[0] - min[0]).clamp(1.0, 1e9),
+                        (max[1] - min[1]).clamp(1.0, 1e9),
                     )
                 } else {
-                    (0.0, 0.0)
+                    (1.0, 1.0)
                 };
                 out.push(Element {
                     id: new_id("element"),
@@ -1949,7 +1962,16 @@ pub fn inspect_and_migrate_legacy_interchange(
             report = import_flash_screens_xml_into_project(project, xml_text, source_name)?;
         }
         LegacyInterchangeKind::FireworksPng => {
-            if let Ok(img) = image::load_from_memory(bytes) {
+            let existing_bytes: usize = project.resources.iter().map(ResourceUnit::byte_len).sum();
+            if bytes.len() <= neoflash_core::MAX_RESOURCE_BYTES
+                && existing_bytes.saturating_add(bytes.len())
+                    <= neoflash_core::MAX_RESOURCE_TOTAL_BYTES
+                && let Ok(img) = crate::load_image_from_memory_bounded(bytes, None)
+                && img.width() > 0
+                && img.height() > 0
+                && img.width() <= 8192
+                && img.height() <= 8192
+            {
                 let (w, h) = img.dimensions();
                 let res_id = new_id("resource");
                 let res_path = format!(
@@ -2073,7 +2095,15 @@ pub fn import_flash_screens_xml_into_project(
     xml_text: &str,
     source_name: &str,
 ) -> Result<ImportReport, ImportError> {
-    let doc = Document::parse(xml_text).map_err(|e| {
+    let doc = Document::parse_with_options(
+        xml_text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+            ..roxmltree::ParsingOptions::default()
+        },
+    )
+    .map_err(|e| {
         ImportError::Container(format!("Invalid Flash Screens XML in '{source_name}': {e}"))
     })?;
     let root = doc.root_element();

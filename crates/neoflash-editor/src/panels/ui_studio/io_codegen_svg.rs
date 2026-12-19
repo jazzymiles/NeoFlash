@@ -616,6 +616,9 @@ pub(super) fn color32_to_hex(c: Color32) -> String {
 
 fn parse_svg_hex_color(s: &str) -> Option<[u8; 4]> {
     let h = s.trim().strip_prefix('#')?;
+    if !h.is_ascii() {
+        return None;
+    }
     if h.len() == 6 {
         let r = u8::from_str_radix(&h[0..2], 16).ok()?;
         let g = u8::from_str_radix(&h[2..4], 16).ok()?;

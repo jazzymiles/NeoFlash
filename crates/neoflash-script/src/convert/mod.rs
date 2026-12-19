@@ -967,7 +967,12 @@ fn ensure_handler_frames(
             ScriptLanguage::ActionScript2
         };
         timeline.scripts.push(FrameScript {
-            layer: timeline.layers.first().map(|l| l.id.clone()),
+            layer: timeline
+                .layers
+                .iter()
+                .rev()
+                .find(|l| l.properties.role != neoflash_core::LayerRole::Folder)
+                .map(|l| l.id.clone()),
             frame,
             script: Script {
                 language: lang,
@@ -1185,6 +1190,33 @@ fn convert_to_as2(
     report: &mut ConversionReport,
 ) -> Result<(), String> {
     let project_is_as1 = out.script_language == Some(ScriptLanguage::ActionScript1);
+    // Ensure linked AS3 symbols without `linkage_id` get a collision-safe `linkage_id` before building stage index
+    let mut used_linkages: BTreeSet<String> = out
+        .symbols
+        .iter()
+        .filter_map(|s| s.linkage_id.as_ref().map(|l| l.trim().to_owned()))
+        .filter(|l| !l.is_empty())
+        .collect();
+    for sym in &mut out.symbols {
+        if sym.id != out.root
+            && let Some(cls) = &sym.class_name
+            && !cls.trim().is_empty()
+            && sym
+                .linkage_id
+                .as_deref()
+                .is_none_or(|l| l.trim().is_empty())
+        {
+            let short = short_type_name(cls).to_owned();
+            let chosen = if used_linkages.insert(short.clone()) {
+                short
+            } else {
+                let qual_link = cls.trim().replace('.', "_");
+                used_linkages.insert(qual_link.clone());
+                qual_link
+            };
+            sym.linkage_id = Some(chosen);
+        }
+    }
     let stage = ProjectStageIndex::build(out);
     let old_doc_class = out.document_class.clone();
     for sym in &mut out.symbols {
@@ -1243,20 +1275,6 @@ fn convert_to_as2(
         }
     }
     out.sources = converted_sources;
-
-    // Ensure linked AS3 symbols without `linkage_id` get a `linkage_id` when converted to AS2
-    for sym in &mut out.symbols {
-        if sym.id != out.root
-            && let Some(cls) = &sym.class_name
-            && !cls.trim().is_empty()
-            && sym
-                .linkage_id
-                .as_deref()
-                .is_none_or(|l| l.trim().is_empty())
-        {
-            sym.linkage_id = Some(short_type_name(cls).to_owned());
-        }
-    }
 
     // 2. Convert timeline `FrameScript`s and `ObjectScript`s
     let root_id = out.root.clone();
@@ -1348,7 +1366,13 @@ fn convert_to_as2(
             {
                 f0.script.source = format!("{bootstrap}\n{}", f0.script.source);
             } else {
-                let layer = root_sym.timeline.layers.first().map(|l| l.id.clone());
+                let layer = root_sym
+                    .timeline
+                    .layers
+                    .iter()
+                    .rev()
+                    .find(|l| l.properties.role != neoflash_core::LayerRole::Folder)
+                    .map(|l| l.id.clone());
                 root_sym.timeline.scripts.insert(
                     0,
                     FrameScript {
@@ -1709,7 +1733,13 @@ fn convert_to_js(
             let bootstrap_body = format!(
                 "globalThis.__nfTrace = typeof trace === \"function\" ? trace : null;\nglobalThis.__nfPendingDisplayTarget = this;\nconst _documentApp = new {short}();"
             );
-            let layer = root_sym.timeline.layers.first().map(|l| l.id.clone());
+            let layer = root_sym
+                .timeline
+                .layers
+                .iter()
+                .rev()
+                .find(|l| l.properties.role != neoflash_core::LayerRole::Folder)
+                .map(|l| l.id.clone());
             root_sym.timeline.scripts.insert(
                 0,
                 FrameScript {

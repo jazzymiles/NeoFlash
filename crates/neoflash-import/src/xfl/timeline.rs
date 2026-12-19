@@ -173,16 +173,24 @@ impl Parser<'_> {
                 .or_else(|| child(layer_node, "bones").map(|_| layer_node))
                 .map(super::ik::parse_tree_bones)
                 .unwrap_or_default();
-            for attr in ["heightLiteral", "heightMultiplier"] {
-                if layer_node.attribute(attr).is_some() {
-                    let h = self.integer(layer_node, attr, 1, file);
-                    if h == 0 {
-                        self.report.error(
-                            "integer_required",
-                            self.location(layer_node, file),
-                            format!("{attr} must be a positive integer."),
-                        );
-                    }
+            if layer_node.attribute("heightLiteral").is_some() {
+                let h = self.integer(layer_node, "heightLiteral", 1, file);
+                if h == 0 {
+                    self.report.error(
+                        "integer_required",
+                        self.location(layer_node, file),
+                        "heightLiteral must be a positive integer.",
+                    );
+                }
+            }
+            if layer_node.attribute("heightMultiplier").is_some() {
+                let hm = self.number(layer_node, "heightMultiplier", 1.0, file);
+                if !(hm > 0.0 && hm <= 1_000_000.0) {
+                    self.report.error(
+                        "invalid_number",
+                        self.location(layer_node, file),
+                        "heightMultiplier must be a positive finite number.",
+                    );
                 }
             }
             if let Some(anim) = layer_node.attribute("animationType")

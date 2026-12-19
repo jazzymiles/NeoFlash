@@ -17,6 +17,45 @@ use super::decoder::{
 };
 use super::*;
 
+/// Prefix relative filesystem paths starting with `-` with `./` so `ffmpeg`/`ffprobe` never
+/// parse a filename like `-clip.mp4` as a CLI option flag.
+pub(crate) fn safe_media_cli_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.as_os_str().to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Wait for a spawned media helper process up to `timeout`, killing and reaping it if it hangs.
+pub(crate) fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Media subprocess timed out after {} seconds.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.to_string());
+            }
+        }
+    }
+}
+
 /// Locate an `ffprobe` binary (`NEOFLASH_FFPROBE`, sibling of `ffmpeg`, bundled `Resources/media/bin/ffprobe`, `PATH`, or system fallbacks).
 pub fn detect_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
     if let Ok(custom) = env::var("NEOFLASH_FFPROBE") {
@@ -206,6 +245,8 @@ pub(super) fn probe_stream_metadata(
         .is_some_and(|e| e.eq_ignore_ascii_case("flv"));
     cmd.arg("-v")
         .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("file")
         .arg("-select_streams")
         .arg("v:0")
         .arg("-show_entries")
@@ -217,8 +258,11 @@ pub(super) fn probe_stream_metadata(
     if is_flv {
         cmd.arg("-f").arg("flv");
     }
+    let safe_input = safe_media_cli_path(input);
     let mut child = cmd
-        .arg(input)
+        .arg("--")
+        .arg(&safe_input)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -241,7 +285,7 @@ pub(super) fn probe_stream_metadata(
     };
     let stdout_reader = std::thread::spawn(move || read_bounded_process_diagnostics(stdout));
     let stderr_reader = std::thread::spawn(move || read_bounded_process_diagnostics(stderr));
-    let status = match child.wait() {
+    let status = match wait_child_with_timeout(&mut child, std::time::Duration::from_secs(120)) {
         Ok(status) => status,
         Err(error) => {
             let _ = child.kill();
@@ -281,6 +325,8 @@ pub(super) fn decode_ffmpeg_pam_window(
     configure_media_subprocess_command(&mut cmd, ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
+        .arg("-protocol_whitelist")
+        .arg("file,pipe")
         .arg("-max_pixels")
         .arg(
             u64::from(MAX_DECODED_VIDEO_WIDTH)
@@ -297,7 +343,8 @@ pub(super) fn decode_ffmpeg_pam_window(
     {
         cmd.arg("-f").arg("flv");
     }
-    cmd.arg("-i").arg(input);
+    let safe_input = safe_media_cli_path(input);
+    cmd.arg("-i").arg(&safe_input);
     if max_frames > 0 {
         cmd.arg("-frames:v").arg(max_frames.to_string());
     }
@@ -339,7 +386,7 @@ pub(super) fn decode_ffmpeg_pam_window(
     if parsed.is_err() && !allow_eof_empty {
         let _ = child.kill();
     }
-    let status = match child.wait() {
+    let status = match wait_child_with_timeout(&mut child, std::time::Duration::from_secs(180)) {
         Ok(status) => status,
         Err(error) => {
             let _ = child.kill();
@@ -437,6 +484,8 @@ fn decode_ffmpeg_backing(
     configure_media_subprocess_command(&mut cmd, &ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
+        .arg("-protocol_whitelist")
+        .arg("file,pipe")
         .arg("-max_pixels")
         .arg(
             u64::from(MAX_DECODED_VIDEO_WIDTH)
@@ -451,9 +500,10 @@ fn decode_ffmpeg_backing(
     {
         cmd.arg("-f").arg("flv");
     }
+    let safe_backing_path = safe_media_cli_path(backing.path());
     let mut child = cmd
         .arg("-i")
-        .arg(backing.path())
+        .arg(&safe_backing_path)
         .arg("-f")
         .arg("image2pipe")
         .arg("-c:v")
@@ -494,7 +544,7 @@ fn decode_ffmpeg_backing(
     if parsed.is_err() {
         let _ = child.kill();
     }
-    let status = match child.wait() {
+    let status = match wait_child_with_timeout(&mut child, std::time::Duration::from_secs(180)) {
         Ok(status) => status,
         Err(error) => {
             let _ = child.kill();

@@ -415,7 +415,7 @@
         return false;
       }
       const updateWorld=n=>{
-        const localM=n.local_matrix||matrix(n.transform);
+        const localM=n.content_local_matrix||n.local_matrix||matrix(n.transform);
         const p=n.parent_ref?nodesCache.__byKey.get(refKey(n.parent_ref)):null;
         n.world=p?multiply(p.world,localM):localM;
         if(n.children?.length){
@@ -902,7 +902,7 @@
     }
     class Transform {
       constructor(target){descriptor(target);transformTargets.set(this,target);Object.seal(this);}
-      get matrix(){const target=transformTarget(this);if(transformMatrix3D.has(target))return null;const node=descriptor(target);return new Matrix(...(node.local_matrix||matrix(node.transform)));}
+      get matrix(){const target=transformTarget(this);if(transformMatrix3D.has(target)||getFte3D()?.getMatrix3DForDisplay?.(target)!=null)return null;const node=descriptor(target);return new Matrix(...(node.local_matrix||matrix(node.transform)));}
       set matrix(value){
         const target=transformTarget(this);
         if(value===null){transformMatrix3D.delete(target);getFte3D()?.setMatrix3DForDisplay(target,null);return;}
@@ -920,7 +920,7 @@
       set matrix3D(value){
         const target=transformTarget(this),host=getFte3D();
         if(host){host.setMatrix3DForDisplay(target,value);return;}
-        if(value===null||value===undefined){transformMatrix3D.delete(target);return;}
+        if(value===null||value===undefined){transformMatrix3D.delete(target);invalidateDisplayCaches();return;}
         const geom3d=getGeom3D();
         if(!geom3d?.Matrix3D?.__nfIs?.(value))throw new TypeError('Transform.matrix3D requires a Matrix3D or null.');
         const copy=value.clone(),raw=copy.rawData;
@@ -929,6 +929,7 @@
         if([a,b,c,d,tx,ty].every(Number.isFinite)&&Math.abs(a*d-b*c)>1e-8){
           try{player.object_set_matrix(referenceOf(target).key,JSON.stringify([a,b,c,d,tx,ty]));}catch(_){}
         }
+        invalidateDisplayCaches();
       }
       get perspectiveProjection(){
         const target=transformTarget(this),host=getFte3D();

@@ -2215,7 +2215,7 @@ fn paint_interactive_timeline_surface(
     if ph_x >= ruler_rect.left() && ph_x <= ruler_rect.right() {
         let playhead_red = palette.timeline_playhead;
         let cap_w = tg.playhead_cap_width_px.clamp(6.0, 24.0);
-        let cap_h = tg.playhead_cap_height_px.clamp(6.0, ruler_h);
+        let cap_h = tg.playhead_cap_height_px.clamp(6.0, ruler_h.max(6.0));
         let cap_rect = Rect::from_center_size(
             egui::pos2(ph_x, ruler_rect.bottom() - cap_h * 0.5),
             egui::vec2(cap_w, cap_h),

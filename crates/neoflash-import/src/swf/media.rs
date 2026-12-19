@@ -152,7 +152,7 @@ pub(crate) fn decode_jpeg_bitmap_tag(
 
     let normalized =
         normalize_swf_image_stream(img_data, if tag_code == 6 { jpeg_tables } else { None });
-    let decoded = match image::load_from_memory(&normalized) {
+    let decoded = match crate::load_image_from_memory_bounded(&normalized, None) {
         Ok(img) => img,
         Err(err) => {
             report.warning(

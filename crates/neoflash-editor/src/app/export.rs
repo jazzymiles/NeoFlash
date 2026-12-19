@@ -6,6 +6,61 @@ pub(crate) struct ActiveAepExport {
     pub(crate) rx: std::sync::mpsc::Receiver<Result<neoflash_export::AepExportReport, String>>,
 }
 
+fn secure_process_preview_dir(kind: &str) -> PathBuf {
+    static PREVIEW_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let root = PREVIEW_ROOT.get_or_init(|| {
+        let pid = std::process::id();
+        let mut nonce_bytes = [0u8; 16];
+        let mut nonce = String::new();
+        #[cfg(unix)]
+        {
+            use std::io::Read as _;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+                && f.read_exact(&mut nonce_bytes).is_ok()
+            {
+                for b in nonce_bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(nonce, "{b:02x}");
+                }
+            }
+        }
+        if nonce.is_empty() {
+            use std::hash::{BuildHasher as _, Hasher as _};
+            let h1 = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let h2 = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            nonce = format!("{h1:016x}{h2:016x}");
+        }
+        let dir = std::env::temp_dir().join(format!("neoflash-preview-{pid}-{nonce}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        dir
+    });
+    let sub = root.join(kind);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&sub);
+        let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&sub);
+    }
+    sub
+}
+
 fn normalize_aep_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
@@ -543,9 +598,7 @@ impl Editor {
             if self.restart_debug_movie_if_commandable() {
                 return;
             }
-            let output = std::env::temp_dir()
-                .join("neoflash-preview")
-                .join(std::process::id().to_string());
+            let output = secure_process_preview_dir("movie");
             self.finish_edits();
             let mut resolved_project = self
                 .project_with_hydrated_includes()
@@ -1360,9 +1413,7 @@ impl Editor {
         }
         self.finish_edits();
         let mut project = self.test_scene_project();
-        let output = std::env::temp_dir()
-            .join("neoflash-preview-scene")
-            .join(std::process::id().to_string());
+        let output = secure_process_preview_dir("scene");
         let (preview_config, preview_options) = self.preview_publish_settings(&mut project);
         match neoflash_export::export_project_with_config_and_report(
             &project,

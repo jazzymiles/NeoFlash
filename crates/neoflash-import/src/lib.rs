@@ -199,6 +199,22 @@ pub(crate) fn timeline_has_single_pristine_blank_layer(timeline: &neoflash_core:
         || (layer.keyframes.len() == 1 && layer.keyframes[0] == neoflash_core::Keyframe::default())
 }
 
+pub(crate) fn load_image_from_memory_bounded(
+    raw: &[u8],
+    explicit_format: Option<image::ImageFormat>,
+) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = match explicit_format {
+        Some(fmt) => image::ImageReader::with_format(std::io::Cursor::new(raw), fmt),
+        None => image::ImageReader::new(std::io::Cursor::new(raw)).with_guessed_format()?,
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode()
+}
+
 fn blocked_error_from_report(report: &ImportReport) -> ImportError {
     ImportError::Blocked(
         report

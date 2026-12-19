@@ -559,6 +559,10 @@ pub(super) fn parse_svg_embedded_font_faces(root: Node<'_, '_>) -> BTreeMap<Stri
                     let end_idx = from_data.find([')', '"', '\'']).unwrap_or(from_data.len());
                     let data_uri = &from_data[..end_idx];
                     if let Some((_, b64_part)) = data_uri.split_once(";base64,") {
+                        if out.len() >= 64 {
+                            continue;
+                        }
+                        let total_so_far: usize = out.values().map(Vec::len).sum();
                         let cleaned_b64: String = b64_part
                             .chars()
                             .filter(|c| !c.is_ascii_whitespace())
@@ -566,6 +570,7 @@ pub(super) fn parse_svg_embedded_font_faces(root: Node<'_, '_>) -> BTreeMap<Stri
                         if cleaned_b64.len() <= 16 * 1024 * 1024
                             && let Ok(decoded) =
                                 base64::engine::general_purpose::STANDARD.decode(cleaned_b64)
+                            && total_so_far.saturating_add(decoded.len()) <= 64 * 1024 * 1024
                         {
                             data_bytes_opt = Some(decoded);
                         }

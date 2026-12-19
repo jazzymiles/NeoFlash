@@ -2335,7 +2335,11 @@ fn import_psd_into_project_inner(
         };
         let root_id = project.root.clone();
         if let Some(root) = project.symbol_mut(&root_id) {
-            root.timeline.layers = vec![layer];
+            if crate::timeline_has_single_pristine_blank_layer(&root.timeline) {
+                root.timeline.layers = vec![layer];
+            } else {
+                root.timeline.layers.push(layer);
+            }
         }
         report.statistics.layers = 1;
         report.statistics.keyframes = 1;
@@ -3220,14 +3224,22 @@ fn import_psd_into_project_inner(
         report.statistics.layers += 1;
         if let Some(root) = project.symbol_mut(&root_id) {
             root.timeline.frame_count = root.timeline.frame_count.max(frame_count);
-            root.timeline.layers = vec![single_layer];
+            if crate::timeline_has_single_pristine_blank_layer(&root.timeline) {
+                root.timeline.layers = vec![single_layer];
+            } else {
+                root.timeline.layers.push(single_layer);
+            }
         }
     } else if let Some(root) = project.symbol_mut(&root_id)
         && !built_layers.is_empty()
     {
         // The player paints index zero first. Restore the PSD's bottom-to-top stacking order.
         built_layers.reverse();
-        root.timeline.layers = built_layers;
+        if crate::timeline_has_single_pristine_blank_layer(&root.timeline) {
+            root.timeline.layers = built_layers;
+        } else {
+            root.timeline.layers.extend(built_layers);
+        }
     }
 
     if !project.resources.is_empty() {
@@ -3296,4 +3308,154 @@ pub fn import_psd_path(
         .and_then(|s| s.to_str())
         .unwrap_or("PSD Document");
     import_psd_bytes(&bytes, name, options)
+}
+
+#[cfg(test)]
+mod t552_import_audit_tests {
+    use super::*;
+    use crate::{
+        VectorImportOptions, import_clr_palette, import_fxg_into_project, import_svg_into_project,
+        import_vector_bytes_with_options,
+    };
+    use neoflash_core::{Element, ElementKind, Transform};
+
+    fn minimal_one_layer_psd(width: u32, height: u32, layer_name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"8BPS");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&8u16.to_be_bytes());
+        out.extend_from_slice(&3u16.to_be_bytes()); // RGB
+        out.extend_from_slice(&0u32.to_be_bytes()); // Color Mode Data
+        out.extend_from_slice(&0u32.to_be_bytes()); // Image Resources
+
+        let px_count = (width * height) as usize;
+        let chan_len = (2 + px_count) as u32;
+        let mut layer_info = Vec::new();
+        layer_info.extend_from_slice(&1i16.to_be_bytes());
+        layer_info.extend_from_slice(&0i32.to_be_bytes());
+        layer_info.extend_from_slice(&0i32.to_be_bytes());
+        layer_info.extend_from_slice(&(height as i32).to_be_bytes());
+        layer_info.extend_from_slice(&(width as i32).to_be_bytes());
+        layer_info.extend_from_slice(&4u16.to_be_bytes());
+        for cid in [-1i16, 0, 1, 2] {
+            layer_info.extend_from_slice(&cid.to_be_bytes());
+            layer_info.extend_from_slice(&chan_len.to_be_bytes());
+        }
+        layer_info.extend_from_slice(b"8BIMnorm");
+        layer_info.extend_from_slice(&[255, 0, 0, 0]);
+
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0u32.to_be_bytes()); // mask
+        extra.extend_from_slice(&0u32.to_be_bytes()); // blending ranges
+        let nb = layer_name.as_bytes();
+        extra.push(nb.len() as u8);
+        extra.extend_from_slice(nb);
+        while !extra.len().is_multiple_of(4) {
+            extra.push(0);
+        }
+        layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        layer_info.extend_from_slice(&extra);
+
+        for val in [255u8, 200, 100, 50] {
+            layer_info.extend_from_slice(&0u16.to_be_bytes());
+            layer_info.resize(layer_info.len() + px_count, val);
+        }
+        if !layer_info.len().is_multiple_of(2) {
+            layer_info.push(0);
+        }
+
+        let mut lmi = Vec::new();
+        lmi.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+        lmi.extend_from_slice(&layer_info);
+        lmi.extend_from_slice(&0u32.to_be_bytes()); // global mask
+        out.extend_from_slice(&(lmi.len() as u32).to_be_bytes());
+        out.extend_from_slice(&lmi);
+
+        out.extend_from_slice(&0u16.to_be_bytes()); // raw composite
+        out.resize(out.len() + px_count * 4, 255);
+        out
+    }
+
+    #[test]
+    fn t552_utf8_char_boundaries_dtd_rejection_and_psd_into_existing_project() {
+        // 1. Multibyte UTF-8 near tag/color slices never panics across EPS, SVG, FXG, or CLR.
+        let eps_utf8 = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n€€BeginDocument€€\n0 0 moveto 50 50 lineto stroke\n%%EOF\n";
+        let _ = import_vector_bytes_with_options(
+            eps_utf8.as_bytes(),
+            "utf8.eps",
+            &VectorImportOptions::default(),
+        );
+
+        let mut svg_proj = Project::blank();
+        let svg_utf8 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="10" height="10" fill="#€€"/></svg>"##;
+        assert!(
+            import_svg_into_project(
+                &mut svg_proj,
+                svg_utf8,
+                "utf8.svg",
+                &VectorImportOptions::default()
+            )
+            .is_ok()
+        );
+
+        // 2. DTD / entity declarations are rejected (`allow_dtd: false`).
+        let svg_dtd = r#"<!DOCTYPE svg [ <!ENTITY xxe "boom"> ]><svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>"#;
+        assert!(
+            import_svg_into_project(
+                &mut Project::blank(),
+                svg_dtd,
+                "dtd.svg",
+                &VectorImportOptions::default()
+            )
+            .is_err()
+        );
+
+        let fxg_utf8 = r##"<Graphic version="2.0" xmlns="http://ns.adobe.com/fxg/2008"><Rect width="10" height="10"><fill><SolidColor color="#€€"/></fill></Rect></Graphic>"##;
+        assert!(import_fxg_into_project(&mut Project::blank(), fxg_utf8, "utf8.fxg").is_ok());
+
+        let clr_utf8 = "NSColorList\n#€€\n";
+        let _ = import_clr_palette(clr_utf8.as_bytes(), "clr");
+
+        // 3. `import_psd_into_project` into a project that already has authored artwork preserves existing layers!
+        let mut proj = Project::blank();
+        let root_id = proj.root.clone();
+        {
+            let root = proj.symbol_mut(&root_id).unwrap();
+            root.timeline.layers[0].name = "Existing Stage Layer".into();
+            root.timeline.layers[0].keyframes[0].elements.push(Element {
+                id: "existing_rect".into(),
+                name: "bg_rect".into(),
+                transform: Transform::default(),
+                kind: ElementKind::Rectangle {
+                    width: 50.0,
+                    height: 50.0,
+                    fill: [10, 20, 30, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+                ..Element::default()
+            });
+        }
+        let psd_bytes = minimal_one_layer_psd(8, 8, "ImportedPsdLayer");
+        import_psd_into_project(
+            &mut proj,
+            &psd_bytes,
+            "overlay.psd",
+            &PsdImportOptions::default(),
+        )
+        .expect("import psd into existing project");
+        let layers = &proj.symbol(&root_id).unwrap().timeline.layers;
+        assert_eq!(
+            layers.len(),
+            2,
+            "existing layer must be preserved alongside imported PSD layer"
+        );
+        assert_eq!(layers[0].name, "Existing Stage Layer");
+        assert_eq!(layers[0].keyframes[0].elements[0].id, "existing_rect");
+        assert_eq!(layers[1].name, "ImportedPsdLayer");
+    }
 }

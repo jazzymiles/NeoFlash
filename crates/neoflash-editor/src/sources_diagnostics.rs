@@ -514,8 +514,11 @@ impl DiagnosticUi {
             return None;
         }
         let pos = egui::pos2(
-            anchor.left().clamp(text_clip.left(), text_clip.right()),
-            (anchor.bottom() + space::s1()).clamp(text_clip.top(), text_clip.bottom()),
+            anchor
+                .left()
+                .clamp(text_clip.left(), text_clip.right().max(text_clip.left())),
+            (anchor.bottom() + space::s1())
+                .clamp(text_clip.top(), text_clip.bottom().max(text_clip.top())),
         );
         let mut action = None;
         let mut requested = None;

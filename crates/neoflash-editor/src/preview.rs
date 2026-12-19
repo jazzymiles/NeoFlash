@@ -2720,7 +2720,8 @@ fn run_preview_accept_loop(
         let prev = active_connections.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_PREVIEW_CONNECTIONS {
             active_connections.fetch_sub(1, Ordering::Release);
-            let _ = write_preview_error(&mut stream, 503, "Service Unavailable", false, &[]);
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+            let _ = write_preview_error(&mut stream, 503, "Service Unavailable", true, &[]);
             continue;
         }
         let guard = ActivePreviewConnectionGuard(std::sync::Arc::clone(&active_connections));
@@ -2748,6 +2749,7 @@ fn handle_preview_output_post(
     content_length: Option<Result<usize, ()>>,
     expect_continue: bool,
     output_sink: &PreviewOutputSink,
+    request_deadline: std::time::Instant,
 ) -> std::io::Result<()> {
     use std::io::{Read as _, Write as _};
 
@@ -2772,6 +2774,13 @@ fn handle_preview_output_post(
     body.extend_from_slice(&already_read[..initial]);
     let mut scratch = [0_u8; 4096];
     while body.len() < content_len {
+        if std::time::Instant::now() >= request_deadline {
+            return write_preview_error(stream, 408, "Request Timeout", true, &[]);
+        }
+        let remaining_time = request_deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = stream.set_read_timeout(Some(
+            remaining_time.max(std::time::Duration::from_millis(50)),
+        ));
         let remaining = content_len - body.len();
         let to_read = remaining.min(scratch.len());
         match stream.read(&mut scratch[..to_read]) {
@@ -2859,12 +2868,22 @@ fn handle_preview_http_connection(
 ) -> std::io::Result<()> {
     use std::io::Read as _;
 
+    let request_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
 
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0_u8; 2048];
     let header_end = loop {
+        if std::time::Instant::now() >= request_deadline {
+            return Ok(());
+        }
+        let remaining_time = request_deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = stream.set_read_timeout(Some(
+            remaining_time
+                .min(std::time::Duration::from_secs(5))
+                .max(std::time::Duration::from_millis(50)),
+        ));
         let n = match stream.read(&mut chunk) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
@@ -2904,9 +2923,11 @@ fn handle_preview_http_connection(
     let mut range_header: Option<&str> = None;
     let mut video_digest = None;
     let mut host = None;
+    let mut duplicate_host = false;
     let mut content_length: Option<Result<usize, ()>> = None;
     let mut expect_continue = false;
     let mut origin: Option<&str> = None;
+    let mut sec_fetch_site: Option<&str> = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -2919,11 +2940,21 @@ fn handle_preview_http_connection(
             } else if name.eq_ignore_ascii_case("x-neoflash-video") {
                 video_digest = Some(val);
             } else if name.eq_ignore_ascii_case("host") {
+                if host.is_some() {
+                    duplicate_host = true;
+                }
                 host = Some(val);
             } else if name.eq_ignore_ascii_case("origin") {
                 origin = Some(val);
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(val);
             } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = Some(val.parse::<usize>().map_err(|_| ()));
+                let parsed = val.parse::<usize>().map_err(|_| ());
+                content_length = match (content_length, parsed) {
+                    (None, p) => Some(p),
+                    (Some(Ok(prev)), Ok(next)) if prev == next => Some(Ok(prev)),
+                    _ => Some(Err(())),
+                };
             } else if name.eq_ignore_ascii_case("expect")
                 && val.eq_ignore_ascii_case("100-continue")
             {
@@ -2933,8 +2964,13 @@ fn handle_preview_http_connection(
     }
 
     let err_send_body = method != "HEAD";
+    if duplicate_host {
+        return write_preview_error(&mut stream, 400, "Bad Request", err_send_body, &[]);
+    }
     let local_port = stream.local_addr()?.port();
-    if !is_allowed_preview_host(host, local_port) || !is_allowed_preview_origin(origin, local_port)
+    if !is_allowed_preview_host(host, local_port)
+        || !is_allowed_preview_origin(origin, local_port)
+        || sec_fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
     {
         return write_preview_error(&mut stream, 403, "Forbidden", err_send_body, &[]);
     }
@@ -2982,6 +3018,7 @@ fn handle_preview_http_connection(
                 content_length,
                 expect_continue,
                 output_sink,
+                request_deadline,
             ),
             _ => write_preview_error(
                 &mut stream,
@@ -3077,7 +3114,14 @@ fn handle_preview_http_connection(
                 forbidden = true;
                 break;
             }
-            if canon.is_file() && is_allowed_preview_sidecar_path(&canon) {
+            let has_hidden_rel_component = canon.strip_prefix(fb_root).ok().is_none_or(|rel| {
+                rel.components()
+                    .any(|comp| comp.as_os_str().to_str().is_none_or(|s| s.starts_with('.')))
+            });
+            if !has_hidden_rel_component
+                && canon.is_file()
+                && is_allowed_preview_sidecar_path(&canon)
+            {
                 resolved_fallback = Some(canon);
                 break;
             }
@@ -3111,8 +3155,7 @@ fn handle_preview_http_connection(
     let preview_swf = send_body
         && range_header.is_none()
         && mime == "application/x-shockwave-flash"
-        && total_len <= neoflash_core::swf_video::MAX_SWF_DECOMPRESSED_BYTES as u64
-        && host == Some(stream.local_addr()?.to_string().as_str());
+        && total_len <= neoflash_core::swf_video::MAX_SWF_DECOMPRESSED_BYTES as u64;
     if let Some(digest) = video_digest {
         if !preview_swf || digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return write_preview_error(&mut stream, 400, "Bad Request", send_body, &[]);
@@ -4658,6 +4701,46 @@ mod timeline_video_preview_tests {
             run_id.starts_with("nf-run-") && run_id.len() >= 40,
             "expected cryptographic run token, got {run_id}"
         );
+
+        // 5. T-552: Duplicate Host headers return 400, Sec-Fetch-Site: cross-site returns 403,
+        //    and a symlink pointing to a dotfile inside `sidecar` is rejected after canonicalization (404).
+        let (dup_host_hdr, _) = raw_http_request(
+            addr,
+            &format!(
+                "GET /{slug}/index.html HTTP/1.1\r\nHost: {host_port}\r\nHost: evil.test\r\n\r\n"
+            ),
+        );
+        assert!(
+            dup_host_hdr.starts_with("HTTP/1.1 400 Bad Request"),
+            "duplicate Host header must return 400: {dup_host_hdr}"
+        );
+
+        let (cross_site_hdr, _) = raw_http_request(
+            addr,
+            &format!(
+                "GET /{slug}/level1.swf HTTP/1.1\r\nHost: {host_port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+            ),
+        );
+        assert!(
+            cross_site_hdr.starts_with("HTTP/1.1 403 Forbidden"),
+            "Sec-Fetch-Site: cross-site must return 403: {cross_site_hdr}"
+        );
+
+        #[cfg(unix)]
+        {
+            let hidden_audio = sidecar.join(".hidden-secret.mp3");
+            std::fs::write(&hidden_audio, b"ID3SECRET").unwrap();
+            let alias_audio = sidecar.join("public-alias.mp3");
+            std::os::unix::fs::symlink(&hidden_audio, &alias_audio).unwrap();
+            let (dot_hdr, _) = raw_http_request(
+                addr,
+                &format!("GET /{slug}/public-alias.mp3 HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+            );
+            assert!(
+                dot_hdr.starts_with("HTTP/1.1 404 Not Found"),
+                "symlink targeting dotfile must return 404: {dot_hdr}"
+            );
+        }
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&sidecar);

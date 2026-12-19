@@ -1564,10 +1564,21 @@ fn prefs_text(ui: &mut Ui, draft: &mut PreferencesDraft) {
             metrics::field_s(),
         );
     });
-    disabled(ui, |ui| {
-        row(ui, "Anti-alias", |ui| {
-            fixed_select(ui, "For readability", metrics::field_l())
-        });
+    row(ui, "Anti-alias", |ui| {
+        c::Select::options(
+            ui,
+            "prefs-text-anti-alias",
+            &mut draft.text_prefs.anti_alias,
+            &[
+                (
+                    crate::workspace::TextAntiAlias::Readability,
+                    "For readability",
+                ),
+                (crate::workspace::TextAntiAlias::Animation, "For animation"),
+                (crate::workspace::TextAntiAlias::Device, "Use device fonts"),
+            ],
+            metrics::field_l(),
+        );
     });
     row(ui, "Substitution", |ui| {
         c::Select::options(

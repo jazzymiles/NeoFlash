@@ -117,8 +117,8 @@ fn parse_eps_bounds_and_art_size(ps_text: &str) -> (Option<[f64; 4]>, Option<(f6
     let mut art_size = None;
 
     // Scan header + trailer comments
-    let head_len = ps_text.len().min(32_768);
-    let tail_start = ps_text.len().saturating_sub(16_384);
+    let head_len = ps_text.floor_char_boundary(ps_text.len().min(32_768));
+    let tail_start = ps_text.ceil_char_boundary(ps_text.len().saturating_sub(16_384));
     let regions = if tail_start > head_len {
         vec![&ps_text[..head_len], &ps_text[tail_start..]]
     } else {

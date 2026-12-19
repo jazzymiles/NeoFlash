@@ -224,7 +224,8 @@ impl<'a> Frontend<'a> {
                 && matches!(
                     operand,
                     Expr::Name(ref name)
-                        if self.script.language == ScriptLanguage::ActionScript2
+                        if (self.script.language == ScriptLanguage::ActionScript2
+                            && name != "super")
                             || !matches!(name.as_str(), "this" | "super")
                 ))
             {

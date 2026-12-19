@@ -778,6 +778,9 @@ fn line_col_and_preview(source: &str, byte_start: usize) -> (usize, usize, Strin
 
 pub(crate) fn parse_hex_color(input: &str) -> Option<(Color, bool)> {
     let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;

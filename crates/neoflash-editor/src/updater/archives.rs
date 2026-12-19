@@ -1078,6 +1078,46 @@ pub(crate) fn inspect_zip_safety_reader<R: std::io::Read + std::io::Seek>(
         return Err("Unparsed trailing bytes inside ZIP Central Directory.".to_owned());
     }
 
+    // Reject duplicate normalized paths (case-insensitively across macOS APFS / Windows NTFS)
+    // and forbid any entry from traversing through a symlink directory inside the same archive.
+    {
+        let mut seen_paths_lower = std::collections::BTreeSet::new();
+        let mut symlink_prefixes_lower = Vec::new();
+        for rec in &records {
+            let norm_lower = rec
+                .rel_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !seen_paths_lower.insert(norm_lower.clone()) {
+                return Err(format!(
+                    "Rejected ZIP archive with duplicate entry path '{}'.",
+                    rec.rel_path.display()
+                ));
+            }
+            if rec.is_symlink {
+                symlink_prefixes_lower.push((format!("{norm_lower}/"), rec.rel_path.clone()));
+            }
+        }
+        for (sym_prefix, sym_display) in &symlink_prefixes_lower {
+            for rec in &records {
+                let norm_lower = rec
+                    .rel_path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                if norm_lower.starts_with(sym_prefix) {
+                    return Err(format!(
+                        "Rejected ZIP archive entry '{}' traversing through symlink directory '{}'.",
+                        rec.rel_path.display(),
+                        sym_display.display()
+                    ));
+                }
+            }
+        }
+    }
+
     // Verify sorted Local File Headers start at offset 0 and span contiguously to `cd_offset`
     // with zero unreferenced `PK\x03\x04` records.
     if lfh_spans.is_empty() {
@@ -1431,6 +1471,57 @@ pub(super) fn stream_zip_entry_payload_reader<
     Ok(())
 }
 
+fn ensure_real_directory_chain(dest_dir: &Path, rel_dir: &Path) -> Result<(), String> {
+    if !dest_dir.exists() {
+        std::fs::create_dir_all(dest_dir).map_err(|e| {
+            format!(
+                "Could not create extraction destination '{}': {e}",
+                dest_dir.display()
+            )
+        })?;
+    }
+    let root_meta = std::fs::symlink_metadata(dest_dir).map_err(|e| {
+        format!(
+            "Could not inspect extraction destination '{}': {e}",
+            dest_dir.display()
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "Refusing archive extraction through symlink destination '{}'.",
+            dest_dir.display()
+        ));
+    }
+    let mut cur = dest_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "Refusing archive extraction through symlink or non-directory '{}'.",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)
+                    .map_err(|e| format!("Could not create directory '{}': {e}", cur.display()))?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Could not inspect extraction directory '{}': {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_zip_archive_safely(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1454,17 +1545,13 @@ pub(crate) fn extract_zip_archive_safely(
     for entry in &records {
         let out_path = dest_dir.join(&entry.rel_path);
         if entry.is_dir {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Could not create directory '{}': {e}", out_path.display()))?;
+            ensure_real_directory_chain(dest_dir, &entry.rel_path)?;
             continue;
         }
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Could not create parent directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
+        if let Some(rel_parent) = entry.rel_path.parent() {
+            ensure_real_directory_chain(dest_dir, rel_parent)?;
+        } else {
+            ensure_real_directory_chain(dest_dir, Path::new(""))?;
         }
         let payload_spec = ZipPayloadSlice {
             method: entry.method,
@@ -1501,6 +1588,12 @@ pub(crate) fn extract_zip_archive_safely(
                     out_path.display()
                 ));
             }
+        }
+        if std::fs::symlink_metadata(&out_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "Refusing to overwrite symlink destination '{}'.",
+                out_path.display()
+            ));
         }
         let mut out_file = std::fs::File::create(&out_path).map_err(|e| {
             format!(
@@ -1953,20 +2046,19 @@ pub(super) fn extract_tar_reader_safely<R: std::io::Read>(
 
         if is_dir {
             discard_exact(reader, size + pad_bytes)?;
-            std::fs::create_dir_all(&out_path).map_err(|e| {
-                format!(
-                    "Could not create TAR directory '{}': {e}",
-                    out_path.display()
-                )
-            })?;
+            ensure_real_directory_chain(dest_dir, &rel_path)?;
         } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "Could not create parent directory '{}': {e}",
-                        parent.display()
-                    )
-                })?;
+            if let Some(rel_parent) = rel_path.parent() {
+                ensure_real_directory_chain(dest_dir, rel_parent)?;
+            } else {
+                ensure_real_directory_chain(dest_dir, Path::new(""))?;
+            }
+            if std::fs::symlink_metadata(&out_path).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "Refusing to overwrite symlink destination '{}'.",
+                    out_path.display()
+                ));
             }
             let mut out_file = std::fs::File::create(&out_path)
                 .map_err(|e| format!("Could not create TAR file '{}': {e}", out_path.display()))?;

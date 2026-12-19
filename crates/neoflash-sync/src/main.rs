@@ -800,7 +800,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limit = Arc::new(Semaphore::new(64));
     let mut next = 0;
     loop {
-        let (s, _) = listener.accept().await?;
+        let (s, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                eprintln!("neoflash-sync accept error: {err}");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
+            }
+        };
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
         };

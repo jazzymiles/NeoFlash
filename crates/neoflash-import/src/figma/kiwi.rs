@@ -1458,10 +1458,13 @@ fn parse_kiwi_paint_list(
                     if hash_hex.is_empty() {
                         hash_hex = sha1_hex(blob_bytes);
                     }
-                    if let Some(store) = inline_images.as_deref_mut() {
-                        store
-                            .entry(hash_hex.clone())
-                            .or_insert_with(|| blob_bytes.to_vec());
+                    if let Some(store) = inline_images.as_deref_mut()
+                        && !store.contains_key(&hash_hex)
+                    {
+                        let current_bytes: usize = store.values().map(Vec::len).sum();
+                        if current_bytes.saturating_add(blob_bytes.len()) <= 128 * 1024 * 1024 {
+                            store.insert(hash_hex.clone(), blob_bytes.to_vec());
+                        }
                     }
                 }
                 if !hash_hex.is_empty() {

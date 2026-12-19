@@ -250,6 +250,9 @@ fn parse_svg_color(raw: &str, opacity: f64) -> Option<Color> {
     }
     let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -1836,8 +1839,15 @@ pub fn import_svg_into_project(
     options: &VectorImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let trimmed = svg_text.trim_start_matches('\u{feff}');
-    let doc = Document::parse(trimmed)
-        .map_err(|e| ImportError::Container(format!("Invalid SVG XML: {e}")))?;
+    let doc = Document::parse_with_options(
+        trimmed,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+            ..roxmltree::ParsingOptions::default()
+        },
+    )
+    .map_err(|e| ImportError::Container(format!("Invalid SVG XML: {e}")))?;
     let root = doc.root_element();
     if root.tag_name().name() != "svg" {
         return Err(ImportError::Container(

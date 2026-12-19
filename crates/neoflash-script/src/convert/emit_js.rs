@@ -1290,13 +1290,12 @@ impl<'a> JsEmitter<'a> {
         {
             match cb_prop {
                 "onEnterFrame" => {
+                    let tgt = self.emit_expr_with_offset(&target_expr, offset);
                     if is_nullish_expr(rhs) {
                         return Some(format!(
-                            "{pad}/* [NeoFlash Convert] clear onEnterFrame listener on {} */",
-                            self.emit_expr_with_offset(&target_expr, offset)
+                            "{pad}if ({tgt}.__nfCb_onEnterFrame) {{ {tgt}.removeEventListener(\"enterFrame\", {tgt}.__nfCb_onEnterFrame); delete {tgt}.__nfCb_onEnterFrame; }}"
                         ));
                     }
-                    let tgt = self.emit_expr_with_offset(&target_expr, offset);
                     let receiver_override = (!matches!(&target_expr, Expr::Name(n) if n == "this"))
                         .then_some(&target_expr);
                     let listener = self.emit_callback_rhs_js_with_receiver(
@@ -1307,13 +1306,12 @@ impl<'a> JsEmitter<'a> {
                         offset,
                     );
                     return Some(format!(
-                        "{pad}{tgt}.addEventListener(\"enterFrame\", {listener});"
+                        "{pad}if ({tgt}.__nfCb_onEnterFrame) {tgt}.removeEventListener(\"enterFrame\", {tgt}.__nfCb_onEnterFrame);\n\
+                         {pad}{tgt}.__nfCb_onEnterFrame = {listener};\n\
+                         {pad}{tgt}.addEventListener(\"enterFrame\", {tgt}.__nfCb_onEnterFrame);"
                     ));
                 }
                 "onRelease" | "onPress" | "onRollOver" | "onRollOut" | "onReleaseOutside" => {
-                    if is_nullish_expr(rhs) {
-                        return Some(String::new());
-                    }
                     let ev_name = match cb_prop {
                         "onRelease" => "click",
                         "onPress" => "mouseDown",
@@ -1321,8 +1319,15 @@ impl<'a> JsEmitter<'a> {
                         "onRollOver" => "rollOver",
                         _ => "rollOut",
                     };
+                    let slot = format!("__nfCb_{cb_prop}");
                     let tgt = self.emit_expr_with_offset(&target_expr, offset);
                     let tgt_key = listener_target_key(&target_expr).unwrap_or_else(|| tgt.clone());
+                    if is_nullish_expr(rhs) {
+                        self.mouse_handlers.remove(&(tgt_key, cb_prop.to_owned()));
+                        return Some(format!(
+                            "{pad}if ({tgt}.{slot}) {{ {tgt}.removeEventListener(\"{ev_name}\", {tgt}.{slot}); delete {tgt}.{slot}; }}"
+                        ));
+                    }
                     if let Expr::Function(_) = rhs.as_ref() {
                         let fn_name = self.next_helper(cb_prop);
                         let receiver_override =
@@ -1340,6 +1345,8 @@ impl<'a> JsEmitter<'a> {
                             .insert((tgt_key, cb_prop.to_owned()), fn_name.clone());
                         return Some(format!(
                             "{pad}const {fn_name} = {arrow};\n\
+                             {pad}if ({tgt}.{slot}) {tgt}.removeEventListener(\"{ev_name}\", {tgt}.{slot});\n\
+                             {pad}{tgt}.{slot} = {fn_name};\n\
                              {pad}{tgt}.addEventListener(\"{ev_name}\", {fn_name});"
                         ));
                     }
@@ -1354,13 +1361,17 @@ impl<'a> JsEmitter<'a> {
                             self.mouse_handlers
                                 .insert((tgt_key, cb_prop.to_owned()), existing_fn.clone());
                             return Some(format!(
-                                "{pad}{tgt}.addEventListener(\"{ev_name}\", {existing_fn});"
+                                "{pad}if ({tgt}.{slot}) {tgt}.removeEventListener(\"{ev_name}\", {tgt}.{slot});\n\
+                                 {pad}{tgt}.{slot} = {existing_fn};\n\
+                                 {pad}{tgt}.addEventListener(\"{ev_name}\", {existing_fn});"
                             ));
                         }
                     }
                     let listener = self.emit_callback_rhs_js(rhs, "event", false, offset);
                     return Some(format!(
-                        "{pad}{tgt}.addEventListener(\"{ev_name}\", {listener});"
+                        "{pad}if ({tgt}.{slot}) {tgt}.removeEventListener(\"{ev_name}\", {tgt}.{slot});\n\
+                         {pad}{tgt}.{slot} = {listener};\n\
+                         {pad}{tgt}.addEventListener(\"{ev_name}\", {tgt}.{slot});"
                     ));
                 }
                 "onKeyDown" | "onKeyUp" => {
@@ -1736,6 +1747,36 @@ impl<'a> JsEmitter<'a> {
                 }
             }
             Expr::Delete(target, _) => {
+                if !self.source_is_as3
+                    && let Some((owner_expr, cb_prop)) = extract_as2_callback_target(target)
+                {
+                    let ev_name = match cb_prop {
+                        "onEnterFrame" => Some("enterFrame"),
+                        "onRelease" => Some("click"),
+                        "onPress" => Some("mouseDown"),
+                        "onReleaseOutside" => Some("mouseUp"),
+                        "onRollOver" => Some("rollOver"),
+                        "onRollOut" => Some("rollOut"),
+                        _ => None,
+                    };
+                    if let Some(ev_name) = ev_name {
+                        let tgt = self.emit_expr_with_offset(&owner_expr, offset);
+                        let slot = format!("__nfCb_{cb_prop}");
+                        return format!(
+                            "((__nfT) => {{ if (__nfT?.{slot}) {{ __nfT.removeEventListener(\"{ev_name}\", __nfT.{slot}); delete __nfT.{slot}; }} return true; }})({tgt})"
+                        );
+                    }
+                }
+                if let Expr::Name(ident) = target.as_ref() {
+                    if self.block_scopes.iter().any(|s| s.contains(ident))
+                        || self.env.lookup(ident).is_some()
+                        || self.env.functions.contains_key(ident)
+                        || matches!(ident.as_str(), "this" | "super" | "arguments")
+                    {
+                        return "false".into();
+                    }
+                    return format!("delete this.{ident}");
+                }
                 if let Expr::Index(base, idx) = target.as_ref()
                     && self.env.infer_expr(base, self.stage) == HirType::Dictionary
                 {
