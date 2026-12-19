@@ -334,7 +334,7 @@ pub(crate) fn build_project_from_swf(
     let init_actions = std::mem::take(&mut builder.init_actions);
     let mut ordered_init_actions: Vec<(u16, Vec<String>)> = init_actions.into_iter().collect();
     ordered_init_actions.sort_by_key(|(cid, _)| *cid);
-    let swf_script_lang = script_language_for_swf(builder.swf_version);
+    let mut swf_script_lang = script_language_for_swf(builder.swf_version);
     for (sprite_char_id, scripts) in ordered_init_actions {
         let joined = scripts.join("\n\n");
         if joined.trim().is_empty() {
@@ -371,7 +371,7 @@ pub(crate) fn build_project_from_swf(
             .and_then(|s| s.strip_prefix("__Packages."))
             .filter(|q| is_valid_class_name(q));
 
-        if swf_script_lang == ScriptLanguage::ActionScript2
+        if builder.swf_version >= 6
             && (pkg_export_opt.is_some() || is_empty_unplaced_sprite)
             && let Some(recovered_classes) = try_reconstruct_avm1_init_classes(&joined, hint_qname)
         {
@@ -514,6 +514,27 @@ pub(crate) fn build_project_from_swf(
         script_language: None,
         also_compile_compatible_scripts: true,
     };
+
+    // AS2 could also target SWF 6. Only a successfully reconstructed class
+    // overrides the AS1 default, including scripts parsed before DoInitAction.
+    if builder.swf_version == 6 && !project.sources.is_empty() {
+        swf_script_lang = ScriptLanguage::ActionScript2;
+        for symbol in &mut project.symbols {
+            for frame in &mut symbol.timeline.scripts {
+                frame.script.language = swf_script_lang;
+            }
+            for handler in symbol
+                .timeline
+                .layers
+                .iter_mut()
+                .flat_map(|layer| &mut layer.keyframes)
+                .flat_map(|key| &mut key.elements)
+                .flat_map(|element| &mut element.scripts)
+            {
+                handler.script.language = swf_script_lang;
+            }
+        }
+    }
 
     // Wire `ExportAssets`, `SymbolClass`, and decompiled AVM2 AS3 classes + `addFrameScript` timeline scripts!
     apply_linkage_and_abc(
@@ -1142,6 +1163,9 @@ impl SwfBuilder<'_> {
                         self.init_actions.entry(sprite_id).or_default().push(src);
                     }
                 }
+                // Root SymbolClass bindings were collected before timeline traversal
+                // so that earlier tags (including StartSound2) can use them.
+                76 if scope_uid == "root" => {}
                 // ExportAssets
                 56 if scope_uid == "root" => {
                     let mut r = SwfSlice::new(payload);

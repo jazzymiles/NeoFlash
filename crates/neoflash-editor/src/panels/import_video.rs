@@ -565,10 +565,16 @@ fn expand_import_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-struct LocalVideoFile {
-    file_name: String,
-    media_type: &'static str,
-    raw_bytes: Vec<u8>,
+pub(crate) struct LocalVideoFile {
+    pub(crate) file_name: String,
+    pub(crate) media_type: &'static str,
+    pub(crate) raw_bytes: Vec<u8>,
+}
+
+pub(crate) enum VideoImportError {
+    Io(String),
+    Limit(String),
+    Invalid(String),
 }
 
 impl LocalVideoFile {
@@ -609,31 +615,52 @@ fn decoded_video_dimensions(stream: Option<&neoflash_export::DecodedVideoStream>
 fn read_local_video_file(path: &Path) -> Result<LocalVideoFile, String> {
     #[cfg(test)]
     VIDEO_LOCAL_DISK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("Could not read video '{}': {error}", path.display()))?;
-    let byte_limit = neoflash_core::MAX_RESOURCE_BYTES;
-    let file_len = file
-        .metadata()
-        .map_err(|error| format!("Could not inspect video '{}': {error}", path.display()))?
-        .len();
-    if file_len > byte_limit as u64 {
-        return Err(format!(
-            "Video '{}' exceeds the {} MiB resource limit.",
-            path.display(),
-            byte_limit / (1024 * 1024)
-        ));
-    }
-    let mut raw_bytes = Vec::with_capacity(file_len.min(byte_limit as u64) as usize);
+    read_video_for_import(path, neoflash_core::MAX_RESOURCE_BYTES)
+        .map(|(source, _)| source)
+        .map_err(|error| match error {
+            VideoImportError::Io(message)
+            | VideoImportError::Limit(message)
+            | VideoImportError::Invalid(message) => message,
+        })
+}
+
+/// Share the local file size checks, format detection and validation with headless import.
+/// The editor checks the remaining project budget after looking for a reusable resource.
+pub(crate) fn read_video_for_import(
+    path: &Path,
+    byte_limit: usize,
+) -> Result<(LocalVideoFile, Vec<neoflash_core::VideoCodecDiagnostic>), VideoImportError> {
+    let byte_limit = byte_limit.min(neoflash_core::MAX_RESOURCE_BYTES);
+    let read_error = |error| {
+        VideoImportError::Io(format!(
+            "Could not read video '{}': {error}",
+            path.display()
+        ))
+    };
+    let check_size = |size: u64| {
+        if size > neoflash_core::MAX_RESOURCE_BYTES as u64 {
+            return Err(VideoImportError::Limit(format!(
+                "Video '{}' exceeds the {} MiB resource limit. Compress or trim the file before importing.",
+                path.display(),
+                neoflash_core::MAX_RESOURCE_BYTES / (1024 * 1024)
+            )));
+        }
+        if size > byte_limit as u64 {
+            return Err(VideoImportError::Limit(format!(
+                "Video '{}' exceeds the remaining project resource budget ({byte_limit} bytes available).",
+                path.display()
+            )));
+        }
+        Ok(())
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let file_len = file.metadata().map_err(read_error)?.len();
+    check_size(file_len)?;
+    let mut raw_bytes = Vec::with_capacity(file_len as usize);
     file.take(byte_limit as u64 + 1)
         .read_to_end(&mut raw_bytes)
-        .map_err(|error| format!("Could not read video '{}': {error}", path.display()))?;
-    if raw_bytes.len() > byte_limit {
-        return Err(format!(
-            "Video '{}' exceeds the {} MiB resource limit.",
-            path.display(),
-            byte_limit / (1024 * 1024)
-        ));
-    }
+        .map_err(read_error)?;
+    check_size(raw_bytes.len() as u64)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -670,13 +697,16 @@ fn read_local_video_file(path: &Path) -> Result<LocalVideoFile, String> {
         .map(|diagnostic| diagnostic.message.as_str())
         .collect();
     if !errors.is_empty() {
-        return Err(errors.join(" "));
+        return Err(VideoImportError::Invalid(errors.join(" ")));
     }
-    Ok(LocalVideoFile {
-        file_name,
-        media_type,
-        raw_bytes,
-    })
+    Ok((
+        LocalVideoFile {
+            file_name,
+            media_type,
+            raw_bytes,
+        },
+        diagnostics,
+    ))
 }
 
 fn find_identical_video_resource<'a>(
@@ -2038,6 +2068,29 @@ mod tests {
         }
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).unwrap();
+    }
+
+    #[test]
+    fn video_import_distinguishes_file_and_project_limits() {
+        let path = std::env::temp_dir().join(format!(
+            "neoflash-import-video-limit-{}.mov",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        let limit = neoflash_core::MAX_RESOURCE_BYTES;
+        file.set_len(limit as u64 + 1).unwrap();
+        let Err(VideoImportError::Limit(message)) = read_video_for_import(&path, limit) else {
+            panic!("an oversized video should be rejected before decoding");
+        };
+        assert!(message.contains(&format!("{} MiB resource limit", limit / (1024 * 1024))));
+        assert!(!message.contains("remaining project resource budget"));
+        file.set_len(11).unwrap();
+        let Err(VideoImportError::Limit(message)) = read_video_for_import(&path, 10) else {
+            panic!("a smaller video should still respect the remaining project budget");
+        };
+        assert!(message.contains("10 bytes available"));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

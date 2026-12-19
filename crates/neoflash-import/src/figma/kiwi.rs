@@ -824,10 +824,33 @@ fn decompress_fig_chunk(
     Ok((chunk.to_vec(), false))
 }
 
+#[derive(Default)]
+struct PathCommandBudget {
+    used: usize,
+    exhausted: bool,
+}
+
+impl PathCommandBudget {
+    fn error() -> String {
+        format!(
+            "Figma document exceeds maximum decoded path command budget ({MAX_TOTAL_DECODED_PATH_COMMANDS})"
+        )
+    }
+
+    fn reserve(&mut self, commands: usize) -> Result<(), String> {
+        if commands > MAX_TOTAL_DECODED_PATH_COMMANDS - self.used {
+            self.exhausted = true;
+            return Err(Self::error());
+        }
+        self.used += commands;
+        Ok(())
+    }
+}
+
 #[inline]
 fn push_bounded_path_cmd(
     cmds: &mut Vec<PathCommand>,
-    total_decoded_path_commands: &mut usize,
+    path_budget: &mut PathCommandBudget,
     cmd: PathCommand,
 ) -> Result<(), String> {
     if cmds.len() >= MAX_PATH_COMMANDS {
@@ -835,12 +858,7 @@ fn push_bounded_path_cmd(
             "Figma vector path exceeds maximum command limit ({MAX_PATH_COMMANDS})"
         ));
     }
-    if *total_decoded_path_commands >= MAX_TOTAL_DECODED_PATH_COMMANDS {
-        return Err(format!(
-            "Figma document exceeds maximum decoded path command budget ({MAX_TOTAL_DECODED_PATH_COMMANDS})"
-        ));
-    }
-    *total_decoded_path_commands += 1;
+    path_budget.reserve(1)?;
     cmds.push(cmd);
     Ok(())
 }
@@ -848,7 +866,7 @@ fn push_bounded_path_cmd(
 /// Decode Figma binary `commandsBlob` (`0x00` Close, `0x01` MoveTo, `0x02` LineTo, `0x03` QuadTo, `0x04` CubicTo).
 fn decode_figma_commands_blob(
     blob: &[u8],
-    total_decoded_path_commands: &mut usize,
+    path_budget: &mut PathCommandBudget,
 ) -> Result<Vec<PathCommand>, String> {
     let mut cmds = Vec::new();
     let mut pos = 0usize;
@@ -863,7 +881,7 @@ fn decode_figma_commands_blob(
         let op = blob[pos];
         pos += 1;
         match op {
-            0 => push_bounded_path_cmd(&mut cmds, total_decoded_path_commands, PathCommand::Close)?,
+            0 => push_bounded_path_cmd(&mut cmds, path_budget, PathCommand::Close)?,
             1 => {
                 let (Some(x), Some(y)) = (read_f32(blob, pos), read_f32(blob, pos + 4)) else {
                     break;
@@ -871,11 +889,7 @@ fn decode_figma_commands_blob(
                 pos += 8;
                 cur_x = x;
                 cur_y = y;
-                push_bounded_path_cmd(
-                    &mut cmds,
-                    total_decoded_path_commands,
-                    PathCommand::MoveTo { x, y },
-                )?;
+                push_bounded_path_cmd(&mut cmds, path_budget, PathCommand::MoveTo { x, y })?;
             }
             2 => {
                 let (Some(x), Some(y)) = (read_f32(blob, pos), read_f32(blob, pos + 4)) else {
@@ -884,11 +898,7 @@ fn decode_figma_commands_blob(
                 pos += 8;
                 cur_x = x;
                 cur_y = y;
-                push_bounded_path_cmd(
-                    &mut cmds,
-                    total_decoded_path_commands,
-                    PathCommand::LineTo { x, y },
-                )?;
+                push_bounded_path_cmd(&mut cmds, path_budget, PathCommand::LineTo { x, y })?;
             }
             3 => {
                 let (Some(qx), Some(qy), Some(x), Some(y)) = (
@@ -908,7 +918,7 @@ fn decode_figma_commands_blob(
                 cur_y = y;
                 push_bounded_path_cmd(
                     &mut cmds,
-                    total_decoded_path_commands,
+                    path_budget,
                     PathCommand::CubicTo {
                         cx1: c1x,
                         cy1: c1y,
@@ -935,7 +945,7 @@ fn decode_figma_commands_blob(
                 cur_y = y;
                 push_bounded_path_cmd(
                     &mut cmds,
-                    total_decoded_path_commands,
+                    path_budget,
                     PathCommand::CubicTo {
                         cx1: c1x,
                         cy1: c1y,
@@ -965,7 +975,7 @@ fn decode_figma_vector_network_blob(
     width: f64,
     height: f64,
     norm_size: Option<(f64, f64)>,
-    total_decoded_path_commands: &mut usize,
+    path_budget: &mut PathCommandBudget,
 ) -> Result<DecodedVectorNetwork, String> {
     if blob.len() < 12 {
         return Ok((Vec::new(), Vec::new()));
@@ -1056,7 +1066,7 @@ fn decode_figma_vector_network_blob(
     }
 
     let emit_seg = |cmds: &mut Vec<PathCommand>,
-                    total: &mut usize,
+                    total: &mut PathCommandBudget,
                     s: VnSeg,
                     forward: bool|
      -> Result<(), String> {
@@ -1146,7 +1156,7 @@ fn decode_figma_vector_network_blob(
             };
             push_bounded_path_cmd(
                 &mut region_cmds,
-                total_decoded_path_commands,
+                path_budget,
                 PathCommand::MoveTo {
                     x: verts[cur_vert][0],
                     y: verts[cur_vert][1],
@@ -1162,7 +1172,7 @@ fn decode_figma_vector_network_blob(
                 } else {
                     push_bounded_path_cmd(
                         &mut region_cmds,
-                        total_decoded_path_commands,
+                        path_budget,
                         PathCommand::MoveTo {
                             x: verts[seg.start][0],
                             y: verts[seg.start][1],
@@ -1170,14 +1180,10 @@ fn decode_figma_vector_network_blob(
                     )?;
                     true
                 };
-                emit_seg(&mut region_cmds, total_decoded_path_commands, seg, fwd)?;
+                emit_seg(&mut region_cmds, path_budget, seg, fwd)?;
                 cur_vert = if fwd { seg.end } else { seg.start };
             }
-            push_bounded_path_cmd(
-                &mut region_cmds,
-                total_decoded_path_commands,
-                PathCommand::Close,
-            )?;
+            push_bounded_path_cmd(&mut region_cmds, path_budget, PathCommand::Close)?;
         }
         if region_cmds.len() >= 2 {
             fill_paths.push((region_cmds, winding));
@@ -1194,15 +1200,11 @@ fn decode_figma_vector_network_blob(
             false
         } else {
             if cur_vert.is_some() && cur_vert == contour_start {
-                push_bounded_path_cmd(
-                    &mut stroke_cmds,
-                    total_decoded_path_commands,
-                    PathCommand::Close,
-                )?;
+                push_bounded_path_cmd(&mut stroke_cmds, path_budget, PathCommand::Close)?;
             }
             push_bounded_path_cmd(
                 &mut stroke_cmds,
-                total_decoded_path_commands,
+                path_budget,
                 PathCommand::MoveTo {
                     x: verts[seg.start][0],
                     y: verts[seg.start][1],
@@ -1211,15 +1213,11 @@ fn decode_figma_vector_network_blob(
             contour_start = Some(seg.start);
             true
         };
-        emit_seg(&mut stroke_cmds, total_decoded_path_commands, *seg, fwd)?;
+        emit_seg(&mut stroke_cmds, path_budget, *seg, fwd)?;
         let next_vert = if fwd { seg.end } else { seg.start };
         cur_vert = Some(next_vert);
         if contour_start == Some(next_vert) {
-            push_bounded_path_cmd(
-                &mut stroke_cmds,
-                total_decoded_path_commands,
-                PathCommand::Close,
-            )?;
+            push_bounded_path_cmd(&mut stroke_cmds, path_budget, PathCommand::Close)?;
             cur_vert = None;
             contour_start = None;
         }
@@ -1490,8 +1488,18 @@ fn parse_kiwi_paint_list(
                         .or_else(|| p.get("scalingFactor"))
                         .and_then(KiwiVal::as_f64)
                         .filter(|v| v.is_finite() && *v > 0.0);
+                    // Only pair the original with an explicit thumbnail in this same Paint.
+                    let thumbnail_ref = p
+                        .get("imageThumbnail")
+                        .and_then(KiwiVal::as_obj)
+                        .and_then(|thumb| thumb.get("hash"))
+                        .and_then(KiwiVal::as_bytes)
+                        .filter(|hash| hash.len() == 20)
+                        .map(|hash| hash.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                        .filter(|key| key != &hash_hex);
                     out.push(FigmaPaint::Image {
                         image_ref: hash_hex,
+                        thumbnail_ref,
                         scale_mode,
                         alpha: opacity,
                         image_transform,
@@ -2750,7 +2758,8 @@ pub(super) fn parse_fig_kiwi_canvas_with_options(
     default_name: &str,
     options: &FigmaImportOptions,
 ) -> Result<FigmaDoc, ImportError> {
-    parse_fig_kiwi_canvas_with_limit(bytes, default_name, options, MAX_FIGMA_DECODE_BYTES)
+    decode_fig_kiwi_stream(bytes, default_name, options, MAX_FIGMA_DECODE_BYTES)
+        .map_err(ImportError::Container)
 }
 
 pub(super) fn parse_fig_kiwi_canvas_with_limit(
@@ -2759,8 +2768,13 @@ pub(super) fn parse_fig_kiwi_canvas_with_limit(
     options: &FigmaImportOptions,
     max_decode_bytes: usize,
 ) -> Result<FigmaDoc, ImportError> {
-    decode_fig_kiwi_stream(bytes, default_name, options, max_decode_bytes)
-        .map_err(ImportError::Container)
+    let doc = decode_fig_kiwi_stream(bytes, default_name, options, max_decode_bytes)
+        .map_err(ImportError::Container)?;
+    // Clipboard paste cannot report a partial multi-page import.
+    if !doc.path_budget_skipped.is_empty() {
+        return Err(ImportError::Container(PathCommandBudget::error()));
+    }
+    Ok(doc)
 }
 
 fn kiwi_transform(tr: &KiwiObj<'_>) -> [f64; 6] {
@@ -2781,7 +2795,7 @@ fn decode_single_kiwi_node(
     targets: &mut KiwiBindingTargets,
     inline_images: &mut BTreeMap<String, Vec<u8>>,
     budget: &mut usize,
-    total_decoded_path_commands: &mut usize,
+    path_budget: &mut PathCommandBudget,
     active_structs: &mut Vec<usize>,
 ) -> Result<FigmaNode, String> {
     let nc_def_idx = scanned.nc_def_idx;
@@ -2991,7 +3005,7 @@ fn decode_single_kiwi_node(
             if let Some(cb) = go.get("commandsBlob")
                 && let Some(blob) = resolve_kiwi_blob(cb, blobs, blob_base)
             {
-                let cmds = decode_figma_commands_blob(blob, total_decoded_path_commands)?;
+                let cmds = decode_figma_commands_blob(blob, path_budget)?;
                 if !cmds.is_empty() {
                     fill_paths.push((cmds, rule));
                     continue;
@@ -3010,14 +3024,7 @@ fn decode_single_kiwi_node(
                     ));
                 }
                 if !cmds.is_empty() {
-                    *total_decoded_path_commands = total_decoded_path_commands
-                        .checked_add(cmds.len())
-                        .filter(|&n| n <= MAX_TOTAL_DECODED_PATH_COMMANDS)
-                        .ok_or_else(|| {
-                            format!(
-                                "Figma document exceeds maximum decoded path command budget ({MAX_TOTAL_DECODED_PATH_COMMANDS})"
-                            )
-                        })?;
+                    path_budget.reserve(cmds.len())?;
                     fill_paths.push((cmds, rule));
                 }
             }
@@ -3036,7 +3043,7 @@ fn decode_single_kiwi_node(
             if let Some(cb) = go.get("commandsBlob")
                 && let Some(blob) = resolve_kiwi_blob(cb, blobs, blob_base)
             {
-                let cmds = decode_figma_commands_blob(blob, total_decoded_path_commands)?;
+                let cmds = decode_figma_commands_blob(blob, path_budget)?;
                 if !cmds.is_empty() {
                     stroke_paths.push((cmds, rule));
                     continue;
@@ -3055,14 +3062,7 @@ fn decode_single_kiwi_node(
                     ));
                 }
                 if !cmds.is_empty() {
-                    *total_decoded_path_commands = total_decoded_path_commands
-                        .checked_add(cmds.len())
-                        .filter(|&n| n <= MAX_TOTAL_DECODED_PATH_COMMANDS)
-                        .ok_or_else(|| {
-                            format!(
-                                "Figma document exceeds maximum decoded path command budget ({MAX_TOTAL_DECODED_PATH_COMMANDS})"
-                            )
-                        })?;
+                    path_budget.reserve(cmds.len())?;
                     stroke_paths.push((cmds, rule));
                 }
             }
@@ -3101,13 +3101,8 @@ fn decode_single_kiwi_node(
                     ns.get("y").and_then(KiwiVal::as_f64).unwrap_or(height),
                 )
             });
-        let (vn_fills, mut vn_strokes) = decode_figma_vector_network_blob(
-            blob,
-            width,
-            height,
-            norm_size,
-            total_decoded_path_commands,
-        )?;
+        let (vn_fills, mut vn_strokes) =
+            decode_figma_vector_network_blob(blob, width, height, norm_size, path_budget)?;
         if fill_paths.is_empty() {
             if !vn_fills.is_empty() {
                 fill_paths = vn_fills;
@@ -3870,24 +3865,56 @@ fn decode_fig_kiwi_stream(
 
     let mut binding_targets = KiwiBindingTargets::new();
     let mut inline_images = BTreeMap::new();
-    let mut total_decoded_path_commands = 0usize;
+    let mut path_budget = PathCommandBudget::default();
     let mut decoded_nodes: Vec<Option<FigmaNode>> = (0..n).map(|_| None).collect();
-    for idx in 0..n {
-        if reach_state[idx] == 0 {
-            continue;
-        }
-        let fnode = decode_single_kiwi_node(
+    let mut decode_node = |idx: usize, path_budget: &mut PathCommandBudget| {
+        decode_single_kiwi_node(
             &scanned.nodes[idx],
             &defs,
             &scanned,
             &mut binding_targets,
             &mut inline_images,
             &mut budget,
-            &mut total_decoded_path_commands,
+            path_budget,
             &mut active_structs,
-        )?;
-        decoded_nodes[idx] = Some(fnode);
+        )
+    };
+
+    // Dependencies may live on a later or internal canvas. Decode those first so that
+    // reaching the document limit can never leave a retained page without its masters.
+    for (idx, &state) in reach_state.iter().enumerate() {
+        if state == 2 {
+            decoded_nodes[idx] = Some(decode_node(idx, &mut path_budget)?);
+        }
     }
+
+    // NodeChanges from different pages can be interleaved. Only expose complete
+    // pages, in the requested order, if the aggregate geometry budget runs out.
+    let mut pending = Vec::new();
+    let mut complete = 0;
+    'pages: for &pidx in &active_page_indices {
+        pending.push(pidx);
+        while let Some(idx) = pending.pop() {
+            if reach_state[idx] == 0 || decoded_nodes[idx].is_some() {
+                continue;
+            }
+            match decode_node(idx, &mut path_budget) {
+                Ok(node) => decoded_nodes[idx] = Some(node),
+                Err(_) if complete > 0 && path_budget.exhausted => break 'pages,
+                Err(error) => return Err(error),
+            }
+            pending.extend(children_by_parent[idx].iter().rev().copied());
+        }
+        complete += 1;
+    }
+    let (active_page_indices, skipped) = active_page_indices.split_at(complete);
+    let path_budget_skipped = skipped
+        .iter()
+        .map(|&idx| {
+            let page = &scanned.nodes[idx];
+            format!("{} ({})", page.name, format_guid_pair(page.guid))
+        })
+        .collect();
 
     // Hydrate any raw PNG/JPEG/WebP/GIF/BMP/TIFF image payloads embedded in `Message.blobs`
     // (such as Figma clipboard `fig-kiwi` streams keyed by 20-byte SHA-1 `Paint.image.hash`).
@@ -3900,7 +3927,7 @@ fn decode_fig_kiwi_stream(
 
     apply_component_properties(&mut decoded_nodes, assignments, &binding_targets)?;
     let mut pages = Vec::new();
-    for &pidx in &active_page_indices {
+    for &pidx in active_page_indices {
         if let Some(pnode) =
             attach_decoded_children(pidx, &mut decoded_nodes, &children_by_parent, 0)
         {
@@ -3940,6 +3967,7 @@ fn decode_fig_kiwi_stream(
         name: scanned.doc_name,
         version_label,
         pages,
+        path_budget_skipped,
         inline_images,
     })
 }

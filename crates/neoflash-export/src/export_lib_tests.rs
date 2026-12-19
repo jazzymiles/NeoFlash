@@ -878,6 +878,60 @@ fn multiple_scenes_publish_one_main_timeline_with_scene_ranges() {
     fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn multiple_scenes_publish_with_independent_expansion_budgets() {
+    use neoflash_core::{Element, ElementKind, InstancePlayback};
+    let mut project = Project::blank();
+    project.format_version = 6;
+    let mut second = project.symbols[0].clone();
+    second.id = "second".into();
+    second.name = "Second".into();
+    second.timeline.layers[0].id = "second-layer".into();
+    project.scenes = vec![project.root.clone(), second.id.clone()];
+    project.symbols.push(second);
+
+    // Repeated component instances expand to 65,535 nodes per scene. A single
+    // flattened root would be rejected by WebPlayer before any frame renders.
+    for i in 0..15 {
+        let mut component = Project::blank().symbols.remove(0);
+        component.id = format!("component-{i}");
+        component.timeline.layers[0].id = format!("component-layer-{i}");
+        project.symbols.push(component);
+    }
+    for i in 0..project.symbols.len() - 1 {
+        let next = project.symbols[(i + 1).max(2)].id.clone();
+        let symbol = &mut project.symbols[i];
+        symbol.timeline.layers[0].keyframes[0].elements = (0..2)
+            .map(|child| Element {
+                id: format!("item-{i}-{child}"),
+                kind: ElementKind::Instance {
+                    symbol_id: next.clone(),
+                    playback: InstancePlayback::Independent,
+                },
+                ..Default::default()
+            })
+            .collect();
+    }
+    project.validate().unwrap();
+    assert!(neoflash_core::flatten_scenes(&project).validate().is_err());
+    let dir = temp();
+    let rt = dir.join("runtime");
+    runtime(&rt);
+    let output = dir.join("output");
+    export_project(&project, &output, &rt).unwrap();
+    let bundle = fs::read_to_string(output.join("bundle.js")).unwrap();
+    let json = bundle
+        .strip_prefix("globalThis.NeoFlashBundle = ")
+        .unwrap()
+        .strip_suffix(";\n")
+        .unwrap();
+    let bundle: serde_json::Value = serde_json::from_str(json).unwrap();
+    let published = Project::from_published_bundle_json(&bundle["project"].to_string()).unwrap();
+    assert_eq!(published.scenes, project.scenes);
+    assert_eq!(bundle["scenes"][1]["start"], 120);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn export_strips_authoring_guides() {
     let dir = temp();
     let rt = dir.join("runtime");

@@ -921,7 +921,9 @@ fn reconstruct_classes(abc: &AbcFile) -> DecompiledAbcBundle {
                 if (tr.attr & 0x02) != 0 && !is_interface {
                     vis.push_str("override ");
                 }
-                if (tr.attr & 0x01) != 0 && !is_interface {
+                // AVM2 often marks static methods as final. They cannot be overridden
+                // in AS3, and an explicit final modifier is invalid on static methods.
+                if (tr.attr & 0x01) != 0 && !is_interface && !is_static {
                     vis.push_str("final ");
                 }
                 vis.push_str(abc.visibility_keyword(tr.name, is_interface));
@@ -1019,13 +1021,13 @@ fn reconstruct_classes(abc: &AbcFile) -> DecompiledAbcBundle {
         let mut out = String::new();
         out.push_str(&pkg_header);
         out.push('\n');
-        let own_qname = qualified_name.as_str();
+        // A multiname can include the current package when looking up a member
+        // (e.g. frame1). Same-package definitions are already visible in AS3.
+        imports.retain(|imp| !imp.rsplit_once('.').is_some_and(|(owner, _)| owner == pkg));
         for imp in &imports {
-            if imp != own_qname {
-                out.push_str("    import ");
-                out.push_str(imp);
-                out.push_str(";\n");
-            }
+            out.push_str("    import ");
+            out.push_str(imp);
+            out.push_str(";\n");
         }
         if !imports.is_empty() {
             out.push('\n');

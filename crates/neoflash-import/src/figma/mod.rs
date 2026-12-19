@@ -233,6 +233,7 @@ pub(super) struct FigmaDoc {
     pub(super) name: String,
     pub(super) version_label: String,
     pub(super) pages: Vec<FigmaNode>,
+    pub(super) path_budget_skipped: Vec<String>,
     pub(super) inline_images: BTreeMap<String, Vec<u8>>,
 }
 
@@ -492,6 +493,7 @@ pub(super) enum FigmaPaint {
     },
     Image {
         image_ref: String,
+        thumbnail_ref: Option<String>,
         scale_mode: String,
         alpha: f64,
         image_transform: Option<[f64; 6]>,

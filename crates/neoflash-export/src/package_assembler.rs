@@ -203,6 +203,39 @@ pub(crate) fn prepare(
     prepare_with_config(project, runtime_dir, font_policy, audio_policy, None)
 }
 
+/// The web player accepts both authored scenes and a flattened movie. Its
+/// loader validates the serialized project before joining scenes. Combining
+/// mutually exclusive layers up front can exceed the per-scene expansion limit.
+pub(crate) fn html_project_with_ranges(project: &Project) -> (Project, Vec<SceneRange>) {
+    let (flat, ranges) = neoflash_core::flatten_scenes_with_ranges(project);
+    let total_frames: u64 = if project.scenes.len() > 1 {
+        project
+            .scenes
+            .iter()
+            .filter_map(|id| project.symbol(id))
+            .map(|s| u64::from(s.timeline.frame_count))
+            .sum()
+    } else {
+        project
+            .symbol(&project.root)
+            .map_or(0, |s| u64::from(s.timeline.frame_count))
+    };
+    let flat_issues = neoflash_core::validate(&flat);
+    let only_combined_scene_caps = !flat_issues.is_empty()
+        && total_frames <= 1_000_000
+        && flat_issues.iter().all(|issue| {
+            issue.message.contains("expanded scene may exceed")
+                || issue.message.contains("guide count exceeds")
+                || issue.message.contains("layer count")
+                || issue.message.contains("authored element records")
+        });
+    if ranges.len() > 1 && only_combined_scene_caps {
+        (project.clone(), ranges)
+    } else {
+        (flat, ranges)
+    }
+}
+
 pub(crate) fn prepare_with_config(
     project: &Project,
     runtime_dir: &Path,
@@ -213,6 +246,19 @@ pub(crate) fn prepare_with_config(
     let issues = neoflash_core::validate(project);
     if !issues.is_empty() {
         return Err(ExportError::InvalidProject(format!("{issues:?}")));
+    }
+    if project.scenes.len() > 1 {
+        let total_frames: u64 = project
+            .scenes
+            .iter()
+            .filter_map(|id| project.symbol(id))
+            .map(|s| u64::from(s.timeline.frame_count))
+            .sum();
+        if total_frames > 1_000_000 {
+            return Err(ExportError::InvalidProject(
+                "combined scenes exceed 1000000 frames".into(),
+            ));
+        }
     }
     let program = neoflash_script::compile_project(project).map_err(|errors| {
         ExportError::Scripts(
@@ -226,7 +272,7 @@ pub(crate) fn prepare_with_config(
     // Scripts compile from the authored scenes so diagnostics name the scene
     // and its own frame; flattening keeps every script source unchanged.
     let scripts = compile_scripts(project, &program)?;
-    let (published, scenes) = neoflash_core::flatten_scenes_with_ranges(project);
+    let (published, scenes) = html_project_with_ranges(project);
     let (bindings, wasm) = read_runtime(runtime_dir)?;
     let mut published = publishable(&published).unwrap_or(published);
     published.apply_publish_layer_visibility();

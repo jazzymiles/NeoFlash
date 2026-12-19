@@ -2041,6 +2041,141 @@ fn batch_held_span_mutations_share_active_keyframe_and_empty_removal_is_noop() {
 }
 
 #[test]
+fn import_explicit_mixed_images_never_expands_unselected_siblings() {
+    let tmp = TempDirGuard::new("mixed-images");
+    for ext in ["png", "tiff"] {
+        let paths = ["tile01", "tile02", "tile03", "other"]
+            .map(|name| tmp.path.join(format!("{name}.{ext}")));
+        for (i, path) in paths.iter().enumerate() {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([i as u8, 0, 0, 255]))
+                .save(path)
+                .unwrap();
+        }
+        let output = tmp.path.join(format!("images-{ext}.nflash"));
+        let import = |indices: &[usize]| {
+            let mut args = vec!["--headless", "import", "--input"];
+            args.extend(indices.iter().map(|&i| paths[i].to_str().unwrap()));
+            args.extend(["--out", output.to_str().unwrap()]);
+            let (code, stdout, stderr) = run_args(&args, "");
+            assert_eq!(code, 0, "{stdout} {stderr}");
+            let json: Value = serde_json::from_str(&stdout).unwrap();
+            let project = Project::from_json(&fs::read_to_string(&output).unwrap()).unwrap();
+            (project, json["report"].clone())
+        };
+
+        let (mixed, report) = import(&[0, 2, 3]);
+        assert_eq!(mixed.resources.len(), 3);
+        assert!(mixed.resources.iter().all(|r| !r.path.contains("tile02")));
+        assert_eq!(report["format"], "image");
+        assert_eq!(report["statistics"]["elements"], 6);
+        assert_eq!(report["statistics"]["keyframes"], 4);
+
+        let (explicit, report) = import(&[2, 0]);
+        assert_eq!(report["format"], "image_sequence");
+        assert_eq!(explicit.resources.len(), 2);
+        let (seed, _) = import(&[0]);
+        assert_eq!(seed.resources.len(), 3);
+    }
+}
+
+#[test]
+fn import_figma_into_existing_project_keeps_all_page_timelines_reachable() {
+    let tmp = TempDirGuard::new("figma-into");
+    let source = tmp.path.join("Cards.figma.json");
+    let pages: Vec<_> = (1..=2)
+        .map(|i| {
+            json!({
+                "id":format!("0:{i}"), "name":format!("Page {i}"), "type":"CANVAS",
+                "children":[{"id":format!("{i}:1"),"name":format!("Block {i}"),"type":"RECTANGLE",
+                "absoluteBoundingBox":{"x":0,"y":0,"width":20,"height":10},
+                "fills":[{"type":"SOLID","color":{"r":1,"g":0,"b":0,"a":1}}]}]
+            })
+        })
+        .collect();
+    fs::write(
+        &source,
+        json!({"name":"Cards","document":{"type":"DOCUMENT","id":"0:0","children":pages}})
+            .to_string(),
+    )
+    .unwrap();
+    let output = tmp.path.join("host.nflash");
+    fs::write(&output, Project::blank().to_json().unwrap()).unwrap();
+    let (code, stdout, stderr) = run_args(
+        &[
+            "--headless",
+            "import",
+            "--input",
+            source.to_str().unwrap(),
+            "--into",
+            output.to_str().unwrap(),
+            "--in-place",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let project = Project::from_json(&fs::read_to_string(&output).unwrap()).unwrap();
+    project.validate().unwrap();
+    let instance = |key: &Keyframe| {
+        let neoflash_core::ElementKind::Instance { symbol_id, .. } = &key.elements[0].kind else {
+            panic!("expected scene instance");
+        };
+        project.symbol(symbol_id).unwrap()
+    };
+    let root = project.symbol(&project.root).unwrap();
+    let clip = instance(&root.timeline.layers[0].keyframes[0]);
+    assert_eq!(clip.timeline.frame_count, 2);
+    assert_eq!(clip.timeline.layers[0].keyframes.len(), 2);
+    for (i, key) in clip.timeline.layers[0].keyframes.iter().enumerate() {
+        assert_eq!(key.frame, i as u32);
+        assert_eq!(key.label, format!("Page {}", i + 1));
+        assert_eq!(
+            instance(key).timeline.layers[0].name,
+            format!("Block {}", i + 1)
+        );
+    }
+}
+
+#[test]
+fn import_palettes_into_existing_project_keeps_named_colours_and_unique_ids() {
+    let tmp = TempDirGuard::new("palette-merge");
+    let host = tmp.path.join("host.nflash");
+    fs::write(&host, Project::blank().to_json().unwrap()).unwrap();
+
+    // Like two ASE files, two CLR files with the same stem reuse the same local IDs.
+    let first = tmp.path.join("day.clr");
+    let second = tmp.path.join("variant/day.clr");
+    fs::create_dir(tmp.path.join("variant")).unwrap();
+    fs::write(&first, "#001122 Sea\n#99AABB Sky\n").unwrap();
+    fs::write(&second, "#001122 Lake\n#FFCC00 Sea\n").unwrap();
+    for palette in [&first, &second] {
+        let (code, stdout, stderr) = run_args(
+            &[
+                "--headless",
+                "import",
+                "--input",
+                palette.to_str().unwrap(),
+                "--into",
+                host.to_str().unwrap(),
+                "--in-place",
+            ],
+            "",
+        );
+        assert_eq!(code, 0, "{stdout} {stderr}");
+    }
+    let project = Project::from_json(&fs::read_to_string(host).unwrap()).unwrap();
+    let swatches = project.global_swatches();
+    let ids: std::collections::HashSet<_> = swatches.iter().map(|s| &s.id).collect();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(swatches.len(), 4);
+    assert_eq!(swatches[0].name, "Sea");
+    assert_eq!(swatches[2].name, "Lake");
+    assert_eq!(swatches[0].color, swatches[2].color);
+    assert_eq!(swatches[3].name, "Sea");
+    assert_eq!(swatches[3].color, [255, 204, 0, 255]);
+    assert_eq!(project.custom_swatches().len(), 3);
+}
+
+#[test]
 fn import_and_export_targets_roundtrip() {
     let tmp = TempDirGuard::new("import-export");
 
@@ -2068,6 +2203,7 @@ fn import_and_export_targets_roundtrip() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let imp_svg: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(imp_svg["ok"], true);
+    assert_eq!(imp_svg["report"]["format"], "svg");
     assert!(svg_proj.is_file());
 
     // 2. Import FXG -> .nflash
@@ -2081,7 +2217,7 @@ fn import_and_export_targets_roundtrip() {
     )
     .unwrap();
     let fxg_proj = tmp.path.join("from_fxg.nflash");
-    let (code, _, stderr) = run_args(
+    let (code, stdout, stderr) = run_args(
         &[
             "--headless",
             "import",
@@ -2093,6 +2229,9 @@ fn import_and_export_targets_roundtrip() {
         "",
     );
     assert_eq!(code, 0, "stderr: {stderr}");
+
+    let fxg: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(fxg["report"]["format"], "fxg");
 
     // 3. Import ACT palette -> .nflash
     let act_in = tmp.path.join("colors.act");

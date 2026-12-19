@@ -231,7 +231,7 @@ pub(crate) fn size_report_from(
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
 
-    let (published, flattened_ranges) = neoflash_core::flatten_scenes_with_ranges(project);
+    let (published, flattened_ranges) = super::html_project_with_ranges(project);
     let mut published = publishable(&published).unwrap_or(published);
     published.apply_publish_layer_visibility();
     let published_project_bytes = json_serialized_len(&published)?;

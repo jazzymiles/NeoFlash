@@ -175,10 +175,12 @@ fn svg_matrix_attr(m: [f64; 6], prec: usize) -> String {
     } else {
         format!(
             " transform=\"matrix({} {} {} {} {} {})\"",
-            fmt_num(m[0], prec),
-            fmt_num(m[1], prec),
-            fmt_num(m[2], prec),
-            fmt_num(m[3], prec),
+            // Rounding a scale or rotation to coordinate precision shifts the
+            // far edge of a 4K bitmap by up to 20 pixels at two decimals.
+            fmt_num(m[0], 6),
+            fmt_num(m[1], 6),
+            fmt_num(m[2], 6),
+            fmt_num(m[3], 6),
             fmt_num(m[4], prec),
             fmt_num(m[5], prec),
         )
@@ -1218,6 +1220,23 @@ mod tests {
     use neoflash_core::{
         Element, GradientStop, Keyframe, Layer, Symbol, SymbolKind, Timeline, Transform, new_id,
     };
+
+    #[test]
+    fn svg_matrix_keeps_scaled_bitmap_edges_aligned_at_default_precision() {
+        let scale = 1901.0 / 1392.0;
+        let xml = svg_matrix_attr([scale, 0., 0., scale, 139.001, 2170.], 2);
+        let value: f64 = xml
+            .split("matrix(")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((value * 1392.0 - 1901.0).abs() < 0.001);
+        assert!(xml.contains(" 139 2170)"));
+    }
 
     #[test]
     fn svg_export_renders_gradients_filters_paths_and_text_deterministically() {

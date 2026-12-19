@@ -214,6 +214,7 @@ fn parse_json_paints(arr: &[Value], w: f64, h: f64) -> Vec<FigmaPaint> {
                         .filter(|v| v.is_finite() && *v > 0.0);
                     out.push(FigmaPaint::Image {
                         image_ref: iref.to_owned(),
+                        thumbnail_ref: None,
                         scale_mode,
                         alpha: opacity,
                         image_transform,
@@ -1500,6 +1501,7 @@ pub(super) fn parse_figma_json_doc(
         name: doc_name,
         version_label: "Figma REST JSON".into(),
         pages,
+        path_budget_skipped: Vec::new(),
         inline_images,
     })
 }

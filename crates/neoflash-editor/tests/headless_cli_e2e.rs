@@ -1782,13 +1782,35 @@ fn subprocess_export_full_matrix_html5_swf_image_lottie_svg_atlas_aep_fla_xfl() 
     assert_eq!(exp_dotlottie.code, 0, "stdout: {}", exp_dotlottie.stdout);
     assert_eq!(&fs::read(&dotlottie_out).unwrap()[..4], b"PK\x03\x04");
 
-    // SWF preflight failure on unmappable U+2028 text returns exit code 1 + valid JSON on stdout.
+    // Named Figma text fields use device fonts by default. Only embedding the
+    // font requires a DefineFont3 glyph for the Unicode line separator.
+    let mut embedded = Project::from_json(&fs::read_to_string(&imported_nflash).unwrap()).unwrap();
+    let format = embedded
+        .symbols
+        .iter_mut()
+        .flat_map(|symbol| &mut symbol.timeline.layers)
+        .flat_map(|layer| &mut layer.keyframes)
+        .flat_map(|key| &mut key.elements)
+        .find_map(|el| match &mut el.kind {
+            neoflash_core::ElementKind::TextBox { text, format, .. }
+                if text == "Launch </script>\u{2028}App" =>
+            {
+                Some(format)
+            }
+            _ => None,
+        })
+        .expect("Figma text and U+2028 preserved");
+    let mut options = format.field_options().unwrap_or_default();
+    options.embed_fonts = true;
+    format.set_field_options(Some(options));
+    let embedded_path = tmp.path.join("embedded.nflash");
+    fs::write(&embedded_path, embedded.to_json().unwrap()).unwrap();
     let swf_blocked = run_bin(
         &[
             "--headless",
             "export",
             "--project",
-            imported_nflash.to_str().unwrap(),
+            embedded_path.to_str().unwrap(),
             "--target",
             "swf",
             "--out",
@@ -1806,11 +1828,13 @@ fn subprocess_export_full_matrix_html5_swf_image_lottie_svg_atlas_aep_fla_xfl() 
     let xfl_out = tmp.path.join("roundtrip_xfl");
     let fla_out = tmp.path.join("roundtrip.fla");
     let swf_out = tmp.path.join("roundtrip.swf");
+    let device_font_out = tmp.path.join("device-font.swf");
     let svg_out = tmp.path.join("roundtrip.svg");
 
     for (target, src_p, out_p) in [
         ("xfl", &imported_nflash, &xfl_out),
         ("fla", &imported_nflash, &fla_out),
+        ("swf", &imported_nflash, &device_font_out),
         ("swf", &as3_swf_proj, &swf_out),
         ("svg", &imported_nflash, &svg_out),
     ] {
@@ -1844,6 +1868,21 @@ fn subprocess_export_full_matrix_html5_swf_image_lottie_svg_atlas_aep_fla_xfl() 
             None,
         );
         assert_eq!(reimp.code, 0, "reimport {target} failed: {}", reimp.stdout);
+        if out_p == &device_font_out {
+            let roundtrip = Project::from_json(&fs::read_to_string(&reimported).unwrap()).unwrap();
+            assert!(
+                roundtrip
+                    .symbols
+                    .iter()
+                    .flat_map(|symbol| &symbol.timeline.layers)
+                    .flat_map(|layer| &layer.keyframes)
+                    .flat_map(|key| &key.elements)
+                    .any(
+                        |el| matches!(&el.kind, neoflash_core::ElementKind::TextBox { text, .. }
+                    if text == "Launch </script>\u{2028}App")
+                    )
+            );
+        }
 
         let reval = run_bin(
             &[

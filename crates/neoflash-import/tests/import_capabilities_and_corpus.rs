@@ -212,6 +212,124 @@ fn synthetic_solid_png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
 }
 
 #[test]
+fn swf6_preserves_flash_mx_case_rules_unless_an_as2_class_is_recovered() {
+    use neoflash_core::ScriptLanguage::{ActionScript1, ActionScript2};
+
+    let temp = TempDir::new();
+    let path = temp.0.join("legacy.swf");
+    for (version, has_class, expected) in [
+        (6, false, ActionScript1),
+        (6, true, ActionScript2),
+        (7, false, ActionScript2),
+    ] {
+        let mut tags = Vec::new();
+        swf_tag(&mut tags, 12, &[7, 0]); // DoAction: stop()
+        if has_class {
+            swf_tag(&mut tags, 39, &[1, 0, 1, 0, 64, 0, 0, 0]); // empty sprite
+            swf_tag(&mut tags, 56, b"\x01\0\x01\0__Packages.demo.Foo\0");
+            // DoInitAction on sprite 1: function Foo() {}
+            swf_tag(&mut tags, 59, b"\x01\0\x9b\x08\0Foo\0\0\0\x01\0\0\0");
+        }
+        swf_tag(&mut tags, 1, &[]);
+        fs::write(&path, build_uncompressed_swf(version, 1, &tags)).unwrap();
+        let project = import_project(&path).unwrap();
+        assert_eq!(project.script_language, Some(expected));
+        let root = project.symbol(&project.root).unwrap();
+        assert_eq!(root.timeline.scripts[0].script.language, expected);
+        if has_class {
+            assert_eq!(project.sources[0].path, "demo/Foo.as");
+        }
+    }
+}
+
+#[test]
+fn swc_catalog_keeps_a_single_decompiled_class_and_its_members() {
+    // A real AS3 library has both a catalog def and the same class in DoABC.
+    // Reproduce a package-qualified member lookup and a final static ABC trait.
+    let mut abc = vec![16, 0, 46, 0, 1, 1, 1];
+    let strings = [
+        "demo",
+        "Main",
+        "flash.display",
+        "MovieClip",
+        "frame1",
+        "helper",
+    ];
+    abc.push((strings.len() + 1) as u8);
+    for s in strings {
+        abc.push(s.len() as u8);
+        abc.extend_from_slice(s.as_bytes());
+    }
+    abc.extend_from_slice(&[3, 0x16, 1, 0x16, 3, 1]); // packages demo, flash.display
+    abc.extend_from_slice(&[5, 7, 1, 2, 7, 2, 4, 7, 1, 5, 7, 1, 6]); // QNames
+    abc.push(5); // iinit, cinit, script_init, frame1, helper
+    abc.extend_from_slice(&[0; 20]);
+    abc.extend_from_slice(&[0, 1]); // metadata, class count
+    abc.extend_from_slice(&[1, 2, 1, 0, 0, 1, 3, 1, 0, 3]); // Main extends MovieClip, frame1
+    abc.extend_from_slice(&[1, 1, 4, 0x11, 0, 4]); // cinit, final static helper
+    abc.extend_from_slice(&[1, 2, 1, 1, 4, 1, 0]); // script class trait
+    let ctor = [0xd0, 0x30, 0xd0, 0x49, 0, 0xd0, 0x4f, 3, 0, 0x47]; // super(), this.frame1()
+    abc.extend_from_slice(&[5, 0, 2, 1, 1, 2, ctor.len() as u8]);
+    abc.extend_from_slice(&ctor);
+    abc.extend_from_slice(&[0, 0]);
+    for method in 1..5 {
+        abc.extend_from_slice(&[method, 1, 1, 1, 2, 1, 0x47, 0, 0]);
+    }
+    let mut do_abc = vec![1, 0, 0, 0, 0];
+    do_abc.extend_from_slice(&abc);
+    let mut tags = Vec::new();
+    swf_tag(&mut tags, 69, &[8, 0, 0, 0]);
+    swf_tag(&mut tags, 82, &do_abc);
+    swf_tag(&mut tags, 76, b"\x01\0\0\0demo.Main\0");
+    swf_tag(&mut tags, 1, &[]);
+    let movie = build_uncompressed_swf(10, 1, &tags);
+    let temp = TempDir::new();
+    let path = temp.0.join("library.swf");
+    fs::write(&path, &movie).unwrap();
+    let report = inspect(&path).unwrap();
+    assert!(report.can_import);
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "swf_tag_unsupported")
+    );
+
+    let catalog = r#"<swc><libraries><library path="library.swf">
+        <script name="demo/Main"><def id="demo:Main"/></script>
+        </library></libraries></swc>"#;
+    let library = import_swc_bytes("demo", &build_swc_zip_bytes(catalog, &movie, &[])).unwrap();
+    let sources = &library.project.sources;
+    assert_eq!(sources.len(), 1);
+    let unit = &sources[0];
+    assert_eq!(unit.path, "src/demo/Main.as");
+    assert!(unit.source.contains("import flash.display.MovieClip;"));
+    assert!(!unit.source.contains("import demo.frame1;"));
+    assert!(unit.source.contains("public static function helper("));
+    assert!(!unit.source.contains("final public static"));
+
+    let mut host = neoflash_core::Project::blank();
+    let mut stub = unit.clone();
+    stub.path = "scripts/demo/Main.as".into();
+    stub.source = "package demo { public class Main {} }".into();
+    host.sources.push(stub);
+    let linked =
+        link_swc_into_project(&mut host, &library, SwcConflictPolicy::PreferNewer).unwrap();
+    assert!(linked.linked_definitions.contains(&"demo.Main".to_owned()));
+    assert_eq!(host.sources.len(), 1);
+    assert_eq!(host.sources[0].source, unit.source);
+
+    let mut empty_tags = Vec::new();
+    swf_tag(&mut empty_tags, 1, &[]);
+    let empty = build_uncompressed_swf(10, 1, &empty_tags);
+    let stubs = import_swc_bytes("catalog", &build_swc_zip_bytes(catalog, &empty, &[])).unwrap();
+    assert_eq!(stubs.project.sources[0].path, "scripts/demo/Main.as");
+    link_swc_into_project(&mut host, &stubs, SwcConflictPolicy::PreferNewer).unwrap();
+    assert_eq!(host.sources.len(), 1);
+    assert_eq!(host.sources[0].source, unit.source);
+}
+
+#[test]
 fn swc_external_libraries_catalog_linkage_and_dependency_resolution() {
     assert_eq!(normalize_catalog_id("com.example:Hero"), "com.example.Hero");
     assert_eq!(

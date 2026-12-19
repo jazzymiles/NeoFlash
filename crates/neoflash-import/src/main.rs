@@ -701,10 +701,22 @@ mod tests {
             .iter()
             .find(|l| l.name == "MaskBase")
             .unwrap();
-        assert_eq!(mask_base.properties.role, LayerRole::Mask);
-        assert_eq!(mask_base.properties.mask_mode, MaskMode::Alpha);
+        assert_eq!(mask_base.properties.role, LayerRole::Normal);
         assert_eq!(
             mask_base.properties.parent.as_deref(),
+            Some(folder.id.as_str())
+        );
+        let mask_layer = psd_root
+            .timeline
+            .layers
+            .iter()
+            .find(|l| l.name == "MaskBase · clipping mask")
+            .unwrap();
+        assert!(mask_layer.locked);
+        assert_eq!(mask_layer.properties.role, LayerRole::Mask);
+        assert_eq!(mask_layer.properties.mask_mode, MaskMode::Alpha);
+        assert_eq!(
+            mask_layer.properties.parent.as_deref(),
             Some(folder.id.as_str())
         );
         let clipped = psd_root
@@ -715,7 +727,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             clipped.properties.mask.as_deref(),
-            Some(mask_base.id.as_str())
+            Some(mask_layer.id.as_str())
         );
         assert_eq!(clipped.properties.blend_mode, BlendMode::Multiply);
         let text_layer = psd_root

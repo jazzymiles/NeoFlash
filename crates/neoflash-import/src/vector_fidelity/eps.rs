@@ -221,7 +221,8 @@ fn unescape_ps_string(raw_inner: &str) -> String {
 
 fn tokenize_ps_body(ps_text: &str) -> Result<Vec<(PsToken, usize)>, ImportError> {
     let mut tokens = Vec::new();
-    let mut in_prolog_or_data = false;
+    let mut skipped_sections = 0usize;
+    let mut in_ascii85 = false;
 
     let bytes = ps_text.as_bytes();
     let mut line_start = 0usize;
@@ -241,14 +242,30 @@ fn tokenize_ps_body(ps_text: &str) -> Result<Vec<(PsToken, usize)>, ImportError>
         let cur_line_base = line_start;
         line_start = next_line_start;
 
+        // An ASCII85 data stream may span many lines and contain every PS delimiter.
+        // Never interpret its contents as operators or DSC comments.
+        let start = if in_ascii85 {
+            let Some(end) = raw_line.find("~>") else {
+                continue;
+            };
+            in_ascii85 = false;
+            end + 2
+        } else {
+            0
+        };
+        let cur_line_base = cur_line_base + start;
+        let raw_line = &raw_line[start..];
         let trimmed = raw_line.trim();
+        // Illustrator inserts metadata and pdfmark arrays without closing brackets.
+        // Leave the actual page setup (which may contain transforms) intact.
         if trimmed.starts_with("%%BeginProlog")
             || trimmed.starts_with("%%BeginResource")
             || trimmed.starts_with("%%BeginData")
             || trimmed.starts_with("%%BeginBinary")
             || trimmed.starts_with("%%BeginPreview")
+            || trimmed.starts_with("%ADOBeginClientInjection: PageSetup")
         {
-            in_prolog_or_data = true;
+            skipped_sections += 1;
             continue;
         }
         if trimmed.starts_with("%%EndProlog")
@@ -256,12 +273,16 @@ fn tokenize_ps_body(ps_text: &str) -> Result<Vec<(PsToken, usize)>, ImportError>
             || trimmed.starts_with("%%EndData")
             || trimmed.starts_with("%%EndBinary")
             || trimmed.starts_with("%%EndPreview")
+            || trimmed.starts_with("%ADOEndClientInjection: PageSetup")
         {
-            in_prolog_or_data = false;
+            skipped_sections = skipped_sections.saturating_sub(1);
             continue;
         }
-        if in_prolog_or_data {
+        if skipped_sections > 0 {
             continue;
+        }
+        if trimmed == "%%EOF" {
+            break;
         }
         if trimmed == "%AI5_BeginLayer" {
             tokens.push((PsToken::LayerBegin, line_end));
@@ -328,7 +349,8 @@ fn tokenize_ps_body(ps_text: &str) -> Result<Vec<(PsToken, usize)>, ImportError>
                 ));
                 continue;
             }
-            if ch == '}' {
+            // Consume stray closers as well: the word scanner stops before delimiters.
+            if matches!(ch, '}' | ')') {
                 chars.next();
                 continue;
             }
@@ -364,6 +386,19 @@ fn tokenize_ps_body(ps_text: &str) -> Result<Vec<(PsToken, usize)>, ImportError>
                     chars.next();
                     let end_pos = cur_line_base + cur_rel_offset(&mut chars);
                     tokens.push((PsToken::DictOpen, end_pos));
+                    continue;
+                }
+                if chars.next_if(|&(_, c)| c == '~').is_some() {
+                    in_ascii85 = true;
+                    while let Some((_, c)) = chars.next() {
+                        if c == '~' && chars.next_if(|&(_, c)| c == '>').is_some() {
+                            in_ascii85 = false;
+                            break;
+                        }
+                    }
+                    // Unsupported encoded data still occupies a value in its dictionary.
+                    let end_pos = cur_line_base + cur_rel_offset(&mut chars);
+                    tokens.push((PsToken::Str(String::new()), end_pos));
                     continue;
                 }
                 let mut hex_nibbles = Vec::new();
@@ -1874,14 +1909,13 @@ pub(super) fn parse_eps_artwork(
                                 && ang2.is_finite()
                             {
                                 let mut ddeg = ang2 - ang1;
-                                if op == "arc" {
-                                    while ddeg < 0.0 {
-                                        ddeg += 360.0;
-                                    }
-                                } else {
-                                    while ddeg > 0.0 {
-                                        ddeg -= 360.0;
-                                    }
+                                if !ddeg.is_finite() {
+                                    return Err(error("EPS arc angle range overflowed."));
+                                }
+                                if op == "arc" && ddeg < 0.0 {
+                                    ddeg = ddeg.rem_euclid(360.0);
+                                } else if op == "arcn" && ddeg > 0.0 {
+                                    ddeg = -(-ddeg).rem_euclid(360.0);
                                 }
                                 ddeg = ddeg.clamp(-3600.0, 3600.0);
                                 let a1_rad = ang1.to_radians();

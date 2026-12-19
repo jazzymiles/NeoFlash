@@ -11,8 +11,8 @@ use crate::{
 };
 use image::{ImageFormat, RgbaImage};
 use neoflash_core::{
-    AuthoredDraw, AuthoredScene, Color, ColorTransform, ElementKind, FillRule, GradientKind,
-    GradientPaint, GradientSpread, LayerRole, PathCommand, Project, evaluate_scene,
+    AuthoredDraw, AuthoredScene, BlendMode, Color, ColorTransform, ElementKind, FillRule,
+    GradientKind, GradientPaint, GradientSpread, LayerRole, PathCommand, Project, evaluate_scene,
     flatten_scenes_with_ranges, layer_effectively_visible,
 };
 use serde::{Deserialize, Serialize};
@@ -568,21 +568,23 @@ fn build_psd_bytes_with_composite(
     // Collect only layer identities and names. Pixel buffers are rendered and
     // appended one layer at a time below, so memory does not grow by a full
     // RGBA frame for every visible layer.
-    let mut layer_records: Vec<(usize, String)> = Vec::new();
+    let mut layer_records = Vec::new();
     let sym_id = symbol_id
         .map(str::to_owned)
         .unwrap_or_else(|| project.root.clone());
     if options.psd_keep_layers
         && let Some(sym) = project.symbol(&sym_id)
     {
-        for (idx, layer) in sym.timeline.layers.iter().enumerate().rev() {
-            if matches!(layer.properties.role, LayerRole::Guide | LayerRole::Folder) {
+        // The player and PSD both paint the first record at the bottom.
+        // Masks are already applied when their targets are rendered.
+        for (idx, layer) in sym.timeline.layers.iter().enumerate() {
+            if layer.properties.role != LayerRole::Normal {
                 continue;
             }
             if !layer_effectively_visible(&sym.timeline, layer) {
                 continue;
             }
-            layer_records.push((idx, layer.name.clone()));
+            layer_records.push((idx, layer.name.as_str(), layer.properties.blend_mode));
         }
     }
 
@@ -600,17 +602,25 @@ fn build_psd_bytes_with_composite(
         .and_then(|layers| layers.checked_add(frame_bytes))
         .and_then(|bytes| bytes.checked_add(2))
         .ok_or_else(|| ExportError::InvalidProject("PSD output size overflowed".into()))?;
-    if predicted_pixel_bytes > MAX_PSD_EXPORT_BYTES {
+    // Only the merged image is necessarily a full raw frame. Large layered
+    // documents get lossless ZIP channels with their own cropped rectangles.
+    let compress_layers =
+        frame_bytes >= 4 * 1024 * 1024 || predicted_pixel_bytes > MAX_PSD_EXPORT_BYTES;
+    if frame_bytes.saturating_add(2) > MAX_PSD_EXPORT_BYTES {
         return Err(ExportError::InvalidProject(format!(
             "Layered PSD pixel data would require at least {} MiB, exceeding the {} MiB bounded export limit; reduce dimensions or disable Keep layers",
-            predicted_pixel_bytes.div_ceil(1024 * 1024),
+            frame_bytes.div_ceil(1024 * 1024),
             MAX_PSD_EXPORT_BYTES / (1024 * 1024)
         )));
     }
 
     let mut out = Vec::new();
-    out.try_reserve(predicted_pixel_bytes.saturating_add(4096))
-        .map_err(|_| ExportError::InvalidProject("PSD output allocation failed".into()))?;
+    out.try_reserve(if compress_layers {
+        frame_bytes
+    } else {
+        predicted_pixel_bytes
+    })
+    .map_err(|_| ExportError::InvalidProject("PSD output allocation failed".into()))?;
     // 1. File Header (26 bytes)
     out.extend_from_slice(b"8BPS");
     out.extend_from_slice(&1u16.to_be_bytes()); // version 1 (PSD)
@@ -642,92 +652,73 @@ fn build_psd_bytes_with_composite(
     out.extend_from_slice(&res_block);
 
     // 4. Layer and Mask Information Section
-    let channel_data_len = pixel_count
-        .checked_add(2)
-        .ok_or_else(|| ExportError::InvalidProject("PSD channel size overflowed".into()))?;
     if layer_records.is_empty() {
         out.extend_from_slice(&0u32.to_be_bytes());
     } else {
         let layer_count = i16::try_from(layer_records.len()).map_err(|_| {
             ExportError::InvalidProject("PSD v1 supports at most 32767 layer records".into())
         })?;
-        let channel_data_len = u32::try_from(channel_data_len).map_err(|_| {
-            ExportError::InvalidProject("PSD v1 channel data exceeds its 32-bit limit".into())
-        })?;
-        let mut layer_metadata = Vec::new();
-        layer_metadata.extend_from_slice(&layer_count.to_be_bytes());
-        for (_, name) in &layer_records {
-            layer_metadata.extend_from_slice(&0i32.to_be_bytes()); // top
-            layer_metadata.extend_from_slice(&0i32.to_be_bytes()); // left
-            layer_metadata.extend_from_slice(&(height as i32).to_be_bytes()); // bottom
-            layer_metadata.extend_from_slice(&(width as i32).to_be_bytes()); // right
-            layer_metadata.extend_from_slice(&4u16.to_be_bytes()); // 4 channels
+        let section = out.len();
+        // Patch lengths and rectangles in place as each layer is encoded.
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&layer_count.to_be_bytes());
+        let mut offsets = Vec::with_capacity(layer_records.len());
+        for &(_, name, blend) in &layer_records {
+            let record = out.len();
+            out.extend_from_slice(&0i32.to_be_bytes()); // top
+            out.extend_from_slice(&0i32.to_be_bytes()); // left
+            out.extend_from_slice(&(height as i32).to_be_bytes()); // bottom
+            out.extend_from_slice(&(width as i32).to_be_bytes()); // right
+            out.extend_from_slice(&4u16.to_be_bytes()); // 4 channels
             for ch_id in [0i16, 1, 2, -1] {
-                layer_metadata.extend_from_slice(&ch_id.to_be_bytes());
-                layer_metadata.extend_from_slice(&channel_data_len.to_be_bytes());
+                out.extend_from_slice(&ch_id.to_be_bytes());
+                out.extend_from_slice(&0u32.to_be_bytes());
             }
-            layer_metadata.extend_from_slice(b"8BIM");
-            layer_metadata.extend_from_slice(b"norm");
-            layer_metadata.push(255); // opacity
-            layer_metadata.push(0); // clipping
-            layer_metadata.push(0); // flags (visible)
-            layer_metadata.push(0); // filler
+            out.extend_from_slice(b"8BIM");
+            let mode = match blend {
+                BlendMode::Multiply => b"mul ",
+                BlendMode::Screen => b"scrn",
+                BlendMode::Lighten => b"lite",
+                BlendMode::Darken => b"dark",
+                BlendMode::Overlay => b"over",
+                BlendMode::Hardlight => b"hLit",
+                BlendMode::Add => b"lddg",
+                BlendMode::Subtract => b"fsub",
+                BlendMode::Difference => b"diff",
+                _ => b"norm",
+            };
+            offsets.push((record, mode != b"norm"));
+            out.extend_from_slice(mode);
+            out.push(255); // opacity
+            out.push(0); // clipping
+            out.push(0); // flags (visible)
+            out.push(0); // filler
 
             // Extra data field: mask (0 bytes) + blending ranges (0 bytes) + Pascal name padded to 4 bytes
             let name_bytes = name.as_bytes();
             let name_len = name_bytes.len().min(255);
             let pascal_total = (1 + name_len + 3) & !3;
             let extra_len = 4 + 4 + pascal_total;
-            layer_metadata.extend_from_slice(&(extra_len as u32).to_be_bytes());
-            layer_metadata.extend_from_slice(&0u32.to_be_bytes()); // layer mask data length
-            layer_metadata.extend_from_slice(&0u32.to_be_bytes()); // layer blending ranges length
-            layer_metadata.push(name_len as u8);
-            layer_metadata.extend_from_slice(&name_bytes[..name_len]);
-            layer_metadata.resize(layer_metadata.len() + pascal_total - (1 + name_len), 0);
+            out.extend_from_slice(&(extra_len as u32).to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes()); // layer mask data length
+            out.extend_from_slice(&0u32.to_be_bytes()); // layer blending ranges length
+            out.push(name_len as u8);
+            out.extend_from_slice(&name_bytes[..name_len]);
+            out.resize(out.len() + pascal_total - (1 + name_len), 0);
         }
 
-        let layer_pixels_len = per_layer_bytes
-            .checked_mul(layer_records.len())
-            .ok_or_else(|| ExportError::InvalidProject("PSD layer data overflowed".into()))?;
-        let layer_info_len = layer_metadata
-            .len()
-            .checked_add(layer_pixels_len)
-            .ok_or_else(|| ExportError::InvalidProject("PSD layer section overflowed".into()))?;
-        let padded_layer_info_len = layer_info_len + (layer_info_len & 1);
-        let section_len = 4usize
-            .checked_add(padded_layer_info_len)
-            .and_then(|len| len.checked_add(4))
-            .ok_or_else(|| ExportError::InvalidProject("PSD layer section overflowed".into()))?;
-        let predicted_total = out
-            .len()
-            .checked_add(4)
-            .and_then(|len| len.checked_add(section_len))
-            .and_then(|len| len.checked_add(2))
-            .and_then(|len| len.checked_add(frame_bytes))
-            .ok_or_else(|| ExportError::InvalidProject("PSD output size overflowed".into()))?;
-        if predicted_total > MAX_PSD_EXPORT_BYTES {
-            return Err(ExportError::InvalidProject(format!(
-                "Layered PSD output would require {} MiB, exceeding the {} MiB bounded export limit; reduce dimensions or disable Keep layers",
-                predicted_total.div_ceil(1024 * 1024),
-                MAX_PSD_EXPORT_BYTES / (1024 * 1024)
-            )));
+        let budget = MAX_PSD_EXPORT_BYTES.saturating_sub(frame_bytes + 2 + 4 + 1);
+        if out.len() > budget {
+            return Err(ExportError::InvalidProject(
+                "PSD headers exceed the bounded export limit".into(),
+            ));
         }
-        let section_len = u32::try_from(section_len).map_err(|_| {
-            ExportError::InvalidProject("PSD v1 layer section exceeds its 32-bit limit".into())
-        })?;
-        let layer_info_len_u32 = u32::try_from(padded_layer_info_len).map_err(|_| {
-            ExportError::InvalidProject("PSD v1 layer information exceeds its 32-bit limit".into())
-        })?;
-        out.extend_from_slice(&section_len.to_be_bytes());
-        out.extend_from_slice(&layer_info_len_u32.to_be_bytes());
-        out.extend_from_slice(&layer_metadata);
-
         let mut bitmap_cache = HashMap::new();
         // Channel image data for each layer (R, G, B, A planes), rendered one
         // layer at a time in the same bottom-to-top record order as before, keeping
         // ancestor Folder layers and any governing Mask layer (+ its Folder ancestors)
         // visible so nested/masked PSD layers preserve their authored appearance (`IO-68`).
-        for (layer_index, _) in &layer_records {
+        for ((layer_index, _, blend), (record, has_blend)) in layer_records.iter().zip(offsets) {
             let mut single_proj = project.clone();
             if let Some(target_sym) = single_proj.symbol_mut(&sym_id) {
                 let mut keep_ids: std::collections::HashSet<String> =
@@ -760,7 +751,18 @@ fn build_psd_bytes_with_composite(
                     }
                 }
                 for (other_idx, other_layer) in target_sym.timeline.layers.iter_mut().enumerate() {
-                    if other_idx != *layer_index && !keep_ids.contains(&other_layer.id) {
+                    if other_idx == *layer_index && has_blend {
+                        // PSD will apply this mode to the actual layers below. Applying
+                        // it to the empty stage here would turn Screen artwork white.
+                        other_layer.properties.blend_mode = BlendMode::Normal;
+                        for key in &mut other_layer.keyframes {
+                            for element in &mut key.elements {
+                                if element.blend_mode == *blend {
+                                    element.blend_mode = BlendMode::Normal;
+                                }
+                            }
+                        }
+                    } else if other_idx != *layer_index && !keep_ids.contains(&other_layer.id) {
                         other_layer.visible = false;
                     }
                 }
@@ -794,17 +796,24 @@ fn build_psd_bytes_with_composite(
                     rgba.len()
                 )));
             }
-            for c_idx in [0usize, 1, 2, 3] {
-                out.extend_from_slice(&0u16.to_be_bytes()); // raw compression
-                for px in rgba.as_chunks::<4>().0 {
-                    out.push(px[c_idx]);
-                }
-            }
+            append_psd_channels(
+                &mut out,
+                record,
+                &rgba,
+                width,
+                height,
+                compress_layers,
+                budget,
+            )?;
         }
-        if layer_info_len & 1 != 0 {
+        let info = section + 8;
+        if (out.len() - info) & 1 != 0 {
             out.push(0);
         }
-        out.extend_from_slice(&0u32.to_be_bytes()); // global layer mask info length = 0
+        let info_len = (out.len() - info) as u32;
+        out[section + 4..info].copy_from_slice(&info_len.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes()); // global layer mask info length
+        out[section..section + 4].copy_from_slice(&(info_len + 8).to_be_bytes());
     }
 
     // 5. Composite Image Data Section (Raw planar R, G, B, A)
@@ -849,6 +858,91 @@ fn build_psd_bytes_with_composite(
     }
 
     Ok((out, layer_records.len().max(1)))
+}
+
+/// Write a channel at a time and patch the 4-channel PSD v1 record. Transparent
+/// borders outside the ink bounds carry no image data and need no storage.
+fn append_psd_channels(
+    out: &mut Vec<u8>,
+    record: usize,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    compress: bool,
+    budget: usize,
+) -> Result<(), ExportError> {
+    use std::io::Write;
+    let (w, h) = (width as usize, height as usize);
+    let mut bounds = [0, 0, h, w];
+    if compress {
+        let (mut top, mut left, mut bottom, mut right) = (h, w, 0, 0);
+        for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
+            let pixels = row.as_chunks::<4>().0;
+            if let Some(first) = pixels.iter().position(|p| p[3] != 0) {
+                top = top.min(y);
+                bottom = y + 1;
+                left = left.min(first);
+                right = right.max(1 + pixels.iter().rposition(|p| p[3] != 0).unwrap());
+            }
+        }
+        bounds = if bottom == 0 {
+            [0; 4]
+        } else {
+            [top, left, bottom, right]
+        };
+        for (bytes, coord) in out[record..record + 16]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bounds)
+        {
+            *bytes = (coord as i32).to_be_bytes();
+        }
+    }
+    let [top, left, bottom, right] = bounds;
+    let too_large = || {
+        ExportError::InvalidProject(format!(
+            "Layered PSD exceeds the {} MiB bounded export limit after compression",
+            MAX_PSD_EXPORT_BYTES / (1024 * 1024)
+        ))
+    };
+    for c in 0..4 {
+        let start = out.len();
+        let size = (right - left) * (bottom - top);
+        if compress && size > 0 {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut plane_row = vec![0; right - left];
+            for y in top..bottom {
+                let row = &rgba[(y * w + left) * 4..(y * w + right) * 4];
+                for (v, pixel) in plane_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                    *v = pixel[c];
+                }
+                encoder.write_all(&plane_row)?;
+                if start + 2 + encoder.get_ref().len() > budget {
+                    return Err(too_large());
+                }
+            }
+            let encoded = encoder.finish()?;
+            if start + 2 + encoded.len() > budget {
+                return Err(too_large());
+            }
+            out.extend_from_slice(&2u16.to_be_bytes());
+            out.extend_from_slice(&encoded);
+        } else {
+            if start + 2 + size > budget {
+                return Err(too_large());
+            }
+            out.extend_from_slice(&0u16.to_be_bytes());
+            if size > 0 {
+                out.extend(rgba.as_chunks::<4>().0.iter().map(|px| px[c]));
+            }
+        }
+        let length = (out.len() - start) as u32;
+        let offset = record + 16 + 2 + c * 6 + 2;
+        out[offset..offset + 4].copy_from_slice(&length.to_be_bytes());
+    }
+    Ok(())
 }
 
 fn ps_num(value: f64) -> String {
@@ -3484,8 +3578,8 @@ mod tests {
         project.height = 8;
         let root_id = project.root.clone();
         project.symbol_mut(&root_id).unwrap().timeline.layers = vec![
-            solid_layer("Top", [0, 255, 0, 255]),
             solid_layer("Bottom", [255, 0, 0, 255]),
+            solid_layer("Top", [0, 255, 0, 255]),
         ];
         let mut options = ImageExportOptions::for_project(&project, 0);
         options.psd_keep_layers = true;
@@ -3512,6 +3606,37 @@ mod tests {
                 .is_some_and(|pixels| pixels.len() == 16 * 8 * 4)
         }));
         assert_eq!(composite.as_ref().map(Vec::len), Some(16 * 8 * 4));
+        assert_eq!(
+            &composite.unwrap()[..4],
+            &layers[1].rgba_pixels.as_ref().unwrap()[..4]
+        );
+
+        // Force compressed planes. Layer bounds and paint order must survive
+        // a real import, even when the lower layer is obscured by the upper.
+        project.width = 1024;
+        project.height = 1024;
+        let layer = &mut project.symbol_mut(&root_id).unwrap().timeline.layers[1];
+        layer.properties.blend_mode = BlendMode::Screen;
+        layer.keyframes[0].elements[0].blend_mode = BlendMode::Screen;
+        layer.keyframes[0].elements[0].transform.x = 37.;
+        layer.keyframes[0].elements[0].transform.y = 75.;
+        project.upgrade_format_for_features();
+        let (zip, _) = build_psd_bytes(&project, None, 0, 1024, 1024, &options).unwrap();
+        let (_, records, _) = neoflash_import::parse_psd_document(&zip).unwrap();
+        assert_eq!(records[1].blend_key, "scrn");
+        assert_eq!(
+            (
+                records[1].left,
+                records[1].top,
+                records[1].width(),
+                records[1].height()
+            ),
+            (37, 75, 16, 8)
+        );
+        assert_eq!(
+            &records[1].rgba_pixels.as_ref().unwrap()[..4],
+            &[0, 255, 0, 255]
+        );
 
         let mut scene_project = Project::blank();
         scene_project.width = 16;

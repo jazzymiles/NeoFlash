@@ -15,7 +15,7 @@ mod pdf_interp;
 mod pdf_text_font;
 mod pdf_xref;
 mod stylesheet;
-mod svg_support;
+pub(crate) mod svg_support;
 use pdf_interp::{ctm_stroke_scale, dash_subdivide_path, invert_affine_2x2_with_origin};
 pub use pdf_interp::{import_eps_clipboard, import_pdf_clipboard};
 use stylesheet::SvgStyles;

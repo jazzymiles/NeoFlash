@@ -809,7 +809,7 @@ fn resolve_svg_font_metrics_for_text(
 /// Returns `None` when no matching embedded/project/system font provides real glyph outlines for
 /// all non-whitespace characters in `text`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_svg_text_to_outline_commands(
+pub(crate) fn try_svg_text_to_outline_commands(
     project: &Project,
     embedded_faces: &BTreeMap<String, Vec<u8>>,
     text: &str,

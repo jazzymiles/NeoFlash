@@ -315,6 +315,62 @@ pub(super) fn freshen_imported_project_ids(imported: &mut Project, prefix: &str)
     imported.freshen_all_ids(false, |kind| new_id(&format!("{prefix}-{kind}")));
 }
 
+/// A placed document has one instance on the host timeline. Keep each original
+/// scene editable in the library and reference it at its own time in that instance.
+pub(crate) fn wrap_imported_scenes(project: &mut Project, name: &str) -> Result<(), String> {
+    if project.scenes.len() <= 1 {
+        return Ok(());
+    }
+    let mut frame_count = 0u32;
+    let mut keyframes = Vec::with_capacity(project.scenes.len());
+    for id in &project.scenes {
+        let scene = project
+            .symbol(id)
+            .ok_or_else(|| format!("Missing imported scene '{id}'."))?;
+        keyframes.push(Keyframe {
+            frame: frame_count,
+            label: scene.name.clone(),
+            elements: vec![Element {
+                id: new_id("instance"),
+                kind: ElementKind::Instance {
+                    symbol_id: id.clone(),
+                    playback: InstancePlayback::PlayOnce,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        frame_count = frame_count
+            .checked_add(scene.timeline.frame_count)
+            .filter(|&n| n <= Timeline::MAX_FRAMES)
+            .ok_or("Imported scenes exceed the maximum duration of a single clip.")?;
+    }
+    project.scenes.clear();
+    project.root = new_id("clip");
+    project.symbols.push(Symbol {
+        id: project.root.clone(),
+        name: name.to_owned(),
+        folder: String::new(),
+        kind: SymbolKind::MovieClip,
+        linkage_id: None,
+        class_name: None,
+        timeline: Timeline {
+            frame_count,
+            layers: vec![Layer {
+                id: new_id("layer"),
+                name: "Scenes".into(),
+                visible: true,
+                locked: false,
+                keyframes,
+                properties: Default::default(),
+            }],
+            scripts: vec![],
+            guides: vec![],
+        },
+    });
+    Ok(())
+}
+
 pub(super) fn prepare_imported_figma_project(
     path: &std::path::Path,
     mut imported: Project,
@@ -336,6 +392,10 @@ pub(super) fn prepare_imported_figma_project(
     }
     *remaining -= resource_bytes;
     freshen_imported_project_ids(&mut imported, "fig");
+    wrap_imported_scenes(
+        &mut imported,
+        &path.file_stem().unwrap_or_default().to_string_lossy(),
+    )?;
     let root_id = imported.root.clone();
     let root_symbol = imported
         .symbols

@@ -1128,7 +1128,7 @@ pub(crate) fn import_project_with_spec(
         frame_step: spec.frame_step,
     };
 
-    let (report, swc_link) = import_inputs_into_project(project, &inputs, &opts)?;
+    let (report, swc_link) = import_inputs_into_project(project, &inputs, &opts, false)?;
     finalize_project_format_version(project);
     project
         .validate()
@@ -1329,7 +1329,7 @@ fn run_cmd_import<W1: Write>(
 
     let (mut project, report, swc_link) = if let Some(ref base_path) = into_path {
         let mut dest = load_project_valid(base_path)?;
-        let (rep, link_rep) = import_inputs_into_project(&mut dest, &inputs, &opts)?;
+        let (rep, link_rep) = import_inputs_into_project(&mut dest, &inputs, &opts, false)?;
         (dest, rep, link_rep)
     } else {
         import_inputs_standalone(&inputs, &opts)?
@@ -1445,17 +1445,6 @@ fn stem_string(path: &Path) -> String {
         .to_owned()
 }
 
-fn is_sequence_image_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
-}
-
-fn is_single_raster_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
-    )
-}
-
 fn is_supported_video_ext(ext: &str) -> bool {
     matches!(ext, "mp4" | "m4v" | "webm" | "mov" | "ogv" | "avi")
 }
@@ -1500,7 +1489,17 @@ fn normalize_import_report_json(report: &ImportReport, inputs: &[PathBuf]) -> Va
             } else if lower.starts_with("nflash-") {
                 Some("nflash")
             } else {
-                None
+                match lower.as_str() {
+                    "imagesequence" => Some("image_sequence"),
+                    "psb v2" => Some("psb"),
+                    "psd v1" => Some("psd"),
+                    "svg" => Some("svg"),
+                    "eps" => Some("eps"),
+                    "pdf/ai" if ext_lower(&inputs[0]).as_deref() == Some("ai") => Some("ai"),
+                    "pdf/ai" => Some("pdf"),
+                    _ if ext_lower(&inputs[0]).as_deref() == Some("fxg") => Some("fxg"),
+                    _ => None,
+                }
             };
             if let Some(fmt_label) = normalized {
                 obj.insert("format".to_owned(), Value::String(fmt_label.to_owned()));
@@ -2145,73 +2144,26 @@ fn import_video_into_project(
     opts: &ImportTargetOptions,
     standalone_name: bool,
 ) -> Result<ImportReport, CliError> {
+    use crate::panels::import_video::{LocalVideoFile, VideoImportError, read_video_for_import};
     let target_sym_id = if opts.library_only {
         None
     } else {
         Some(resolve_target_symbol_id(project, opts)?)
     };
     let remaining = remaining_resource_budget(project)?;
-    let byte_limit = MAX_RESOURCE_BYTES.min(remaining);
-    let file = fs::File::open(path).map_err(|e| {
-        CliError::runtime(
-            "io_error",
-            format!("Could not read video '{}': {e}", path.display()),
-        )
-    })?;
-    let mut raw_bytes = Vec::new();
-    file.take(byte_limit as u64 + 1)
-        .read_to_end(&mut raw_bytes)
-        .map_err(|e| {
-            CliError::runtime(
-                "io_error",
-                format!("Could not read video '{}': {e}", path.display()),
-            )
+    let (source, v_diags) = read_video_for_import(path, MAX_RESOURCE_BYTES.min(remaining))
+        .map_err(|error| match error {
+            VideoImportError::Io(message) => CliError::runtime("io_error", message),
+            VideoImportError::Limit(message) => {
+                CliError::runtime("resource_limit_exceeded", message)
+            }
+            VideoImportError::Invalid(message) => CliError::runtime("import_failed", message),
         })?;
-    if raw_bytes.len() > byte_limit {
-        return Err(CliError::runtime(
-            "resource_limit_exceeded",
-            format!(
-                "Video '{}' exceeds the remaining project resource budget.",
-                path.display()
-            ),
-        ));
-    }
-
-    let ext = ext_lower(path).unwrap_or_else(|| "mp4".to_owned());
-    let media_type = if raw_bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        "video/webm"
-    } else if raw_bytes.starts_with(b"OggS") {
-        "video/ogg"
-    } else if neoflash_core::is_avi_bytes(&raw_bytes) {
-        "video/x-msvideo"
-    } else if raw_bytes.len() >= 12 && &raw_bytes[4..8] == b"ftyp" {
-        "video/mp4"
-    } else if ext == "webm" {
-        "video/webm"
-    } else if ext == "ogv" || ext == "ogg" {
-        "video/ogg"
-    } else if ext == "avi" {
-        "video/x-msvideo"
-    } else {
-        "video/mp4"
-    };
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("video.mp4")
-        .to_owned();
-    let v_diags = neoflash_core::inspect_video_resource(&file_name, media_type, &raw_bytes, None);
-    let errors: Vec<&str> = v_diags
-        .iter()
-        .filter(|d| d.is_error)
-        .map(|d| d.message.as_str())
-        .collect();
-    if !errors.is_empty() {
-        return Err(CliError::runtime("import_failed", errors.join(" ")));
-    }
-
+    let LocalVideoFile {
+        file_name,
+        media_type,
+        raw_bytes,
+    } = source;
     let probe = neoflash_export::decode_video_stream_bytes(&file_name, media_type, &raw_bytes);
     let probe_error = probe.as_ref().err().cloned();
     let probed = probe.ok();
@@ -2220,12 +2172,6 @@ fn import_video_into_project(
         .filter(|s| s.width > 0 && s.height > 0)
         .map(|s| (s.width, s.height))
         .unwrap_or((320, 240));
-    let duration_sec = probed
-        .as_ref()
-        .filter(|s| s.duration_ms > 0)
-        .map(|s| (f64::from(s.duration_ms) / 1000.0).clamp(0.1, 600.0))
-        .unwrap_or(4.0);
-
     if standalone_name {
         project.name = stem_string(path);
         project.width = vid_w.max(1);
@@ -2247,9 +2193,19 @@ fn import_video_into_project(
 
     if let Some(sym_id) = target_sym_id {
         let fps = project.fps.max(1);
-        let needed_frames = opts
-            .frame
-            .saturating_add(((duration_sec * f64::from(fps)).ceil() as u32).max(1));
+        // A millisecond duration rounded up by the decoder can add a spurious final frame.
+        // At the source frame rate the decoder already knows the exact number of samples.
+        let clip_frames = match probed.as_ref() {
+            Some(stream) if stream.fps == fps as f32 && stream.logical_frame_count() > 0 => {
+                stream.logical_frame_count().min(600 * fps as usize) as u32
+            }
+            Some(stream) if stream.duration_ms > 0 => {
+                let seconds = (f64::from(stream.duration_ms) / 1000.0).clamp(0.1, 600.0);
+                (seconds * f64::from(fps)).ceil() as u32
+            }
+            _ => 4 * fps,
+        };
+        let needed_frames = opts.frame.saturating_add(clip_frames.max(1));
         let tx = if standalone_name {
             0.0
         } else {
@@ -2289,12 +2245,12 @@ fn import_video_into_project(
             ..Element::default()
         });
         if let Some(sym) = project.symbol_mut(&sym_id) {
-            if sym.timeline.frame_count < needed_frames {
+            if standalone_name || sym.timeline.frame_count < needed_frames {
                 sym.timeline.frame_count = needed_frames;
             }
             if let Some(layer) = sym.timeline.layers.get_mut(layer_idx)
                 && let Some(end) = &mut layer.properties.end_frame
-                && *end < needed_frames
+                && (standalone_name || *end < needed_frames)
             {
                 *end = needed_frames;
             }
@@ -2346,6 +2302,37 @@ fn import_video_into_project(
         swf: None,
         swc: None,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn short_video_import_sizes_only_new_projects_to_the_source() {
+    let path = std::env::temp_dir().join(format!(
+        "{}-{}.mp4",
+        new_id("short-video"),
+        std::process::id()
+    ));
+    let pixels = [255, 0, 0, 255].repeat(16);
+    // 4 frames at 24 fps round to 167 ms, which would otherwise round up to 5 frames.
+    let bytes =
+        neoflash_export::encode_deterministic_mp4_rgba_frames(4, 4, 24, &[pixels.as_slice(); 4]);
+    fs::write(&path, bytes).unwrap();
+    for standalone in [true, false] {
+        let mut project = Project::blank();
+        let original = project.symbols[0].timeline.frame_count;
+        import_video_into_project(
+            &mut project,
+            &path,
+            &ImportTargetOptions::default(),
+            standalone,
+        )
+        .unwrap();
+        assert_eq!(
+            project.symbols[0].timeline.frame_count,
+            if standalone { 4 } else { original }
+        );
+    }
+    fs::remove_file(path).unwrap();
 }
 
 fn as3_source_def_name(path: &str) -> Option<String> {
@@ -2518,6 +2505,27 @@ fn resolve_xfl_import_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn project_import_statistics(project: &Project) -> ImportStatistics {
+    let mut stats = ImportStatistics {
+        symbols: project.symbols.len(),
+        scripts: project.sources.len(),
+        ..Default::default()
+    };
+    for symbol in &project.symbols {
+        stats.layers += symbol.timeline.layers.len();
+        stats.scripts += symbol.timeline.scripts.len();
+        for layer in &symbol.timeline.layers {
+            stats.keyframes += layer.keyframes.len();
+            stats.elements += layer
+                .keyframes
+                .iter()
+                .map(|k| k.elements.len())
+                .sum::<usize>();
+        }
+    }
+    stats
+}
+
 fn import_document_format_standalone(
     path: &Path,
     opts: &ImportTargetOptions,
@@ -2564,28 +2572,7 @@ fn import_document_format_standalone(
                     format: ImportFormat::Unknown,
                     version: Some(format!("nflash-v{}", project.format_version)),
                     can_import: true,
-                    statistics: ImportStatistics {
-                        symbols: project.symbols.len(),
-                        layers: project
-                            .symbols
-                            .iter()
-                            .map(|s| s.timeline.layers.len())
-                            .sum(),
-                        keyframes: project
-                            .symbols
-                            .iter()
-                            .flat_map(|s| &s.timeline.layers)
-                            .map(|l| l.keyframes.len())
-                            .sum(),
-                        elements: project
-                            .symbols
-                            .iter()
-                            .flat_map(|s| &s.timeline.layers)
-                            .flat_map(|l| &l.keyframes)
-                            .map(|k| k.elements.len())
-                            .sum(),
-                        scripts: project.sources.len(),
-                    },
+                    statistics: project_import_statistics(&project),
                     diagnostics: Vec::new(),
                     binary_fla: None,
                     swf: None,
@@ -2679,9 +2666,7 @@ fn import_document_format_standalone(
     }
 
     let resolved = resolve_xfl_import_path(path);
-    let project = neoflash_import::import_project(&resolved).map_err(import_err)?;
-    let report = neoflash_import::inspect(&resolved).map_err(import_err)?;
-    Ok((project, report))
+    neoflash_import::import_project_with_report(&resolved).map_err(import_err)
 }
 
 fn merge_imported_project_into(
@@ -2692,12 +2677,20 @@ fn merge_imported_project_into(
     report: &mut ImportReport,
     opts: &ImportTargetOptions,
 ) -> Result<(), CliError> {
-    let target_sym_id = if is_palette_only || opts.library_only {
+    let imported_global = imported.global_swatches();
+    if is_palette_only {
+        // Palette IDs (e.g. ase-1) are local to the source file. Resolve collisions
+        // exactly as the editor does while retaining separately named colours.
+        crate::app::Editor::merge_swatches_into_project(dest, &imported_global);
+        finalize_project_format_version(dest);
+        return Ok(());
+    }
+
+    let target_sym_id = if opts.library_only {
         None
     } else {
         Some(resolve_target_symbol_id(dest, opts)?)
     };
-    let imported_global = imported.global_swatches();
     if !imported_global.is_empty() {
         let mut merged = dest.global_swatches();
         for sw in imported_global {
@@ -2717,12 +2710,10 @@ fn merge_imported_project_into(
         }
         dest.set_custom_swatches(&merged);
     }
-    if is_palette_only {
-        finalize_project_format_version(dest);
-        return Ok(());
-    }
 
     imported.freshen_all_ids(true, |kind| new_id(&format!("imp-{kind}")));
+    crate::graphic_import::wrap_imported_scenes(&mut imported, source_label)
+        .map_err(|message| CliError::runtime("import_failed", message))?;
 
     // Merge non-metadata resources with resource-budget & case-insensitive path uniqueness.
     let media_resources: Vec<ResourceUnit> = imported
@@ -2917,41 +2908,7 @@ fn import_single_input_into_project(
             let (rep, link_rep) = import_swc_into_project(dest, path, opts, standalone_blank)?;
             return Ok((rep, Some(link_rep)));
         }
-        if is_single_raster_ext(&ext) {
-            // Check numbered sequence first when >= 2 numbered frames exist in the directory.
-            if is_sequence_image_ext(&ext) {
-                crate::graphic_import::validate_unique_sequence_frame_numbers(
-                    std::slice::from_ref(&path),
-                    true,
-                )
-                .map_err(|msg| CliError::runtime("duplicate_sequence_frame", msg))?;
-                let seq_opts = sequence_options_from_target(opts);
-                if let Some(imported_seq) = import_numbered_image_sequence_paths_with_options(
-                    std::slice::from_ref(&path),
-                    true,
-                    &seq_opts,
-                )
-                .map_err(import_err)?
-                {
-                    let mut rep = imported_seq.report;
-                    if standalone_blank {
-                        *dest = imported_seq.project;
-                        apply_folder_to_library_symbols(dest, &opts.folder);
-                        finalize_project_format_version(dest);
-                    } else {
-                        let label = stem_string(path);
-                        merge_imported_project_into(
-                            dest,
-                            imported_seq.project,
-                            &label,
-                            false,
-                            &mut rep,
-                            opts,
-                        )?;
-                    }
-                    return Ok((rep, None));
-                }
-            }
+        if neoflash_import::is_supported_sequence_image_ext(&ext) {
             let rep = import_single_raster_into_project(dest, path, opts, standalone_blank)?;
             return Ok((rep, None));
         }
@@ -2999,32 +2956,11 @@ fn import_inputs_standalone(
     inputs: &[PathBuf],
     opts: &ImportTargetOptions,
 ) -> Result<(Project, ImportReport, Option<SwcLinkReport>), CliError> {
-    if inputs.len() > 1 {
-        let all_seq_candidates = inputs
-            .iter()
-            .all(|p| ext_lower(p).as_deref().is_some_and(is_sequence_image_ext));
-        if all_seq_candidates {
-            crate::graphic_import::validate_unique_sequence_frame_numbers(inputs, true)
-                .map_err(|msg| CliError::runtime("duplicate_sequence_frame", msg))?;
-            let seq_opts = sequence_options_from_target(opts);
-            if let Some(imported) =
-                import_numbered_image_sequence_paths_with_options(inputs, true, &seq_opts)
-                    .map_err(import_err)?
-            {
-                let mut proj = imported.project;
-                apply_folder_to_library_symbols(&mut proj, &opts.folder);
-                finalize_project_format_version(&mut proj);
-                return Ok((proj, imported.report, None));
-            }
-        }
-        let mut project = Project::blank();
-        project.name = stem_string(&inputs[0]);
-        let (rep, link_rep) = import_inputs_into_project(&mut project, inputs, opts)?;
-        return Ok((project, rep, link_rep));
-    }
-
     let mut project = Project::blank();
-    let (rep, link_rep) = import_single_input_into_project(&mut project, &inputs[0], opts, true)?;
+    if inputs.len() > 1 {
+        project.name = stem_string(&inputs[0]);
+    }
+    let (rep, link_rep) = import_inputs_into_project(&mut project, inputs, opts, true)?;
     Ok((project, rep, link_rep))
 }
 
@@ -3032,52 +2968,68 @@ fn import_inputs_into_project(
     dest: &mut Project,
     inputs: &[PathBuf],
     opts: &ImportTargetOptions,
+    standalone: bool,
 ) -> Result<(ImportReport, Option<SwcLinkReport>), CliError> {
-    if inputs.len() > 1 {
-        if let Some(layer_sel) = opts.layer.as_deref()
-            && !opts.library_only
+    // Resolve the complete selection once. Only a sole numbered seed may pull in
+    // siblings from disk. Mixed selections must import exactly the files requested.
+    if inputs.iter().all(|p| {
+        ext_lower(p)
+            .as_deref()
+            .is_some_and(neoflash_import::is_supported_sequence_image_ext)
+    }) {
+        let expand_seed = inputs.len() == 1;
+        crate::graphic_import::validate_unique_sequence_frame_numbers(inputs, expand_seed)
+            .map_err(|msg| CliError::runtime("duplicate_sequence_frame", msg))?;
+        let seq_opts = sequence_options_from_target(opts);
+        if let Some(imported) =
+            import_numbered_image_sequence_paths_with_options(inputs, expand_seed, &seq_opts)
+                .map_err(import_err)?
         {
-            let audio_count = inputs.iter().filter(|p| is_audio_import_path(p)).count();
-            if audio_count >= 2 {
-                return Err(CliError::usage(
-                    "slot_conflict",
-                    format!(
-                        "Cannot place {audio_count} audio inputs onto explicit layer '{layer_sel}' at frame {}; omit --layer to create separate audio layers or import onto distinct frames/layers",
-                        opts.frame
-                    ),
-                ));
-            }
-            let video_count = inputs
-                .iter()
-                .filter(|p| ext_lower(p).as_deref().is_some_and(is_supported_video_ext))
-                .count();
-            if video_count >= 2 {
-                return Err(CliError::usage(
-                    "slot_conflict",
-                    format!(
-                        "Cannot place {video_count} video inputs onto explicit layer '{layer_sel}' at frame {}; omit --layer to create separate video layers or import onto distinct frames/layers",
-                        opts.frame
-                    ),
-                ));
-            }
-        }
-        let all_seq_candidates = inputs
-            .iter()
-            .all(|p| ext_lower(p).as_deref().is_some_and(is_sequence_image_ext));
-        if all_seq_candidates {
-            crate::graphic_import::validate_unique_sequence_frame_numbers(inputs, true)
-                .map_err(|msg| CliError::runtime("duplicate_sequence_frame", msg))?;
-            let seq_opts = sequence_options_from_target(opts);
-            if let Some(imported) =
-                import_numbered_image_sequence_paths_with_options(inputs, true, &seq_opts)
-                    .map_err(import_err)?
-            {
-                let mut rep = imported.report;
+            let mut rep = imported.report;
+            if standalone {
+                *dest = imported.project;
+                apply_folder_to_library_symbols(dest, &opts.folder);
+                finalize_project_format_version(dest);
+            } else {
                 let label = stem_string(&inputs[0]);
                 merge_imported_project_into(dest, imported.project, &label, false, &mut rep, opts)?;
-                return Ok((rep, None));
+                rep.statistics = project_import_statistics(dest);
             }
+            return Ok((rep, None));
         }
+    }
+
+    if inputs.len() > 1
+        && let Some(layer_sel) = opts.layer.as_deref()
+        && !opts.library_only
+    {
+        let audio_count = inputs.iter().filter(|p| is_audio_import_path(p)).count();
+        if audio_count >= 2 {
+            return Err(CliError::usage(
+                "slot_conflict",
+                format!(
+                    "Cannot place {audio_count} audio inputs onto explicit layer '{layer_sel}' at frame {}; omit --layer to create separate audio layers or import onto distinct frames/layers",
+                    opts.frame
+                ),
+            ));
+        }
+        let video_count = inputs
+            .iter()
+            .filter(|p| ext_lower(p).as_deref().is_some_and(is_supported_video_ext))
+            .count();
+        if video_count >= 2 {
+            return Err(CliError::usage(
+                "slot_conflict",
+                format!(
+                    "Cannot place {video_count} video inputs onto explicit layer '{layer_sel}' at frame {}; omit --layer to create separate video layers or import onto distinct frames/layers",
+                    opts.frame
+                ),
+            ));
+        }
+    }
+
+    if standalone && inputs.len() == 1 {
+        return import_single_input_into_project(dest, &inputs[0], opts, true);
     }
 
     let mut combined_report: Option<ImportReport> = None;
@@ -3091,9 +3043,6 @@ fn import_inputs_into_project(
             None => combined_report = Some(rep),
             Some(ref mut acc) => {
                 acc.diagnostics.extend(rep.diagnostics);
-                acc.statistics.symbols = dest.symbols.len();
-                acc.statistics.layers = dest.symbols.iter().map(|s| s.timeline.layers.len()).sum();
-                acc.statistics.scripts = dest.sources.len();
                 if acc.swc.is_none() {
                     acc.swc = rep.swc;
                 }
@@ -3101,8 +3050,7 @@ fn import_inputs_into_project(
         }
     }
     let mut final_report = combined_report.expect("inputs non-empty");
-    final_report.statistics.symbols = dest.symbols.len();
-    final_report.statistics.layers = dest.symbols.iter().map(|s| s.timeline.layers.len()).sum();
+    final_report.statistics = project_import_statistics(dest);
     Ok((final_report, last_swc_link))
 }
 

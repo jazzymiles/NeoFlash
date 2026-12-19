@@ -16,16 +16,36 @@ pub(super) struct ReferencedImages {
     pub(super) ordered: Vec<String>,
     pub(super) seen: HashSet<String>,
     pub(super) placed: HashSet<String>,
+    thumbnails: HashMap<String, Option<String>>,
 }
 
 impl ReferencedImages {
-    pub(super) fn record(&mut self, key: &str, placed: bool) {
-        let key = key.to_ascii_lowercase();
+    fn record(&mut self, paint: &FigmaPaint, placed: bool) {
+        let FigmaPaint::Image {
+            image_ref,
+            thumbnail_ref,
+            ..
+        } = paint
+        else {
+            return;
+        };
+        let key = image_ref.to_ascii_lowercase();
         if key.is_empty() {
             return;
         }
         if self.seen.insert(key.clone()) {
             self.ordered.push(key.clone());
+        }
+        if let Some(thumbnail) = thumbnail_ref {
+            self.thumbnails
+                .entry(key.clone())
+                .and_modify(|previous| {
+                    if previous.as_ref() != Some(thumbnail) {
+                        // Conflicting links are ambiguous, even if one of the files exists.
+                        *previous = None;
+                    }
+                })
+                .or_insert_with(|| Some(thumbnail.clone()));
         }
         if placed {
             self.placed.insert(key);
@@ -44,30 +64,25 @@ pub(super) fn collect_referenced_image_keys(
     }
     for p in &node.fills {
         if let FigmaPaint::Image {
-            image_ref,
             scale_mode,
             image_transform,
             ..
         } = p
         {
             refs.record(
-                image_ref,
+                p,
                 node.may_use_bitmap_instance(scale_mode, *image_transform),
             );
         }
     }
     for p in &node.strokes {
-        if let FigmaPaint::Image { image_ref, .. } = p {
-            refs.record(image_ref, false);
-        }
+        refs.record(p, false);
     }
     for ov in &node.symbol_overrides {
         for plist in [&ov.fills, &ov.strokes].into_iter().flatten() {
             for p in plist {
-                if let FigmaPaint::Image { image_ref, .. } = p {
-                    // An override can replace a direct bitmap on the master.
-                    refs.record(image_ref, true);
-                }
+                // An override can replace a direct bitmap on the master.
+                refs.record(p, true);
             }
         }
     }
@@ -127,6 +142,38 @@ pub(super) fn collect_transitively_referenced_masters<'b>(
     }
 }
 
+/// The thumbnail is eligible only when both archived payloads match the SHA-1
+/// references in a single paint and the smaller image keeps the source aspect ratio.
+fn verified_thumbnail(
+    images: &mut FigmaImageArchive<'_>,
+    key: &str,
+    original: &[u8],
+    dimensions: (u32, u32),
+    thumbnail: &str,
+) -> Option<(Vec<u8>, ImageFormat, u32, u32)> {
+    let (ow, oh) = dimensions;
+    if ow == 0 || oh == 0 || key == thumbnail || kiwi::sha1_hex(original) != key {
+        return None;
+    }
+    let bytes = images.load_image(thumbnail).ok()??;
+    if bytes.len() > MAX_SINGLE_IMAGE_RAW_BYTES || kiwi::sha1_hex(&bytes) != thumbnail {
+        return None;
+    }
+    let fmt = image::guess_format(&bytes).ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), fmt);
+    reader.limits(limits);
+    let (w, h) = reader.decode().ok()?.dimensions();
+    let delta = (u64::from(w) * u64::from(oh)).abs_diff(u64::from(h) * u64::from(ow));
+    if w >= ow || h >= oh || delta > u64::from(ow.max(oh)) {
+        return None;
+    }
+    Some((bytes, fmt, w, h))
+}
+
 pub(super) fn prepare_referenced_images<'b>(
     doc: &FigmaDoc,
     user_pages: &[&'b FigmaNode],
@@ -169,6 +216,7 @@ pub(super) fn prepare_referenced_images<'b>(
     let ReferencedImages {
         ordered: mut ordered_refs,
         placed,
+        thumbnails,
         ..
     } = refs;
     if ordered_refs.is_empty() {
@@ -236,24 +284,35 @@ pub(super) fn prepare_referenced_images<'b>(
             );
             continue;
         };
-        if ow == 0
+        let (raw_bytes, fmt, ow, oh) = if ow == 0
             || oh == 0
             || ow > 16_384
             || oh > 16_384
-            || u64::from(ow)
-                .saturating_mul(u64::from(oh))
-                .saturating_mul(4)
-                > 64 * 1024 * 1024
+            || u64::from(ow) * u64::from(oh) > 64 * 1024 * 1024 / 4
         {
+            let Some(preview) = thumbnails
+                .get(&key)
+                .and_then(Option::as_deref)
+                .and_then(|thumb| verified_thumbnail(images, &key, &raw_bytes, (ow, oh), thumb))
+            else {
+                ctx.report.warning(
+                    "figma-image-skipped",
+                    key.clone(),
+                    format!(
+                        "Figma image fill '{key}' ({ow}x{oh}) exceeds the 64 MiB pixel safety limit; converted to placeholder shape."
+                    ),
+                );
+                continue;
+            };
             ctx.report.warning(
-                "figma-image-skipped",
+                "figma-image-thumbnail",
                 key.clone(),
-                format!(
-                    "Figma image fill '{key}' ({ow}x{oh}) exceeds the 64 MiB pixel safety limit; converted to placeholder shape."
-                ),
+                format!("Used the linked {}x{} thumbnail because the {ow}x{oh} original exceeds the pixel safety limit.",preview.2,preview.3),
             );
-            continue;
-        }
+            preview
+        } else {
+            (raw_bytes, fmt, ow, oh)
+        };
         let (mut tw, mut th) = (ow, oh);
         if tw > MAX_BITMAP_DIMENSION || th > MAX_BITMAP_DIMENSION {
             let scale = (MAX_BITMAP_DIMENSION as f64 / f64::from(tw))
@@ -319,7 +378,16 @@ pub(super) fn prepare_referenced_images<'b>(
     let mut used_raw_bytes = 0usize;
     let mut downscaled_count = 0usize;
 
+    let candidate_count = candidates.len();
     for (idx, c) in candidates.into_iter().enumerate() {
+        // Leave space for later images instead of letting the first large
+        // bitmaps consume the whole archive allowance.
+        let target_bytes = if must_compress_aggressively {
+            MAX_TOTAL_IMAGE_RAW_BYTES.saturating_sub(used_raw_bytes) / (candidate_count - idx)
+        } else {
+            MAX_SINGLE_IMAGE_RAW_BYTES
+        }
+        .min(MAX_SINGLE_IMAGE_RAW_BYTES);
         let supported_native = matches!(
             c.format,
             ImageFormat::Png
@@ -349,7 +417,7 @@ pub(super) fn prepare_referenced_images<'b>(
             (c.bytes, mt, ex, false, c.orig_w, c.orig_h)
         } else {
             let Some((enc_bytes, mt, ex, out_w, out_h)) =
-                decode_and_reencode_image(&c.bytes, c.format, c.target_w, c.target_h)
+                decode_and_reencode_image(&c.bytes, c.format, c.target_w, c.target_h, target_bytes)
             else {
                 ctx.report.warning(
                     "figma-corrupt-image-blob",
@@ -434,6 +502,7 @@ pub(super) fn decode_and_reencode_image(
     fmt: ImageFormat,
     mut tw: u32,
     mut th: u32,
+    target_bytes: usize,
 ) -> Option<(Vec<u8>, &'static str, &'static str, u32, u32)> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
@@ -451,39 +520,38 @@ pub(super) fn decode_and_reencode_image(
     }
 
     let rgba = img.to_rgba8();
-    let (rw, rh) = rgba.dimensions();
     let has_alpha = rgba
         .as_raw()
         .as_chunks::<4>()
         .0
         .iter()
         .any(|px| px[3] < 255);
-    if !has_alpha {
-        let rgb = DynamicImage::ImageRgba8(rgba).into_rgb8();
-        let mut out = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
-        enc.encode_image(&rgb).ok()?;
-        return Some((out, "image/jpeg", "jpg", rw, rh));
-    }
-
-    let mut cur_img = DynamicImage::ImageRgba8(rgba);
-    for _ in 0..3 {
-        let cur_rgba = cur_img.to_rgba8();
-        let (cw, ch) = cur_rgba.dimensions();
-        let out = encode_fast_png(&cur_rgba)?;
-        if out.len() <= 2 * 1024 * 1024 || (cw <= 512 && ch <= 512) {
-            return Some((out, "image/png", "png", cw, ch));
+    let mut current = if has_alpha {
+        DynamicImage::ImageRgba8(rgba)
+    } else {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).into_rgb8())
+    };
+    loop {
+        let (w, h) = current.dimensions();
+        let (out, media_type, ext) = if has_alpha {
+            (encode_fast_png(current.as_rgba8()?)?, "image/png", "png")
+        } else {
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 82)
+                .encode_image(&current)
+                .ok()?;
+            (out, "image/jpeg", "jpg")
+        };
+        let within_png_limit = !has_alpha || out.len() <= 2 * 1024 * 1024 || w.max(h) <= 512;
+        if (within_png_limit && out.len() <= target_bytes) || w.max(h) <= 128 {
+            return Some((out, media_type, ext, w, h));
         }
-        cur_img = DynamicImage::ImageRgba8(cur_rgba).resize_exact(
-            (cw / 2).max(1),
-            (ch / 2).max(1),
+        current = current.resize_exact(
+            (w / 2).max(1),
+            (h / 2).max(1),
             image::imageops::FilterType::Triangle,
         );
     }
-    let cur_rgba = cur_img.to_rgba8();
-    let (cw, ch) = cur_rgba.dimensions();
-    let out = encode_fast_png(&cur_rgba)?;
-    Some((out, "image/png", "png", cw, ch))
 }
 
 pub(super) fn compute_bitmap_fill_matrix(
@@ -1348,4 +1416,26 @@ pub(super) fn measure_figma_text_intrinsic(
     }
     let h = (lines.max(1) as f64 * line_adv).ceil().max(1.0);
     (max_line_w.max(1.0), h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reencoding_reserves_bytes_for_later_images_and_preserves_alpha() {
+        for alpha in [128, 255] {
+            let rgba = image::RgbaImage::from_fn(512, 512, |x, y| {
+                image::Rgba([(x * y) as u8, (x ^ y) as u8, (x + 3 * y) as u8, alpha])
+            });
+            let png = encode_fast_png(&rgba).unwrap();
+            let (encoded, _, _, w, h) =
+                decode_and_reencode_image(&png, ImageFormat::Png, 512, 512, 64 * 1024).unwrap();
+            assert!(encoded.len() <= 64 * 1024);
+            assert!(w < 512 && h == w);
+            let restored = image::load_from_memory(&encoded).unwrap();
+            assert_eq!(restored.dimensions(), (w, h));
+            assert_eq!(restored.get_pixel(0, 0)[3], alpha);
+        }
+    }
 }

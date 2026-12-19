@@ -341,15 +341,30 @@ mod tests {
     fn psd_imports_layers_clipping_masks_rle_text_and_flatten_modes_with_diagnostics() {
         let psd_bytes = build_synthetic_psd();
 
-        // A saved reference prevents lossy effects or adjustment layers turning into placeholders.
-        let (appearance, diagnostics) =
+        // Flattening is still available explicitly, but the default must
+        // preserve the artwork even with clipping and a non-native blend.
+        let (editable, diagnostics) =
             import_psd_bytes(&psd_bytes, "Auto", &PsdImportOptions::default()).unwrap();
         assert!(
-            diagnostics
+            !diagnostics
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "psd-merged-appearance")
         );
+        let layers = &editable.symbols[0].timeline.layers;
+        assert_eq!(
+            layers
+                .iter()
+                .filter(|l| l.properties.role == LayerRole::Normal)
+                .count(),
+            4
+        );
+        assert!(layers.iter().any(|l| !l.visible && l.name == "HiddenDraft"));
+        let flat = PsdImportOptions {
+            layer_mapping: PsdLayerMapping::FlattenComposite,
+            ..Default::default()
+        };
+        let (appearance, _) = import_psd_bytes(&psd_bytes, "Composite", &flat).unwrap();
         assert_eq!(appearance.symbols[0].timeline.layers.len(), 1);
         assert_eq!(
             &appearance.resources[0].decode_image().unwrap().rgba[..4],
@@ -359,8 +374,7 @@ mod tests {
         let mut transparent = psd_bytes.clone();
         // Header, empty color/resource sections, layer/mask length and layer info length.
         transparent[42..44].copy_from_slice(&(-4i16).to_be_bytes());
-        let (appearance, _) =
-            import_psd_bytes(&transparent, "Alpha", &PsdImportOptions::default()).unwrap();
+        let (appearance, _) = import_psd_bytes(&transparent, "Alpha", &flat).unwrap();
         assert_eq!(appearance.background[3], 0);
         assert_eq!(
             &appearance.resources[0].decode_image().unwrap().rgba[..4],
@@ -392,8 +406,8 @@ mod tests {
         assert_eq!(proj.height, 16);
 
         let root = proj.symbol(&proj.root).unwrap();
-        // 3 visible layers (HiddenDraft skipped)
-        assert_eq!(root.timeline.layers.len(), 3);
+        // 3 visible artwork layers plus a separate clipping mask.
+        assert_eq!(root.timeline.layers.len(), 4);
         assert!(!root.timeline.layers.iter().any(|l| l.name == "HiddenDraft"));
 
         // Verify TySh text layer became EditableText
@@ -421,11 +435,21 @@ mod tests {
             .iter()
             .find(|l| l.name == "ClippedRLE")
             .expect("ClippedRLE layer");
-        assert_eq!(mask_base.properties.role, LayerRole::Mask);
-        assert_eq!(mask_base.properties.mask_mode, MaskMode::Alpha);
+        assert_eq!(mask_base.properties.role, LayerRole::Normal);
+        let mask = root
+            .timeline
+            .layers
+            .iter()
+            .find(|l| l.properties.role == LayerRole::Mask)
+            .unwrap();
+        assert_eq!(mask.properties.mask_mode, MaskMode::Alpha);
+        assert_eq!(
+            mask.keyframes[0].elements[0].kind,
+            mask_base.keyframes[0].elements[0].kind
+        );
         assert_eq!(
             clipped_rle.properties.mask.as_deref(),
-            Some(mask_base.id.as_str())
+            Some(mask.id.as_str())
         );
         assert_eq!(clipped_rle.properties.blend_mode, BlendMode::Multiply);
 
@@ -453,7 +477,7 @@ mod tests {
         proj_mc.validate().expect("PSD MC project validates");
         assert_eq!(
             proj_mc.symbol(&proj_mc.root).unwrap().timeline.layers.len(),
-            4
+            5
         );
         assert!(
             rep_mc
@@ -642,7 +666,7 @@ mod tests {
         .expect("aggregate PSD decode budget preserves the document safely");
         aggregate_project
             .validate()
-            .expect("aggregate-budget placeholders validate");
+            .expect("full-size streamed layers validate");
         assert_eq!(
             aggregate_project
                 .symbol(&aggregate_project.root)
@@ -654,11 +678,16 @@ mod tests {
             "budget exhaustion must retain both PSD layers"
         );
         assert!(
-            aggregate_report
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "psd-layer-decode-budget-exceeded")
+            aggregate_report.diagnostics.is_empty(),
+            "{:?}",
+            aggregate_report.diagnostics
         );
+        assert_eq!(aggregate_project.resources.len(), 2);
+        for resource in &aggregate_project.resources {
+            let image = resource.decode_image().unwrap();
+            assert_eq!(image.rgba.len(), 4096 * 4096 * 4);
+            assert_eq!(&image.rgba[..4], &[7, 0, 0, 255]);
+        }
 
         let temp_root = std::env::temp_dir();
         let oversized_image_path = temp_root.join(format!(

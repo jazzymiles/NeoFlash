@@ -10,7 +10,8 @@ use neoflash_core::{
     BlendMode, Color, Element, ElementKind, FillRule, FilterSpec, FrameScript, GlobalSwatch,
     GradientKind, GradientPaint, GradientStop, InstancePlayback, Keyframe, Layer, LayerProperties,
     PathCommand, Project, RectangleOptions, ResourceUnit, Script, ScriptLanguage, Symbol,
-    SymbolKind, Timeline, Transform, new_id, validate_path_commands,
+    SymbolKind, Timeline, Transform, affine_multiply, new_id, transform_matrix,
+    validate_path_commands,
 };
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
@@ -526,10 +527,6 @@ pub fn import_fxg_into_project(
                         );
                     }
                     let sym_id = new_id("symbol");
-                    let layer_id = new_id("layer");
-                    report.statistics.elements += def_elements.len();
-                    report.statistics.layers += 1;
-                    report.statistics.keyframes += 1;
                     report.statistics.symbols += 1;
                     project.symbols.push(Symbol {
                         id: sym_id.clone(),
@@ -538,18 +535,12 @@ pub fn import_fxg_into_project(
                         kind: SymbolKind::MovieClip,
                         timeline: Timeline {
                             frame_count: 1,
-                            layers: vec![Layer {
-                                id: layer_id,
-                                name: def_name.clone(),
-                                visible: true,
-                                locked: false,
-                                keyframes: vec![Keyframe {
-                                    frame: 0,
-                                    elements: def_elements,
-                                    ..Default::default()
-                                }],
-                                properties: LayerProperties::default(),
-                            }],
+                            layers: vec![fxg_layer(
+                                def_name.clone(),
+                                true,
+                                def_elements,
+                                &mut report,
+                            )],
                             scripts: Vec::new(),
                             guides: Vec::new(),
                         },
@@ -572,7 +563,8 @@ pub fn import_fxg_into_project(
         }
     }
 
-    // Second pass: parse top-level <Group> as layers and direct shapes onto a main layer.
+    // A group interrupts a run of loose artwork. Keep both runs on their own
+    // layers so a background before a group can't paint over its children.
     let mut created_layers: Vec<Layer> = Vec::new();
     let mut loose_elements: Vec<Element> = Vec::new();
 
@@ -582,6 +574,14 @@ pub fn import_fxg_into_project(
             continue;
         }
         if tag == "Group" {
+            if !loose_elements.is_empty() {
+                created_layers.push(fxg_layer(
+                    "FXG Artwork".into(),
+                    true,
+                    std::mem::take(&mut loose_elements),
+                    &mut report,
+                ));
+            }
             let layer_name = child
                 .attribute("id")
                 .or_else(|| child.attribute("name"))
@@ -609,21 +609,7 @@ pub fn import_fxg_into_project(
                 &mut group_elements,
                 &mut report,
             );
-            report.statistics.elements += group_elements.len();
-            report.statistics.layers += 1;
-            report.statistics.keyframes += 1;
-            created_layers.push(Layer {
-                id: new_id("layer"),
-                name: layer_name,
-                visible,
-                locked: false,
-                keyframes: vec![Keyframe {
-                    frame: 0,
-                    elements: group_elements,
-                    ..Default::default()
-                }],
-                properties: LayerProperties::default(),
-            });
+            created_layers.push(fxg_layer(layer_name, visible, group_elements, &mut report));
         } else {
             parse_fxg_node_into_elements(
                 child,
@@ -638,21 +624,12 @@ pub fn import_fxg_into_project(
     }
 
     if !loose_elements.is_empty() {
-        report.statistics.elements += loose_elements.len();
-        report.statistics.layers += 1;
-        report.statistics.keyframes += 1;
-        created_layers.push(Layer {
-            id: new_id("layer"),
-            name: "FXG Artwork".into(),
-            visible: true,
-            locked: false,
-            keyframes: vec![Keyframe {
-                frame: 0,
-                elements: loose_elements,
-                ..Default::default()
-            }],
-            properties: LayerProperties::default(),
-        });
+        created_layers.push(fxg_layer(
+            "FXG Artwork".into(),
+            true,
+            loose_elements,
+            &mut report,
+        ));
     }
 
     let root_id = project.root.clone();
@@ -671,6 +648,29 @@ pub fn import_fxg_into_project(
 
     project.upgrade_format_for_features();
     Ok(report)
+}
+
+fn fxg_layer(
+    name: String,
+    visible: bool,
+    elements: Vec<Element>,
+    report: &mut ImportReport,
+) -> Layer {
+    report.statistics.elements += elements.len();
+    report.statistics.layers += 1;
+    report.statistics.keyframes += 1;
+    Layer {
+        id: new_id("layer"),
+        name,
+        visible,
+        locked: false,
+        keyframes: vec![Keyframe {
+            frame: 0,
+            elements,
+            ..Default::default()
+        }],
+        properties: LayerProperties::default(),
+    }
 }
 
 fn fxg_node_location(doc: &Document<'_>, node: Node<'_, '_>, source_name: &str) -> String {
@@ -1210,14 +1210,29 @@ fn parse_fxg_node_into_elements(
                     report,
                 );
             }
+            let parent = transform_matrix(group_transform);
+            // Top-level group visibility belongs to the layer, so toggling it in
+            // the editor restores all children except individually hidden ones.
+            let is_layer = node.parent_element() == Some(doc.root_element());
             for mut el in children {
-                el.transform.x += group_transform.x;
-                el.transform.y += group_transform.y;
-                el.transform.scale_x *= group_transform.scale_x;
-                el.transform.scale_y *= group_transform.scale_y;
-                el.transform.rotation += group_transform.rotation;
-                el.transform.alpha = (el.transform.alpha * group_transform.alpha).clamp(0.0, 1.0);
-                if !group_visible {
+                let child = el.transform;
+                let matrix = affine_multiply(parent, transform_matrix(child));
+                if let Some(composed) = Transform::from_matrix(matrix) {
+                    el.transform = Transform {
+                        primitive: child.primitive,
+                        pivot: child.pivot,
+                        color_transform: child.color_transform,
+                        ..composed
+                    };
+                } else {
+                    report.warning(
+                        "fxg-group-transform-out-of-range",
+                        fxg_node_location(doc, node, source_name),
+                        format!("Group transform exceeds supported bounds for '{}'. Kept its local transform.", el.name),
+                    );
+                }
+                el.transform.alpha = (child.alpha * group_transform.alpha).clamp(0.0, 1.0);
+                if !group_visible && !is_layer {
                     el.visible = false;
                 }
                 if !group_blend.is_normal() && el.blend_mode.is_normal() {
@@ -2538,6 +2553,46 @@ mod tests {
                 .any(|d| d.code == "fxg-approximated-filter"),
             "must warn on FXG filter approximation"
         );
+    }
+
+    #[test]
+    fn fxg_interleaved_artwork_preserves_group_order_and_nested_transforms() {
+        let xml = r##"<Graphic version="2.0" viewWidth="100" viewHeight="80">
+          <Rect id="Background" width="100" height="80"><fill><SolidColor color="#FFAAAA"/></fill></Rect>
+          <Group id="Logo" x="30" y="12" scaleX="2" scaleY="3" alpha="0.5">
+            <Rect id="Mark" x="10" y="8" width="5" height="5" radiusX="1"/>
+            <Group x="3" y="7" rotation="90" alpha="0.5">
+              <Rect x="4" y="2" width="5" height="5" alpha="0.8"/>
+            </Group>
+          </Group>
+          <Rect id="Top" x="80" y="10" width="8" height="8"/>
+          <Group id="Hidden" visible="false">
+            <Rect id="VisibleWhenEnabled"/>
+            <Group visible="false"><Rect id="AlwaysHidden"/></Group>
+          </Group>
+        </Graphic>"##;
+        let (project, report) = import_fxg_str(xml, "groups.fxg").unwrap();
+        project.validate().unwrap();
+        let layers = &project.symbol(&project.root).unwrap().timeline.layers;
+        assert_eq!(report.statistics.layers, 4);
+        assert_eq!(report.statistics.keyframes, 4);
+        assert_eq!(report.statistics.elements, 6);
+        assert_eq!(layers[0].keyframes[0].elements[0].name, "Background");
+        assert_eq!(layers[1].name, "Logo");
+        assert_eq!(layers[2].keyframes[0].elements[0].name, "Top");
+        let logo = &layers[1].keyframes[0].elements;
+        assert_eq!((logo[0].transform.x, logo[0].transform.y), (50.0, 36.0));
+        assert!(logo[0].transform.primitive.is_some());
+        assert_eq!(logo[1].transform.alpha, 0.2);
+        for (actual, expected) in transform_matrix(logo[1].transform)
+            .into_iter()
+            .zip([0.0, 3.0, -2.0, 0.0, 32.0, 45.0])
+        {
+            assert!((actual - expected).abs() < 1e-8);
+        }
+        assert!(!layers[3].visible);
+        assert!(layers[3].keyframes[0].elements[0].visible);
+        assert!(!layers[3].keyframes[0].elements[1].visible);
     }
 
     #[test]

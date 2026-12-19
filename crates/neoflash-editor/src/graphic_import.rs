@@ -16,6 +16,7 @@ mod workflows;
 use preparers::*;
 pub(crate) use preparers::{
     drop_window_is_front, import_svg_project_from_path, merge_graphic_resources,
+    wrap_imported_scenes,
 };
 
 pub(crate) fn is_supported_video_path(path: &std::path::Path) -> bool {
@@ -473,10 +474,7 @@ fn is_palette_ext(ext: &str) -> bool {
 }
 
 fn is_sequence_candidate_image_path(path: &std::path::Path) -> bool {
-    matches!(
-        path_ext_lower(path).as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
-    )
+    neoflash_import::is_supported_sequence_image_ext(&path_ext_lower(path))
 }
 
 /// Reject numbered image sequences where two candidate files resolve to the same frame number

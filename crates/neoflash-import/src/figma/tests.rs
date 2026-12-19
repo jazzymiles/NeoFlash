@@ -3778,7 +3778,7 @@ fn t414_p0_0_cyrillic_and_emoji_html_clipboard_never_panics_on_utf8_boundaries()
 #[test]
 fn t414_p0_1_oversized_command_blob_and_shared_blob_amplification_rejected_within_cap() {
     let make_kiwi_with_vectors =
-        |segments_per_blob: usize, vector_count: usize, use_vn_blob: bool| -> Vec<u8> {
+        |segments_per_blob: usize, vectors_per_page: &[usize], use_vn_blob: bool| -> Vec<u8> {
             let mut schema = Vec::new();
             write_var_uint(&mut schema, 8);
             // 0: GUID
@@ -3994,7 +3994,8 @@ fn t414_p0_1_oversized_command_blob_and_shared_blob_amplification_rejected_withi
 
             let mut msg = Vec::new();
             write_var_uint(&mut msg, 1);
-            write_var_uint(&mut msg, (2 + vector_count) as u64);
+            let vector_count: usize = vectors_per_page.iter().sum();
+            write_var_uint(&mut msg, (1 + vectors_per_page.len() + vector_count) as u64);
             // DOCUMENT 0:0
             write_var_uint(&mut msg, 1);
             write_var_uint(&mut msg, 0);
@@ -4004,27 +4005,32 @@ fn t414_p0_1_oversized_command_blob_and_shared_blob_amplification_rejected_withi
             write_var_uint(&mut msg, 4);
             write_cstr(&mut msg, "Doc");
             write_var_uint(&mut msg, 0);
-            // CANVAS 0:1
-            write_var_uint(&mut msg, 1);
-            write_var_uint(&mut msg, 0);
-            write_var_uint(&mut msg, 1);
-            write_var_uint(&mut msg, 2);
-            write_var_uint(&mut msg, 0);
-            write_var_uint(&mut msg, 0);
-            write_cstr(&mut msg, "a");
-            write_var_uint(&mut msg, 3);
-            write_cstr(&mut msg, "CANVAS");
-            write_var_uint(&mut msg, 4);
-            write_cstr(&mut msg, "Page 1");
-            write_var_uint(&mut msg, 0);
+            for page in 1..=vectors_per_page.len() {
+                write_var_uint(&mut msg, 1);
+                write_var_uint(&mut msg, 0);
+                write_var_uint(&mut msg, page as u64);
+                write_var_uint(&mut msg, 2);
+                write_var_uint(&mut msg, 0);
+                write_var_uint(&mut msg, 0);
+                write_cstr(&mut msg, &format!("{page:04}"));
+                write_var_uint(&mut msg, 3);
+                write_cstr(&mut msg, "CANVAS");
+                write_var_uint(&mut msg, 4);
+                write_cstr(&mut msg, &format!("Page {page}"));
+                write_var_uint(&mut msg, 0);
+            }
 
-            for idx in 0..vector_count {
+            let parents = vectors_per_page
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &count)| std::iter::repeat_n(i as u64 + 1, count));
+            for (idx, page) in parents.enumerate() {
                 write_var_uint(&mut msg, 1);
                 write_var_uint(&mut msg, 1);
                 write_var_uint(&mut msg, (idx + 1) as u64);
                 write_var_uint(&mut msg, 2);
                 write_var_uint(&mut msg, 0);
-                write_var_uint(&mut msg, 1);
+                write_var_uint(&mut msg, page);
                 write_cstr(&mut msg, &format!("p{idx:04}"));
                 write_var_uint(&mut msg, 3);
                 write_cstr(&mut msg, "VECTOR");
@@ -4097,7 +4103,7 @@ fn t414_p0_1_oversized_command_blob_and_shared_blob_amplification_rejected_withi
 
     // 1. Oversized single commandsBlob (> 32,768 commands) -> Err
     let opts = FigmaImportOptions::default();
-    let oversized_cmd = make_kiwi_with_vectors(33_000, 1, false);
+    let oversized_cmd = make_kiwi_with_vectors(33_000, &[1], false);
     let err1 = import_figma_bytes(&oversized_cmd, "oversized.fig", &opts).unwrap_err();
     assert!(
         err1.to_string().contains("command limit"),
@@ -4105,7 +4111,7 @@ fn t414_p0_1_oversized_command_blob_and_shared_blob_amplification_rejected_withi
     );
 
     // 2. Oversized single vectorNetworkBlob (> 32,768 stroke commands) -> Err
-    let oversized_vn = make_kiwi_with_vectors(33_000, 1, true);
+    let oversized_vn = make_kiwi_with_vectors(33_000, &[1], true);
     let err2 = import_figma_bytes(&oversized_vn, "oversized_vn.fig", &opts).unwrap_err();
     assert!(
         err2.to_string().contains("command limit"),
@@ -4113,11 +4119,40 @@ fn t414_p0_1_oversized_command_blob_and_shared_blob_amplification_rejected_withi
     );
 
     // 3. Shared-blob amplification: 25,000 commands (< 32,768 per path) reused across 100 VECTORs (= 2.5M > 2M cap) -> Err
-    let shared_bomb = make_kiwi_with_vectors(25_000, 100, false);
+    let shared_bomb = make_kiwi_with_vectors(25_000, &[100], false);
     let err3 = import_figma_bytes(&shared_bomb, "shared_bomb.fig", &opts).unwrap_err();
     assert!(
         err3.to_string().contains("command budget"),
         "unexpected error: {err3}"
+    );
+
+    // A large middle page must not discard a complete first page or hide which
+    // pages were left out. A selection of the last page must bypass that data.
+    let multi = make_kiwi_with_vectors(25_000, &[1, 100, 2], false);
+    let (project, report) = import_figma_bytes(&multi, "pages.fig", &opts).unwrap();
+    project.validate().unwrap();
+    assert_eq!(report.statistics.elements, 1);
+    assert_eq!(project.symbol(&project.root).unwrap().name, "Page 1");
+    let skipped: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "figma-page-skipped")
+        .map(|d| d.location.as_str())
+        .collect();
+    assert_eq!(skipped, ["Page 2 (0:2)", "Page 3 (0:3)"]);
+
+    let selection = FigmaImportOptions {
+        selected_page_ids: Some(vec!["0:3".into()]),
+        ..opts
+    };
+    let (last, report) = import_figma_bytes(&multi, "pages.fig", &selection).unwrap();
+    last.validate().unwrap();
+    assert_eq!(report.statistics.elements, 2);
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "figma-page-skipped")
     );
 }
 
@@ -4169,6 +4204,71 @@ fn t414_p0_2_crafted_50000x50000_png_ihdr_rejected_in_json_doc_without_rgba_deco
             .any(|d| d.code == "figma-missing-image-asset"),
         "missing image diagnostic emitted when inline bomb image is rejected"
     );
+}
+
+#[test]
+fn oversized_figma_image_requires_matching_thumbnail_hash_and_aspect_ratio() {
+    // Keep an IDAT so the decoder can read the oversized dimensions without
+    // allocating or expanding the source pixels.
+    let mut source = tiny_png_bytes();
+    source[16..20].copy_from_slice(&5000u32.to_be_bytes());
+    source[20..24].copy_from_slice(&5000u32.to_be_bytes());
+    let checksum = crc32_ieee(&source[12..29]);
+    source[29..33].copy_from_slice(&checksum.to_be_bytes());
+    let key = kiwi::sha1_hex(&source);
+    let preview = tiny_png_bytes();
+    let thumb_key = kiwi::sha1_hex(&preview);
+    let import = |thumbnail_ref: &str, bytes: Vec<u8>| {
+        let doc = FigmaDoc {
+            name: "Oversize".into(),
+            pages: vec![FigmaNode {
+                node_type: "CANVAS".into(),
+                children: vec![FigmaNode {
+                    node_type: "RECTANGLE".into(),
+                    fills: vec![FigmaPaint::Image {
+                        image_ref: key.clone(),
+                        thumbnail_ref: Some(thumbnail_ref.into()),
+                        scale_mode: "FILL".into(),
+                        alpha: 1.0,
+                        image_transform: None,
+                        scaling_factor: None,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut archive = FigmaImageArchive::from_inline(BTreeMap::from([
+            (key.clone(), source.clone()),
+            (thumbnail_ref.into(), bytes),
+        ]));
+        build_project_from_figma_doc(
+            doc,
+            &mut archive,
+            &FigmaImportOptions::default(),
+            "preview.fig",
+        )
+        .unwrap()
+    };
+    let (project, report) = import(&thumb_key, preview);
+    assert_eq!(project.resources.len(), 1);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "figma-image-thumbnail")
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "figma-missing-image-asset")
+    );
+    let wrong = png_rgba_bytes(4, 4, [0, 0, 0, 255]);
+    assert!(import(&thumb_key, wrong).0.resources.is_empty());
+    let wide = png_rgba_bytes(16, 4, [0, 0, 0, 255]);
+    assert!(import(&kiwi::sha1_hex(&wide), wide).0.resources.is_empty());
 }
 
 #[test]

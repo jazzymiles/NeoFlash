@@ -3,10 +3,13 @@
 //! Decodes PSD v1 and PSB v2 headers, layer records, Pascal and `luni` Unicode layer names,
 //! `lsct` folder hierarchies, blend modes, opacity, visibility flags, clipping mask chains,
 //! `TySh` text descriptors, `lfx2`/`lmfx`/`lrFX` editable Layer Styles (`FilterSpec` & `ColorTransform`),
-//! `vmsk`/`vsms` vector mask notices, raw (`0`) and PackBits RLE (`1`) channel image planes,
+//! `vmsk`/`vsms` shape paths with `SoCo`/`GdFl`/`vscg` fills and `vstk` strokes, raw (`0`) and PackBits RLE (`1`) channel image planes,
 //! and merged composite image data.
 
 pub mod layer_styles;
+mod raster;
+mod text;
+mod vector;
 pub use layer_styles::{
     PsdDescriptor, PsdDescriptorValue, PsdGradientFillData, PsdGradientFillKind,
     PsdGradientOffsetAxis, PsdParsedLayerEffects, convert_lfx2_descriptor,
@@ -14,6 +17,7 @@ pub use layer_styles::{
     parse_gdfl_block, parse_legacy_lrfx_block, parse_versioned_effects_descriptor,
     parse_vmsk_block, photoshop_light_to_flash_angle,
 };
+pub use vector::PsdVectorStroke;
 
 use crate::{ImportError, ImportFormat, ImportReport, Statistics};
 use neoflash_core::{
@@ -47,7 +51,6 @@ enum PsdDecodePlan {
 
 #[derive(Debug, Default)]
 struct PsdDecodeReport {
-    budget_skipped_layers: BTreeSet<usize>,
     composite_budget_skipped: bool,
     used_merged_appearance: bool,
 }
@@ -56,7 +59,7 @@ struct PsdDecodeReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PsdLayerMapping {
-    /// Keep editable layers where possible, or use the saved composition for unsupported visible artwork.
+    /// Prefer individual editable layers. Use a saved composition for documents without usable layer data.
     #[default]
     Automatic,
     /// Each PSD layer or folder group becomes a NeoFlash `Layer` on the target timeline.
@@ -73,7 +76,7 @@ pub enum PsdLayerMapping {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PsdTextHandling {
-    /// Convert `TySh` text layers into editable `ElementKind::Text` elements.
+    /// Convert Photoshop type layers into editable plain or formatted text.
     #[default]
     EditableText,
     /// Convert `TySh` text layers into editable vector `ElementKind::Path` glyph contours.
@@ -131,6 +134,12 @@ pub struct PsdTextLayerData {
     pub font_size: f64,
     pub color: Color,
     pub transform: [f64; 6],
+    /// Native formatting, including any distinct UTF-16 character runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<neoflash_core::TextFormat>,
+    /// Local paragraph text bounds [left, top, right, bottom]. Point text has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_bounds: Option<[f64; 4]>,
 }
 
 /// Section divider (`lsct` / `lsdk`) kind for PSD layer groups.
@@ -160,6 +169,12 @@ pub struct PsdLayerRecord {
     pub text_data: Option<PsdTextLayerData>,
     pub has_vector_mask: bool,
     pub has_layer_mask: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(skip)]
+    mask_info: Option<raster::MaskInfo>,
+    #[serde(skip)]
+    channel_start: usize,
     pub is_adjustment_layer: Option<String>,
     pub is_smart_object: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -176,6 +191,8 @@ pub struct PsdLayerRecord {
     pub gradient_fill: Option<PsdGradientFillData>,
     #[serde(skip)]
     pub vector_mask_paths: Option<(Vec<PathCommand>, FillRule)>,
+    #[serde(skip)]
+    pub vector_stroke: PsdVectorStroke,
     #[serde(skip)]
     pub adjustment: Option<PsdAdjustmentOp>,
     #[serde(skip)]
@@ -382,98 +399,6 @@ pub fn encode_packbits_channel(pixels: &[u8], row_width: usize, height: usize) -
         out.extend_from_slice(&blob);
     }
     out
-}
-
-fn parse_tysh_block(block: &[u8]) -> Option<PsdTextLayerData> {
-    if block.len() < 2 {
-        return None;
-    }
-    let mut pos = 0usize;
-    let version = read_u16_be(block, &mut pos).ok()?;
-    if version != 1 {
-        return None;
-    }
-    let mut transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    if block.len() >= 50 {
-        for slot in &mut transform {
-            *slot = read_f64_be(block, &mut pos).unwrap_or(0.0);
-        }
-    }
-    let rest = &block[pos..];
-    // Structured version-16 Action Descriptor inside `TySh` (text_version == 50, desc_version == 16)
-    if rest.len() >= 6
-        && u16::from_be_bytes([rest[0], rest[1]]) == 50
-        && u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]]) == 16
-    {
-        let mut dpos = 6usize;
-        if let Some(desc) = parse_descriptor_body(rest, &mut dpos, 0)
-            && let Some(PsdDescriptorValue::Text(txt)) = desc.get("Txt ")
-        {
-            let decoded = txt.replace('\r', "\n").trim_end_matches('\0').to_owned();
-            if !decoded.is_empty() {
-                return Some(PsdTextLayerData {
-                    text: decoded,
-                    font_family: "Arial".to_owned(),
-                    font_size: 24.0,
-                    color: [255, 255, 255, 255],
-                    transform,
-                });
-            }
-        }
-    }
-    // Look for "Txt " key followed by "TEXT" type tag and u32 UTF-16BE length in compact/standard PSD descriptors
-    if let Some(txt_idx) = rest.windows(8).position(|w| w == b"Txt TEXT") {
-        let mut tpos = txt_idx + 8;
-        if let Ok(char_len) = read_u32_be(rest, &mut tpos)
-            && let Some(byte_len) = (char_len as usize).checked_mul(2)
-            && let Some(end) = tpos.checked_add(byte_len)
-            && end <= rest.len()
-        {
-            let units: Vec<u16> = rest[tpos..end]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                .filter(|&u| u != 0)
-                .collect();
-            let decoded = String::from_utf16_lossy(&units)
-                .replace('\r', "\n")
-                .trim_end_matches('\0')
-                .to_owned();
-            if !decoded.is_empty() {
-                return Some(PsdTextLayerData {
-                    text: decoded,
-                    font_family: "Arial".to_owned(),
-                    font_size: 24.0,
-                    color: [255, 255, 255, 255],
-                    transform,
-                });
-            }
-        }
-    }
-    // Also support compact UTF-8 text payload after the 6-float transform (or after version+descriptor version)
-    let text_slice = if rest.len() >= 6 && read_u16_be(rest, &mut 0).ok() == Some(50) {
-        &rest[6..]
-    } else {
-        rest
-    };
-    let ascii: String = text_slice
-        .iter()
-        .copied()
-        .filter(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\n')
-        .map(char::from)
-        .collect();
-    let trimmed = ascii.trim();
-    if !trimmed.is_empty() {
-        return Some(PsdTextLayerData {
-            text: trimmed.to_owned(),
-            font_family: "Arial".to_owned(),
-            font_size: 24.0,
-            color: [255, 255, 255, 255],
-            transform,
-        });
-    }
-    None
 }
 
 fn is_adjustment_key(key: &[u8; 4]) -> Option<&'static str> {
@@ -885,12 +810,14 @@ impl PsdAdjustmentOp {
                     let delta = (shadows[ch] / 100.0) * ws
                         + (midtones[ch] / 100.0) * wm
                         + (highlights[ch] / 100.0) * wh;
-                    shifted[ch] = (v + delta * 0.5).clamp(0.0, 1.0);
+                    let gain = if *preserve_luminosity { 1. / 3. } else { 0.5 };
+                    shifted[ch] = (v + delta * gain).clamp(0.0, 1.0);
                 }
                 if *preserve_luminosity {
-                    let (_, _, orig_l) = rgb01_to_hsl(orig[0], orig[1], orig[2]);
-                    let (new_h, new_s, _) = rgb01_to_hsl(shifted[0], shifted[1], shifted[2]);
-                    shifted = hsl_to_rgb01(new_h, new_s, orig_l);
+                    // Compensate for luma drift without changing the relative RGB shifts.
+                    let luma = |v: [f64; 3]| 0.25 * v[0] + 0.5 * v[1] + 0.25 * v[2];
+                    let offset = luma(orig) - luma(shifted);
+                    shifted = shifted.map(|v| (v + offset).clamp(0., 1.));
                 }
                 [
                     (shifted[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -939,11 +866,14 @@ impl PsdAdjustmentOp {
         if let Some(col) = layer.solid_fill_color.as_mut() {
             *col = self.apply_pixel(*col, w);
         }
+        if layer.vector_stroke.width > 0.0 {
+            layer.vector_stroke.color = self.apply_pixel(layer.vector_stroke.color, w);
+        }
         if let Some(grad) = layer.gradient_fill.as_mut() {
             grad.transform_colors(|c| self.apply_pixel(c, w));
         }
         if let Some(txt) = layer.text_data.as_mut() {
-            txt.color = self.apply_pixel(txt.color, w);
+            txt.adjust_colors(|color| self.apply_pixel(color, w));
         }
     }
 }
@@ -1460,10 +1390,8 @@ fn decode_channel_slice(
     height: usize,
     version: u16,
 ) -> Result<Vec<u8>, String> {
-    let pixel_count = portable_pixel_count(width, height).ok_or_else(|| {
-        format!(
-            "channel dimensions {width}x{height} exceed the portable bitmap limit {MAX_BITMAP_DIMENSION}x{MAX_BITMAP_DIMENSION}"
-        )
+    let pixel_count = raster::plane_pixels(width, height).ok_or_else(|| {
+        format!("channel dimensions {width}x{height} exceed the PSD plane budget")
     })?;
     if raw_block.len() < 2 {
         return Err("channel block shorter than 2-byte compression header".into());
@@ -1471,25 +1399,29 @@ fn decode_channel_slice(
     let compression = u16::from_be_bytes([raw_block[0], raw_block[1]]);
     let payload = &raw_block[2..];
     match compression {
-        0 => {
+        0 => Ok(payload
+            .get(..pixel_count)
+            .ok_or("truncated raw channel")?
+            .to_vec()),
+        1 => {
+            let count_bytes = if version == 2 { 4 } else { 2 };
+            let (counts, mut encoded) = payload
+                .split_at_checked(height * count_bytes)
+                .ok_or("truncated PackBits count table")?;
             let mut out = Vec::with_capacity(pixel_count);
-            let copy_len = payload.len().min(pixel_count);
-            out.extend_from_slice(&payload[..copy_len]);
-            if out.len() < pixel_count {
-                out.resize(pixel_count, 0);
+            let mut row = Vec::with_capacity(width);
+            for count in counts.chunks_exact(count_bytes) {
+                let len = count.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b));
+                let (data, rest) = encoded
+                    .split_at_checked(len)
+                    .ok_or("truncated PackBits row")?;
+                unpack_composite_row(data, &mut row, width).ok_or("invalid PackBits row")?;
+                out.extend_from_slice(&row);
+                encoded = rest;
             }
             Ok(out)
         }
-        1 => {
-            let count_table_bytes = height * if version == 2 { 4 } else { 2 };
-            let rle_data = if payload.len() >= count_table_bytes {
-                &payload[count_table_bytes..]
-            } else {
-                payload
-            };
-            Ok(decode_packbits_rle(rle_data, pixel_count))
-        }
-        2 => {
+        2 | 3 => {
             let decoder = flate2::read::ZlibDecoder::new(payload);
             let mut out = Vec::new();
             decoder
@@ -1499,7 +1431,16 @@ fn decode_channel_slice(
             if out.len() > pixel_count {
                 return Err("zlib channel expands beyond its declared dimensions".into());
             }
-            out.resize(pixel_count, 0);
+            if out.len() != pixel_count {
+                return Err("truncated zlib channel".into());
+            }
+            if compression == 3 {
+                for row in out.chunks_exact_mut(width) {
+                    for i in 1..width {
+                        row[i] = row[i].wrapping_add(row[i - 1]);
+                    }
+                }
+            }
             Ok(out)
         }
         other => Err(format!("unsupported PSD channel compression {other}")),
@@ -1571,8 +1512,8 @@ fn unpack_composite_row(encoded: &[u8], row: &mut Vec<u8>, width: usize) -> Opti
     (row.len() == width).then_some(())
 }
 
-/// Photoshop's Version Info resource (1057) signals whether the saved preview is real.
-fn has_saved_composite(mut resources: &[u8]) -> bool {
+/// Read a length-prefixed 8BIM image resource, including even name/data padding.
+fn psd_resource(mut resources: &[u8], wanted: u16) -> Option<&[u8]> {
     while resources.starts_with(b"8BIM") && resources.len() >= 12 {
         let id = u16::from_be_bytes([resources[4], resources[5]]);
         let name_len = (usize::from(resources[6]) + 1).next_multiple_of(2);
@@ -1584,15 +1525,21 @@ fn has_saved_composite(mut resources: &[u8]) -> bool {
         let Some(data) = resources.get(start + 4..start + 4 + len) else {
             break;
         };
-        if id == 1057 && data.len() >= 5 {
-            return data[4] != 0;
+        if id == wanted {
+            return Some(data);
         }
         let Some(tail) = resources.get(start + 4 + len.next_multiple_of(2)..) else {
             break;
         };
         resources = tail;
     }
-    true
+    None
+}
+
+fn has_saved_composite(resources: &[u8]) -> bool {
+    psd_resource(resources, 1057)
+        .and_then(|b| b.get(4))
+        .is_none_or(|&b| b != 0)
 }
 
 fn decode_merged(
@@ -1681,18 +1628,6 @@ fn decode_merged(
         }
     }
     Some(rgba)
-}
-
-fn encode_rgba_png(width: u32, height: u32, rgba_bytes: Vec<u8>) -> Result<Vec<u8>, ImportError> {
-    let img = image::RgbaImage::from_raw(width, height, rgba_bytes)
-        .ok_or_else(|| ImportError::Container("Invalid RGBA buffer dimensions".into()))?;
-    let mut png_bytes = Vec::new();
-    img.write_to(
-        &mut std::io::Cursor::new(&mut png_bytes),
-        image::ImageFormat::Png,
-    )
-    .map_err(|e| ImportError::Container(format!("Failed to encode layer PNG: {e}")))?;
-    Ok(png_bytes)
 }
 
 /// PNG stripes collectively retain full resolution when an encoded composite exceeds the
@@ -1804,6 +1739,21 @@ fn parse_psd_document_with_plan(
     let resources_end = checked_section_end(pos, resources_len, bytes.len(), "Image Resources")?;
     let has_composite = has_saved_composite(&bytes[pos..resources_end]);
     let doc_global_angle = extract_psd_global_lighting_angle(&bytes[pos..resources_end]);
+    let dpi = psd_resource(&bytes[pos..resources_end], 1005)
+        .and_then(|data| data.first_chunk::<4>())
+        .map(|w| f64::from(u32::from_be_bytes(*w)) / 65536.);
+    let convert_effects = |mut desc: PsdDescriptor| {
+        // Photoshop can store a document-wide DPI scale alongside already
+        // pixel-valued distances. Do not multiply those distances a second time.
+        if let Some(res) = dpi
+            && res > 0.
+            && let Some(scale) = desc.number("Scl ")
+            && (scale - res * 100. / 72.).abs() < 0.01
+        {
+            desc.items.retain(|(key, _)| key != "Scl ");
+        }
+        convert_lfx2_descriptor(&desc, doc_global_angle)
+    };
     pos = resources_end;
 
     // 3. Layer and Mask Information
@@ -1816,7 +1766,6 @@ fn parse_psd_document_with_plan(
 
     let mut layers = Vec::new();
     let mut merged_transparency = false;
-    let mut has_visible_effects = false;
     let mut decode_report = PsdDecodeReport::default();
     let mut retained_decoded_bytes = 0usize;
     if layer_mask_len > 0 {
@@ -1877,7 +1826,7 @@ fn parse_psd_document_with_plan(
                     )));
                 }
                 pos += 4;
-                let blend_key = String::from_utf8_lossy(&bytes[pos..pos + 4]).into_owned();
+                let mut blend_key = String::from_utf8_lossy(&bytes[pos..pos + 4]).into_owned();
                 pos += 4;
                 let opacity = read_u8(bytes, &mut pos)?;
                 let clipping = read_u8(bytes, &mut pos)? != 0;
@@ -1895,42 +1844,9 @@ fn parse_psd_document_with_plan(
                 let mask_end =
                     checked_section_end(pos, mask_data_len, extra_end, "layer mask data")?;
                 let mask_slice = &bytes[pos..mask_end];
-                let is_noop_white_mask = if mask_slice.len() >= 18 {
-                    let m_top = i32::from_be_bytes([
-                        mask_slice[0],
-                        mask_slice[1],
-                        mask_slice[2],
-                        mask_slice[3],
-                    ]);
-                    let m_left = i32::from_be_bytes([
-                        mask_slice[4],
-                        mask_slice[5],
-                        mask_slice[6],
-                        mask_slice[7],
-                    ]);
-                    let m_bottom = i32::from_be_bytes([
-                        mask_slice[8],
-                        mask_slice[9],
-                        mask_slice[10],
-                        mask_slice[11],
-                    ]);
-                    let m_right = i32::from_be_bytes([
-                        mask_slice[12],
-                        mask_slice[13],
-                        mask_slice[14],
-                        mask_slice[15],
-                    ]);
-                    let default_color = mask_slice[16];
-                    let mask_flags = mask_slice[17];
-                    (mask_flags & 0x02) != 0
-                        || (m_right <= m_left
-                            && m_bottom <= m_top
-                            && default_color == 255
-                            && (mask_flags & 0x04) == 0)
-                } else {
-                    false
-                };
-                let has_layer_mask = mask_data_len > 0 && !is_noop_white_mask;
+                let mask_info = raster::MaskInfo::parse(mask_slice);
+                let has_layer_mask = mask_info.is_some();
+                let mut locked = false;
                 pos = mask_end;
 
                 // Blending ranges
@@ -1958,6 +1874,7 @@ fn parse_psd_document_with_plan(
                 let mut text_data = None;
                 let mut has_vector_mask = false;
                 let mut vector_mask_paths = None;
+                let mut raw_vstk = None;
                 let mut is_adjustment_layer = None;
                 let mut adjustment = None;
                 let mut has_unsupported_adjustment = false;
@@ -2035,7 +1952,16 @@ fn parse_psd_document_with_plan(
                                 }
                             }
                         }
+                        b"lspf" if block.len() >= 4 => {
+                            // Pixel, position or full protection. Alpha-only protection still permits moving the layer.
+                            locked = u32::from_be_bytes(block[..4].try_into().unwrap())
+                                & 0x8000_000e
+                                != 0;
+                        }
                         b"lsct" | b"lsdk" => {
+                            if block.len() >= 12 && &block[4..8] == b"8BIM" {
+                                blend_key = String::from_utf8_lossy(&block[8..12]).into_owned();
+                            }
                             if block.len() >= 4 {
                                 let div_type =
                                     u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
@@ -2047,49 +1973,23 @@ fn parse_psd_document_with_plan(
                                 };
                             }
                         }
-                        b"TySh" => {
-                            text_data = parse_tysh_block(block).or_else(|| {
-                                Some(PsdTextLayerData {
-                                    text: name.clone(),
-                                    font_family: "Arial".to_owned(),
-                                    font_size: 24.0,
-                                    color: [255, 255, 255, 255],
-                                    transform: [1.0, 0.0, 0.0, 1.0, left as f64, top as f64],
-                                })
-                            });
-                        }
+                        b"TySh" => text_data = text::parse_tysh_block(block),
                         b"lmfx" => raw_lmfx = Some(block),
                         b"lfx2" => raw_lfx2 = Some(block),
                         b"lrFX" => raw_lrfx = Some(block),
-                        b"SoCo" => {
-                            if block.len() >= 4
-                                && u32::from_be_bytes([block[0], block[1], block[2], block[3]])
-                                    == 16
-                            {
-                                let mut dpos = 4usize;
-                                if let Some(desc) = parse_descriptor_body(block, &mut dpos, 0)
-                                    && let Some(clr) = desc.object("Clr ")
-                                {
-                                    let rgb = descriptor_color_to_rgb24(clr, 0x00_0000);
-                                    solid_fill_color = Some([
-                                        ((rgb >> 16) & 0xff) as u8,
-                                        ((rgb >> 8) & 0xff) as u8,
-                                        (rgb & 0xff) as u8,
-                                        255,
-                                    ]);
-                                }
-                            }
-                        }
-                        b"GdFl" => {
-                            if let Some(gdfl) = parse_gdfl_block(block) {
-                                gradient_fill = Some(gdfl);
-                            }
-                        }
+                        b"SoCo" | b"GdFl" | b"vscg" => vector::parse_fill(
+                            &key_bytes,
+                            block,
+                            &mut solid_fill_color,
+                            &mut gradient_fill,
+                        ),
+                        b"vstk" => raw_vstk = Some(block),
                         b"vmsk" | b"vsms" => {
                             has_vector_mask = true;
-                            if let Some(vp) = parse_vmsk_block(block, width, height) {
-                                vector_mask_paths = Some(vp);
-                            }
+                            let has_cache =
+                                channels_meta.iter().any(|&(id, len)| id == 0 && len > 2);
+                            vector_mask_paths =
+                                vector::parse_shape_mask(block, width, height, has_cache);
                         }
                         b"SoLd" | b"PlLd" => {
                             is_smart_object = true;
@@ -2123,12 +2023,18 @@ fn parse_psd_document_with_plan(
                     }
                 }
 
+                let vector_stroke = raw_vstk
+                    .filter(|_| vector_mask_paths.is_some())
+                    .map(|block| {
+                        vector::parse_stroke(block, &mut solid_fill_color, &mut gradient_fill)
+                    })
+                    .unwrap_or_default();
                 let parsed_effects = if let Some(desc) =
                     raw_lmfx.and_then(parse_versioned_effects_descriptor)
                 {
-                    convert_lfx2_descriptor(&desc, doc_global_angle)
+                    convert_effects(desc)
                 } else if let Some(desc) = raw_lfx2.and_then(parse_versioned_effects_descriptor) {
-                    convert_lfx2_descriptor(&desc, doc_global_angle)
+                    convert_effects(desc)
                 } else if let Some(legacy) =
                     raw_lrfx.and_then(|b| parse_legacy_lrfx_block(b, doc_global_angle))
                 {
@@ -2144,7 +2050,6 @@ fn parse_psd_document_with_plan(
                 } else {
                     PsdParsedLayerEffects::default()
                 };
-                has_visible_effects |= visible && parsed_effects.has_unreconstructable_effect;
 
                 pos = extra_end;
                 layers.push(PsdLayerRecord {
@@ -2161,6 +2066,9 @@ fn parse_psd_document_with_plan(
                     text_data,
                     has_vector_mask,
                     has_layer_mask,
+                    locked,
+                    mask_info,
+                    channel_start: 0,
                     is_adjustment_layer,
                     is_smart_object,
                     filters: parsed_effects.filters,
@@ -2170,6 +2078,7 @@ fn parse_psd_document_with_plan(
                     solid_fill_color,
                     gradient_fill,
                     vector_mask_paths,
+                    vector_stroke,
                     adjustment,
                     has_unsupported_adjustment,
                     channels_meta,
@@ -2177,59 +2086,48 @@ fn parse_psd_document_with_plan(
                 });
             }
 
-            // Channel Image Data for each layer. Retained RGBA plus all
-            // temporary channel planes for the current layer must fit the
-            // aggregate decode budget; metadata and stream position are kept
-            // even when pixels are represented by an explicit placeholder.
-            if decode_plan == PsdDecodePlan::Automatic && has_composite {
-                let mut retained = 0usize;
-                let loses_visible_artwork = layers
-                    .iter()
-                    .filter(|layer| layer.section_divider == PsdSectionDivider::Normal)
-                    .any(|layer| {
-                        let pixels =
-                            portable_pixel_count(layer.width() as usize, layer.height() as usize);
-                        let over_budget = pixels.is_some_and(|n| {
-                            retained.saturating_add(n.saturating_mul(8)) > MAX_PSD_DECODE_BYTES
-                        });
-                        if !over_budget && let Some(n) = pixels {
-                            retained = retained.saturating_add(n.saturating_mul(4));
-                        }
-                        let unreconstructed_vector_mask = layer.has_vector_mask
-                            && (layer.vector_mask_paths.is_none()
-                                || (layer.solid_fill_color.is_none()
-                                    && layer.gradient_fill.is_none()));
-                        let unreconstructed_clipping = layer.clipping && layer.adjustment.is_none();
-                        layer.visible
-                            && (layer.has_unsupported_adjustment
-                                || unreconstructed_vector_mask
-                                || layer.has_layer_mask
-                                || unreconstructed_clipping
-                                || !map_psd_blend_mode(&layer.blend_key).1
-                                || over_budget
-                                || (pixels.is_none()
-                                    && layer.width() > 0
-                                    && layer.height() > 0
-                                    && layer.solid_fill_color.is_none()
-                                    && layer.gradient_fill.is_none()
-                                    && layer.adjustment.is_none()))
-                    });
-                if (has_visible_effects || loses_visible_artwork)
-                    && let Some(merged) = decode_merged(
-                        &header,
-                        &bytes[layer_mask_end..],
-                        merged_transparency,
-                        merged_transparency,
-                        0,
-                        &mut decode_report,
-                    )
-                {
-                    decode_report.used_merged_appearance = true;
-                    return Ok((header, layers, Some(merged), decode_report));
-                }
+            // The public parser returns RGBA planes. Import instead records the channel
+            // offsets and decodes each layer just before encoding its project resource.
+            // A mask, blend mode or effect must never collapse the rest of the timeline.
+            if decode_plan == PsdDecodePlan::Automatic
+                && has_composite
+                && !layers.is_empty()
+                && !layers.iter().any(|l| {
+                    l.section_divider == PsdSectionDivider::Normal
+                        && (l.text_data.is_some()
+                            || l.solid_fill_color.is_some()
+                            || l.gradient_fill.is_some()
+                            || (depth == 8
+                                && matches!(color_mode, 1 | 3)
+                                && l.width() != 0
+                                && l.height() != 0
+                                && l.channels_meta.iter().any(|&(id, len)| id == 0 && len > 2)))
+                })
+                && let Some(merged) = decode_merged(
+                    &header,
+                    &bytes[layer_mask_end..],
+                    merged_transparency,
+                    merged_transparency,
+                    0,
+                    &mut decode_report,
+                )
+            {
+                decode_report.used_merged_appearance = true;
+                return Ok((header, layers, Some(merged), decode_report));
             }
-            let decode_layer_pixels = decode_plan != PsdDecodePlan::CompositeOnly;
-            for (layer_index, layer) in layers.iter_mut().enumerate() {
+            for layer in &mut layers {
+                layer.channel_start = pos;
+                if decode_plan != PsdDecodePlan::All {
+                    for &(_, len) in &layer.channels_meta {
+                        pos = checked_section_end(
+                            pos,
+                            len,
+                            layer_info_end,
+                            "layer channel image data",
+                        )?;
+                    }
+                    continue;
+                }
                 let lw = layer.width() as usize;
                 let lh = layer.height() as usize;
                 let pixel_count = portable_pixel_count(lw, lh);
@@ -2246,17 +2144,8 @@ fn parse_psd_document_with_plan(
                     .and_then(|bytes| retained_decoded_bytes.checked_add(bytes));
                 let within_budget =
                     transient_bytes.is_some_and(|total| total <= MAX_PSD_DECODE_BYTES);
-                let should_decode = decode_layer_pixels
-                    && pixel_count.is_some()
-                    && !relevant_channels.is_empty()
-                    && within_budget;
-                if decode_layer_pixels
-                    && pixel_count.is_some()
-                    && !relevant_channels.is_empty()
-                    && !within_budget
-                {
-                    decode_report.budget_skipped_layers.insert(layer_index);
-                }
+                let should_decode =
+                    pixel_count.is_some() && !relevant_channels.is_empty() && within_budget;
                 let mut decoded_channels = BTreeMap::new();
                 for &(ch_id, ch_len) in &layer.channels_meta {
                     let end = checked_section_end(
@@ -2305,65 +2194,18 @@ fn parse_psd_document_with_plan(
     Ok((header, layers, composite_rgba, decode_report))
 }
 
-fn outline_paths_for_text(text: &str, font_size: f64, color: Color) -> ElementKind {
-    let char_w = (font_size * 0.55).max(4.0);
-    let char_h = (font_size * 0.8).max(6.0);
-    let mut commands = Vec::new();
-    let mut cursor_x = 0.0;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            cursor_x += char_w * 0.6;
-            continue;
-        }
-        commands.push(PathCommand::MoveTo {
-            x: cursor_x,
-            y: 0.0,
-        });
-        commands.push(PathCommand::LineTo {
-            x: cursor_x + char_w * 0.82,
-            y: 0.0,
-        });
-        commands.push(PathCommand::LineTo {
-            x: cursor_x + char_w * 0.82,
-            y: char_h,
-        });
-        commands.push(PathCommand::LineTo {
-            x: cursor_x,
-            y: char_h,
-        });
-        commands.push(PathCommand::Close);
-        cursor_x += char_w;
-    }
-    if commands.is_empty() {
-        commands.push(PathCommand::MoveTo { x: 0.0, y: 0.0 });
-        commands.push(PathCommand::LineTo { x: char_w, y: 0.0 });
-        commands.push(PathCommand::LineTo {
-            x: char_w,
-            y: char_h,
-        });
-        commands.push(PathCommand::Close);
-    }
-    ElementKind::Path {
-        commands,
-        fill_rule: FillRule::NonZero,
-        fill: color,
-        stroke: [0, 0, 0, 0],
-        stroke_width: 0.0,
-    }
-}
-
 /// Import a `.psd` / `.psb` binary into an existing [`Project`] with explicit [`PsdImportOptions`].
 ///
 /// Emits location-aware [`crate::Diagnostic`] entries in [`ImportReport`]:
 /// - `psd-unsupported-blend-mode`
 /// - `psd-layer-effect-approximated`
 /// - `psd-adjustment-layer-approximated`
-/// - `psd-vector-mask-approximated`
+/// - `psd-vector-mask-approximated` / `psd-vector-stroke-approximated`
 /// - `psd-smart-object-rasterized`
 /// - `psd-text-outlines-approximated`
 /// - `psd-composite-bitmap-too-large` / `psd-layer-bitmap-too-large`
 /// - `psd-composite-pixels-unavailable` / `psd-layer-pixels-unavailable`
-/// - `psd-composite-decode-budget-exceeded` / `psd-layer-decode-budget-exceeded`
+/// - `psd-composite-decode-budget-exceeded` / `psd-layers-resampled`
 pub fn import_psd_into_project(
     project: &mut Project,
     bytes: &[u8],
@@ -2416,7 +2258,7 @@ fn import_psd_into_project_inner(
     let mapping = if options.layer_mapping == PsdLayerMapping::Automatic {
         if decode_report.used_merged_appearance {
             report.warning("psd-merged-appearance", source_name, format!(
-                "Used the saved Photoshop composite for the {} layer records because masks, effects, adjustments, blend modes or layer pixel limits prevent a faithful editable reconstruction.", psd_layers.len()
+                "Used the saved Photoshop composite because none of the {} layer records provided usable artwork.", psd_layers.len()
             ));
             PsdLayerMapping::FlattenComposite
         } else {
@@ -2551,6 +2393,19 @@ fn import_psd_into_project_inner(
             false
         };
 
+    let visible = raster::effective_visibility(&psd_layers, &parent_folder_of);
+    let mut raster_plan = raster::Plan::new(
+        bytes,
+        &header,
+        &psd_layers,
+        &visible,
+        options,
+        project,
+        &mut report,
+    )?;
+    if options.resize_stage_to_canvas {
+        project.background[3] = 0;
+    }
     let mut consumed_adjustment_layers: BTreeSet<usize> = BTreeSet::new();
     let mut unclipped_folder_adjustments: BTreeMap<usize, FilterSpec> = BTreeMap::new();
     {
@@ -2560,30 +2415,40 @@ fn import_psd_into_project_inner(
                 current_adj_base = None;
                 continue;
             }
-            if !options.import_hidden_layers && !psd_layers[i].visible {
+            if !options.import_hidden_layers && !visible[i] {
                 if !psd_layers[i].clipping && psd_layers[i].adjustment.is_none() {
                     current_adj_base = None;
                 }
                 continue;
             }
             if let Some(adj_op) = psd_layers[i].adjustment.clone() {
-                let adj_vis = psd_layers[i].visible;
+                let adj_vis = visible[i];
+                let masked = psd_layers[i].has_layer_mask;
+                if masked {
+                    report.warning("psd-masked-adjustment",format!("{source_name}::{}",psd_layers[i].name),
+                        "Masked color correction is baked into the affected raster layers when visible.");
+                }
                 let w = (f64::from(psd_layers[i].opacity) / 255.0).clamp(0.0, 1.0);
                 if psd_layers[i].clipping {
                     if let Some(base_idx) = current_adj_base {
-                        if let Some(mut spec) = adj_op.filter_spec(w)
+                        if !masked
+                            && let Some(mut spec) = adj_op.filter_spec(w)
                             && psd_layers[base_idx].filters.len() < MAX_OBJECT_FILTERS
                         {
                             spec.set_enabled(adj_vis);
                             psd_layers[base_idx].filters.push(spec);
                         } else if adj_vis && w > 0.0 {
-                            adj_op.apply_to_layer(&mut psd_layers[base_idx], w);
+                            raster_plan.adjust(base_idx, i);
+                            if !masked {
+                                adj_op.apply_to_layer(&mut psd_layers[base_idx], w);
+                            }
                         }
                     }
                     consumed_adjustment_layers.insert(i);
                 } else {
                     current_adj_base = None;
-                    if let Some(mut spec) = adj_op.filter_spec(w)
+                    if !masked
+                        && let Some(mut spec) = adj_op.filter_spec(w)
                         && matches!(
                             mapping,
                             PsdLayerMapping::TimelineLayers | PsdLayerMapping::MovieClipSymbols
@@ -2606,13 +2471,17 @@ fn import_psd_into_project_inner(
                                 {
                                     continue;
                                 }
-                                if mapping == PsdLayerMapping::Keyframes
+                                if !masked
+                                    && mapping == PsdLayerMapping::Keyframes
                                     && let Some(spec) = adj_op.filter_spec(w)
                                     && layer_k.filters.len() < MAX_OBJECT_FILTERS
                                 {
                                     layer_k.filters.push(spec);
                                 } else {
-                                    adj_op.apply_to_layer(layer_k, w);
+                                    raster_plan.adjust(k, i);
+                                    if !masked {
+                                        adj_op.apply_to_layer(layer_k, w);
+                                    }
                                 }
                             }
                         }
@@ -2621,7 +2490,7 @@ fn import_psd_into_project_inner(
                 }
             } else if psd_layers[i].has_unsupported_adjustment {
                 let has_own_visuals = psd_layers[i].text_data.is_some()
-                    || psd_layers[i].rgba_pixels.is_some()
+                    || raster_plan.has_pixels(i)
                     || psd_layers[i].solid_fill_color.is_some()
                     || psd_layers[i].gradient_fill.is_some();
                 if !has_own_visuals {
@@ -2650,7 +2519,7 @@ fn import_psd_into_project_inner(
                 current_base = None;
                 continue;
             }
-            if !options.import_hidden_layers && !rec.visible {
+            if !options.import_hidden_layers && !visible[i] {
                 continue;
             }
             if consumed_adjustment_layers.contains(&i)
@@ -2670,13 +2539,17 @@ fn import_psd_into_project_inner(
         }
     }
 
+    let clipping_ids: BTreeMap<_, _> = is_clipping_base
+        .iter()
+        .map(|&i| (i, new_id("layer")))
+        .collect();
     let mut built_layers = Vec::new();
     let mut keyframe_mode_frames: Vec<(String, Element, Vec<ElementVectorEffects>)> = Vec::new();
     let mut folder_stack: Vec<String> = Vec::new();
     let mut adj_wrapper_stack: Vec<(usize, String)> = Vec::new();
 
     // Walk top-to-bottom (reverse of PSD bottom-to-top array)
-    for (i, rec) in psd_layers.iter_mut().enumerate().rev() {
+    for (i, rec) in psd_layers.iter().enumerate().rev() {
         let loc = format!("{source_name}::{}", rec.name);
 
         if rec.section_divider == PsdSectionDivider::BoundingSectionEnd {
@@ -2691,7 +2564,13 @@ fn import_psd_into_project_inner(
             continue;
         }
 
-        if !options.import_hidden_layers && !rec.visible {
+        if !options.import_hidden_layers && !visible[i] {
+            if matches!(
+                rec.section_divider,
+                PsdSectionDivider::OpenFolder | PsdSectionDivider::ClosedFolder
+            ) {
+                folder_stack.push(layer_ids[i].clone());
+            }
             continue;
         }
 
@@ -2820,7 +2699,7 @@ fn import_psd_into_project_inner(
                     id: folder_id.clone(),
                     name: rec.name.clone(),
                     visible: rec.visible,
-                    locked: false,
+                    locked: rec.locked,
                     keyframes: vec![Keyframe {
                         frame: 0,
                         elements: Vec::new(),
@@ -2842,6 +2721,30 @@ fn import_psd_into_project_inner(
             continue;
         }
 
+        if (rec.width() == 0 || rec.height() == 0)
+            && rec.text_data.is_none()
+            && rec.solid_fill_color.is_none()
+            && rec.gradient_fill.is_none()
+            && rec.is_adjustment_layer.is_none()
+        {
+            if mapping != PsdLayerMapping::Keyframes {
+                built_layers.push(Layer {
+                    id: layer_ids[i].clone(),
+                    name: rec.name.clone(),
+                    visible: rec.visible,
+                    locked: rec.locked,
+                    keyframes: vec![Keyframe::default()],
+                    properties: LayerProperties {
+                        parent: active_parent_id,
+                        ..Default::default()
+                    },
+                });
+                report.statistics.layers += 1;
+                report.statistics.keyframes += 1;
+            }
+            continue;
+        }
+        let mut layer_rgba = raster_plan.decode(i, &psd_layers, &parent_folder_of);
         // Emit fidelity diagnostics for special PSD layer features
         if rec.has_unsupported_adjustment
             && let Some(adj_kind) = &rec.is_adjustment_layer
@@ -2854,9 +2757,12 @@ fn import_psd_into_project_inner(
                 ),
             );
         }
+        if let Some(message) = rec.vector_stroke.approximation {
+            report.warning("psd-vector-stroke-approximated", loc.clone(), message);
+        }
         let vector_mask_reconstructed = rec.vector_mask_paths.is_some()
             && (rec.solid_fill_color.is_some() || rec.gradient_fill.is_some())
-            && rec.rgba_pixels.is_none();
+            && (layer_rgba.is_none() || rec.has_editable_vector_shape());
         if rec.has_vector_mask && !vector_mask_reconstructed {
             report.warning(
                 "psd-vector-mask-approximated",
@@ -2872,7 +2778,21 @@ fn import_psd_into_project_inner(
             );
         }
 
-        let (mapped_blend, exact_blend) = if options.preserve_blend_modes {
+        let (mapped_blend, exact_blend) = if options.preserve_blend_modes
+            && rec.blend_key == "colr"
+            && let Some(data) = layer_rgba.as_mut()
+        {
+            // Overlay's neutral point is 50% grey. Center the source chroma there
+            // to approximate Color without painting over the backdrop's detail.
+            for [r, g, b, _] in data.as_chunks_mut::<4>().0 {
+                let luma =
+                    (77 * i32::from(*r) + 150 * i32::from(*g) + 29 * i32::from(*b) + 128) / 256;
+                for ch in [r, g, b] {
+                    *ch = (128 + i32::from(*ch) - luma).clamp(0, 255) as u8;
+                }
+            }
+            (BlendMode::Overlay, false)
+        } else if options.preserve_blend_modes {
             map_psd_blend_mode(&rec.blend_key)
         } else {
             (BlendMode::Normal, true)
@@ -2889,55 +2809,51 @@ fn import_psd_into_project_inner(
             );
         }
 
-        let alpha = (rec.opacity as f64 / 255.0).clamp(0.0, 1.0);
+        let mut alpha = f64::from(rec.opacity) / 255.;
+        let mut parent = parent_folder_of[i];
+        while let Some(k) = parent {
+            alpha *= f64::from(psd_layers[k].opacity) / 255.;
+            parent = parent_folder_of[k];
+        }
         let mut element_vector_effects: Vec<ElementVectorEffects> = Vec::new();
 
         // Build the visual Element for this layer
         let element = if let Some(text_info) = &rec.text_data
             && options.text_handling != PsdTextHandling::RasterizeLayer
+            && (!rec.has_layer_mask || layer_rgba.is_none())
         {
-            let tx = if text_info.transform[4] != 0.0 {
-                text_info.transform[4]
-            } else {
-                rec.left as f64
-            };
-            let ty = if text_info.transform[5] != 0.0 {
-                text_info.transform[5]
-            } else {
-                rec.top as f64
-            };
-            let kind = match options.text_handling {
-                PsdTextHandling::EditableText => ElementKind::Text {
-                    text: text_info.text.clone(),
-                    font_family: text_info.font_family.clone(),
-                    font_size: text_info.font_size,
-                    color: text_info.color,
-                },
-                PsdTextHandling::VectorOutlines => {
-                    report.warning(
-                        "psd-text-outlines-approximated",
-                        loc.clone(),
-                        "PSD TySh text layer was converted to editable vector outline paths.",
-                    );
-                    outline_paths_for_text(&text_info.text, text_info.font_size, text_info.color)
+            let (kind, transform) = if options.text_handling == PsdTextHandling::VectorOutlines {
+                let outlines = text_info.outlines(project);
+                report.warning(
+                    "psd-text-outlines-approximated",
+                    loc.clone(),
+                    if outlines.is_some() {
+                        "PSD type was outlined using available glyphs. Spacing may differ."
+                    } else {
+                        "A matching font or single outline style was unavailable. Kept editable text."
+                    },
+                );
+                if let Some(kind) = outlines {
+                    let mut transform =
+                        Transform::from_matrix(text_info.transform).unwrap_or_default();
+                    transform.alpha = alpha;
+                    (kind, transform)
+                } else {
+                    text_info.editable(rec, alpha)
                 }
-                PsdTextHandling::RasterizeLayer => unreachable!(),
+            } else {
+                text_info.editable(rec, alpha)
             };
             Element {
                 id: new_id("element"),
                 name: rec.name.clone(),
-                transform: Transform {
-                    x: tx,
-                    y: ty,
-                    alpha,
-                    ..Transform::default()
-                },
+                transform,
                 blend_mode: mapped_blend,
                 kind,
                 ..Element::default()
             }
         } else if let Some(gdfl) = &rec.gradient_fill
-            && rec.rgba_pixels.is_none()
+            && (layer_rgba.is_none() || rec.has_editable_vector_shape())
         {
             let el_id = new_id("element");
             if let Some((cmds, rule)) = rec.vector_mask_paths.clone() {
@@ -2975,10 +2891,10 @@ fn import_psd_into_project_inner(
                         commands: cmds,
                         fill_rule: rule,
                         fill: fallback,
-                        stroke: [0; 4],
+                        stroke: rec.vector_stroke.color,
                         fill_gradient,
                         stroke_gradient: None,
-                        stroke_width: 0.0,
+                        stroke_width: rec.vector_stroke.width,
                     },
                     ..Element::default()
                 }
@@ -3030,7 +2946,7 @@ fn import_psd_into_project_inner(
                 }
             }
         } else if let Some(fill_col) = rec.solid_fill_color
-            && rec.rgba_pixels.is_none()
+            && (layer_rgba.is_none() || rec.has_editable_vector_shape())
         {
             if let Some((cmds, rule)) = rec.vector_mask_paths.clone() {
                 Element {
@@ -3047,8 +2963,8 @@ fn import_psd_into_project_inner(
                         commands: cmds,
                         fill_rule: rule,
                         fill: fill_col,
-                        stroke: [0; 4],
-                        stroke_width: 0.0,
+                        stroke: rec.vector_stroke.color,
+                        stroke_width: rec.vector_stroke.width,
                     },
                     ..Element::default()
                 }
@@ -3083,90 +2999,22 @@ fn import_psd_into_project_inner(
                     ..Element::default()
                 }
             }
-        } else if portable_pixel_count(rec.width() as usize, rec.height() as usize).is_some() {
-            let lw = rec.width().max(1);
-            let lh = rec.height().max(1);
-            if let Some(rgba) = rec.rgba_pixels.take() {
-                let png = encode_rgba_png(lw, lh, rgba)?;
-                let res_id = new_id("resource");
-                let safe_stem: String = rec
-                    .name
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let res_path = format!("psd/{}_{}.png", safe_stem, res_id);
-                let unit = ResourceUnit::from_bytes(res_id.clone(), res_path, "image/png", &png)
-                    .map_err(|e| ImportError::Container(e.to_string()))?;
-                project.resources.push(unit);
-
-                Element {
-                    id: new_id("element"),
-                    name: rec.name.clone(),
-                    transform: Transform {
-                        x: rec.left as f64,
-                        y: rec.top as f64,
-                        alpha,
-                        ..Transform::default()
-                    },
-                    blend_mode: mapped_blend,
-                    kind: ElementKind::Bitmap {
-                        resource_id: res_id,
-                        width: lw,
-                        height: lh,
-                        smoothing: true,
-                    },
-                    ..Element::default()
-                }
-            } else {
-                if decode_report.budget_skipped_layers.contains(&i) {
-                    report.warning(
-                            "psd-layer-decode-budget-exceeded",
-                            loc.clone(),
-                            format!(
-                                "PSD layer pixels exceeded the {} MiB aggregate decode budget; retained the layer with an explicit vector placeholder.",
-                                MAX_PSD_DECODE_BYTES / (1024 * 1024)
-                            ),
-                        );
-                } else {
-                    report.warning(
-                            "psd-layer-pixels-unavailable",
-                            loc.clone(),
-                            "PSD layer pixels were missing or unreadable; inserted an explicit vector placeholder.",
-                        );
-                }
-                Element {
-                    id: new_id("element"),
-                    name: format!("{} placeholder", rec.name),
-                    transform: Transform {
-                        x: rec.left as f64,
-                        y: rec.top as f64,
-                        alpha,
-                        ..Transform::default()
-                    },
-                    blend_mode: mapped_blend,
-                    kind: ElementKind::Rectangle {
-                        width: f64::from(lw),
-                        height: f64::from(lh),
-                        fill: [180, 180, 180, 255],
-                        stroke: [255, 255, 255, 255],
-                        stroke_width: 1.0,
-                    },
-                    ..Element::default()
-                }
-            }
+        } else if let Some(rgba) = layer_rgba {
+            let mut element = raster_plan.place(i, rec, rgba, project, &mut report)?;
+            element.transform.alpha = alpha;
+            element.blend_mode = mapped_blend;
+            element
         } else {
-            report.warning(
-                "psd-layer-bitmap-too-large",
-                loc.clone(),
-                format!(
-                    "PSD layer '{}' is {}x{}, exceeding the portable {}x{} bitmap limit; inserted an explicit placeholder instead of allocating an unsafe image.",
-                    rec.name,
-                    rec.width(),
-                    rec.height(),
-                    MAX_BITMAP_DIMENSION,
-                    MAX_BITMAP_DIMENSION
-                ),
-            );
+            let code =
+                if portable_pixel_count(rec.width() as usize, rec.height() as usize).is_some() {
+                    "psd-layer-pixels-unavailable"
+                } else {
+                    "psd-layer-bitmap-too-large"
+                };
+            report.warning(code, loc.clone(), format!(
+                "PSD layer '{}' ({}x{}) is unreadable or exceeds the safe decode dimensions. Inserted a placeholder.",
+                rec.name,rec.width(),rec.height()
+            ));
             Element {
                 id: new_id("element"),
                 name: format!("{} placeholder", rec.name),
@@ -3174,22 +3022,26 @@ fn import_psd_into_project_inner(
                     x: rec.left as f64,
                     y: rec.top as f64,
                     alpha,
-                    ..Transform::default()
+                    ..Default::default()
                 },
                 blend_mode: mapped_blend,
                 kind: ElementKind::Rectangle {
-                    width: (rec.width().max(1) as f64).min(1e9),
-                    height: (rec.height().max(1) as f64).min(1e9),
+                    width: f64::from(rec.width().max(1)).min(1e9),
+                    height: f64::from(rec.height().max(1)).min(1e9),
                     fill: [180, 180, 180, 255],
-                    stroke: [255, 255, 255, 255],
-                    stroke_width: 1.0,
+                    stroke: [255; 4],
+                    stroke_width: 1.,
                 },
-                ..Element::default()
+                ..Default::default()
             }
         };
 
         let mut element = element;
-        let layer_filters = rec.filters.clone();
+        let layer_filters = if matches!(element.kind, ElementKind::Bitmap { .. }) {
+            std::mem::take(&mut element.filters)
+        } else {
+            rec.filters.clone()
+        };
         let layer_tint = rec.color_overlay_tint;
 
         report.statistics.elements += 1;
@@ -3277,18 +3129,47 @@ fn import_psd_into_project_inner(
                     ..LayerProperties::default()
                 };
                 if is_mask_base {
-                    props.role = LayerRole::Mask;
-                    props.mask_mode = MaskMode::Alpha;
+                    // Photoshop paints the base as well as clipping to its alpha.
+                    // NeoFlash mask layers never paint, so share the base's resource
+                    // with an independent, locked mask instead of hiding the base.
+                    let mut mask = placed_element.clone();
+                    mask.id = new_id("element");
+                    mask.blend_mode = BlendMode::Normal;
+                    mask.filters.clear();
+                    let mut effects = outer_vector_effects.clone();
+                    for effect in &mut effects {
+                        effect.element_id = mask.id.clone();
+                    }
+                    built_layers.push(Layer {
+                        id: clipping_ids[&i].clone(),
+                        name: format!("{} · clipping mask", rec.name),
+                        visible: rec.visible,
+                        locked: true,
+                        keyframes: vec![Keyframe {
+                            elements: vec![mask],
+                            vector_effects: effects,
+                            ..Default::default()
+                        }],
+                        properties: LayerProperties {
+                            role: LayerRole::Mask,
+                            mask_mode: MaskMode::Alpha,
+                            parent: props.parent.clone(),
+                            ..Default::default()
+                        },
+                    });
+                    report.statistics.layers += 1;
+                    report.statistics.keyframes += 1;
+                    report.statistics.elements += 1;
                 } else if let Some(&base_idx) = clipping_base_for.get(&i) {
                     props.role = LayerRole::Normal;
-                    props.mask = Some(layer_ids[base_idx].clone());
+                    props.mask = Some(clipping_ids[&base_idx].clone());
                 }
 
                 built_layers.push(Layer {
                     id: layer_ids[i].clone(),
                     name: rec.name.clone(),
                     visible: rec.visible,
-                    locked: false,
+                    locked: rec.locked,
                     keyframes: vec![Keyframe {
                         frame: 0,
                         elements: vec![placed_element],

@@ -630,7 +630,9 @@ pub(super) fn build_project_from_figma_doc(
 
             let root_id = ctx.project.root.clone();
             if let Some(root_sym) = ctx.project.symbol_mut(&root_id) {
-                if user_pages.len() > 1 && !primary_page.name.trim().is_empty() {
+                if (user_pages.len() > 1 || !doc.path_budget_skipped.is_empty())
+                    && !primary_page.name.trim().is_empty()
+                {
                     root_sym.name = sanitize_symbol_name(&primary_page.name);
                 }
                 if !root_layers.is_empty() {
@@ -695,6 +697,13 @@ pub(super) fn build_project_from_figma_doc(
         }
     }
 
+    for location in doc.path_budget_skipped {
+        report.warning(
+            "figma-page-skipped",
+            location,
+            "Skipped this page because the selected pages exceed the vector command budget. Import this page separately or select fewer pages.",
+        );
+    }
     finalize_figma_project_format(&mut project);
     project.validate().map_err(|e| {
         ImportError::Blocked(format!("Imported Figma composition failed validation: {e}"))

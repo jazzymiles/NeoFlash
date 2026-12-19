@@ -92,6 +92,36 @@ fn pdf_reads_referenced_page_streams_in_order_and_restores_clip_after_q() {
 }
 
 #[test]
+fn eps_skips_encoded_data_and_stray_closers_without_losing_the_next_path() {
+    let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 20
+%%BeginProlog
+%%BeginResource: procset Example
+%%EndResource
+0 0 20 20 rectfill
+%%EndProlog
+%%BeginPageSetup
+%ADOBeginClientInjection: PageSetup End
+[/NamespacePush AI11_PDFMark5
+%ADOEndClientInjection: PageSetup End
+%%EndPageSetup
+) /DataSource <~abc)[]>>>
+0 0 20 20 rectfill
+~> ) 1 0 0 setrgbcolor 1 2 3 4 rectfill
+%%EOF
+0 0 20 20 rectfill";
+    let out = import_eps_clipboard(eps, "data.eps").unwrap();
+    out.project.validate().unwrap();
+    assert_eq!(out.report.statistics.elements, 1);
+    let extreme = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 20\n\
+        10 10 2 1e22 0 arc stroke 10 10 2 0 1e22 arcn stroke\n1 2 3 4 rectfill";
+    import_eps_clipboard(extreme, "angles.eps")
+        .unwrap()
+        .project
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn eps_imports_checked_preview_and_its_intrinsic_size() {
     use image::ImageEncoder;
     use std::io::Cursor;

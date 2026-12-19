@@ -964,6 +964,7 @@ impl<'a, 'b> FigmaBuildCtx<'a, 'b> {
                     alpha,
                     image_transform,
                     scaling_factor,
+                    ..
                 } => {
                     if let Some((res_id, iw, ih)) = self.lookup_image(image_ref, location) {
                         // Direct crisp `Bitmap` ONLY for non-rounded rectangular fills matching aspect ratio

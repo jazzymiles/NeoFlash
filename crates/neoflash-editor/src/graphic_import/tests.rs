@@ -310,20 +310,21 @@ fn professional_imports_via_finder_drop_and_menus_preserve_hierarchy_placement_u
             .iter()
             .any(|l| l.name == "RigFolder" && l.properties.role == LayerRole::Folder)
     );
-    assert!(
-        psd_sym
-            .timeline
-            .layers
-            .iter()
-            .any(|l| l.name == "MaskBase" && l.properties.role == LayerRole::Mask)
+    let layers = &psd_sym.timeline.layers;
+    let base = layers.iter().find(|l| l.name == "MaskBase").unwrap();
+    let clipped = layers.iter().find(|l| l.name == "ClippedMul").unwrap();
+    let mask = layers
+        .iter()
+        .find(|l| clipped.properties.mask.as_ref() == Some(&l.id))
+        .expect("Clipping must keep the original base visible and refer to a separate mask");
+    assert_eq!(base.properties.role, LayerRole::Normal);
+    assert_eq!(mask.properties.role, LayerRole::Mask);
+    assert_eq!(base.properties.parent, mask.properties.parent);
+    assert_eq!(
+        base.keyframes[0].elements[0].kind,
+        mask.keyframes[0].elements[0].kind
     );
-    assert!(
-        psd_sym
-            .timeline
-            .layers
-            .iter()
-            .any(|l| l.name == "ClippedMul" && l.properties.blend_mode == BlendMode::Multiply)
-    );
+    assert_eq!(clipped.properties.blend_mode, BlendMode::Multiply);
     let placed_psd = editor
         .symbol()
         .timeline

@@ -672,6 +672,22 @@ fn merge_swf_project_into(dst: &mut Project, src: Project) {
     }
 }
 
+// SWF decompilation uses src/, while catalog-only AS3 stubs use scripts/.
+// Both roots describe the same class namespace for import and linking.
+fn relative_source_path(path: &str) -> &str {
+    path.strip_prefix("src/")
+        .or_else(|| path.strip_prefix("scripts/"))
+        .unwrap_or(path)
+}
+
+fn source_definition(path: &str) -> String {
+    let relative = relative_source_path(path);
+    relative
+        .strip_suffix(".as")
+        .unwrap_or(relative)
+        .replace('/', ".")
+}
+
 fn wire_catalog_into_project(
     project: &mut Project,
     catalog: &SwcCatalog,
@@ -690,18 +706,11 @@ fn wire_catalog_into_project(
         .filter_map(|s| s.linkage_id.clone())
         .collect();
 
-    // Map existing decompiled source paths (e.g. "scripts/com/example/Foo.as") to class names.
-    let mut covered_defs = HashSet::new();
-    for unit in &project.sources {
-        let stripped = unit
-            .path
-            .strip_prefix("scripts/")
-            .unwrap_or(&unit.path)
-            .strip_suffix(".as")
-            .unwrap_or(&unit.path);
-        let dotted = stripped.replace('/', ".");
-        covered_defs.insert(dotted);
-    }
+    let mut covered_defs: HashSet<_> = project
+        .sources
+        .iter()
+        .map(|unit| source_definition(&unit.path))
+        .collect();
 
     // Ensure every catalog <script><def id="..."/></script> has a corresponding AS3 SourceUnit
     // and, if it extends DisplayObject/Sprite/MovieClip/SimpleButton or is a component, a library Symbol.
@@ -1222,15 +1231,12 @@ pub fn resolve_swc_dependencies(
         .iter()
         .filter_map(|s| s.class_name.clone())
         .collect();
-    for src in &project.sources {
-        let stripped = src
-            .path
-            .strip_prefix("scripts/")
-            .unwrap_or(&src.path)
-            .strip_suffix(".as")
-            .unwrap_or(&src.path);
-        project_defs.insert(stripped.replace('/', "."));
-    }
+    project_defs.extend(
+        project
+            .sources
+            .iter()
+            .map(|src| source_definition(&src.path)),
+    );
 
     for &lib_idx in &order {
         let lib = &libraries[lib_idx];
@@ -1465,20 +1471,25 @@ pub fn resolve_swc_dependencies(
             if project.sources.len() >= 1024 {
                 break;
             }
-            let stripped = src
-                .path
-                .strip_prefix("scripts/")
-                .unwrap_or(&src.path)
-                .strip_suffix(".as")
-                .unwrap_or(&src.path);
-            let def_name = stripped.replace('/', ".");
+            let def_name = source_definition(&src.path);
             if winning_provider
                 .get(&def_name)
                 .is_some_and(|&(winner_idx, _)| winner_idx != lib_idx)
             {
                 continue;
             }
-            project.sources.retain(|s| s.path != src.path);
+            let relative = relative_source_path(&src.path);
+            let same_unit = |s: &SourceUnit| {
+                s.path == src.path
+                    || (s.language == ScriptLanguage::ActionScript3
+                        && src.language == ScriptLanguage::ActionScript3
+                        && relative_source_path(&s.path) == relative)
+            };
+            // A generated catalog stub must never overwrite an existing implementation.
+            if src.id.starts_with("swc-source-") && project.sources.iter().any(same_unit) {
+                continue;
+            }
+            project.sources.retain(|s| !same_unit(s));
             let mut cloned = src.clone();
             let mut seq = project.sources.len() + 1;
             cloned.id = loop {

@@ -18,7 +18,9 @@ pub(crate) struct DecompiledObjectHandler {
 }
 
 pub(crate) fn script_language_for_swf(swf_version: u8) -> ScriptLanguage {
-    if swf_version <= 5 {
+    // Flash MX (SWF 6) uses case-insensitive AVM1. The timeline importer
+    // promotes v6 to AS2 only when it recovers AS2 class declarations.
+    if swf_version <= 6 {
         ScriptLanguage::ActionScript1
     } else {
         ScriptLanguage::ActionScript2
