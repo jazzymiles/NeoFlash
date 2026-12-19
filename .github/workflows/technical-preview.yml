@@ -2,6 +2,12 @@ name: Windows and Linux Technical Preview
 
 on:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Optional Git tag or commit to build (defaults to current branch ref)'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: neoflash-technical-preview
@@ -23,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
       - name: Fetch the pinned BtbN build repository
         run: |
@@ -38,15 +45,35 @@ jobs:
           env GITHUB_REPOSITORY=btbn/ffmpeg-builds ./generate.sh win64 gpl 9.0
           cp Dockerfile ../win64-gpl-9.0.Dockerfile
           cd ../..
-          python3 scripts/prepare-portable-media.py \
-            --cache target/portable-media-cache \
-            filter-download-stages \
-            --repository target/btbn-ffmpeg-builds \
-            --dockerfile target/linux64-gpl-9.0.Dockerfile \
-            --dockerfile target/win64-gpl-9.0.Dockerfile
-          cd target/btbn-ffmpeg-builds
-          env GITHUB_REPOSITORY=btbn/ffmpeg-builds ./download.sh
-          docker system prune --all --force
+          mkdir -p target/btbn-ffmpeg-builds/.cache/downloads target/seed-portable-src
+          seed_base="https://github.com/jazzymiles/NeoFlash/releases/download/v0.1.0-beta.2/NeoFlash-0.1.0-beta.2-portable-media-corresponding-source.tar.xz"
+          if curl -fL --retry 3 "$seed_base.part01" -o target/seed-portable-src/part01 \
+            && curl -fL --retry 3 "$seed_base.part02" -o target/seed-portable-src/part02 \
+            && printf '%s\n' \
+                 'bf81b7a290cbf43770feba0e8b6a6970f0471f36ca4df8b36b14efd4abe92d9e  target/seed-portable-src/part01' \
+                 '4e3db27a5d9885dfee5d4a03e0ac0bb291ae55b4484033982b13c33fcad4aa95  target/seed-portable-src/part02' \
+               | sha256sum -c -; then
+            cat target/seed-portable-src/part01 target/seed-portable-src/part02 > target/seed-portable-src/source.tar.xz
+            rm -f target/seed-portable-src/part01 target/seed-portable-src/part02
+            printf '%s\n' '30d5d4f37abbcce8f069e5b053f02e3a04c4ee0612d2a977d7975dbfbbf9898d  target/seed-portable-src/source.tar.xz' | sha256sum -c -
+            tar -xJf target/seed-portable-src/source.tar.xz \
+              -C target/btbn-ffmpeg-builds/.cache/downloads \
+              --strip-components=5 \
+              media-corresponding-source/components/btbn-static-dependencies/5031c6f1082414e53688d39e521849905071070d/sources
+            rm -rf target/seed-portable-src
+          else
+            rm -rf target/seed-portable-src
+            python3 scripts/prepare-portable-media.py \
+              --cache target/portable-media-cache \
+              filter-download-stages \
+              --repository target/btbn-ffmpeg-builds \
+              --dockerfile target/linux64-gpl-9.0.Dockerfile \
+              --dockerfile target/win64-gpl-9.0.Dockerfile
+            cd target/btbn-ffmpeg-builds
+            env GITHUB_REPOSITORY=btbn/ffmpeg-builds ./download.sh
+            docker system prune --all --force
+            cd ../..
+          fi
           df -h
       - name: Assemble corresponding source and component license evidence
         run: |
@@ -118,6 +145,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -243,6 +271,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
