@@ -96,8 +96,10 @@ impl Emitter<'_> {
                     } else {
                         "false".into()
                     }
+                } else if matches!(target.as_ref(), Expr::Name(_)) {
+                    "false".into()
                 } else {
-                    panic!("delete property")
+                    format!("(({}), false)", self.expression(target))
                 }
             }
             Expr::Literal(value) => value.clone(),

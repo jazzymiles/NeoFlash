@@ -221,7 +221,12 @@ impl<'a> Frontend<'a> {
                     | Expr::XmlWithAttr { .. }
             ) && !((self.with_depth > 0
                 || self.script.language == ScriptLanguage::ActionScript2)
-                && matches!(operand, Expr::Name(_)))
+                && matches!(
+                    operand,
+                    Expr::Name(ref name)
+                        if self.script.language == ScriptLanguage::ActionScript2
+                            || !matches!(name.as_str(), "this" | "super")
+                ))
             {
                 return Err(self.error("delete requires a property or indexed element; deleting lexical bindings is unsupported."));
             }

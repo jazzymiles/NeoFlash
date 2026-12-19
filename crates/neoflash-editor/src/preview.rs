@@ -2461,13 +2461,41 @@ pub(crate) fn register_shared_preview_repaint_context(ctx: &eframe::egui::Contex
     });
 }
 
+fn generate_preview_run_nonce_hex() -> String {
+    #[cfg(unix)]
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let mut bytes = [0u8; 16];
+        if urandom.read_exact(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(32);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            return out;
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64),
+    );
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
 /// Clear stale queued preview output items, allocate a fresh monotonic `run_id`, and record the
 /// active document session ID when `Test Movie` (`⌘Return`) or `Test Scene` (`⌘⌥Return`) starts
 /// (`T-356`, `T-379`).
 pub(crate) fn begin_shared_preview_output_session(document_session: Option<&str>) -> String {
     let run_id = format!(
-        "nf-run-{}",
-        NEXT_PREVIEW_RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        "nf-run-{}-{}",
+        NEXT_PREVIEW_RUN_COUNTER.fetch_add(1, Ordering::Relaxed),
+        generate_preview_run_nonce_hex()
     );
     let _ = with_shared_preview_state(|state| {
         state.doc_session = document_session.map(str::to_owned);
@@ -2595,14 +2623,92 @@ pub(crate) fn shutdown_shared_preview_server() {
     }
 }
 
+const MAX_CONCURRENT_PREVIEW_CONNECTIONS: usize = 64;
+
+struct ActivePreviewConnectionGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActivePreviewConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn is_allowed_preview_host(host: Option<&str>, local_port: u16) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let expected_v4 = format!("127.0.0.1:{local_port}");
+    let expected_local = format!("localhost:{local_port}");
+    let expected_v6 = format!("[::1]:{local_port}");
+    raw.eq_ignore_ascii_case(&expected_v4)
+        || raw.eq_ignore_ascii_case(&expected_local)
+        || raw.eq_ignore_ascii_case(&expected_v6)
+}
+
+fn is_allowed_preview_origin(origin: Option<&str>, local_port: u16) -> bool {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let expected_v4 = format!("http://127.0.0.1:{local_port}");
+    let expected_local = format!("http://localhost:{local_port}");
+    let expected_v6 = format!("http://[::1]:{local_port}");
+    raw.eq_ignore_ascii_case(&expected_v4)
+        || raw.eq_ignore_ascii_case(&expected_local)
+        || raw.eq_ignore_ascii_case(&expected_v6)
+}
+
+fn is_allowed_preview_sidecar_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "swf"
+            | "flv"
+            | "f4v"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "ogv"
+            | "mov"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "aac"
+            | "m4a"
+            | "flac"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "svg"
+            | "ico"
+            | "xml"
+            | "json"
+            | "txt"
+            | "css"
+            | "woff2"
+            | "woff"
+            | "ttf"
+            | "otf"
+    )
+}
+
 fn run_preview_accept_loop(
     listener: std::net::TcpListener,
     table: std::sync::Arc<std::sync::RwLock<PreviewMountTable>>,
     output_sink: std::sync::Arc<PreviewOutputSink>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
-        let Ok((stream, _peer)) = listener.accept() else {
+        let Ok((mut stream, _peer)) = listener.accept() else {
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -2611,11 +2717,19 @@ fn run_preview_accept_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
+        let prev = active_connections.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_PREVIEW_CONNECTIONS {
+            active_connections.fetch_sub(1, Ordering::Release);
+            let _ = write_preview_error(&mut stream, 503, "Service Unavailable", false, &[]);
+            continue;
+        }
+        let guard = ActivePreviewConnectionGuard(std::sync::Arc::clone(&active_connections));
         let req_table = std::sync::Arc::clone(&table);
         let req_sink = std::sync::Arc::clone(&output_sink);
         let _ = std::thread::Builder::new()
             .name("neoflash-preview-req".into())
             .spawn(move || {
+                let _guard = guard;
                 let _ = handle_preview_http_connection(stream, &req_table, &req_sink);
             });
     }
@@ -2792,6 +2906,7 @@ fn handle_preview_http_connection(
     let mut host = None;
     let mut content_length: Option<Result<usize, ()>> = None;
     let mut expect_continue = false;
+    let mut origin: Option<&str> = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -2805,6 +2920,8 @@ fn handle_preview_http_connection(
                 video_digest = Some(val);
             } else if name.eq_ignore_ascii_case("host") {
                 host = Some(val);
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(val);
             } else if name.eq_ignore_ascii_case("content-length") {
                 content_length = Some(val.parse::<usize>().map_err(|_| ()));
             } else if name.eq_ignore_ascii_case("expect")
@@ -2816,6 +2933,11 @@ fn handle_preview_http_connection(
     }
 
     let err_send_body = method != "HEAD";
+    let local_port = stream.local_addr()?.port();
+    if !is_allowed_preview_host(host, local_port) || !is_allowed_preview_origin(origin, local_port)
+    {
+        return write_preview_error(&mut stream, 403, "Forbidden", err_send_body, &[]);
+    }
     // Strip #fragment and ?query (e.g. cache-busting `?t=...`), then decode RFC 3986 path segments.
     let without_fragment = raw_target.split('#').next().unwrap_or(raw_target);
     let raw_path = without_fragment
@@ -2955,7 +3077,7 @@ fn handle_preview_http_connection(
                 forbidden = true;
                 break;
             }
-            if canon.is_file() {
+            if canon.is_file() && is_allowed_preview_sidecar_path(&canon) {
                 resolved_fallback = Some(canon);
                 break;
             }
@@ -3179,6 +3301,7 @@ Pragma: no-cache\r\n\
 Expires: 0\r\n\
 Accept-Ranges: bytes\r\n\
 X-Content-Type-Options: nosniff\r\n\
+Cross-Origin-Resource-Policy: same-origin\r\n\
 Connection: close\r\n",
     );
     for (k, v) in extra_headers {
@@ -4440,5 +4563,104 @@ mod timeline_video_preview_tests {
             vec!["[trace] ready", "[trace] ready"],
             "pressing Play again after stop() on a 1-frame movie must re-execute Frame 1"
         );
+    }
+
+    #[test]
+    fn t551_preview_server_blocks_dns_rebinding_foreign_origins_and_non_sidecar_parent_files() {
+        use std::io::{Read as _, Write as _};
+
+        fn raw_http_request(addr: std::net::SocketAddr, request: &str) -> (String, Vec<u8>) {
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect preview http");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP CRLF header boundary");
+            let headers = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let body = raw[split + 4..].to_vec();
+            (headers, body)
+        }
+
+        let nonce = generate_preview_run_nonce_hex();
+        let root = std::env::temp_dir().join(format!("neoflash-preview-t551-{nonce}"));
+        let sidecar = std::env::temp_dir().join(format!("neoflash-preview-t551-sidecar-{nonce}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&sidecar).unwrap();
+        let index_path = root.join("index.html");
+        std::fs::write(&index_path, b"<!doctype html><title>ok</title>").unwrap();
+        std::fs::write(sidecar.join("level1.swf"), b"FWS\x08OK").unwrap();
+        std::fs::write(sidecar.join("statement.pdf"), b"%PDF-1.7 SECRET").unwrap();
+        std::fs::write(sidecar.join("cookies.sqlite"), b"SQLite format 3").unwrap();
+        std::fs::write(sidecar.join("private.key"), b"PRIVATE KEY").unwrap();
+
+        let mut server = PreviewHttpServer::start().expect("start preview server");
+        let url = server
+            .mount_index_file_with_fallbacks(&index_path, std::slice::from_ref(&sidecar))
+            .expect("mount preview");
+        let after_scheme = url.strip_prefix("http://").unwrap();
+        let (host_port, rest) = after_scheme.split_once('/').unwrap();
+        let slug = rest.split('/').next().unwrap();
+        let addr: std::net::SocketAddr = host_port.parse().unwrap();
+
+        // 1. Allowed loopback Host + sidecar .swf works and sets CORP: same-origin.
+        let (ok_hdr, ok_body) = raw_http_request(
+            addr,
+            &format!("GET /{slug}/level1.swf HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+        );
+        assert!(ok_hdr.starts_with("HTTP/1.1 200 OK"), "{ok_hdr}");
+        assert!(
+            ok_hdr
+                .to_ascii_lowercase()
+                .contains("cross-origin-resource-policy: same-origin"),
+            "{ok_hdr}"
+        );
+        assert_eq!(ok_body, b"FWS\x08OK");
+
+        // 2. DNS-rebinding Host header, missing Host header, or foreign Origin POST is rejected with 403.
+        for bad_req in [
+            format!(
+                "GET /{slug}/index.html HTTP/1.1\r\nHost: evil.rebind.test:{}\r\n\r\n",
+                addr.port()
+            ),
+            format!("GET /{slug}/index.html HTTP/1.1\r\n\r\n"),
+            format!(
+                "POST /__neoflash/output HTTP/1.1\r\nHost: {host_port}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        ] {
+            let (hdr, _) = raw_http_request(addr, &bad_req);
+            assert!(
+                hdr.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for {bad_req:?}, got {hdr}"
+            );
+        }
+
+        // 3. Non-asset files in parent sidecar folder (PDF, SQLite, private key) return 404.
+        for blocked in ["statement.pdf", "cookies.sqlite", "private.key"] {
+            let (hdr, _) = raw_http_request(
+                addr,
+                &format!("GET /{slug}/{blocked} HTTP/1.1\r\nHost: {host_port}\r\n\r\n"),
+            );
+            assert!(
+                hdr.starts_with("HTTP/1.1 404 Not Found"),
+                "non-sidecar file {blocked} must never be served: {hdr}"
+            );
+        }
+
+        // 4. Preview run token includes 128-bit unpredictable suffix.
+        let run_id = begin_shared_preview_output_session(Some("doc-1"));
+        assert!(
+            run_id.starts_with("nf-run-") && run_id.len() >= 40,
+            "expected cryptographic run token, got {run_id}"
+        );
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&sidecar);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

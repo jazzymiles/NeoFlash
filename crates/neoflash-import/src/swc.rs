@@ -1009,34 +1009,73 @@ pub fn import_swc_bytes(name: &str, bytes: &[u8]) -> Result<SwcLibrary, ImportEr
             .map_err(|e| ImportError::Container(e.to_string()))?;
         let entry_name = entry.name().to_owned();
         source::safe_name(&entry_name)?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            return Err(ImportError::Container(format!(
+                "SWC ZIP symlink entry is not allowed: {entry_name}"
+            )));
+        }
         if !names.insert(entry_name.clone()) {
             return Err(ImportError::Container(format!(
                 "duplicate SWC ZIP entry: {entry_name}"
             )));
         }
-        total = total
-            .checked_add(entry.size())
-            .ok_or_else(|| ImportError::Container("SWC ZIP size overflow".into()))?;
-        if entry.size() > 8 * 1024 * 1024 || total > 64 * 1024 * 1024 {
+        const MAX_SWC_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_SWC_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+        if entry.size() > MAX_SWC_ENTRY_BYTES {
             return Err(ImportError::Container(
                 "SWC ZIP exceeds 8 MiB per entry or 64 MiB total uncompressed limit".into(),
             ));
         }
         if !entry.is_dir() {
-            if entry_name.ends_with(".xml") {
+            let actual_bytes = if entry_name.ends_with(".xml") {
                 let mut content = String::new();
                 entry
                     .by_ref()
-                    .take(8 * 1024 * 1024 + 1)
+                    .take(MAX_SWC_ENTRY_BYTES + 1)
                     .read_to_string(&mut content)?;
+                let len = content.len() as u64;
+                if len > MAX_SWC_ENTRY_BYTES {
+                    return Err(ImportError::Container(
+                        "SWC ZIP exceeds 8 MiB per entry or 64 MiB total uncompressed limit".into(),
+                    ));
+                }
                 files.insert(entry_name, content);
+                len
             } else {
                 let mut raw = Vec::new();
                 entry
                     .by_ref()
-                    .take(8 * 1024 * 1024 + 1)
+                    .take(MAX_SWC_ENTRY_BYTES + 1)
                     .read_to_end(&mut raw)?;
+                let len = raw.len() as u64;
+                if len > MAX_SWC_ENTRY_BYTES {
+                    return Err(ImportError::Container(
+                        "SWC ZIP exceeds 8 MiB per entry or 64 MiB total uncompressed limit".into(),
+                    ));
+                }
                 binary_files.insert(entry_name, raw);
+                len
+            };
+            total = total
+                .checked_add(actual_bytes.max(entry.size()))
+                .ok_or_else(|| ImportError::Container("SWC ZIP size overflow".into()))?;
+            if total > MAX_SWC_TOTAL_BYTES {
+                return Err(ImportError::Container(
+                    "SWC ZIP exceeds 8 MiB per entry or 64 MiB total uncompressed limit".into(),
+                ));
+            }
+        } else {
+            total = total
+                .checked_add(entry.size())
+                .ok_or_else(|| ImportError::Container("SWC ZIP size overflow".into()))?;
+            if total > MAX_SWC_TOTAL_BYTES {
+                return Err(ImportError::Container(
+                    "SWC ZIP exceeds 8 MiB per entry or 64 MiB total uncompressed limit".into(),
+                ));
             }
         }
     }
@@ -1850,6 +1889,63 @@ mod io22_tests {
                 .motion_guide
                 .as_deref(),
             Some(updated.timeline.layers[3].id.as_str())
+        );
+    }
+
+    #[test]
+    fn t551_swc_rejects_over_8mib_deflate_bomb_and_zip_symlinks() {
+        use std::io::{Cursor, Write as _};
+
+        // 1. Deflate stream decompressing to > 8 MiB must fail closed even before total reaches 64 MiB.
+        let mut bomb_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut bomb_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("catalog.xml", opts).unwrap();
+            zw.write_all(b"<swc xmlns=\"http://www.adobe.com/flash/swccatalog/9\"/>")
+                .unwrap();
+            zw.start_file("oversized.bin", opts).unwrap();
+            zw.write_all(&vec![0u8; 8 * 1024 * 1024 + 64]).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut raw_zip = bomb_buf.into_inner();
+        // Spoof uncompressed size fields of "oversized.bin" to 16 bytes in local & central headers
+        // so only actual decompressed stream length catches the > 8 MiB entry bomb.
+        let name_bytes = b"oversized.bin";
+        for idx in 0..raw_zip.len().saturating_sub(name_bytes.len()) {
+            if &raw_zip[idx..idx + name_bytes.len()] == name_bytes {
+                if idx >= 8 && &raw_zip[idx - 30..idx - 26] == b"PK\x03\x04" {
+                    raw_zip[idx - 8..idx - 4].copy_from_slice(&16u32.to_le_bytes());
+                } else if idx >= 22 && &raw_zip[idx - 46..idx - 42] == b"PK\x01\x02" {
+                    raw_zip[idx - 22..idx - 18].copy_from_slice(&16u32.to_le_bytes());
+                }
+            }
+        }
+        let err = import_swc_bytes("bomb.swc", &raw_zip)
+            .expect_err("spoofed >8 MiB SWC entry must fail closed");
+        assert!(
+            err.to_string().contains("exceeds 8 MiB"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Symlink mode entry must fail closed.
+        let mut sym_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut sym_buf);
+            zw.add_symlink(
+                "escape_link",
+                "/etc/passwd",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let sym_err = import_swc_bytes("symlink.swc", &sym_buf.into_inner())
+            .expect_err("SWC symlink entry must be rejected");
+        assert!(
+            sym_err.to_string().contains("symlink"),
+            "unexpected error: {sym_err}"
         );
     }
 }

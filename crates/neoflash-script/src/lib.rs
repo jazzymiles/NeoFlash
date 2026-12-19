@@ -2724,4 +2724,33 @@ this.finalResult = `${result}:${banner.split("\n").length}`;
             "runtime_locations on 8,000 lines took {elapsed:?}"
         );
     }
+
+    #[test]
+    fn t551_as3_delete_inside_with_and_e4x_never_panics() {
+        for bad in [
+            "with ({}) { delete this; }",
+            "var x:XML = <a/>; var r:* = x.(delete this);",
+            "with ({}) { delete super; }",
+        ] {
+            let err = compile(&Script {
+                language: ScriptLanguage::ActionScript3,
+                source: bad.into(),
+            })
+            .expect_err("AS3 delete this/super inside with or E4X must produce a diagnostic");
+            assert!(
+                err.iter().any(|d| {
+                    d.message.contains("delete requires") || d.message.contains("'super'")
+                }),
+                "unexpected diagnostics for {bad:?}: {err:?}"
+            );
+        }
+
+        let catch_in_with = Script {
+            language: ScriptLanguage::ActionScript3,
+            source: "var obj:Object = { a: 1 };\nwith (obj) {\n  delete a;\n  try { throw 1; } catch (e:*) { var ok:Boolean = delete e; }\n}\n".into(),
+        };
+        let compiled = compile(&catch_in_with)
+            .expect("AS3 delete of inner catch binding inside with must compile without panicking");
+        assert!(compiled.contains("false"), "{compiled}");
+    }
 }

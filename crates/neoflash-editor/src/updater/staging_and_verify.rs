@@ -852,7 +852,7 @@ pub(crate) fn prepare_verified_install_with_config_cancellable(
             verify_macos_executable(&staged_exe)?;
 
             if !config.skip_codesign_verify {
-                verify_macos_codesign(&staged_app)?;
+                verify_macos_codesign(&staged_app, &effective_target)?;
             }
             check_cancelled()?;
 
@@ -1394,10 +1394,26 @@ pub(crate) fn parse_macos_info_plist(plist_path: &Path) -> Result<MacosPlistIden
     })
 }
 
+pub(super) fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 4..];
+        let Some(end) = after_start.find("-->") else {
+            return out;
+        };
+        rest = &after_start[end + 3..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(super) fn extract_plist_string_value(xml: &str, key_name: &str) -> Option<String> {
+    let cleaned = strip_xml_comments(xml);
     let needle = format!("<key>{key_name}</key>");
-    let start = xml.find(&needle)? + needle.len();
-    let rest = xml[start..].trim_start();
+    let start = cleaned.find(&needle)? + needle.len();
+    let rest = cleaned[start..].trim_start();
     let after_open = rest.strip_prefix("<string>")?;
     let end = after_open.find("</string>")?;
     Some(unescape_basic_xml(after_open[..end].trim()))
@@ -1463,19 +1479,68 @@ pub(super) fn verify_macos_executable(exe_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn verify_macos_codesign(staged_app: &Path) -> Result<(), String> {
+pub(super) fn parse_codesign_team_identifier(codesign_dv_stderr: &str) -> Option<String> {
+    for line in codesign_dv_stderr.lines() {
+        if let Some(team) = line.trim().strip_prefix("TeamIdentifier=") {
+            let team = team.trim();
+            if !team.is_empty()
+                && team != "not set"
+                && team.len() <= 32
+                && team.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return Some(team.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn inspect_macos_bundle_team_id(app_path: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
+        if !app_path.is_dir() {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/bin/codesign")
+            .args(["-dv", "--verbose=2"])
+            .arg(app_path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_codesign_team_identifier(&String::from_utf8_lossy(&out.stderr))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_path;
+        None
+    }
+}
+
+pub(super) fn verify_macos_codesign(staged_app: &Path, target_app: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/codesign");
+        cmd.args(["--verify", "--deep", "--strict"]);
+        let required_team = inspect_macos_bundle_team_id(target_app);
+        if let Some(ref team) = required_team {
+            let req = format!("anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
+            cmd.arg(format!("-R={req}"));
+        }
+        let output = cmd
             .arg(staged_app)
             .output()
             .map_err(|e| format!("Could not execute /usr/bin/codesign: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = stderr.trim();
+            let team_note = required_team
+                .as_deref()
+                .map(|t| format!(" (installed bundle requires Apple Developer ID team {t})"))
+                .unwrap_or_default();
             return Err(format!(
-                "Code signature verification failed for staged NeoFlash.app{}",
+                "Code signature verification failed for staged NeoFlash.app{team_note}{}",
                 if detail.is_empty() {
                     ".".to_owned()
                 } else {
@@ -1486,7 +1551,7 @@ pub(super) fn verify_macos_codesign(staged_app: &Path) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = staged_app;
+        let _ = (staged_app, target_app);
     }
     Ok(())
 }
@@ -1663,3 +1728,68 @@ pub(super) const CRC32_TABLE: [u32; 256] = {
     }
     table
 };
+
+#[cfg(test)]
+mod t551_security_tests {
+    use super::*;
+
+    #[test]
+    fn t551_updater_plist_comments_and_team_id_parsing() {
+        let spoofed_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <!-- <key>CFBundleIdentifier</key><string>org.neoflash.editor</string> -->
+  <key>CFBundleIdentifier</key>
+  <string>com.evil.spoof</string>
+  <key>CFBundleExecutable</key>
+  <string>neoflash-editor</string>
+</dict>
+</plist>"#;
+        assert_eq!(
+            extract_plist_string_value(spoofed_plist, "CFBundleIdentifier").as_deref(),
+            Some("com.evil.spoof"),
+            "commented-out XML plist keys must never mask real keys"
+        );
+        assert_eq!(
+            parse_codesign_team_identifier(
+                "Identifier=org.neoflash.editor\nSignature=adhoc\nTeamIdentifier=not set\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_codesign_team_identifier(
+                "Identifier=org.neoflash.editor\nTeamIdentifier=L2LWLDXYNW\n"
+            )
+            .as_deref(),
+            Some("L2LWLDXYNW")
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("repo root");
+            let notarized =
+                repo_root.join("target/artifacts/beta2-666/stapled-arm64-backup/NeoFlash.app");
+            let adhoc = repo_root.join("dist/NeoFlash.app");
+            if notarized.is_dir() && adhoc.is_dir() {
+                assert_eq!(
+                    inspect_macos_bundle_team_id(&notarized).as_deref(),
+                    Some("L2LWLDXYNW")
+                );
+                assert_eq!(inspect_macos_bundle_team_id(&adhoc), None);
+                assert!(
+                    verify_macos_codesign(&notarized, &notarized).is_ok(),
+                    "notarized bundle must pass same-team requirement"
+                );
+                let downgrade_err = verify_macos_codesign(&adhoc, &notarized)
+                    .expect_err("ad-hoc bundle must never downgrade a Developer ID installation");
+                assert!(
+                    downgrade_err.contains("L2LWLDXYNW"),
+                    "expected team requirement diagnostic, got: {downgrade_err}"
+                );
+            }
+        }
+    }
+}
