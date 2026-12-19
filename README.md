@@ -38,8 +38,8 @@ Open-source vector animation, interactive media, and application authoring studi
 | Timelines and animation | 84 of 84 | 0 | 0 | 10 / 0 / 0 |
 | HTML5 and interactivity | 113 of 113 | 0 | 0 | 12 / 0 / 0 |
 | Import and file compatibility | 69 of 69 | 0 | 0 | 10 / 0 / 0 |
-| Platform and quality | 68 of 69 | 0 | 1 | 9 / 1 / 0 |
-| **All areas** | 504 of 505 | 0 | 1 | 53 / 1 / 0 |
+| Platform and quality | 65 of 69 | 0 | 4 | 8 / 2 / 0 |
+| **All areas** | 501 of 505 | 0 | 4 | 52 / 2 / 0 |
 
 Each capability group lists its user-visible functions; a group is closed only when all of them work. Counts are functions, not effort or overall product completion.
 
@@ -59,7 +59,7 @@ Generated from `docs/progress/`; GitHub Pages rebuilds on every push to `main`.
 
 ## Download & Install (`0.1.0-beta.2`)
 
-Download **[NeoFlash Beta 2 (build 666)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2)** and verify archives against `NeoFlash-0.1.0-beta.2-SHA256SUMS.txt` on the release page:
+Download **[NeoFlash Beta 2 (build 666)](https://github.com/jazzymiles/NeoFlash/releases/tag/v0.1.0-beta.2)** and verify archives against `NeoFlash-0.1.0-beta.2-SHA256SUMS.txt` on the release page (newer `main` additions below — such as single-file portable HTML `--single-file` / `--asset-root`, unified SWF Publish Settings, and streamed layered PSD export — can be built locally via `./scripts/package-macos.sh` ahead of the next tagged beta):
 
 | Platform | Package | Install & update |
 | --- | --- | --- |

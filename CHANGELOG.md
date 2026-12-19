@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Streamed layered Photoshop `.psd` export one layer at a time with a 256 MiB preflight cap, expanded PSD/PSB import across vector shapes, fill/adjustment layers, clipping masks and layer masks, resolved Figma `OverrideStashV2` component-instance overrides, and hardened EPS, FXG, SWC and SWF interchange (`T-551`).
+- Fixed an ActionScript 3 compiler crash when `delete` appeared inside `with` or E4X filter scopes, restricted the `Test Movie` loopback server to loopback `Host`/`Origin` headers, `Cross-Origin-Resource-Policy: same-origin`, allowlisted media/SWF sidecar extensions and 128-bit session nonces, rejected oversized deflate streams and symlinks in SWC archives, and required matching Apple Developer ID team signatures when updating notarized macOS installations (`T-551`).
+- Preserved frame-script layer ownership when flattening multi-scene projects, retained `as3-net-sys.js` in `Compact` HTML5 exports using `NetStream`, `NetConnection`, `URLRequest` or `SharedObject`, automatically fetched `as-intrinsics.js` when mounting ActionScript child bundles into JavaScript/TypeScript hosts, expanded nested `MovieClip` timelines and honored hidden-layer publish settings in `Web Banner · Native` and `Criteo` creatives, serialized `GradientGlow`, `GradientBevel` and `AdjustColor` filters across XFL profiles, implemented the AS3 `DisplayObject.transform` setter and self-targeted `ByteArray.readBytes`, and wired **Preferences ▸ Clipboard ▸ Copy as SVG to other apps** (`T-551`).
+
 - SWF publishing follows local dependencies of precompiled movies. Choose project resources for computed URLs in **Runtime files** and check **Output tree** before publishing.
 - Loaded movies receive URL parameters on the first frame. HTML5 playback now supports independent numbered movie levels, wheel targets, per-movie cursor control and seeking through longer legacy videos.
 - The player footer shows the complete generated size even at narrow widths. The Criteo size report includes the exact ZIP byte count.
