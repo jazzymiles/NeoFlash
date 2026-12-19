@@ -1603,8 +1603,14 @@ fn prefs_clipboard(ui: &mut Ui, draft: &mut PreferencesDraft) {
         row(ui, "Gradients", |ui| {
             fixed_select(ui, "Normal", metrics::field_m())
         });
-        row(ui, "Other apps", |ui| {
-            fixed_option(ui, "Copy as SVG to other apps");
+    });
+    row(ui, "Other apps", |ui| {
+        option(
+            ui,
+            &mut draft.clipboard_prefs.copy_svg,
+            "Copy as SVG to other apps",
+        );
+        disabled(ui, |ui| {
             fixed_option(ui, "Keep layer names");
         });
     });

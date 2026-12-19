@@ -2482,7 +2482,23 @@
         return true;
       }
       if(name==='loaderInfo'||(['content','contentLoaderInfo','uncaughtErrorEvents'].includes(name)&&owner==='loader'))throw new TypeError(`Display ${name} is read-only.`);
-      if(name==='transform')throw new TypeError('Replacing DisplayObject.transform is not supported; set transform.matrix or transform.colorTransform.');
+      if(name==='transform'){
+        descriptor(target);
+        if(!Transform.__nfIs(value))throw new TypeError('DisplayObject.transform requires a flash.geom.Transform.');
+        const dst=transform(target);
+        const src3d=value.matrix3D;
+        if(src3d!==null){
+          dst.matrix3D=src3d;
+        }else{
+          const src2d=value.matrix;
+          if(src2d!==null)dst.matrix=src2d;
+        }
+        dst.colorTransform=value.colorTransform;
+        const srcProj=value.perspectiveProjection;
+        if(srcProj!==null||dst.perspectiveProjection!==null)dst.perspectiveProjection=srcProj;
+        invalidateDisplayCaches();
+        return true;
+      }
       if(name==='mask'){
         descriptor(target);if(value!==null)descriptor(value);
         const tKey=referenceOf(target).key;

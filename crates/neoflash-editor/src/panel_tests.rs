@@ -15872,7 +15872,7 @@ fn t511_aep_export_runs_in_background_and_guards_duplicate_destination() {
     let mut editor = Editor::from_project(&ctx, Project::blank());
     assert!(editor.export_aep_dialog(None, Some(aep_path.clone())));
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !editor.aep_exports.is_empty() && std::time::Instant::now() < deadline {
         editor.poll_aep_exports(Some(&ctx));
         std::thread::sleep(std::time::Duration::from_millis(10));

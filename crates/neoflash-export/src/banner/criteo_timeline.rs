@@ -449,7 +449,14 @@ pub(crate) fn compile_criteo_banner_html(
         .validate()
         .map_err(|e| ExportError::InvalidProject(e.to_string()))?;
     let mut diagnostics = preflight_native_banner(project);
-    diagnostics.retain(|d| d.code != "banner-unsupported-shape-tween");
+    diagnostics.retain(|d| {
+        !matches!(
+            d.code.as_str(),
+            "banner-unsupported-shape-tween"
+                | "banner-unsupported-filter"
+                | "banner-unsupported-blend-mode"
+        )
+    });
     let mut morph_targets = BTreeSet::new();
     for sym in &project.symbols {
         for layer in &sym.timeline.layers {
@@ -545,6 +552,7 @@ pub(crate) fn compile_criteo_banner_html(
         ));
     }
     let (mut eval, _) = flatten_scenes_with_ranges(project);
+    eval.apply_publish_layer_visibility();
     for symbol in &mut eval.symbols {
         for layer in &mut symbol.timeline.layers {
             layer.properties.filters.retain(FilterSpec::is_enabled);
@@ -558,11 +566,7 @@ pub(crate) fn compile_criteo_banner_html(
     }
     let _ = crate::apply_bitmap_export_settings(&mut eval, options.jpeg_quality);
     let fonts = crate::apply_font_policy(&mut eval, crate::FontExportPolicy::Subset).css_rules;
-    let frames = eval
-        .symbol(&eval.root)
-        .expect("valid project root")
-        .timeline
-        .frame_count;
+    let frames = super::effective_banner_frame_count(&eval);
     let clock = Clock {
         frames,
         fps: eval.fps,

@@ -2673,3 +2673,145 @@ test('RT-80 & RT-85: VideoHost dispatches timeline cue_point_triggered and loop-
     binary.dispose();
   }
 });
+
+test('T-551: DisplayObject.transform setter, ByteArray self-readBytes & ownKeys, and cross-language Loader as-intrinsics hydration', async () => {
+  // 1. ByteArray.readBytes(self, ...) and indexed enumeration (Object.keys / for..in)
+  const binary = ByteArrayMod.create();
+  try {
+    const ba = new binary.ByteArray();
+    for (const b of [10, 20, 30, 40]) ba.writeByte(b);
+    ba.foo = 'bar';
+    assert.deepEqual(Object.keys(ba), ['0', '1', '2', '3', 'foo']);
+    ba.position = 1;
+    ba.readBytes(ba, 2, 3);
+    assert.equal(ba.length, 5);
+    assert.equal(ba.position, 4);
+    assert.deepEqual([ba[0], ba[1], ba[2], ba[3], ba[4]], [10, 20, 20, 30, 40]);
+  } finally {
+    binary.dispose();
+  }
+
+  // 2. DisplayObject.transform setter copies matrix and colorTransform and rejects non-Transform
+  const { runtimeWasm, createRuntimeHost } = await loadRustHostModules();
+  const proj = makeSimpleProject({ name: 'TransformSetterProj', frameCount: 1 });
+  const player = new runtimeWasm.WebPlayer(JSON.stringify(proj));
+  const { host } = createRuntimeHost(root, player, [], {
+    project: proj,
+    bundle: {
+      project: proj,
+      program: {
+        source_url: 'transform-test.js',
+        code: 'return { builtins: __nfBuiltins, type(n){ return __nfBuiltins[n]; }, is(v,n){ return Boolean(__nfBuiltins[n]?.__nfIs?.(v)); } };',
+      },
+    },
+  });
+  try {
+    const builtins = host.program().builtins;
+    const Sprite = builtins['flash.display.Sprite'];
+    const Matrix = builtins['flash.geom.Matrix'];
+    const ColorTransform = builtins['flash.geom.ColorTransform'];
+    const stageRoot = host.proxyFor([]);
+    const a = new Sprite();
+    const b = new Sprite();
+    stageRoot.addChild(a);
+    stageRoot.addChild(b);
+    a.transform.matrix = new Matrix(2, 0, 0, 3, 15, 25);
+    a.transform.colorTransform = new ColorTransform(0.5, 0.25, 1, 0.8, 10, 20, 30, 0);
+    b.transform = a.transform;
+    assert.equal(b.transform.matrix.a, 2);
+    assert.equal(b.transform.matrix.d, 3);
+    assert.equal(b.transform.matrix.tx, 15);
+    assert.equal(b.transform.matrix.ty, 25);
+    assert.equal(b.transform.colorTransform.redMultiplier, 0.5);
+    assert.equal(b.transform.colorTransform.redOffset, 10);
+    assert.throws(() => {
+      b.transform = null;
+    }, TypeError);
+  } finally {
+    host.disposeFamily?.();
+    player.free?.();
+  }
+
+  // 3. Browser-like VM without `require` or `__neoflashAsIntrinsics` auto-fetches sibling `as-intrinsics.js`
+  const loaderSource = fs.readFileSync(path.join(webDir, 'loader.js'), 'utf8');
+  const intrinsicsSource = fs.readFileSync(path.join(webDir, 'as-intrinsics.js'), 'utf8');
+  const childBundleJs =
+    'window.NeoFlashBundle = ' +
+    JSON.stringify({
+      project: makeSimpleProject({ name: 'AsChild', frameCount: 1 }),
+      program: { code: '/*__NF_AS_PRELUDE__*/\nreturn { classes: {} };' },
+      scripts: [],
+    }) +
+    ';';
+  const fetchedUrls = [];
+  const sandbox = {
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    ArrayBuffer,
+    Promise,
+    URL,
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(loaderSource, sandbox);
+
+  let mountedPrelude = null;
+  class FakeURLRequest {
+    constructor(u) { this.url = u; }
+    static __nfIs(v) { return v instanceof FakeURLRequest; }
+  }
+  const fakeNet = {
+    URLRequest: FakeURLRequest,
+    loadBytes(req, hooks) {
+      fetchedUrls.push(req.url);
+      setTimeout(() => {
+        if (req.url === 'sub/child/bundle.js') {
+          hooks.onComplete(new TextEncoder().encode(childBundleJs));
+        } else if (req.url === 'sub/child/as-intrinsics.js') {
+          hooks.onComplete(new TextEncoder().encode(intrinsicsSource));
+        } else {
+          hooks.onEvent(new Events.IOErrorEvent('ioError', false, false, '404 ' + req.url));
+        }
+      }, 1);
+      return { close() {} };
+    },
+  };
+  const fakeBinary = ByteArrayMod.create();
+  try {
+    const loaderApi = sandbox.NeoFlashLoader.create({
+      player: { pixel_decode: () => '{}' },
+      events: Events,
+      binary: fakeBinary,
+      net: fakeNet,
+      schedule: (fn) => queueMicrotask(fn),
+      display: {
+        alive: () => true,
+        descriptor: () => ({ owner: 'movie_clip', authored_path: ['clip'] }),
+      },
+      proxyForRef: () => ({}),
+      referenceOf: () => ({ objectRef: { id: 'mc1', generation: '1' }, key: '{"id":"mc1","generation":"1"}' }),
+      mountPublishedBundle(_record, bundleObj) {
+        mountedPrelude = bundleObj.as_prelude;
+        return { contentRef: { id: 'c1', generation: '1' }, width: 320, height: 240, frameRate: 24, events: [] };
+      },
+    });
+    const fakeClip = {};
+    const mcl = new loaderApi.MovieClipLoader();
+    await new Promise((resolve, reject) => {
+      mcl.addListener({
+        onLoadInit: () => resolve(),
+        onLoadError: (_t, code) => reject(new Error(String(code))),
+      });
+      mcl.loadClip('sub/child/bundle.js', fakeClip);
+    });
+    assert.deepEqual(fetchedUrls, ['sub/child/bundle.js', 'sub/child/as-intrinsics.js']);
+    assert.equal(typeof mountedPrelude, 'string');
+    assert.ok(mountedPrelude.includes('__nfDefaultNativeTypes'));
+  } finally {
+    fakeBinary.dispose();
+  }
+});

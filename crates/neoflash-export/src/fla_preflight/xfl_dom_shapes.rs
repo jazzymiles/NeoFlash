@@ -426,6 +426,76 @@ pub(super) fn write_filters_xml(filters: &[FilterSpec], indent: &str) -> String 
                     enabled
                 ));
             }
+            FilterSpec::GradientGlow {
+                distance,
+                angle,
+                colors,
+                alphas,
+                ratios,
+                blur_x,
+                blur_y,
+                strength,
+                quality: _,
+                placement,
+                knockout,
+            }
+            | FilterSpec::GradientBevel {
+                distance,
+                angle,
+                colors,
+                alphas,
+                ratios,
+                blur_x,
+                blur_y,
+                strength,
+                quality: _,
+                placement,
+                knockout,
+            } => {
+                let tag = if matches!(f, FilterSpec::GradientGlow { .. }) {
+                    "GradientGlowFilter"
+                } else {
+                    "GradientBevelFilter"
+                };
+                inner.push_str(&format!(
+                    "{indent}  <{tag} distance=\"{}\" angle=\"{}\" blurX=\"{}\" blurY=\"{}\" strength=\"{}\" quality=\"{}\" type=\"{}\" knockout=\"{}\" isEnabled=\"{}\">\n",
+                    fmt_num(*distance),
+                    fmt_num(*angle),
+                    fmt_num(*blur_x),
+                    fmt_num(*blur_y),
+                    fmt_num(*strength),
+                    quality_level,
+                    xml_escape(placement),
+                    knockout,
+                    enabled
+                ));
+                let count = colors.len().min(alphas.len()).min(ratios.len());
+                for i in 0..count {
+                    inner.push_str(&format!(
+                        "{indent}    <GradientEntry color=\"#{:06X}\" alpha=\"{}\" ratio=\"{}\"/>\n",
+                        colors[i] & 0xFFFFFF,
+                        fmt_num(alphas[i]),
+                        fmt_num(f64::from(ratios[i]) / 255.0)
+                    ));
+                }
+                inner.push_str(&format!("{indent}  </{tag}>\n"));
+            }
+            FilterSpec::ColorMatrix { .. } => {
+                if let Some((brightness, contrast, saturation, hue)) = f.adjust_color_sliders() {
+                    inner.push_str(&format!(
+                        "{indent}  <AdjustColorFilter brightness=\"{}\" contrast=\"{}\" saturation=\"{}\" hue=\"{}\" isEnabled=\"{}\"/>\n",
+                        fmt_num(brightness),
+                        fmt_num(contrast),
+                        fmt_num(saturation),
+                        fmt_num(hue),
+                        enabled
+                    ));
+                } else {
+                    unreachable!(
+                        "non-AdjustColor ColorMatrixFilter is blocked by FLA/XFL preflight before XML serialization"
+                    );
+                }
+            }
             unsupported => unreachable!(
                 "{} is blocked by FLA/XFL preflight before XML serialization",
                 filter_kind_name(unsupported)

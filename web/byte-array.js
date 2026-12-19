@@ -180,7 +180,7 @@
           const i=index(key);if(i===null)return Reflect.getOwnPropertyDescriptor(object,key);
           const r=state(proxy);size(i,'index');return i<r.length?{value:r.bytes[i],writable:true,enumerable:true,configurable:true}:undefined;
         },
-        ownKeys(){unsupported('indexed enumeration');},
+        ownKeys(object){const r=state(proxy),keys=[];for(let i=0;i<r.length;i++)keys.push(String(i));for(const k of Reflect.ownKeys(object))if(index(k)===null)keys.push(k);return keys;},
         preventExtensions(){unsupported('preventExtensions');}
       });
       states.set(target,record);states.set(proxy,record);records.add(record);return proxy;
@@ -235,12 +235,11 @@
       writeFloat(value){writeNumber(this,value,4,'setFloat32');}
       writeDouble(value){writeNumber(this,value,8,'setFloat64');}
       readBytes(bytes,offset=0,length=0){
-        const source=state(this),destination=state(bytes);size(offset,'offset');size(length,'length');
-        if(source===destination)unsupported('readBytes into the same buffer');
-        const count=length===0?Math.max(0,source.length-source.position):length;
-        const sourceEnd=readEnd(source,source.position,count),end=writeEnd(offset,count);
+        const source=state(this),destination=writable(state(bytes));size(offset,'offset');size(length,'length');
+        const start=source.position,count=length===0?Math.max(0,source.length-start):length;
+        const sourceEnd=readEnd(source,start,count),end=writeEnd(offset,count);
         extend(destination,end);
-        destination.bytes.set(source.bytes.subarray(source.position,sourceEnd),offset);
+        destination.bytes.set(source.bytes.subarray(start,sourceEnd),offset);
         source.position=sourceEnd;
       }
       writeBytes(bytes,offset=0,length=0){
@@ -394,7 +393,7 @@
         deleteProperty(object,key){if(index(key)!==null)unsupported('delete indexed byte');return Reflect.deleteProperty(object,key);},
         defineProperty(object,key,descriptor){if(index(key)!==null)unsupported('define indexed property');return Reflect.defineProperty(object,key,descriptor);},
         getOwnPropertyDescriptor(object,key){const i=index(key);if(i===null)return Reflect.getOwnPropertyDescriptor(object,key);const r=state(proxy);size(i,'index');return i<r.length?{value:r.bytes[i],writable:false,enumerable:true,configurable:true}:undefined;},
-        ownKeys(){unsupported('indexed enumeration');},
+        ownKeys(object){const r=state(proxy),keys=[];for(let i=0;i<r.length;i++)keys.push(String(i));for(const k of Reflect.ownKeys(object))if(index(k)===null)keys.push(k);return keys;},
         preventExtensions(){unsupported('preventExtensions');}
       });
       states.set(target,record);states.set(proxy,record);

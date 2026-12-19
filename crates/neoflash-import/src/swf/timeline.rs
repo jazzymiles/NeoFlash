@@ -599,10 +599,21 @@ pub(crate) fn build_project_from_swf(
 
     if publication_bitmap_budget.is_some() {
         project.resources.retain(|r| r.path != "legacy/source.swf");
-        if let Err(err) = project.validate() {
-            builder
-                .report
-                .error("swf_invalid_project", location, err.to_string());
+        let issues: Vec<_> = neoflash_core::validate(&project)
+            .into_iter()
+            .filter(|issue| {
+                !(issue.path == "symbols"
+                    && issue.message == "symbol count exceeds 10000"
+                    && project.symbols.len() <= usize::from(u16::MAX))
+            })
+            .collect();
+        if !issues.is_empty() {
+            let msg = issues
+                .into_iter()
+                .map(|i| format!("{}: {}", i.path, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            builder.report.error("swf_invalid_project", location, msg);
             return None;
         }
         return Some(project);

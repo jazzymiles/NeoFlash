@@ -131,11 +131,13 @@ fn filter_is_serialized_by_profile(profile: FlaTargetProfile, filter: &FilterSpe
         FilterSpec::DropShadow { .. }
         | FilterSpec::Blur { .. }
         | FilterSpec::Glow { .. }
-        | FilterSpec::Bevel { .. } => true,
-        FilterSpec::GradientGlow { .. } | FilterSpec::GradientBevel { .. } => {
-            profile.is_legacy_binary()
+        | FilterSpec::Bevel { .. }
+        | FilterSpec::GradientGlow { .. }
+        | FilterSpec::GradientBevel { .. } => true,
+        FilterSpec::ColorMatrix { .. } => {
+            !profile.is_legacy_binary() && filter.adjust_color_sliders().is_some()
         }
-        FilterSpec::ColorMatrix { .. } | FilterSpec::Convolution { .. } => false,
+        FilterSpec::Convolution { .. } => false,
     }
 }
 

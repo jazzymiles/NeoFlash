@@ -306,7 +306,12 @@ pub fn flatten_scenes_cow(project: &Project) -> (std::borrow::Cow<'_, Project>, 
             layers.push(layer);
         }
         scripts.extend(symbol.timeline.scripts.iter().map(|script| FrameScript {
-            layer: None,
+            layer: script.layer.as_ref().map(|id| {
+                renamed
+                    .get(id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| id.clone())
+            }),
             frame: script.frame.saturating_add(offset),
             script: script.script.clone(),
         }));
@@ -972,5 +977,85 @@ mod tests {
         let (cow_multi, ranges_multi) = flatten_scenes_cow(&multi);
         assert!(matches!(cow_multi, std::borrow::Cow::Owned(_)));
         assert_eq!(ranges_multi.len(), 2);
+    }
+
+    #[test]
+    fn flatten_scenes_preserves_and_remaps_frame_script_layer_ids() {
+        let mut p = two_scenes();
+        let s1_id = p.scenes[0].clone();
+        let s2_id = p.scenes[1].clone();
+        p.symbol_mut(&s1_id).unwrap().timeline.layers.push(Layer {
+            id: "s1-actions-layer".into(),
+            name: "Actions".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties::default(),
+        });
+        p.symbol_mut(&s1_id).unwrap().timeline.scripts = vec![FrameScript {
+            layer: Some("s1-actions-layer".into()),
+            frame: 0,
+            script: Script {
+                language: ScriptLanguage::ActionScript2,
+                source: "trace('s1');".into(),
+            },
+        }];
+        p.symbol_mut(&s2_id).unwrap().timeline.layers.push(Layer {
+            id: "s2-actions-layer".into(),
+            name: "Actions".into(),
+            visible: true,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                ..Keyframe::default()
+            }],
+            properties: LayerProperties::default(),
+        });
+        p.symbol_mut(&s2_id).unwrap().timeline.scripts = vec![FrameScript {
+            layer: Some("s2-actions-layer".into()),
+            frame: 0,
+            script: Script {
+                language: ScriptLanguage::ActionScript2,
+                source: "trace('s2');".into(),
+            },
+        }];
+        p.upgrade_format_for_features();
+        p.validate().unwrap();
+
+        let (flat, ranges) = flatten_scenes_with_ranges(&p);
+        flat.validate().unwrap();
+        let root = flat.symbol(&flat.root).unwrap();
+        assert_eq!(root.timeline.scripts.len(), 2);
+        assert_eq!(
+            root.timeline.scripts[0].layer.as_deref(),
+            Some("s1-actions-layer")
+        );
+        assert_eq!(
+            root.timeline.scripts[1].layer.as_deref(),
+            Some("s2-actions-layer")
+        );
+        assert_eq!(root.timeline.scripts[1].frame, ranges[1].start);
+
+        // Also verify colliding layer IDs across scenes remap the owning script layer ID.
+        p.symbol_mut(&s2_id)
+            .unwrap()
+            .timeline
+            .layers
+            .last_mut()
+            .unwrap()
+            .id = "s1-actions-layer".into();
+        p.symbol_mut(&s2_id).unwrap().timeline.scripts[0].layer = Some("s1-actions-layer".into());
+        let (flat_dup, _) = flatten_scenes_with_ranges(&p);
+        flat_dup.validate().unwrap();
+        let dup_root = flat_dup.symbol(&flat_dup.root).unwrap();
+        let remapped = dup_root.timeline.scripts[1]
+            .layer
+            .as_deref()
+            .expect("remapped script layer");
+        assert_ne!(remapped, "s1-actions-layer");
+        assert!(dup_root.timeline.layers.iter().any(|l| l.id == remapped));
     }
 }

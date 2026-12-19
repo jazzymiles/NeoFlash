@@ -634,7 +634,15 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         file: "as3-net-sys.js",
         title: "AS3 networking, workers and system services",
-        extra_tokens: &["flash.concurrent", "flash.crypto", "flash.globalization"],
+        extra_tokens: &[
+            "flash.concurrent",
+            "flash.crypto",
+            "flash.globalization",
+            "NetStream",
+            "NetConnection",
+            "URLRequest",
+            "SharedObject",
+        ],
     },
     Family {
         file: "as3-fte-3d.js",
@@ -1081,5 +1089,32 @@ mod tests {
         assert!(preview_cfg.source_maps);
         let preview_json = serde_json::to_string(&preview_cfg).unwrap();
         assert!(preview_json.contains("\"relay_output_to_host\":true"));
+    }
+
+    #[test]
+    fn t551_compact_publish_retains_as3_net_sys_for_netstream_urlrequest_and_sharedobject() {
+        let sources = BTreeMap::from([("as3-net-sys.js", "")]);
+        for snippet in [
+            "var nc:NetConnection = new NetConnection(); var ns:NetStream = new NetStream(nc);",
+            "var req:URLRequest = new URLRequest('clip.mp4');",
+            "var so:SharedObject = SharedObject.getLocal('prefs');",
+        ] {
+            let mut p = Project::blank();
+            p.script_language = Some(neoflash_core::ScriptLanguage::ActionScript3);
+            let root = p.root.clone();
+            p.symbol_mut(&root).unwrap().timeline.scripts = vec![neoflash_core::FrameScript {
+                layer: None,
+                frame: 0,
+                script: neoflash_core::Script {
+                    language: neoflash_core::ScriptLanguage::ActionScript3,
+                    source: snippet.into(),
+                },
+            }];
+            let omitted = omitted_modules(&p, &sources);
+            assert!(
+                !omitted.contains_key("as3-net-sys.js"),
+                "Compact publish must keep as3-net-sys.js for `{snippet}`"
+            );
+        }
     }
 }

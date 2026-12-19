@@ -3879,12 +3879,25 @@
               }
             }
             let childProgram=program;
-            const childPrelude=childBundle?.as_prelude||bundle?.as_prelude;
+            const childPrelude=childBundle?.as_prelude||bundle?.as_prelude||(typeof global?.__neoflashAsIntrinsics==='string'&&global.__neoflashAsIntrinsics?global.__neoflashAsIntrinsics:undefined)||(typeof globalThis!=='undefined'&&typeof globalThis.__neoflashAsIntrinsics==='string'&&globalThis.__neoflashAsIntrinsics?globalThis.__neoflashAsIntrinsics:undefined);
             const childScopedNet=mountResourcePrefix&&netHost?.scoped?netHost.scoped(mountResourcePrefix):null;
             const childBuiltins=currentBuiltins&&(childScopedNet?{...currentBuiltins,'flash.net.URLLoader':childScopedNet.URLLoader,URLLoader:childScopedNet.URLLoader,LoadVars:childScopedNet.LoadVars}:currentBuiltins);
             if(childBundle.program?.code&&typeof childBuiltins==='object'&&childBuiltins){
+              let compiledChildUnit;
               try{
-              childProgram=withMountResourcePrefix(mountResourcePrefix,()=>(typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude,'child'):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL=neoflash-child-project.js'))(childBuiltins));
+                compiledChildUnit=withMountResourcePrefix(mountResourcePrefix,()=>typeof compileProgramUnit==='function'?compileProgramUnit(childBundle.program,childPrelude,'child'):new Function('__nfBuiltins',hydrateAsPrelude(childBundle.program.code,childPrelude)+'\n//# sourceURL=neoflash-child-project.js'));
+              }catch(compileErr){
+                if(addedPaths.length)netHost?.unregisterResources?.(addedPaths);
+                if(addedIds.length)audioHost?.unregisterResources?.(addedIds);
+                if(normUrl)mountedTargetUrl.delete(contentTargetKey);
+                try{
+                  player.loader_unload_published?.(JSON.stringify(record.ref),Boolean(record.as2),true);
+                  drainRetiredPublished();
+                }catch(_){}
+                throw compileErr;
+              }
+              try{
+                childProgram=withMountResourcePrefix(mountResourcePrefix,()=>compiledChildUnit(childBuiltins));
                 if(childProgram?.classes){
                   for(const [cq,cctor] of Object.entries(childProgram.classes)){
                     if(typeof cctor!=='function')continue;
@@ -3894,7 +3907,9 @@
                     }
                   }
                 }
-              }catch(_){}
+              }catch(execErr){
+                netFailure(execErr);
+              }
             }
             swfEnv.program=childProgram;
             const childHasSymbolClasses=Boolean(childBundle.project?.symbols?.some(s=>s.class_name));

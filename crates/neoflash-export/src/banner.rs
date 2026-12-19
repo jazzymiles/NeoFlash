@@ -178,6 +178,38 @@ pub fn preflight_native_banner(project: &Project) -> Vec<BannerDiagnostic> {
                         message: "Timeline video spans are not supported in single-file Web Banner · Native.".into(),
                     });
                 }
+                if matches!(
+                    layer.properties.blend_mode,
+                    BlendMode::Alpha | BlendMode::Erase | BlendMode::Invert | BlendMode::Subtract
+                ) {
+                    diagnostics.push(BannerDiagnostic {
+                        blocking: true,
+                        code: "banner-unsupported-blend-mode".into(),
+                        location: loc.clone(),
+                        message: format!(
+                            "Layer blend mode '{}' has no CSS mix-blend-mode equivalent in Web Banner · Native.",
+                            layer.properties.blend_mode.as_str()
+                        ),
+                    });
+                }
+                for f in layer.properties.filters.iter().chain(kf.filters.iter()) {
+                    if f.is_enabled()
+                        && !matches!(
+                            f,
+                            FilterSpec::Blur { .. }
+                                | FilterSpec::DropShadow { .. }
+                                | FilterSpec::Glow { .. }
+                        )
+                    {
+                        diagnostics.push(BannerDiagnostic {
+                            blocking: true,
+                            code: "banner-unsupported-filter".into(),
+                            location: loc.clone(),
+                            message: "Only Blur, DropShadow, and Glow display filters are supported in Web Banner · Native; use Standard Web or remove unsupported filters.".into(),
+                        });
+                        break;
+                    }
+                }
                 for el in &kf.elements {
                     let el_loc = format!(
                         "{loc}, element '{}'",
@@ -189,6 +221,39 @@ pub fn preflight_native_banner(project: &Project) -> Vec<BannerDiagnostic> {
                             code: "banner-unsupported-object-script".into(),
                             location: el_loc.clone(),
                             message: "Instance action handlers (`on(...)` / `onClipEvent(...)`) are not supported in Web Banner · Native.".into(),
+                        });
+                    }
+                    if matches!(
+                        el.blend_mode,
+                        BlendMode::Alpha
+                            | BlendMode::Erase
+                            | BlendMode::Invert
+                            | BlendMode::Subtract
+                    ) {
+                        diagnostics.push(BannerDiagnostic {
+                            blocking: true,
+                            code: "banner-unsupported-blend-mode".into(),
+                            location: el_loc.clone(),
+                            message: format!(
+                                "Element blend mode '{}' has no CSS mix-blend-mode equivalent in Web Banner · Native.",
+                                el.blend_mode.as_str()
+                            ),
+                        });
+                    }
+                    if el.filters.iter().any(|f| {
+                        f.is_enabled()
+                            && !matches!(
+                                f,
+                                FilterSpec::Blur { .. }
+                                    | FilterSpec::DropShadow { .. }
+                                    | FilterSpec::Glow { .. }
+                            )
+                    }) {
+                        diagnostics.push(BannerDiagnostic {
+                            blocking: true,
+                            code: "banner-unsupported-filter".into(),
+                            location: el_loc.clone(),
+                            message: "Only Blur, DropShadow, and Glow display filters are supported in Web Banner · Native; use Standard Web or remove unsupported filters.".into(),
                         });
                     }
                     if matches!(el.kind, ElementKind::Video { .. }) {
@@ -206,6 +271,56 @@ pub fn preflight_native_banner(project: &Project) -> Vec<BannerDiagnostic> {
     }
 
     diagnostics
+}
+
+pub(crate) fn effective_banner_frame_count(project: &Project) -> u32 {
+    let root_frames = project
+        .symbol(&project.root)
+        .map(|s| s.timeline.frame_count.max(1))
+        .unwrap_or(1);
+    if root_frames > 1 {
+        return root_frames;
+    }
+    let mut max_nested = 1_u32;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(project.root.as_str());
+    while let Some(sym_id) = queue.pop_front() {
+        if !visited.insert(sym_id) {
+            continue;
+        }
+        let Some(sym) = project.symbol(sym_id) else {
+            continue;
+        };
+        for layer in &sym.timeline.layers {
+            if matches!(
+                layer.properties.role,
+                neoflash_core::LayerRole::Guide | neoflash_core::LayerRole::Folder
+            ) {
+                continue;
+            }
+            for kf in &layer.keyframes {
+                for el in &kf.elements {
+                    if let ElementKind::Instance {
+                        symbol_id,
+                        playback,
+                    } = &el.kind
+                        && let Some(child) = project.symbol(symbol_id)
+                    {
+                        let effective_kind = el.instance_behavior.unwrap_or(child.kind);
+                        let is_independent_mc = effective_kind
+                            == neoflash_core::SymbolKind::MovieClip
+                            && !matches!(playback, neoflash_core::InstancePlayback::SingleFrame(_));
+                        if is_independent_mc {
+                            max_nested = max_nested.max(child.timeline.frame_count.max(1));
+                        }
+                        queue.push_back(child.id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    max_nested.min(3_600)
 }
 
 fn fmt_num(v: f64, prec: usize) -> String {
@@ -448,6 +563,9 @@ impl SharedBannerDefs {
         }
         let mut inner = String::new();
         for f in specs {
+            if !f.is_enabled() {
+                continue;
+            }
             match *f {
                 FilterSpec::Blur { blur_x, blur_y, .. } => {
                     let sx = fmt_num((blur_x * 0.5).max(0.0), prec);
@@ -548,7 +666,12 @@ fn render_banner_draw(
         let css_blend = match draw.blend_mode {
             BlendMode::Hardlight => "hard-light",
             BlendMode::Add => "plus-lighter",
-            BlendMode::Normal | BlendMode::Layer => "normal",
+            BlendMode::Normal
+            | BlendMode::Layer
+            | BlendMode::Alpha
+            | BlendMode::Erase
+            | BlendMode::Invert
+            | BlendMode::Subtract => "normal",
             other => other.as_str(),
         };
         if css_blend != "normal" {
@@ -858,13 +981,11 @@ fn compile_native_banner_html_inner(
     }
 
     let (mut eval_project, _) = flatten_scenes_with_ranges(project);
+    eval_project.apply_publish_layer_visibility();
     let _ = crate::apply_bitmap_export_settings(&mut eval_project, options.jpeg_quality);
 
     let root_id = eval_project.root.clone();
-    let total_frames = eval_project
-        .symbol(&root_id)
-        .map(|s| s.timeline.frame_count.max(1))
-        .unwrap_or(1);
+    let total_frames = effective_banner_frame_count(&eval_project);
 
     let mut fallback_filters: BTreeMap<String, Vec<FilterSpec>> = BTreeMap::new();
     for sym in &eval_project.symbols {
@@ -1264,6 +1385,162 @@ mod tests {
                 .iter()
                 .any(|d| d.code == "banner-unsupported-frame-script"
                     && d.location.contains("frame 1"))
+        );
+    }
+
+    #[test]
+    fn t551_native_banner_expands_nested_movieclip_honors_hidden_publish_and_blocks_unsupported_filter_blend()
+     {
+        let mut project = Project::blank();
+        project.width = 300;
+        project.height = 250;
+        let child_id = new_id("mc-hero");
+        let box_id = new_id("mc-box");
+        let mut child_sym = project.symbols[0].clone();
+        child_sym.id = child_id.clone();
+        child_sym.name = "HeroClip".into();
+        child_sym.kind = neoflash_core::SymbolKind::MovieClip;
+        child_sym.timeline = neoflash_core::Timeline {
+            frame_count: 5,
+            layers: vec![neoflash_core::Layer {
+                id: new_id("layer"),
+                name: "Layer 1".into(),
+                visible: true,
+                locked: false,
+                keyframes: vec![
+                    Keyframe {
+                        frame: 0,
+                        tween: Some(Easing::Linear),
+                        elements: vec![Element {
+                            id: box_id.clone(),
+                            kind: ElementKind::Rectangle {
+                                width: 40.0,
+                                height: 40.0,
+                                fill: [255, 100, 0, 255],
+                                stroke: [0; 4],
+                                stroke_width: 0.0,
+                            },
+                            filters: vec![
+                                FilterSpec::Bevel {
+                                    distance: 4.0,
+                                    angle: 45.0,
+                                    highlight_color: 0xFFFFFF,
+                                    highlight_alpha: 1.0,
+                                    shadow_color: 0x000000,
+                                    shadow_alpha: 1.0,
+                                    blur_x: 4.0,
+                                    blur_y: 4.0,
+                                    strength: 1.0,
+                                    quality: 1,
+                                    placement: "inner".into(),
+                                    knockout: false,
+                                }
+                                .with_enabled(false),
+                            ],
+                            ..Element::default()
+                        }],
+                        ..Keyframe::default()
+                    },
+                    Keyframe {
+                        frame: 4,
+                        elements: vec![Element {
+                            id: box_id,
+                            transform: Transform {
+                                x: 120.0,
+                                ..Transform::default()
+                            },
+                            kind: ElementKind::Rectangle {
+                                width: 40.0,
+                                height: 40.0,
+                                fill: [255, 100, 0, 255],
+                                stroke: [0; 4],
+                                stroke_width: 0.0,
+                            },
+                            ..Element::default()
+                        }],
+                        ..Keyframe::default()
+                    },
+                ],
+                properties: neoflash_core::LayerProperties::default(),
+            }],
+            scripts: vec![],
+            guides: vec![],
+        };
+        project.symbols.push(child_sym);
+        project.symbols[0].timeline.frame_count = 1;
+        project.symbols[0].timeline.layers[0].keyframes = vec![Keyframe {
+            frame: 0,
+            elements: vec![Element {
+                id: new_id("inst"),
+                kind: ElementKind::Instance {
+                    symbol_id: child_id,
+                    playback: neoflash_core::InstancePlayback::Independent,
+                },
+                ..Element::default()
+            }],
+            ..Keyframe::default()
+        }];
+        let mut hidden_layer = neoflash_core::Layer {
+            id: new_id("hidden"),
+            name: "HiddenDraft".into(),
+            visible: false,
+            locked: false,
+            keyframes: vec![Keyframe {
+                frame: 0,
+                elements: vec![Element {
+                    id: new_id("secret-rect"),
+                    kind: ElementKind::Rectangle {
+                        width: 99.0,
+                        height: 77.0,
+                        fill: [12, 34, 56, 255],
+                        stroke: [0; 4],
+                        stroke_width: 0.0,
+                    },
+                    ..Element::default()
+                }],
+                ..Keyframe::default()
+            }],
+            properties: neoflash_core::LayerProperties::default(),
+        };
+        hidden_layer.properties.publish_when_hidden = false;
+        project.symbols[0].timeline.layers.push(hidden_layer);
+        project.upgrade_format_for_features();
+        project.validate().unwrap();
+
+        let est = estimate_native_banner(&project, &BannerOptions::default()).unwrap();
+        assert!(est.eligible);
+        assert_eq!(
+            est.frame_count, 5,
+            "1-frame root must animate nested 5-frame MovieClip"
+        );
+        let (html, _, _, _, _) =
+            compile_native_banner_html_inner(&project, &BannerOptions::default()).unwrap();
+        assert!(
+            !html.contains("#0c2238"),
+            "hidden layer must be excluded when publish_when_hidden is false"
+        );
+        assert!(
+            !html.contains("<filter "),
+            "disabled BevelFilter must not block or emit SVG filter defs"
+        );
+
+        // Enabling unsupported BevelFilter or Erase blend mode blocks export with clear codes.
+        project.symbols[1].timeline.layers[0].keyframes[0].elements[0].filters[0].set_enabled(true);
+        project.symbols[0].timeline.layers[0].keyframes[0].elements[0].blend_mode =
+            BlendMode::Erase;
+        let blocked = estimate_native_banner(&project, &BannerOptions::default()).unwrap();
+        assert!(!blocked.eligible);
+        assert!(
+            blocked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "banner-unsupported-filter")
+        );
+        assert!(
+            blocked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "banner-unsupported-blend-mode")
         );
     }
 }

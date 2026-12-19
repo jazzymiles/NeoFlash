@@ -1442,7 +1442,11 @@ async function launchFirefoxBidi(firefoxBin) {
   const proc = spawn(
     firefoxBin,
     ['--headless', '--no-remote', '-profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      env: { ...process.env, MOZ_HEADLESS: '1', MOZ_NO_REMOTE: '1' },
+    },
   );
 
   let wsBase = null;
@@ -1461,6 +1465,11 @@ async function launchFirefoxBidi(firefoxBin) {
       proc.stdout?.destroy();
       proc.stderr?.destroy();
     } catch (_) {}
+    if (process.platform !== 'win32' && proc.pid) {
+      try {
+        process.kill(-proc.pid, 'SIGKILL');
+      } catch (_) {}
+    }
     try {
       if (proc.exitCode === null) proc.kill('SIGKILL');
     } catch (_) {}
@@ -1478,16 +1487,23 @@ async function launchFirefoxBidi(firefoxBin) {
 
   try {
     const deadline = Date.now() + 15000;
+    let exitedAt = null;
     while (!wsBase && Date.now() < deadline) {
-      if (proc.exitCode !== null) {
-        throw new Error(`Firefox exited early with code ${proc.exitCode}:\n${stderrTail}`);
-      }
       const activePortFile = path.join(profileDir, 'DevToolsActivePort');
       if (fs.existsSync(activePortFile)) {
         const lines = fs.readFileSync(activePortFile, 'utf8').trim().split(/\r?\n/);
         if (lines[0] && /^\d+$/.test(lines[0])) {
           wsBase = `ws://127.0.0.1:${lines[0]}`;
           break;
+        }
+      }
+      if (proc.exitCode !== null) {
+        if (proc.exitCode !== 0) {
+          throw new Error(`Firefox exited early with code ${proc.exitCode}:\n${stderrTail}`);
+        }
+        if (exitedAt === null) exitedAt = Date.now();
+        else if (Date.now() - exitedAt > 3000) {
+          throw new Error(`Firefox launcher exited with code 0 without writing DevToolsActivePort:\n${stderrTail}`);
         }
       }
       await new Promise(r => setTimeout(r, 40));
@@ -1942,9 +1958,10 @@ async function runSuiteScenario(bidi, spec) {
   assert.equal(bootState.gate.as2RootStoppedFrame, 4, `${id}: AS2 root timeline must advance to frame 4`);
   assert.ok(bootState.gate.spinnerEvents >= 1, `${id}: AS3 bubbling spinnerPhase event must dispatch`);
 
+  let currentRect = bootState.rect;
   const stageToClient = (sx, sy) => ({
-    x: bootState.rect.left + (sx / 800) * bootState.rect.width,
-    y: bootState.rect.top + (sy / 600) * bootState.rect.height,
+    x: currentRect.left + (sx / 800) * currentRect.width,
+    y: currentRect.top + (sy / 600) * currentRect.height,
   });
 
   // 2. Verify initial Stage pixels (non-blank embedded font glyphs + frame-3 nested clip colors:
@@ -2113,6 +2130,12 @@ async function runSuiteScenario(bidi, spec) {
     `${id}: Firefox AudioContext must unlock on real user gesture`,
   );
 
+  currentRect = await bidi.evalJson(`() => {
+    const surfaceEl = ${renderMode === 'dom' ? "document.getElementById('stage-dom-root')" : "document.getElementById('stage')"};
+    const r = surfaceEl.getBoundingClientRect();
+    return JSON.stringify({ left: r.left, top: r.top, width: r.width, height: r.height });
+  }`);
+
   // 5. Pointer hover + click on interactive Button (`actionBtn` at stage 40,240 size 170x52 -> center 125,266)
   //    This also advances `as2Nested` & `as3Nested` to frame 6 (Magenta & Gold) and starts `media/motion.mp4`!
   const btnStageX = 125;
@@ -2178,20 +2201,22 @@ async function runSuiteScenario(bidi, spec) {
   // Verify nested MovieClip pixel changes on frame 6 (AS2 -> Magenta [235,60,190], AS3 -> Gold [250,210,50])
   // AND verify rendered Stage pixels of edited input text ("FirefoxCD") after blur!
   const postClickPng = await bidi.capturePng();
+  const postAs2ScreenPt = stageToClient(100, 60);
+  const postAs3ScreenPt = stageToClient(250, 60);
   const as2ShotF6 = samplePngRegion(
     postClickPng,
-    { x: as2ScreenPt.x - 4, y: as2ScreenPt.y - 4, width: 8, height: 8 },
+    { x: postAs2ScreenPt.x - 4, y: postAs2ScreenPt.y - 4, width: 8, height: 8 },
     (r, g, b) => r > 195 && b > 145 && g < 100,
   );
   const as3ShotF6 = samplePngRegion(
     postClickPng,
-    { x: as3ScreenPt.x - 4, y: as3ScreenPt.y - 4, width: 8, height: 8 },
+    { x: postAs3ScreenPt.x - 4, y: postAs3ScreenPt.y - 4, width: 8, height: 8 },
     (r, g, b) => r > 210 && g > 170 && b < 90,
   );
   const inputScreenRect = {
     ...stageToClient(44, 152),
-    width: (220 / 800) * bootState.rect.width,
-    height: (34 / 600) * bootState.rect.height,
+    width: (220 / 800) * currentRect.width,
+    height: (34 / 600) * currentRect.height,
   };
   const inputInkPixels = samplePngRegion(
     postClickPng,
@@ -2200,8 +2225,8 @@ async function runSuiteScenario(bidi, spec) {
   );
   const videoScreenRect = {
     ...stageToClient(460, 340),
-    width: (240 / 800) * bootState.rect.width,
-    height: (130 / 600) * bootState.rect.height,
+    width: (240 / 800) * currentRect.width,
+    height: (130 / 600) * currentRect.height,
   };
   const videoComposited = samplePngRegion(
     postClickPng,

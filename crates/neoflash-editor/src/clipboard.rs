@@ -756,14 +756,18 @@ impl Editor {
             neoflash_export::export_clipboard_pdf(&vector_project, None, 0, vector_sel_bounds).ok();
         let eps_bytes =
             neoflash_export::export_clipboard_eps(&vector_project, None, 0, vector_sel_bounds).ok();
-        let svg_text = neoflash_export::export_clipboard_svg(
-            &vector_project,
-            None,
-            0,
-            vector_sel_bounds,
-            Some(&neoflash_text),
-        )
-        .ok();
+        let svg_text = if self.workspace.clipboard_prefs.copy_svg {
+            neoflash_export::export_clipboard_svg(
+                &vector_project,
+                None,
+                0,
+                vector_sel_bounds,
+                Some(&neoflash_text),
+            )
+            .ok()
+        } else {
+            None
+        };
 
         Ok((
             StageClipboardBundle {

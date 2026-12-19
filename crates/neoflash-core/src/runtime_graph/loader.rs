@@ -900,10 +900,15 @@ impl Player {
             resource_id_map.insert(res.id.clone(), new_id);
         }
 
-        if project.resources.len() + flat_child.resources.len() > crate::MAX_RESOURCES {
-            return Err(error(
-                "Mounting published bundle would exceed 1024 project resources",
-            ));
+        let max_resources = if project.is_large_bundle() || flat_child.is_large_bundle() {
+            crate::MAX_BUNDLE_RESOURCES
+        } else {
+            crate::MAX_RESOURCES
+        };
+        if project.resources.len() + flat_child.resources.len() > max_resources {
+            return Err(error(&format!(
+                "Mounting published bundle would exceed {max_resources} project resources"
+            )));
         }
 
         let root_symbol_id = symbol_id_map

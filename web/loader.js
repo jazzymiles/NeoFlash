@@ -496,38 +496,87 @@
           const bundleObj=parseNeoFlashBundleText(utf8Decoder.decode(bytes));
           if(!bundleObj)throw new TypeError('Malformed NeoFlash published bundle.');
           if(typeof options.mountPublishedBundle!=='function')throw new Error('Host runtime does not support dynamic NeoFlash bundle mounting.');
-          if(bundleObj.sprite_sheet?.image_url&&bundleObj.sprite_sheet?.manifest_url&&!bundleObj.__hydratedSpriteSheet){
-            const imgUrl=resolveRelativeBundleUrl(bundleObj.sprite_sheet.image_url,record.url);
-            const jsonUrl=resolveRelativeBundleUrl(bundleObj.sprite_sheet.manifest_url,record.url);
-            if(!imgUrl||!jsonUrl)throw new TypeError('Invalid sprite sheet URL in published child bundle.');
-            let gotPng=null,gotJson=null,failedSheet=false;
-            const checkSheetDone=()=>{
-              if(!current(op)||failedSheet||!gotPng||gotJson===null)return;
-              op.extraTransports=null;
-              try{
-                const parsedManifest=JSON.parse(gotJson);
-                if(!parsedManifest||typeof parsedManifest!=='object'||Array.isArray(parsedManifest)||(parsedManifest.bitmaps!==undefined&&!Array.isArray(parsedManifest.bitmaps))){
-                  throw new TypeError('Malformed sprite sheet manifest in published child bundle.');
+          const proceedAfterPrelude=()=>{
+            if(!current(op))return;
+            if(bundleObj.sprite_sheet?.image_url&&bundleObj.sprite_sheet?.manifest_url&&!bundleObj.__hydratedSpriteSheet){
+              const imgUrl=resolveRelativeBundleUrl(bundleObj.sprite_sheet.image_url,record.url);
+              const jsonUrl=resolveRelativeBundleUrl(bundleObj.sprite_sheet.manifest_url,record.url);
+              if(!imgUrl||!jsonUrl)throw new TypeError('Invalid sprite sheet URL in published child bundle.');
+              let gotPng=null,gotJson=null,failedSheet=false;
+              const checkSheetDone=()=>{
+                if(!current(op)||failedSheet||!gotPng||gotJson===null)return;
+                op.extraTransports=null;
+                try{
+                  const parsedManifest=JSON.parse(gotJson);
+                  if(!parsedManifest||typeof parsedManifest!=='object'||Array.isArray(parsedManifest)||(parsedManifest.bitmaps!==undefined&&!Array.isArray(parsedManifest.bitmaps))){
+                    throw new TypeError('Malformed sprite sheet manifest in published child bundle.');
+                  }
+                  bundleObj.__hydratedSpriteSheet={pngBytes:gotPng,manifestText:gotJson};
+                  commitPublishedBundle(op,bundleObj,bytes);
+                }catch(error){
+                  if(callbackFailures.has(error))throw retireCallbackFailure(op,error);
+                  if(current(op))failLoad(op,error instanceof Error?error.message:String(error));
                 }
-                bundleObj.__hydratedSpriteSheet={pngBytes:gotPng,manifestText:gotJson};
-                commitPublishedBundle(op,bundleObj,bytes);
-              }catch(error){
-                if(callbackFailures.has(error))throw retireCallbackFailure(op,error);
-                if(current(op))failLoad(op,error instanceof Error?error.message:String(error));
-              }
-            };
-            const onSheetErr=ev=>{
-              if(ev.type!=='ioError'||failedSheet||!current(op))return;
-              failedSheet=true;
-              if(Array.isArray(op.extraTransports)){for(const t of op.extraTransports){try{t?.close();}catch(_){}}op.extraTransports=null;}
-              failLoad(op,ev.text||'Failed to load child bundle sprite sheet.');
-            };
-            const t1=loadFromSource(op,new net.URLRequest(imgUrl),{onEvent:onSheetErr,onComplete:b=>{gotPng=b;checkSheetDone();}});
-            const t2=loadFromSource(op,new net.URLRequest(jsonUrl),{onEvent:onSheetErr,onComplete:b=>{gotJson=utf8Decoder.decode(b);checkSheetDone();}});
-            op.extraTransports=[t1,t2];
-            return;
+              };
+              const onSheetErr=ev=>{
+                if(ev.type!=='ioError'||failedSheet||!current(op))return;
+                failedSheet=true;
+                if(Array.isArray(op.extraTransports)){for(const t of op.extraTransports){try{t?.close();}catch(_){}}op.extraTransports=null;}
+                failLoad(op,ev.text||'Failed to load child bundle sprite sheet.');
+              };
+              const t1=loadFromSource(op,new net.URLRequest(imgUrl),{onEvent:onSheetErr,onComplete:b=>{gotPng=b;checkSheetDone();}});
+              const t2=loadFromSource(op,new net.URLRequest(jsonUrl),{onEvent:onSheetErr,onComplete:b=>{gotJson=utf8Decoder.decode(b);checkSheetDone();}});
+              op.extraTransports=[t1,t2];
+              return;
+            }
+            commitPublishedBundle(op,bundleObj,bytes);
+          };
+          const marker='/*__NF_AS_PRELUDE__*/';
+          const needsExternalPrelude=!(typeof bundleObj.as_prelude==='string'&&bundleObj.as_prelude)
+            &&!(typeof global?.__neoflashAsIntrinsics==='string'&&global.__neoflashAsIntrinsics)
+            &&!(typeof globalThis!=='undefined'&&typeof globalThis.__neoflashAsIntrinsics==='string'&&globalThis.__neoflashAsIntrinsics)
+            &&((typeof bundleObj.program?.code==='string'&&bundleObj.program.code.includes(marker))
+              ||(Array.isArray(bundleObj.scripts)&&bundleObj.scripts.some(u=>typeof (u?.script?.code||u?.code)==='string'&&(u.script?.code||u.code).includes(marker))));
+          if(needsExternalPrelude){
+            let loadedViaRequire=false;
+            if(typeof require==='function'){
+              try{
+                const reqPrelude=require('./as-intrinsics.js');
+                const resolved=typeof reqPrelude==='string'&&reqPrelude?reqPrelude:(typeof globalThis?.__neoflashAsIntrinsics==='string'?globalThis.__neoflashAsIntrinsics:null);
+                if(resolved){bundleObj.as_prelude=resolved;loadedViaRequire=true;}
+              }catch(_){}
+            }
+            if(!loadedViaRequire){
+              const preludeUrl=resolveRelativeBundleUrl('as-intrinsics.js',record.url)||'as-intrinsics.js';
+              const onPreludeErr=ev=>{
+                if(ev.type!=='ioError'||!current(op))return;
+                op.extraTransports=null;
+                failLoad(op,ev.text||'Missing shared ActionScript runtime intrinsics (as-intrinsics.js) for child bundle.');
+              };
+              const pt=loadFromSource(op,new net.URLRequest(preludeUrl),{
+                onEvent:onPreludeErr,
+                onComplete:pBytes=>{
+                  if(!current(op))return;
+                  op.extraTransports=null;
+                  try{
+                    const jsText=utf8Decoder.decode(pBytes);
+                    const m=jsText.match(/const\s+prelude\s*=\s*("(?:[^"\\]|\\.)*")\s*;/);
+                    const parsed=m?JSON.parse(m[1]):null;
+                    if(typeof parsed!=='string'||!parsed)throw new TypeError('Malformed as-intrinsics.js for child bundle.');
+                    bundleObj.as_prelude=parsed;
+                    try{global.__neoflashAsIntrinsics=parsed;}catch(_){}
+                    proceedAfterPrelude();
+                  }catch(error){
+                    if(callbackFailures.has(error))throw retireCallbackFailure(op,error);
+                    if(current(op))failLoad(op,error instanceof Error?error.message:String(error));
+                  }
+                }
+              });
+              op.extraTransports=[pt];
+              return;
+            }
           }
-          commitPublishedBundle(op,bundleObj,bytes);
+          proceedAfterPrelude();
           return;
         }
         if(mime==='image/svg+xml'){
