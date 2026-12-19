@@ -1361,8 +1361,43 @@ fn t199_fla_preflight_never_claims_unserialized_filters_or_video_are_exact() {
     let root_id = project.root.clone();
     let root = project.symbol_mut(&root_id).expect("demo root");
     let keyframe = &mut root.timeline.layers[0].keyframes[0];
+    // AdjustColor-equivalent ColorMatrix is serialized as <AdjustColorFilter> on XFL profiles
+    // and blocked only on legacy binary FLA profiles, whereas an arbitrary 4x5 ColorMatrix
+    // (such as an R<->B channel swap) is blocked across all FLA/XFL profiles.
     keyframe.elements[0].filters = vec![FilterSpec::ColorMatrix {
         matrix: neoflash_core::IDENTITY_COLOR_MATRIX,
+    }];
+    for profile in FlaTargetProfile::ALL {
+        let report = preflight_fla_export(&project, profile);
+        if profile.is_legacy_binary() {
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .any(|item| item.code == "filter_not_serialized"
+                        && item.disposition == FlaFeatureDisposition::Blocking)
+            );
+        } else {
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .any(|item| item.code == "filter_serialized"
+                        && item.disposition == FlaFeatureDisposition::Exact),
+                "{profile:?}: {report:?}"
+            );
+        }
+    }
+
+    let root = project.symbol_mut(&root_id).expect("demo root");
+    let non_adjust_channel_swap = [
+        0.0, 0.0, 1.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, 0.0, //
+        1.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    root.timeline.layers[0].keyframes[0].elements[0].filters = vec![FilterSpec::ColorMatrix {
+        matrix: non_adjust_channel_swap,
     }];
 
     for profile in FlaTargetProfile::ALL {
